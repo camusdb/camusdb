@@ -7,15 +7,18 @@ other documents in `docs/`, such as the query planner and transactions/locking g
 CamusDB is a NewSQL database: it presents a SQL interface and ACID transactions on top of
 a Raft-replicated, transactional key-value store
 ([Kahuna](https://github.com/kahunakv/kahuna)). The same engine supports two modes:
-**standalone** (a single embedded process) and **cluster** (data partitioned across Raft
-nodes). Only the storage node and its transport differ between them.
+**standalone** (one node with no peers) and **cluster** (data partitioned across Raft
+nodes). Both modes serve clients over REST and gRPC and store data in RocksDB. Only the
+inter-node communication and the partition layout differ between them.
 
 ## Request lifecycle
 
 A statement passes through seven stages, in roughly the order below.
 
-1. **HTTP API.** All operations arrive as JSON over HTTP. The request carries the SQL
-   text (or a structured command), parameters, and an optional transaction handle and
+1. **Client API.** Operations arrive through one of two APIs. The REST API takes JSON over
+   HTTP (for example `/execute-sql-query`). The gRPC services take protobuf messages (for
+   example `SqlRequest` on `CamusSql.ExecuteQuery`). In both APIs the request carries the
+   SQL text (or a structured command), parameters, and an optional transaction handle and
    isolation/mode hints.
 2. **Parser.** An LALR(1) parser (YaccLexTools) turns SQL text into an AST. Identifiers
    are preserved verbatim in the exact case the user wrote them — the parser does not fold
@@ -32,7 +35,10 @@ A statement passes through seven stages, in roughly the order below.
 6. **Storage + transactions.** Operators read and write rows and index entries through
    the transactional KV layer. Each read and write belongs to a transaction whose
    isolation level governs locking and visibility.
-7. **Result.** Rows stream back up through projection and limiting to the HTTP response.
+7. **Result.** Rows stream back up through projection and limiting to the client API. The
+   REST API returns JSON (`/execute-sql-query`) or NDJSON (`/execute-sql-query-stream`).
+   gRPC returns a stream of protobuf `QueryStreamMessage`: the result schema first, then
+   one `ResultRow` per row, then optional trailing `CacheMetadata` or `RoutingAdvice`.
 
 ## Layers
 
@@ -132,13 +138,20 @@ and [serializable-retry-contract.md](serializable-retry-contract.md).
 
 Durability and replication come from Raft, via Kommander. Both standalone and cluster share
 the same unified storage model: **one Kahuna node per process** stores all databases in the
-`{dbId}:{tableId}|…` keyspace. The two modes differ only in the transport.
+`{dbId}:{tableId}|…` keyspace in RocksDB. Clients reach both modes through the same
+REST API (`http_port`, default 5095) and gRPC services (`grpc_port`, default 5096, when
+`grpc_enabled` is true). The two modes differ only in how the node talks to other nodes.
 
 - **Cluster mode** — the node uses gRPC inter-node and Raft transports
   (`GrpcCommunication` + `StaticDiscovery`); nodes join with `--mode=cluster` and a static
   peer list. Data is partitioned across nodes, and each partition elects a Raft leader.
-- **Standalone mode** — the same node uses the embedded in-process transport. Single
-  partition, no peer list required.
+- **Standalone mode** — the node has no peers, so no inter-node transport runs. Raft still
+  runs through Kahuna's `EmbeddedRaftCommunication`, which adds two phantom witnesses that
+  hold no data, so the local node forms a quorum on its own. One partition by default
+  (`initial_partitions`), no peer list required.
+
+In-memory storage and the in-memory transport are used only by unit and integration tests
+and by the browser playground (`CamusDB.Wasm`). A CamusDB server does not use them.
 
 ## Partitioning model
 
@@ -154,9 +167,11 @@ protocol respectively.
 | Aspect            | Standalone                          | Cluster                                            |
 |-------------------|-------------------------------------|----------------------------------------------------|
 | Kahuna node       | one process-level node (embedded)   | one process-level node shared across databases     |
-| Transport         | in-process                          | gRPC inter-node + Raft                              |
+| Client APIs       | REST + gRPC                         | REST + gRPC                                        |
+| Storage           | RocksDB                             | RocksDB                                            |
+| Inter-node        | none (no peers; phantom witnesses)  | gRPC inter-node + Raft                             |
 | Discovery         | none                                | `StaticDiscovery` with a static peer list          |
-| Partitioning      | single partition                    | data partitioned across nodes, per-partition leader|
+| Partitioning      | one partition by default            | data partitioned across nodes, per-partition leader|
 | Configuration     | none required                       | `--mode=cluster` + peer list                        |
 
 The SQL surface, planner, operators, catalog, and transaction semantics are identical in
