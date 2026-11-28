@@ -1128,7 +1128,8 @@ internal abstract class DropIndexScenarios : SharedNodeBaseTest
     /// <summary>
     /// A drop stopped after its last step: the index is out of the schema, and its job is the only record of
     /// its entries. <c>DROP TABLE ... FORCE</c> purges the indexes the table lists, which no longer include it,
-    /// so the table drop replaces the job with its purge record, and the run removes the entries.
+    /// so the table drop replaces the job with its purge record, and the run removes the entries. The table
+    /// drop writes a record of its own too, which its scheduled run removes.
     /// </summary>
     [Test]
     public async Task AForceDropOfTheTable_KeepsThePurgeOfADropStoppedAfterItsLastStep()
@@ -1150,9 +1151,12 @@ internal abstract class DropIndexScenarios : SharedNodeBaseTest
         }
 
         await Ddl(executor, dbname, "DROP TABLE robots FORCE");
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
 
         Assert.AreEqual(0, await CountCoordinatorJobsAsync(database));
         Assert.AreEqual(1, await CountPurgeRecordsAsync(database), "the job of the unfinished drop became its purge record");
+        Assert.AreEqual(1, await CountKeysAsync(database, MetaKeys.MetaBucketPrefix(database.Id), MetaKeys.PurgeKey(database.Id, "index~")),
+            "the record left is the dropped index's; the table's own record went with its scheduled purge");
 
         Assert.AreEqual(1, await executor.DeferredPurgesForTests.RunDueAsync(database));
         Assert.AreEqual(0, await CountEntriesAsync(database, indexSpace));

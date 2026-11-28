@@ -140,6 +140,9 @@ public sealed class TestStatsDropAndMergeFlush : SharedNodeBaseTest
 
         Assert.IsTrue(await executor.DropTable(new DropTableTicket(dbname, "robots", ifExists: false, force: true)));
 
+        // The blob goes with the data, in the purge that runs after the statement.
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+
         TableStatistics? after = await ReadStatsBlob(database.Id, table.Id);
         Assert.IsNull(after, "FORCE DROP TABLE must delete the persisted stats blob.");
     }

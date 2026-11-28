@@ -753,7 +753,6 @@ public sealed class CommandExecutor : IAsyncDisposable
             tableConstraintAlterer,
             commentSetter,
             tableDropper,
-            rowDeleter,
             queryExecutor,
             sqlParserCache
         );
@@ -1479,6 +1478,30 @@ public sealed class CommandExecutor : IAsyncDisposable
     {
         get => schemaDdl.TestInterceptAfterBackfillCheckpoint;
         set => schemaDdl.TestInterceptAfterBackfillCheckpoint = value;
+    }
+
+    /// <summary>
+    /// Test-only seam: awaited after the work of a DDL statement and before its DDL transaction commits,
+    /// so a test can make that commit fail after the statement's schema delta was replicated. Null in
+    /// production; a test clears it after use.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    internal Func<Task>? TestInterceptBeforeDdlCommit
+    {
+        get => schemaDdl.TestInterceptBeforeDdlCommit;
+        set => schemaDdl.TestInterceptBeforeDdlCommit = value;
+    }
+
+    /// <summary>
+    /// Test-only seam: awaited inside <c>DROP TABLE</c> after its rules ran and before its delta is
+    /// proposed, so a test can commit a conflicting change that makes the delta's validation refuse the
+    /// drop. Null in production; a test clears it after use.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    internal Func<Task>? TestInterceptBeforeTableDropDelta
+    {
+        get => tableDropper.TestInterceptBeforeDelta;
+        set => tableDropper.TestInterceptBeforeDelta = value;
     }
 
     /// <summary>

@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core.Catalogs.Apply;
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -329,10 +330,14 @@ public sealed class SchemaReplicator
         // written by the checkpoint that follows.
         CatalogsManager.CaptureContentsRetirementIntent(database, entry);
 
+        // The same for a drop: read before the apply removes the table, recorded only if it did.
+        DroppedTableIntent? droppedTable = DroppedTableStore.CaptureCandidate(database, entry);
+
         // Resolved before the apply: the answer depends on the state the delta replaces.
         WriteShapeTargets writeShapeTargets = WriteShapeDeltaRules.Resolve(database.Schema, entry);
 
         TableSchema? appliedTableSchema = SchemaDeltaApplier.ApplyOrRefuse(database.Schema, database, entry);
+        DroppedTableStore.RecordIfDropped(database, droppedTable);
         InvalidateAppliedTableDescriptor(database, entry, appliedTableSchema);
 
         if (entry.Op == SchemaOp.PendingChangeSet)
@@ -707,7 +712,12 @@ public sealed class SchemaReplicator
             // intermediate generation needs its own record or its rows become unreachable.
             CatalogsManager.CaptureContentsRetirementIntent(database, entry);
 
+            // A replayed drop whose checkpoint the proposer never wrote still has its table key on disk;
+            // the full checkpoint after the restore deletes it and writes the drop's record.
+            DroppedTableIntent? droppedTable = DroppedTableStore.CaptureCandidate(database, entry);
+
             SchemaDeltaApplier.ApplyOrRefuse(database.Schema, database, entry);
+            DroppedTableStore.RecordIfDropped(database, droppedTable);
 
             // A publish installs new objects for the tables it changes; descriptors built from the old
             // ones must not be served again.

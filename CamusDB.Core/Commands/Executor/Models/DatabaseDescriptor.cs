@@ -527,6 +527,64 @@ public sealed record DatabaseDescriptor : IDisposable
     }
 
     /// <summary>
+    /// Tables this node's schema apply removed whose checkpoint this node has not written: the delete of the
+    /// meta key, and the orphan or purge record. Drained by every checkpoint this node writes, and by the
+    /// reconciliation that follows a WAL restore; see <see cref="Catalogs.Models.DroppedTableIntent"/>.
+    ///
+    /// <para>On a node that never writes a checkpoint the list keeps one small entry per drop it applied,
+    /// as the list of contents retirements does. The checkpoint skips an entry whose drop is already on disk
+    /// after one read of the table's meta key.</para>
+    /// </summary>
+    private readonly List<Catalogs.Models.DroppedTableIntent> pendingDroppedTables = [];
+
+    /// <summary>Records a removed table for the next durable checkpoint of this node to write.</summary>
+    internal void AddDroppedTable(Catalogs.Models.DroppedTableIntent intent)
+    {
+        lock (pendingDroppedTables)
+            pendingDroppedTables.Add(intent);
+    }
+
+    /// <summary>
+    /// The removed tables still waiting for their checkpoint, oldest first. A snapshot, not a drain, for the
+    /// reason <see cref="PendingContentsRetirements"/> gives: the caller completes them only after its
+    /// commit returned.
+    /// </summary>
+    internal Catalogs.Models.DroppedTableIntent[] PendingDroppedTables()
+    {
+        lock (pendingDroppedTables)
+            return [.. pendingDroppedTables];
+    }
+
+    /// <summary>Drops the removed tables whose checkpoint is now committed.</summary>
+    internal void CompleteDroppedTables(IReadOnlyList<Catalogs.Models.DroppedTableIntent> written)
+    {
+        lock (pendingDroppedTables)
+        {
+            foreach (Catalogs.Models.DroppedTableIntent intent in written)
+                pendingDroppedTables.Remove(intent);
+        }
+    }
+
+    /// <summary>
+    /// True while this node holds a removed table <paramref name="tableId"/> whose checkpoint it has not
+    /// committed. A drop statement starts the purge of its data only when this is false: until then the
+    /// purge record may not be on disk.
+    /// </summary>
+    internal bool HasPendingDroppedTable(string tableId)
+    {
+        lock (pendingDroppedTables)
+        {
+            foreach (Catalogs.Models.DroppedTableIntent intent in pendingDroppedTables)
+            {
+                if (string.Equals(intent.TableId, tableId, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 1 while a deferred purge record of this database may exist that no run on this node finished; see
     /// <see cref="Catalogs.Models.DeferredPurgeRecord"/>. Starts at 1, so the first run after an open looks
     /// for records a crash left. A publish of a change set sets it again on every node, and a node that wins

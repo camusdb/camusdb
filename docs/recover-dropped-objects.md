@@ -30,7 +30,7 @@ SHOW ORPHAN TABLES;          -- for the current database
 CREATE DATABASE sales_restored RELINK TO '7';
 CREATE TABLE orders_restored  RELINK TO 'A0';
 
--- Skip deferral: delete immediately and permanently (the pre-deferred behavior).
+-- Skip deferral: delete permanently, with no orphan to recover.
 DROP DATABASE sales FORCE;
 DROP TABLE orders FORCE;
 ```
@@ -61,17 +61,32 @@ CREATE DATABASE sales;               -- brand-new empty database, new id
 
 ## Immediate drop — `FORCE`
 
-Append `FORCE` to bypass deferral and physically delete the data right away. This is the behavior
-CamusDB had before deferred drop existed. Use it when you are certain the data is not needed, or to
-reclaim space immediately before the retention window ends.
+Append `FORCE` to bypass deferral and physically delete the data. Use it when you are certain the data
+is not needed, or to reclaim space before the retention window ends.
 
 ```sql
-DROP DATABASE staging FORCE;         -- keyspace purged now; not recoverable
-DROP TABLE scratch FORCE;            -- rows/indexes deleted now; not recoverable
+DROP DATABASE staging FORCE;         -- keyspace purged by the statement; not recoverable
+DROP TABLE scratch FORCE;            -- table gone now, rows/indexes purged in the background; not recoverable
 DROP DATABASE IF EXISTS staging FORCE;
 ```
 
 A `FORCE` drop writes **no** orphan record. The object does not appear in `SHOW ORPHAN …`.
+
+`DROP TABLE … FORCE` removes the table from the schema of every node before it returns, and its name is
+free at once. The statement does not delete the rows and index entries itself, so its time and memory do
+not depend on the size of the table. Instead, the same metadata commit that removes the table from the
+persisted schema writes a purge record (`{dbId}/meta/purge:table~{storageId}~{tableId}`). The sequences
+the table's identity columns own leave the schema in the same step. A background run then deletes the
+rows, out-of-line values, index entries, statistics and sequence counters in bounded batches, and it
+deletes the record last. The run starts once every live node applied the drop, so a node that lags
+cannot write a row behind it. The space is reclaimed shortly after the statement returns. A crash, a
+restart or a schema-leader change does not stop the purge: the record is durable, and the next run on the
+schema leader finishes it. A `DROP TABLE` in a branch database takes the same path; see
+`docs/database-branching.md`.
+
+A `FORCE` drop removes the table's current contents only. The rows an earlier `TRUNCATE` retired keep
+their own orphan record, stay recoverable with `RELINK` for the retention window, and are reclaimed by
+the garbage collector as usual.
 
 ---
 

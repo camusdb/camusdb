@@ -460,6 +460,33 @@ public sealed class SchemaDropTablePayload
     /// entries written before the field existed, which drop by name.
     /// </summary>
     public string? ExpectedTableId { get; set; }
+
+    /// <summary>
+    /// The storage id whose data the drop leaves to a background purge, set only for a drop without
+    /// retention outside a transaction. The checkpoint that deletes the table's meta key then writes a
+    /// <see cref="DeferredPurgeRecord.ForDroppedTable"/> record in the same KV transaction. Carried in the
+    /// entry, with <see cref="PurgeIndexIds"/>, because the apply removes the table from the schema and the
+    /// checkpoint runs after it. Null for a deferred drop (its orphan record keeps the data), for a drop
+    /// inside a transaction (its change set writes the record), and for entries written before the field
+    /// existed, whose statement removed the data in its own DDL transaction.
+    /// </summary>
+    public string? PurgeStorageId { get; set; }
+
+    /// <summary>
+    /// With <see cref="PurgeStorageId"/>: the stable id of every index of the table
+    /// (<c>TableIndexSchema.KvId</c>), read under the DDL gate when the entry was built.
+    /// </summary>
+    public List<string>? PurgeIndexIds { get; set; }
+
+    /// <summary>
+    /// With <see cref="PurgeStorageId"/>: the immutable ids of the sequences the table's identity columns
+    /// own. The apply removes each of them from the schema with the table, on every node in log order, and
+    /// the checkpoint deletes their catalog keys in the transaction that writes the purge record, which
+    /// names them so the purge deletes their counters. One delta removes the table and its sequences, so no
+    /// crash can leave a sequence in the schema after its owner, or a counter with nothing that names it.
+    /// Null for every other drop, which removes no sequence.
+    /// </summary>
+    public List<string>? PurgeSequenceIds { get; set; }
 }
 
 /// <summary>

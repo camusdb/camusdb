@@ -853,6 +853,10 @@ To scale to databases with many tables, metadata is stored per object, not as on
 {db}/meta/purge:index~{storageId}~{indexId}
                                         → DeferredPurgeRecord — the entries of an index that a
                                           DROP INDEX outside a transaction removed (§7.3)
+{db}/meta/purge:table~{storageId}~{tableId}
+                                        → DeferredPurgeRecord — the data of a table that a
+                                          DROP TABLE without retention outside a transaction
+                                          removed (§9.2)
 {db}/meta/system                        → SystemSchema — LEGACY index storage, read-only;
                                           only migrated from on load (see §7.3)
 ```
@@ -1467,10 +1471,16 @@ those acks into "the whole cluster is past the earlier writers".
 Which deltas stamp is decided in one place, `WriteShapeDeltaRules`. Only **additions** stamp: a new
 index (unless the proposer already maintains it in memory, as the build of an index inside a
 transaction does in its private schema), an index
-or foreign key that moves to `DeleteOnly`/`WriteOnly`, a new CHECK, a `SET NOT NULL`. Drops, renames,
-comments, the step to `Public` and column changes (already covered by the version pin) do not. A
-`SchemaOp` the rules do not list **does** stamp, so a new operation is safe until somebody decides it
-adds nothing.
+or foreign key that moves to `DeleteOnly`/`WriteOnly`, a new CHECK, a `SET NOT NULL`. Drops of an
+element, renames, comments, the step to `Public` and column changes (already covered by the version
+pin) do not. A `SchemaOp` the rules do not list **does** stamp, so a new operation is safe until
+somebody decides it adds nothing.
+
+The drop of a table stamps it too. The version pin refuses a commit that reaches its gate after the
+apply, but a commit that passed the gate before the apply can still land in the dropped table's key
+spaces, and a drop without retention purges those key spaces. The stamp makes the node's ack wait for
+such commits, and the purge waits for every live node's ack (§9.2, data removal), so no commit lands
+after the purge verified the key spaces empty. A refused drop removes nothing and stamps nothing.
 
 **A validation scan must come after the enforcement.** The fence only refuses
 writes that were planned before the stamp. A write planned and committed between a scan and a later
@@ -1815,6 +1825,51 @@ purge id is `index~{storageId}~{indexId}`, which a change set id cannot produce,
 whose schema version is at least its `DueVersion`: the version at which the index was gone from the
 schema of every live node. The schema leader schedules it at once, and the sweep finishes one that is
 left.
+
+A `DROP TABLE` without retention outside a transaction (`FORCE`, or any `DROP TABLE` in a branch
+database) writes a `TableData` record with no change set. Its purge id is
+`table~{storageId}~{tableId}`. The statement removes no row or index entry. It puts the table's storage
+id, the stable id of every index and the ids of the sequences the table owns in its `DropTable` delta
+(`SchemaDropTablePayload.PurgeStorageId`, `PurgeIndexIds` and `PurgeSequenceIds`). The rules of the drop
+are these:
+
+- **The record commits with the table key's delete.** The checkpoint of the delta writes the record, and
+  deletes the table's meta key and the catalog keys of the owned sequences, in one KV transaction, as the
+  checkpoint of a deferred drop writes the orphan record. So the table cannot leave the persisted schema
+  without a record that removes its data, and every node that writes the checkpoint writes the same record.
+- **The owned sequences leave the schema in the same delta.** The apply removes them on every node, in
+  log order, and the record names their counters, which the purge deletes. No crash leaves a sequence in
+  the schema after its owner, or a counter that nothing names.
+- **Every node can write the checkpoint.** The delta commits in the schema log before the proposer writes
+  its checkpoint. Every node records the drop when it applies the delta, live or in a WAL replay
+  (`DroppedTableIntent`), and every checkpoint the node writes stages the drops whose table key is still
+  on disk before it moves the persisted version past them: the checkpoint of a later entry, and the full
+  checkpoint after a restore. So a proposer that crashes, or whose checkpoint fails every attempt, does not
+  leave the dropped table on disk to come back at the next open.
+- **The purge starts only from a durable record.** The statement schedules the record only when this
+  node's checkpoint of the drop committed. A checkpoint that writes a purge record also marks the
+  database's purges due, so the coordinator-job sweep finds the record when the statement failed after
+  the checkpoint, for example in the wait for the other nodes' acknowledgements. A failure after the
+  delta applied is logged, and the drop is reported, because the table is gone from the schema.
+- **No commit lands behind the purge.** The apply of a `DropTable` delta stamps the write shape of the
+  dropped table (§9.1), so a node acknowledges the drop only after its commits that passed their gate
+  before the apply ended, and a commit planned before it is refused. A node that has not applied the drop
+  still commits into the table. So a run removes the data of a record only after every live node
+  acknowledged its version, and leaves the record for a later sweep otherwise.
+- **The purge removes one storage generation.** It deletes the key spaces, the key-space catalog and the
+  rewrite cursor of the record's storage id, and the statistics and the meta key of the relation. An
+  orphan record or a key-space catalog filed under the relation id is left when the storage id differs:
+  after a first `TRUNCATE` it belongs to the retired generation, or, after a `RELINK` of that generation,
+  to another relation. The orphan collector reclaims a retired generation as usual.
+- **`DROP DATABASE` reads the pending records.** In a branch database a dropped inherited table has no
+  key-space catalog of its own, so the purge record is the only thing that names its branch-local rows.
+  The database purge collects the key spaces and counters that pending records name, and deletes the meta
+  family, records included, last.
+
+The delta and its checkpoint commit before the statement's DDL transaction, which now carries metadata
+only (the coordinator-job cleanup and the legacy system schema). Before this, the statement deleted every
+row and index entry in that DDL transaction, under its 10-second commit timeout, and a failed commit
+restored the data of a table that had already left the schema, with nothing on disk that named it.
 
 A record of kind `SequenceCounter` is work of the same form: the counter of an altered sequence must get
 its new definition after the publish. It carries the id of the sequence and no definition. A run gives the

@@ -24,11 +24,13 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// <summary>
 /// Does the work that schema changes left in their <see cref="DeferredPurgeRecord"/>s: the removal of data
 /// they made unreachable, and the change of a sequence's counter. The records come from published change
-/// sets and from <c>DROP INDEX</c> outside a transaction. Two paths call it:
+/// sets, from <c>DROP INDEX</c> outside a transaction, and from <c>DROP TABLE</c> without retention outside a
+/// transaction. Two paths call it:
 /// <list type="bullet">
 /// <item>The node that made the change, right after it: the committing node after its publish, for the
-/// records of its own change set, and the schema leader after a dropped index left the schema of every
-/// node. This is the normal path. A removal runs behind the statement (<see cref="Schedule"/>): it takes
+/// records of its own change set, the schema leader after a dropped index left the schema of every node,
+/// and the node that ran a <c>DROP TABLE</c> after the table and its owned sequences left the schema. This
+/// is the normal path. A removal runs behind the statement (<see cref="Schedule"/>): it takes
 /// time in proportion to the data, the record is durable already, and nobody can reach the data any more,
 /// so the client does not wait for it. A change of a counter runs before <c>COMMIT</c> returns
 /// (<see cref="RunNowAsync"/>), so the client's next draw follows the new definition.</item>
@@ -41,6 +43,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// removal is a verified, idempotent purge of one key space, and the record is deleted only after the key
 /// space is confirmed empty, so an interrupted run leaves the record for the next one.</para>
 ///
+/// <para>A removal starts only after every live node acknowledged the change that made the data
+/// unreachable (<see cref="EveryLiveNodeAppliedAsync"/>). Before that, a node that lags still commits into
+/// the key space, and the last empty scan would not be the last write.</para>
+///
 /// <para>A scheduled run stops when its database closes or this runner is disposed, and marks the database
 /// so that a sweep finishes the record.</para>
 /// </summary>
@@ -48,6 +54,13 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
 {
     /// <summary>How many scheduled records this node removes at once, so a batch of drops does not flood the store.</summary>
     private const int MaxScheduledRuns = 2;
+
+    /// <summary>
+    /// The longest a run waits for every live node to acknowledge a record's change. A record that is not
+    /// acknowledged yet is left for the next sweep, so a longer wait would only hold up the records behind
+    /// it while a node lags.
+    /// </summary>
+    private static readonly TimeSpan MaxConvergenceWait = TimeSpan.FromSeconds(2);
 
     private readonly DatabaseDropper dropper;
 
@@ -90,8 +103,9 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
 
     /// <summary>
     /// Starts the removal of one record on the node that made its change, and returns at once: the node that
-    /// published the change set, or the schema leader that dropped an index. A record that is not done is
-    /// left for the sweep, and the database is marked so the next sweep looks for it.
+    /// published the change set, the schema leader that dropped an index, or the node that dropped a table.
+    /// A record that is not done is left for the sweep, and the database is marked so the next sweep looks
+    /// for it.
     /// </summary>
     internal void Schedule(DatabaseDescriptor database, DeferredPurgeRecord record)
     {
@@ -241,7 +255,8 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
     /// True once the change of <paramref name="record"/> ended on this node. A record of a change set is due
     /// once the change set ended (<see cref="DeferredPurgeRecord.BaseVersion"/>); a committed change set
     /// always ends in a publish, so an ended one is a published one. A record with no change set, which a
-    /// <c>DROP INDEX</c> outside a transaction writes, is due from <see cref="DeferredPurgeRecord.DueVersion"/> on.
+    /// <c>DROP INDEX</c> or a <c>DROP TABLE</c> outside a transaction writes, is due from
+    /// <see cref="DeferredPurgeRecord.DueVersion"/> on.
     /// </summary>
     private static bool IsDue(DatabaseDescriptor database, DeferredPurgeRecord record)
     {
@@ -269,18 +284,29 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
             if (TestInterceptBeforePurge is { } intercept)
                 await intercept().ConfigureAwait(false);
 
+            if (record.Kind != DeferredPurgeKind.SequenceCounter && !await EveryLiveNodeAppliedAsync(database, record, ct).ConfigureAwait(false))
+            {
+                logger.LogInformation(
+                    "Deferred purge {PurgeId} of {Object} in database {Database} waits for every live node to apply the change that made the data unreachable",
+                    record.PurgeId, ObjectOf(record), database.Name);
+                return false;
+            }
+
             IKahuna kahuna = database.Kahuna.Kahuna;
 
             bool done = record.Kind switch
             {
                 DeferredPurgeKind.IndexEntries => await PurgeIndexesAsync(kahuna, database, record, ct).ConfigureAwait(false),
 
-                // The table key, its orphan record and its owned sequences are already gone with the
-                // publish, so the purge finds them absent; it removes the data, the statistics and the
-                // key-space records. The record names every index, because a branch database has no
-                // key-space catalog of its own for a table it inherited.
+                // The table key and its own orphan record are already gone with the publish or the
+                // checkpoint of the drop, so the purge finds them absent; it removes the data, the
+                // statistics, the key-space records of the storage and the counters of the owned
+                // sequences. The record names every index, because a branch database has no key-space
+                // catalog of its own for a table it inherited. An orphan record under the table's id is
+                // left alone: it can protect contents a TRUNCATE retired, which this purge does not remove.
                 DeferredPurgeKind.TableData => await dropper.PurgeTableKeyspaceAsync(
-                    kahuna, database.Id, record.TableId, record.StorageId, ct, record.IndexIds).ConfigureAwait(false),
+                    kahuna, database.Id, record.TableId, record.StorageId, ct, record.IndexIds,
+                    ownedSequenceIds: record.SequenceIds, deleteOrphanRecord: false).ConfigureAwait(false),
 
                 DeferredPurgeKind.SequenceCounter => await AlignCounterAsync(kahuna, database, record, ct).ConfigureAwait(false),
 
@@ -308,6 +334,28 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
         {
             inProgress.TryRemove(record.PurgeId, out _);
         }
+    }
+
+    /// <summary>
+    /// True once every live node acknowledged the schema change of <paramref name="record"/>. A node
+    /// acknowledges a version only after the commits on it that passed their gate before it ended (the
+    /// write-shape fence), and a node that has not applied it still lets a commit into the key spaces. So
+    /// a purge that removed the data before this would race such a commit, verify an empty key space, and
+    /// delete its record while a row lands behind it, with nothing left that names it.
+    /// </summary>
+    private static Task<bool> EveryLiveNodeAppliedAsync(DatabaseDescriptor database, DeferredPurgeRecord record, CancellationToken ct)
+    {
+        // A record of a change set is due after its publish, the pending entry's version plus one.
+        long version = record.ChangeSetId.Length == 0 ? record.DueVersion : record.BaseVersion + 2;
+
+        TimeSpan wait = database.Kahuna.SchemaAckWaitTimeout < MaxConvergenceWait ? database.Kahuna.SchemaAckWaitTimeout : MaxConvergenceWait;
+
+        return database.Kahuna.WaitForSchemaAcksAsync(
+            database.Id,
+            version,
+            wait,
+            enforceFullConvergence: true,
+            cancellationToken: ct);
     }
 
     private static string ObjectOf(DeferredPurgeRecord record) =>

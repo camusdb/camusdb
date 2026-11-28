@@ -49,15 +49,9 @@ internal sealed class DeleteFluxState
 
     /// <summary>
     /// Collects the referenced keys the deleted rows remove. <see cref="ForeignKeyStatementChecker.None"/>
-    /// when nothing references the table, or when the caller removes the whole table.
+    /// when nothing references the table.
     /// </summary>
     internal ForeignKeyStatementChecker ForeignKeys { get; set; } = ForeignKeyStatementChecker.None;
-
-    /// <summary>
-    /// Whether each deleted row also removes its index entries. False only for an immediate DROP
-    /// TABLE, which purges every index bucket wholesale in the same transaction before the rows go.
-    /// </summary>
-    internal bool MaintainIndexes { get; set; } = true;
 
     /// <summary>
     /// Receives each deleted row, one written chunk at a time, for a RETURNING list. Null when the

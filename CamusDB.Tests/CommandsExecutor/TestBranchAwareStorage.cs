@@ -1001,11 +1001,11 @@ internal sealed class TestBranchAwareStorage : BaseTest
 
     /// <summary>
     /// Branch DROP TABLE must leave the parent's rows intact AND must not write tombstones for
-    /// inherited rows into the branch keyspace. This directly proves the O(overlay) path:
-    /// PurgeLocalRowOverlayAsync deletes 0 or branch-local entries only, leaving the branch's
-    /// raw row bucket empty; the old rowDeleter.Delete path would leave 2 inherited tombstones
-    /// plus a branch-local tombstone, so the bucket would have 3 entries. This test discriminates
-    /// between the two paths via a raw Kahuna bucket scan.
+    /// inherited rows into the branch keyspace. This directly proves the O(overlay) path: the purge
+    /// after the drop deletes the branch-local entries only, leaving the branch's raw row bucket
+    /// empty; a logical delete of every visible row would leave 2 inherited tombstones plus a
+    /// branch-local tombstone, so the bucket would have 3 entries. This test discriminates between
+    /// the two paths via a raw Kahuna bucket scan.
     /// </summary>
     [Test]
     [NonParallelizable]
@@ -1043,13 +1043,16 @@ internal sealed class TestBranchAwareStorage : BaseTest
         Assert.IsTrue(await executor.DropTable(
             new DropTableTicket(databaseName: branchName, tableName: "sensors", ifExists: false)));
 
+        // The statement leaves the branch's entries to a purge that runs after it.
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+
         // Core discriminating assertion: the branch's raw row bucket must be empty.
-        // PurgeLocalRowOverlayAsync physically deletes the 1 branch-local entry and writes no
-        // tombstones for the 2 inherited ancestor rows — so 0 entries remain.
-        // The old rowDeleter.Delete path would write tombstones for all 3 visible rows, leaving 3
-        // entries in the branch bucket. If this assertion fails, the O(parent data) path is active.
+        // The purge physically deletes the 1 branch-local entry and writes no tombstones for the
+        // 2 inherited ancestor rows — so 0 entries remain. A logical delete would write tombstones
+        // for all 3 visible rows, leaving 3 entries in the branch bucket. If this assertion fails,
+        // the O(parent data) path is active.
         Assert.AreEqual(0, await CountKeysUnder(kahuna, rowBucket, rowKeyPrefix),
-            "branch row bucket must be empty after DROP TABLE — PurgeLocalRowOverlayAsync must not leave tombstones for inherited rows");
+            "branch row bucket must be empty after DROP TABLE — the purge must not leave tombstones for inherited rows");
 
         // Branch no longer has the table in its schema.
         Assert.ThrowsAsync<CamusDBException>(async () =>

@@ -196,7 +196,7 @@ internal sealed class TestPersistentIndexSchema : BaseTest
         );
         Assert.IsTrue(await executor.AlterIndex(addUnique));
 
-        // Drop it — DropIndexEntries must purge the 5 KV entries.
+        // Drop it — the purge after the drop must remove the 5 KV entries.
         AlterIndexTicket drop = new(
             databaseName: dbname,
             tableName: TableName,

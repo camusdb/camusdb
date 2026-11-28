@@ -1688,10 +1688,9 @@ public sealed class StatisticsManager
 
     /// <summary>
     /// Evicts the in-memory entry (see <see cref="EvictTableStats"/>) and deletes the persisted
-    /// <c>{dbId}:stats:{tableId}</c> blob inside the caller's DDL transaction. Used by the
-    /// immediate (FORCE / branch) DROP TABLE path, which otherwise orphans the blob until the
-    /// database itself is dropped. The delete joins the DDL transaction so an aborted drop
-    /// restores the blob along with the table.
+    /// <c>{dbId}:stats:{tableId}</c> blob inside the caller's transaction. Used for the relation a
+    /// materialized-view refresh retired. A dropped table's blob goes with its data instead: the
+    /// orphan reclaimer or the purge record of the drop deletes it.
     /// </summary>
     public async Task DropTableStatsAsync(DatabaseDescriptor database, string tableId, KvTransaction tx)
     {

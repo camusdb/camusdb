@@ -178,9 +178,6 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Information, Message = "Added index {IndexName} to {TableName}, Time taken: {Time}")]
     public static partial void LogIndexAdded(ILogger logger, string indexName, string tableName, TimeSpan time);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Purged {Count} KV entries for index {IndexName}")]
-    public static partial void LogIndexEntriesPurged(ILogger logger, int count, string indexName);
-
     // Schema DDL forwarding
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Schema ack to {Endpoint} failed (transport error); will retry on next apply")]

@@ -181,8 +181,9 @@ internal static class MetaKeys
     internal static string ChangeSetDecisionKey(string dbId, string changeSetId) => $"{ChangeSetDecisionKeyPrefix(dbId)}{changeSetId}";
 
     /// <summary>
-    /// The prefix of the deferred purge records: data that a published change set made unreachable and
-    /// that a run removes after the publish. See <see cref="Models.DeferredPurgeRecord"/>.
+    /// The prefix of the deferred purge records: data that a published change set, a <c>DROP INDEX</c> or a
+    /// <c>DROP TABLE</c> without retention made unreachable, and that a run removes afterwards. See
+    /// <see cref="Models.DeferredPurgeRecord"/>.
     /// </summary>
     internal static string PurgeKeyPrefix(string dbId) => $"{dbId}/meta/purge:";
 

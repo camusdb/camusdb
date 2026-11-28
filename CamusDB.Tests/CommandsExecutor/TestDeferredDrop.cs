@@ -148,6 +148,9 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
 
         Assert.True(await executor.DropTable(new DropTableTicket(dbname, "robots", ifExists: false, force: true)));
 
+        // The statement leaves the rows to a purge that runs after it.
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+
         Assert.False(catalogs.TableExists(database, "robots"));
         Assert.AreEqual(0, await CountKeysAsync(rowBucket, rowPrefix), "FORCE drop must physically delete row data");
         Assert.IsEmpty(await catalogs.LoadTableOrphansAsync(database), "FORCE drop must NOT write an orphan record");
@@ -165,6 +168,7 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
 
         KvTransaction tx = await database.Transactions.BeginAsync();
         await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, dbname, "DROP TABLE robots FORCE", null));
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
 
         Assert.False(catalogs.TableExists(database, "robots"));
         Assert.AreEqual(0, await CountKeysAsync(rowBucket, rowPrefix), "FORCE via SQL must physically delete row data");

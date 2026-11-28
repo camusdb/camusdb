@@ -190,7 +190,7 @@ a batched probe at level 0, then one batched probe per ancestry level at that le
 for the keys not yet found. A tombstone ends the walk. An inherited row therefore reads its
 inherited values. On the branch, a write stores new values at level 0. An update of a small column
 carries the inherited pointer and writes no value. A delete or a shrink writes a tombstone to the
-value key, for the same reason a row delete does. `PurgeLocalRowOverlayAsync` removes the
+value key, for the same reason a row delete does. The purge after a branch `DROP TABLE` removes the
 branch's `|v` overlay together with its `|r` overlay. An `ALTER TABLE ... REWRITE STORAGE` on the
 parent writes new versions only. A branch forked before it therefore reads the old versions at its
 fork timestamp.
@@ -217,10 +217,16 @@ fork timestamp.
   metadata-only and branch-local.
 - **Branch `DROP TABLE`/`DROP INDEX` do not scan or tombstone inherited data.** Once the branch
   schema no longer references an object, its inherited data is unreachable. Only the
-  branch-local overlay for that object is physically purged: `PurgeLocalRowOverlayAsync` and
-  `DropIndexEntries` for a table, and for an index the background purge of the branch's own index
-  key space that a `DROP INDEX` schedules ([drop-index.md](drop-index.md)). Branch drops therefore
-  cost O(branch overlay) and do not depend on the size of the parent's data.
+  branch-local overlay for that object is physically purged, in the background after the
+  statement. A `DROP TABLE` in a branch database has no retention: the checkpoint of its schema
+  change writes a `TableData` purge record (`{dbId}/meta/purge:table~{storageId}~{tableId}`, under
+  the branch's dbId) in the same commit that removes the table from the persisted schema, and the
+  purge removes the branch's own row, `|v` and index key spaces of the table. The branch has no
+  key-space catalog for a table it inherited, so a `DROP DATABASE` of the branch before the purge
+  runs finds those key spaces through the record. A `DROP INDEX`
+  schedules the purge of the branch's own index key space ([drop-index.md](drop-index.md)). The
+  statements remove no data themselves, so they do not depend on the size of the branch overlay
+  or of the parent's data; the purge costs O(branch overlay).
 
 ---
 

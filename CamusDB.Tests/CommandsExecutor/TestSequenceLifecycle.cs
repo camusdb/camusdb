@@ -375,7 +375,9 @@ internal sealed class TestSequenceLifecycle : BaseTest
         // RELINK brings back a table whose identity column can still issue.
         await ExecuteDdl(executor, dbname, "DROP TABLE owning FORCE");
 
+        // The sequence leaves the schema with the table; its counter goes with the purge after the statement.
         Assert.That(database.Schema.Sequences.ContainsKey("owning_n_seq"), Is.False);
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
         Assert.That(await CounterExistsAsync(database.Id, sequenceId), Is.False);
     }
 

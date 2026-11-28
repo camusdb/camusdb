@@ -295,6 +295,18 @@ internal static class TableDeltaApplier
         schema.Tables.Remove(payload.TableName);
         schema.ReplaceViewDependencyEdges(tableSchema.Id, tableSchema.ViewDefinition, null);
 
+        // A drop without retention takes the sequences its identity columns own in the same delta. Matched
+        // by id and by owner, so a replay, or a sequence another statement already removed, changes nothing.
+        if (payload.PurgeSequenceIds is { Count: > 0 } ownedSequenceIds)
+        {
+            foreach (string sequenceId in ownedSequenceIds)
+            {
+                if (schema.FindSequenceById(sequenceId) is { Name: { Length: > 0 } sequenceName } owned
+                    && string.Equals(owned.OwnedByTableId, tableSchema.Id, StringComparison.Ordinal))
+                    schema.Sequences.Remove(sequenceName);
+            }
+        }
+
         // The compiled code of the table's inline triggers goes back to the engine with the table.
         CamusDB.Core.Extensions.TriggerRuntime.RetireAll(tableSchema);
         return tableSchema;

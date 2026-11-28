@@ -161,8 +161,14 @@ internal static class SchemaChangeEntryFactory
         };
     }
 
+    /// <param name="purge">
+    /// For a drop without retention outside a transaction: the storage id and the index ids whose data a
+    /// background purge removes, recorded in the payload so the checkpoint can write the purge record. Null
+    /// otherwise; see <see cref="SchemaDropTablePayload.PurgeStorageId"/>.
+    /// </param>
     internal static SchemaChangeLogEntry DropTableEntry(
-        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred)
+        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred,
+        DroppedTableData? purge = null)
     {
         return new()
         {
@@ -176,6 +182,9 @@ internal static class SchemaChangeEntryFactory
                 TableName = tableName,
                 Deferred = deferred,
                 ExpectedTableId = tableId,
+                PurgeStorageId = purge?.StorageId,
+                PurgeIndexIds = purge is null ? null : [.. purge.IndexIds],
+                PurgeSequenceIds = purge is null ? null : [.. purge.SequenceIds],
             })
         };
     }

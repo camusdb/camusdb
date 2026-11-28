@@ -178,16 +178,32 @@ internal sealed class SchemaCheckpointWriter
             IReadOnlyList<ContentsRetirementIntent> retirements =
                 await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
 
+            // The drops this node applied whose checkpoint is not on disk, before this checkpoint moves the
+            // persisted version past them; see DroppedTableIntent.
+            (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
+                await DroppedTableStore.PersistAsync(database, tx, entry).ConfigureAwait(false);
+
             using CancellationTokenSource cts = new(CheckpointCommitTimeout);
             await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
 
             database.CompleteContentsRetirements(retirements);
+            database.CompleteDroppedTables(drops);
+
+            // The purge record is durable now. The next sweep looks for it, whatever happens to the
+            // statement that proposed the drop after this point.
+            if (stagedPurge || WritesDroppedTablePurge(entry))
+                database.MarkDeferredPurgesDue();
         }
         finally
         {
             await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
         }
     }
+
+    /// <summary>True for a <c>DropTable</c> entry whose checkpoint writes a purge record.</summary>
+    private static bool WritesDroppedTablePurge(SchemaChangeLogEntry entry) =>
+        entry.Op == SchemaOp.DropTable
+        && SchemaDeltaApplier.DecodePayload<SchemaDropTablePayload>(entry) is { Deferred: false, PurgeStorageId.Length: > 0 };
 
     /// <summary>
     /// Writes into <paramref name="tx"/> what one applied delta changed: the meta key of the object it
@@ -284,6 +300,16 @@ internal sealed class SchemaCheckpointWriter
                 if (droppedTableId is not null)
                 {
                     SchemaDropTablePayload dropPayload = SchemaDeltaApplier.DecodePayload<SchemaDropTablePayload>(entry);
+
+                    // A drop without retention outside a transaction co-commits its purge record with the
+                    // meta-key delete in THIS checkpoint transaction, as a deferred drop does its orphan
+                    // record, so the table can never leave the persisted schema with nothing that removes
+                    // its data. Built from the replicated entry, so every node writes the same record.
+                    DeferredPurgeRecord? purge = !dropPayload.Deferred && dropPayload.PurgeStorageId is { Length: > 0 } purgeStorageId
+                        ? DeferredPurgeRecord.ForDroppedTable(
+                            droppedTableId, purgeStorageId, dropPayload.PurgeIndexIds ?? [], dropPayload.PurgeSequenceIds ?? [], entry.ToVersion)
+                        : null;
+
                     // A deferred drop co-commits the orphan record with the meta-key delete in THIS
                     // checkpoint transaction, so the detach can never be durable without the recovery
                     // record. FormerName + DroppedAt come from the replicated entry so they are identical
@@ -293,7 +319,9 @@ internal sealed class SchemaCheckpointWriter
                         deferred: dropPayload.Deferred,
                         formerName: dropPayload.TableName,
                         droppedAt: entry.Ts,
-                        capturedSchema: droppedTable).ConfigureAwait(false);
+                        capturedSchema: droppedTable,
+                        purge: purge,
+                        sequenceIds: dropPayload.PurgeSequenceIds).ConfigureAwait(false);
                 }
             }
             else
@@ -619,10 +647,20 @@ internal sealed class SchemaCheckpointWriter
             IReadOnlyList<ContentsRetirementIntent> retirements =
                 await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
 
+            // A replay applied drops whose checkpoint the proposer never wrote: their table keys are still
+            // on disk, and this checkpoint, which moves the persisted version to the head, must delete them
+            // and write their orphan or purge records in the same transaction.
+            (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
+                await DroppedTableStore.PersistAsync(database, tx, handledEntry: null).ConfigureAwait(false);
+
             using CancellationTokenSource cts = new(CheckpointCommitTimeout);
             await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
 
             database.CompleteContentsRetirements(retirements);
+            database.CompleteDroppedTables(drops);
+
+            if (stagedPurge)
+                database.MarkDeferredPurgesDue();
         }
         finally
         {

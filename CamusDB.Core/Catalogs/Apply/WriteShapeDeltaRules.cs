@@ -33,10 +33,11 @@ internal readonly record struct WriteShapeTargets(IReadOnlyList<TableSchema>? Ta
 /// obligation</b>, so that a write planned before the delta is now incomplete. See
 /// <see cref="WriteShapeClock"/> for what the fence does with the answer.
 ///
-/// <para><b>Only additions fence.</b> A dropped index or constraint leaves earlier writes correct;
-/// they did more than is needed now. A column change moves the table's layout version, which the
-/// schema-version pin already watches. A step to <c>Public</c> changes who may read, not what a
-/// write must do. Fencing those would refuse transactions for no gain.</para>
+/// <para><b>Only additions fence, and the drop of a table.</b> A dropped index or constraint leaves
+/// earlier writes correct; they did more than is needed now. A column change moves the table's layout
+/// version, which the schema-version pin already watches. A step to <c>Public</c> changes who may read,
+/// not what a write must do. Fencing those would refuse transactions for no gain. A dropped table is
+/// fenced so that no commit admitted before the drop lands after the purge of its key spaces.</para>
 ///
 /// <para><b>An operation this class does not list is fenced.</b> A refused commit costs a retry. A
 /// commit that should have been refused costs a row without its index entry, found weeks later. So
@@ -157,10 +158,17 @@ internal static class WriteShapeDeltaRules
                 return parents is null ? WriteShapeTargets.None : new(parents, false);
             }
 
-            // A re-linked relation comes back without its foreign keys and has no earlier writer. A
-            // dropped, renamed or truncated one is caught by the schema-version pin and the contents pin.
-            case SchemaOp.RelinkTable:
+            // The pin refuses a commit that reaches its gate after the apply, but a commit that passed the
+            // gate before it can still land in the dropped table's key spaces. A drop without retention
+            // purges those key spaces once every live node acknowledged the drop, so the acknowledgement
+            // must wait for such commits. The removed table, which the apply returns, is the instance the
+            // writers pinned; a refused drop returns none and fences nothing.
             case SchemaOp.DropTable:
+                return WriteShapeTargets.AppliedTable;
+
+            // A re-linked relation comes back without its foreign keys and has no earlier writer. A
+            // renamed or truncated one is caught by the schema-version pin and the contents pin.
+            case SchemaOp.RelinkTable:
             case SchemaOp.RenameTable:
             case SchemaOp.TruncateTable:
             // Column changes move TableSchema.Version; the schema-version pin refuses the commit.

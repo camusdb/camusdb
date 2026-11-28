@@ -840,14 +840,6 @@ public sealed partial class KvTableStore
         CancellationToken cancellationToken = default)
         => batch.PutIndexEntriesBatch(tx, indexId, entries, unique, backfillMode, cancellationToken);
 
-    /// <inheritdoc cref="KvBatchWriter.DropIndexEntries"/>
-    public Task<int> DropIndexEntries(KvTransaction tx, string indexName, CancellationToken cancellationToken = default)
-        => batch.DropIndexEntries(tx, indexName, cancellationToken);
-
-    /// <inheritdoc cref="KvBatchWriter.PurgeLocalRowOverlayAsync"/>
-    public Task<int> PurgeLocalRowOverlayAsync(KvTransaction tx, CancellationToken cancellationToken = default)
-        => batch.PurgeLocalRowOverlayAsync(tx, cancellationToken);
-
     // -----------------------------------------------------------------------
     // Test-only seams
     // -----------------------------------------------------------------------

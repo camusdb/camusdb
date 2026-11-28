@@ -85,9 +85,16 @@ internal sealed class RelationCatalog
     /// that deletes the per-table meta key also writes the table's orphan record in the same
     /// transaction (see <see cref="PersistDroppedTableAsync"/>), so a crash can never detach the table
     /// without leaving a recovery record. The caller must have already retained the row/index data.
+    ///
+    /// <para>When <paramref name="purge"/> is set the drop has no retention: the same checkpoint writes a
+    /// <see cref="DeferredPurgeRecord.ForDroppedTable"/> record instead, so the table cannot leave the
+    /// persisted schema without a durable record that removes its data. Returns that record, for the
+    /// caller to schedule; null when <paramref name="purge"/> is null, and inside a transaction with a
+    /// private schema, where the delta joins the change set and nothing is checkpointed yet.</para>
     /// </summary>
-    internal Task<TableSchema?> DropTableSchema(DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred = false)
-        => DropTableReplicatedAsync(database, tableName, tableId, tx, deferred);
+    internal Task<DeferredPurgeRecord?> DropTableSchema(
+        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred = false, DroppedTableData? purge = null)
+        => DropTableReplicatedAsync(database, tableName, tableId, tx, deferred, purge);
 
     /// <summary>
     /// Allows querying the current schema of a table object.
@@ -154,15 +161,19 @@ internal sealed class RelationCatalog
         return GetTableSchema(database, ticket.TableName);
     }
 
-    private async Task<TableSchema?> DropTableReplicatedAsync(
-        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred)
+    private async Task<DeferredPurgeRecord?> DropTableReplicatedAsync(
+        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred, DroppedTableData? purge)
     {
+        // A drop inside a transaction with a private schema has its purge record in the change set.
+        if (Transactional.TransactionSchemaScope.OverlayFor(database) is not null)
+            purge = null;
+
         SchemaChangeLogEntry entry;
 
         await database.Schema.AcquireLockAsync().ConfigureAwait(false);
         try
         {
-            entry = SchemaChangeEntryFactory.DropTableEntry(database, tableName, tableId, tx, deferred);
+            entry = SchemaChangeEntryFactory.DropTableEntry(database, tableName, tableId, tx, deferred, purge);
             SchemaDeltaApplier.ValidateSchemaDelta(database, entry);
         }
         finally
@@ -171,7 +182,11 @@ internal sealed class RelationCatalog
         }
 
         await publisher.ReplicateAndWaitLocalApplyAsync(database, entry).ConfigureAwait(false);
-        return null;
+
+        // The record the checkpoint of this entry wrote (SchemaCheckpointWriter), with the same id.
+        return purge is null
+            ? null
+            : DeferredPurgeRecord.ForDroppedTable(tableId, purge.StorageId, purge.IndexIds, purge.SequenceIds, entry.ToVersion);
     }
 
     /// <summary>

@@ -255,21 +255,24 @@ internal static class SchemaMetaStore
         => PersistDroppedTableAsync(database, tableId, schemaVersion, tx, deferred: false, formerName: "", droppedAt: default);
 
     /// <summary>
-    /// Persists the checkpoint side of a <c>DROP TABLE</c>: bumps the schema version and deletes the
-    /// per-table meta key. When <paramref name="deferred"/> is <c>true</c> it <b>also</b> writes the
-    /// table's orphan record in the same transaction — reading the table's current persisted schema
-    /// (still present at this point) to capture it — so the detach and the recovery record are one
-    /// atomic commit. Idempotent on replay: if the meta key is already gone the orphan was already
-    /// written and this is a no-op for that key.
+    /// Persists the checkpoint side of a <c>DROP TABLE</c>: bumps the schema version and stages the drop
+    /// (<see cref="StageDroppedTableAsync"/>) in the same transaction.
     /// </summary>
+    /// <param name="purge">
+    /// For a drop without retention outside a transaction: the record that removes the table's data in the
+    /// background, written in the same transaction for the same reason as the orphan record. Writing it
+    /// again on a replay writes the same key with the same content.
+    /// </param>
     /// <param name="capturedSchema">
     /// The relation as it was right before the drop, when the caller knows it better than the persisted
     /// table key does: the publish of a transaction's change set, where the relation may have been created
     /// or altered by the same change set, so the key is absent or holds an older layout. Null reads the key.
     /// </param>
+    /// <param name="sequenceIds">The owned sequences the drop removed, whose catalog keys go with the table key.</param>
     internal static async Task PersistDroppedTableAsync(
         DatabaseDescriptor database, string tableId, long schemaVersion, KvTransaction tx,
-        bool deferred, string formerName, HLCTimestamp droppedAt, TableSchema? capturedSchema = null)
+        bool deferred, string formerName, HLCTimestamp droppedAt, TableSchema? capturedSchema = null,
+        DeferredPurgeRecord? purge = null, IReadOnlyList<string>? sequenceIds = null)
     {
         // See PersistSchemaTableAsync above.
         System.Diagnostics.Debug.Assert(
@@ -280,6 +283,32 @@ internal static class SchemaMetaStore
 
         byte[] versionBytes = MetaJsonSerializer.Serialize(schemaVersion, MetaJsonContext.Default.Int64);
         await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.VersionKey(database.Id), versionBytes).ConfigureAwait(false);
+
+        await StageDroppedTableAsync(database, tableId, tx, deferred, formerName, droppedAt, capturedSchema, purge, sequenceIds).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Stages the durable side of one dropped table in <paramref name="tx"/>, without the version key:
+    /// deletes its meta key and writes what keeps its data reachable. A deferred drop writes the orphan
+    /// record, read from the table's persisted schema (still present at this point) so the detach and the
+    /// recovery record are one atomic commit; a replay that finds the meta key gone writes nothing. A drop
+    /// without retention writes its <paramref name="purge"/> record and deletes the catalog keys of the
+    /// owned sequences the delta removed.
+    ///
+    /// <para><b>Only an orphan record of a dropped relation is deleted by a drop without retention.</b> A
+    /// record of that kind for the same id is stale: a <c>RELINK</c> that brought the relation back crashed
+    /// before it deleted it, and the purge is about to empty the storage it names. A record of retired
+    /// contents (<see cref="OrphanKind.RetiredContents"/>, or a materialized view's replaced contents) is
+    /// filed under its storage id, which on the first <c>TRUNCATE</c> or refresh is the relation's own id.
+    /// It still protects a generation of rows the purge does not touch, so it stays until its own
+    /// reclaim.</para>
+    /// </summary>
+    internal static async Task StageDroppedTableAsync(
+        DatabaseDescriptor database, string tableId, KvTransaction tx,
+        bool deferred, string formerName, HLCTimestamp droppedAt, TableSchema? capturedSchema = null,
+        DeferredPurgeRecord? purge = null, IReadOnlyList<string>? sequenceIds = null)
+    {
+        IKahuna kahuna = database.Kahuna.Kahuna;
 
         if (deferred && capturedSchema is not null)
         {
@@ -320,12 +349,41 @@ internal static class SchemaMetaStore
         }
         else
         {
-            // Immediate (FORCE) drop destroys the keyspace for good. Remove any stale orphan record for
-            // this id so the destroyed table can never be relinked to an empty/partial keyspace.
-            await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, tableId)).ConfigureAwait(false);
+            // See the summary: a stale record of this relation goes, a record of retired contents stays.
+            if (await IsDroppedRelationOrphanAsync(kahuna, database.Id, tableId).ConfigureAwait(false))
+                await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, tableId)).ConfigureAwait(false);
+
+            if (purge is not null)
+                await MetaKeyWriter.WriteMetaKey(
+                    kahuna, tx, MetaKeys.PurgeKey(database.Id, purge.PurgeId),
+                    MetaJsonSerializer.Serialize(purge, MetaJsonContext.Default.DeferredPurgeRecord)).ConfigureAwait(false);
+
+            if (sequenceIds is not null)
+            {
+                foreach (string sequenceId in sequenceIds)
+                    await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.SequenceKey(database.Id, sequenceId)).ConfigureAwait(false);
+            }
         }
 
         await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.TableKey(database.Id, tableId)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// True when <c>{dbId}/meta/orphan:{tableId}</c> holds the record of a dropped relation; false when it is
+    /// absent or holds retired contents. A plain read of the latest committed value.
+    /// </summary>
+    private static async Task<bool> IsDroppedRelationOrphanAsync(IKahuna kahuna, string dbId, string tableId)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, MetaKeys.OrphanKey(dbId, tableId), -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(type);
+
+        if (type != KeyValueResponseType.Get || entry?.Value is not { Length: > 0 } bytes)
+            return false;
+
+        OrphanTableRecord orphan = MetaJsonSerializer.Deserialize(bytes, MetaJsonContext.Default.OrphanTableRecord);
+        return orphan.Kind == OrphanKind.DroppedTable && !orphan.ReplacedMaterializedViewContents;
     }
 
     /// <summary>

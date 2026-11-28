@@ -109,11 +109,12 @@ internal static class DropTableGuardScenarios
     }
 
     /// <summary>
-    /// The refusal arrives late: a view is created while the immediate drop is already running,
-    /// after it purged the index entries and before it proposed the table's drop delta. The delta's
-    /// validation refuses the drop in log order, the transaction rolls back, and the table keeps every
-    /// index in memory — the drop used to remove them index by index before the delta, and a refusal
-    /// then left the table with no primary key and no unique enforcement until the schema reloaded.
+    /// The refusal arrives late: a view is created while the immediate drop is already running, after
+    /// its rules passed and before it proposed the table's drop delta. The delta's validation refuses
+    /// the drop in log order, the transaction rolls back, and the table keeps every index and every row
+    /// — the drop used to remove its indexes, and later its index entries and rows, before the delta,
+    /// and a refusal then left the table with no primary key and no unique enforcement until the schema
+    /// reloaded.
     ///
     /// <para>View DDL on this node waits for the DDL gate the drop holds, so the view is committed the
     /// way one proposed on another node arrives: through the schema log, without this node's gate.</para>
@@ -130,13 +131,12 @@ internal static class DropTableGuardScenarios
         ViewDefinition definition = bound.Definition!.Copy();
         await Ddl(executor, database, dbname, "DROP VIEW big_cities");
 
-        RowDeleter deleter = executor.RowDeleterForTests;
         bool hookRan = false;
 
-        // Fires inside the drop, between the index purge and the row deletes.
-        deleter.TestBeforeWriteHook = async () =>
+        // Fires inside the drop, after its rules passed and before its delta is proposed.
+        executor.TestInterceptBeforeTableDropDelta = async () =>
         {
-            deleter.TestBeforeWriteHook = null;
+            executor.TestInterceptBeforeTableDropDelta = null;
             hookRan = true;
             await executor.Catalogs.CreateViewAsAnotherNodeForTesting(database, viewId, "big_cities", definition);
         };
@@ -151,7 +151,7 @@ internal static class DropTableGuardScenarios
         }
         finally
         {
-            deleter.TestBeforeWriteHook = null;
+            executor.TestInterceptBeforeTableDropDelta = null;
         }
 
         Assert.IsTrue(hookRan, "the view was never created inside the drop's window");

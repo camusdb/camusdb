@@ -82,8 +82,6 @@ internal sealed partial class SchemaDdlService
 
     private readonly TableDropper tableDropper;
 
-    private readonly RowDeleter rowDeleter;
-
     private readonly QueryExecutor queryExecutor;
 
     private readonly SqlParserCache sqlParserCache;
@@ -91,7 +89,10 @@ internal sealed partial class SchemaDdlService
     // DDL transaction commits must be bounded — LocateAndCommitTransaction with
     // CancellationToken.None can hang indefinitely if the schema partition Raft actor
     // is stalled. 10 s covers leader-election time in a healthy cluster while still
-    // converting permanent stalls into a recoverable CamusDBException.
+    // converting permanent stalls into a recoverable CamusDBException. It is sized for a
+    // metadata-only commit. DROP TABLE and DROP INDEX remove no row or index entry in their
+    // DDL transaction: the data a drop makes unreachable is removed after the statement, in
+    // bounded batches, through a durable purge record (DeferredPurgeRunner).
     private static readonly TimeSpan DdlCommitTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
@@ -131,6 +132,14 @@ internal sealed partial class SchemaDdlService
     /// of a column the index reads. Null in production; a test clears it after use.
     /// </summary>
     internal Func<Task>? TestInterceptBeforeAddIndexGate;
+
+    /// <summary>
+    /// Test-only hook: awaited by <see cref="ExecuteDdlInTransaction"/> after the statement's work and
+    /// before its DDL transaction commits. A test throws from it to make that commit fail, as a commit
+    /// timeout or a lost lock would, after the schema delta of the statement was replicated. Null in
+    /// production; a test clears it after use.
+    /// </summary>
+    internal Func<Task>? TestInterceptBeforeDdlCommit;
 
     /// <summary>
     /// Test-only hook: invoked by <c>DROP INDEX</c> outside a transaction after each step of the index
@@ -173,7 +182,6 @@ internal sealed partial class SchemaDdlService
         TableConstraintAlterer tableConstraintAlterer,
         CommentSetter commentSetter,
         TableDropper tableDropper,
-        RowDeleter rowDeleter,
         QueryExecutor queryExecutor,
         SqlParserCache sqlParserCache
     )
@@ -189,7 +197,6 @@ internal sealed partial class SchemaDdlService
         this.tableConstraintAlterer = tableConstraintAlterer;
         this.commentSetter = commentSetter;
         this.tableDropper = tableDropper;
-        this.rowDeleter = rowDeleter;
         this.queryExecutor = queryExecutor;
         this.sqlParserCache = sqlParserCache;
     }
@@ -263,6 +270,10 @@ internal sealed partial class SchemaDdlService
         try
         {
             T result = await action(tx).ConfigureAwait(false);
+
+            if (TestInterceptBeforeDdlCommit is { } beforeCommit)
+                await beforeCommit().ConfigureAwait(false);
+
             using CancellationTokenSource cts = new(DdlCommitTimeout);
             await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
             postCommitInvalidate?.Invoke();
@@ -1976,8 +1987,20 @@ internal sealed partial class SchemaDdlService
     ///
     /// <para><b>The table goes first, the counters after.</b> Dropping a counter while the column
     /// that draws from it is still live would make an insert in that window fail on a counter that
-    /// is gone; the other order leaves, at worst, a counter nothing names, which the whole-database
-    /// purge sweeps.</para>
+    /// is gone. Outside a transaction a drop without retention removes the owned sequences from the
+    /// schema in its own delta, and the purge record names their counters, so no crash leaves a
+    /// sequence after its owner or a counter that nothing names. Inside a transaction the sequences are
+    /// dropped here, into the same change set, and their counters go after the publish.</para>
+    ///
+    /// <para><b>A drop without retention removes its data after the statement.</b> The checkpoint of the
+    /// drop's delta writes a purge record (see <see cref="TableDropper"/>), and it is scheduled here once
+    /// the record is on disk. The statement does not wait for it: its DDL transaction carries metadata
+    /// only.</para>
+    ///
+    /// <para><b>Once the delta applied, the drop stands.</b> The delta and its checkpoint commit before the
+    /// DDL transaction does, so a failure of that commit, or of the cleanup before it, cannot bring the
+    /// table back. It is logged, and the drop is reported, its sequences dropped and its purge scheduled
+    /// as on success. A failure before the delta rolls back and is reported, with nothing changed.</para>
     /// </remarks>
     internal async Task<bool> DropTableWithSequencesAsync(
         DatabaseDescriptor database, TableDescriptor table, DropTableTicket ticket)
@@ -1990,34 +2013,61 @@ internal sealed partial class SchemaDdlService
             ? []
             : CollectOwnedSequenceNames(database, table.Id);
 
-        bool dropped = await ExecuteDdlInTransaction(database,
-            tx =>
-            {
-                // Under the DDL gate and before the dropper removes any row or index entry, so a
-                // refusal costs nothing to undo. The ticket API, the SQL path and a forwarded drop on
-                // the leader all reach this point.
-                RequireDroppableAsTable(table, ticket);
-                RequireExpectedRelation(database, table, ticket);
-                ViewDependencyRules.RequireNotReadByViews(database.Schema, table.Schema);
-                ForeignKeyDependencyRules.RequireNotReferencedByOtherTables(database.Schema, table.Schema, "drop table");
+        TableDropOutcome outcome = new();
+        bool dropped;
 
-                return tableDropper.Drop(queryExecutor, rowDeleter, database, table, ticket, tx);
-            },
-            postCommitInvalidate: () =>
-            {
-                database.Cache?.InvalidateByTableId(database.Id, table.Id);
+        try
+        {
+            dropped = await ExecuteDdlInTransaction(database,
+                tx =>
+                {
+                    // Under the DDL gate and before the delta, so a refusal costs nothing to undo. The
+                    // ticket API, the SQL path and a forwarded drop on the leader all reach this point.
+                    RequireDroppableAsTable(table, ticket);
+                    RequireExpectedRelation(database, table, ticket);
+                    ViewDependencyRules.RequireNotReadByViews(database.Schema, table.Schema);
+                    ForeignKeyDependencyRules.RequireNotReferencedByOtherTables(database.Schema, table.Schema, "drop table");
 
-                // The drop can have replaced the job of an unfinished DROP INDEX with its purge record
-                // (CoordinatorJobStore.DeleteCoordinatorJobsForTableAsync); the next purge run looks for it.
-                database.MarkDeferredPurgesDue();
-            },
-            tableNames: [table.Name]
-        ).ConfigureAwait(false);
+                    return tableDropper.Drop(database, table, ticket, tx, outcome);
+                },
+                postCommitInvalidate: () => database.Cache?.InvalidateByTableId(database.Id, table.Id),
+                tableNames: [table.Name]
+            ).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (outcome.SchemaDropped)
+        {
+            // What rolled back is the cleanup in the DDL transaction: the coordinator jobs of the table
+            // and the legacy system schema. A coordinator job left behind fails on its first resume step,
+            // because the table is gone, and the purge record removes the data and the statistics.
+            context.Logger.LogWarning(
+                ex,
+                "DROP TABLE of {Table} in database {Database} removed the table from the schema but failed to " +
+                "commit its DDL transaction; the drop stands and its data is removed in the background",
+                table.Name, database.Name);
 
-        if (dropped)
+            database.Cache?.InvalidateByTableId(database.Id, table.Id);
+            dropped = true;
+        }
+
+        if (!dropped)
+            return false;
+
+        if (!outcome.SequencesDroppedWithTable)
             await DropOwnedSequencesAsync(database, ownedSequences).ConfigureAwait(false);
 
-        return dropped;
+        // Outside a transaction only; inside one, the publish of the change set does both.
+        if (outcome.SchemaDropped)
+        {
+            if (outcome.Purge is { } purge)
+                context.DeferredPurges.Schedule(database, purge);
+
+            // The drop can have replaced the job of an unfinished DROP INDEX with its purge record
+            // (CoordinatorJobStore.DeleteCoordinatorJobsForTableAsync), and a drop without retention wrote
+            // its own; the next purge run looks for both.
+            database.MarkDeferredPurgesDue();
+        }
+
+        return true;
     }
 
     /// <summary>The names of every sequence owned by a column of <paramref name="tableId"/>.</summary>

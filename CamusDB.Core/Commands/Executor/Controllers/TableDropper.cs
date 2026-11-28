@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core.Catalogs;
+using CamusDB.Core.Catalogs.Apply;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -16,25 +17,39 @@ using Microsoft.Extensions.Logging;
 namespace CamusDB.Core.CommandsExecutor.Controllers;
 
 /// <summary>
-/// Removes one table: its row and index entries when the drop is immediate, then its schema entry
-/// through the replicated <c>DropTable</c> delta.
+/// Removes one table from the schema through the replicated <c>DropTable</c> delta. No drop removes a row
+/// or an index entry in the statement; the data stays on disk until a record that names it removes it.
 ///
-/// <para><b>Nothing in memory changes before the delta is applied.</b> Every step ahead of
-/// <see cref="CatalogsManager.DropTableSchema"/> is a write inside the caller's DDL transaction, which
-/// rolls back if the delta is refused; the in-memory schema, the cached descriptor and the statistics
-/// entry are touched only after the delta commits. The immediate path used to drop each index through
-/// the <c>DROP INDEX</c> machinery, which removes the index from <c>TableSchema.Indexes</c> and from
-/// the descriptor as it goes. A delta refused after that (at validation, at apply, or by a failed
-/// replication) left the table in the schema with no primary key, no unique enforcement and no index
-/// paths until the schema was reloaded — and a concurrent write in that window produced rows with no
-/// index entries. The index entries are now purged at the key-value level only; the delta's apply
-/// removes the whole <see cref="TableSchema"/>, indexes included, on every node.</para>
-///
-/// <para><b>Inside a transaction with a private schema</b> no drop removes data in the statement. A
-/// deferred drop leaves the data to its orphan record, as outside a transaction. A drop without retention
-/// (FORCE, or a branch database) adds a <see cref="DeferredPurgeKind.TableData"/> purge record, which
-/// commits with the transaction and removes the data after the publish, so a ROLLBACK restores the
+/// <para><b>Three kinds of drop.</b> A deferred drop (a root database without <c>FORCE</c>) keeps the data
+/// for a <c>RELINK</c>: the checkpoint of the delta writes the orphan record, and the orphan reclaimer
+/// removes the data after the retention window. A drop without retention (<c>FORCE</c>, or any drop in a
+/// branch database) outside a transaction puts the table's storage id and index ids in the delta, and the
+/// checkpoint writes a <see cref="DeferredPurgeKind.TableData"/> purge record in the KV transaction that
+/// deletes the table's meta key. The caller schedules that record on <see cref="DeferredPurgeRunner"/>,
+/// which removes the data in bounded batches. Inside a transaction with a private schema the drop adds
+/// the purge record to the change set, which commits with the transaction, so a ROLLBACK restores the
 /// table with every row.</para>
+///
+/// <para><b>Why the data is not removed in the statement.</b> The delta and its checkpoint commit before
+/// the caller's DDL transaction does. A delete of every row and index entry in that transaction made the
+/// statement's time, memory and commit grow with the table, under a commit timeout sized for metadata.
+/// When that commit failed, its rollback restored the data while the table stayed out of the schema of
+/// every node, with no record on disk that named the data. Now the DDL transaction carries metadata only,
+/// and the record is durable as soon as the table leaves the persisted schema.</para>
+///
+/// <para><b>What a statement that resolved the table before the drop sees.</b> The purge deletes with
+/// autocommit tombstones at timestamps after the drop, and the store keeps the earlier versions, so a read
+/// at a snapshot before the drop reads the rows as they were; a statement that opens the table after the
+/// drop finds no table. A Serializable read-write scan locks the rows it read: the purge cannot delete
+/// those, so it stops with its record kept, and a later run finishes it after the scan's transaction
+/// ended. The logical per-row delete this path used to run in a root database gave a reader the same
+/// answer, so the physical purge replaces it, as it already did for a drop inside a transaction. In a
+/// branch database the purge removes the branch's own entries only: the inherited rows live under the
+/// ancestors, and nothing reads them once the branch schema no longer names the table.</para>
+///
+/// <para><b>Nothing in memory changes before the delta is applied.</b> The in-memory schema, the cached
+/// descriptor and the statistics entry are touched only after the delta commits, so a delta refused at
+/// validation, at apply, or by a failed replication leaves the table as it was.</para>
 /// </summary>
 internal sealed class TableDropper
 {
@@ -55,18 +70,42 @@ internal sealed class TableDropper
     }
 
     /// <summary>
+    /// Test-only hook: awaited after the drop's rules ran under the DDL gate and before its delta is
+    /// proposed. A test commits a conflicting schema change at that point, the way one from another node
+    /// arrives, so the delta's validation refuses the drop. Null in production; a test clears it after use.
+    /// </summary>
+    internal Func<Task>? TestInterceptBeforeDelta { get; set; }
+
+    /// <summary>The ids of the sequences that columns of <paramref name="tableId"/> own, read under the DDL gate.</summary>
+    private static List<string> OwnedSequenceIds(DatabaseDescriptor database, string tableId)
+    {
+        List<string> owned = [];
+
+        foreach (SequenceSchema sequence in database.Schema.Sequences.Values)
+        {
+            if (string.Equals(sequence.OwnedByTableId, tableId, StringComparison.Ordinal) && sequence.Id is { Length: > 0 } id)
+                owned.Add(id);
+        }
+
+        return owned;
+    }
+
+    /// <summary>
     /// Drops <paramref name="table"/> inside <paramref name="tx"/>. The caller holds the DDL semaphore
     /// and has already run every rule that can refuse the drop; the delta's apply runs the rules that
     /// depend on other relations once more, in log order, and may still refuse. Up to that point this
     /// method has made no change outside the transaction.
     /// </summary>
+    /// <param name="outcome">
+    /// Filled as the drop goes, and read by the caller after the DDL transaction ended, also when its commit
+    /// failed: outside a transaction the delta commits first, and once it applied the drop stands.
+    /// </param>
     public async Task<bool> Drop(
-        QueryExecutor queryExecutor,
-        RowDeleter rowDeleter,
         DatabaseDescriptor database,
         TableDescriptor table,
         DropTableTicket ticket,
-        KvTransaction tx
+        KvTransaction tx,
+        TableDropOutcome outcome
     )
     {
         string tableId = table.Id;
@@ -74,7 +113,7 @@ internal sealed class TableDropper
         // A table in a root database dropped without FORCE is retained as a recoverable orphan: its
         // rows, index entries, and schema-history keys are left on disk and the table id becomes
         // relinkable until the garbage collector reclaims it after the retention window. Tables in
-        // branch databases (and any FORCE drop) take the immediate path — their rows live in ancestor
+        // branch databases (and any FORCE drop) have no retention — their rows live in ancestor
         // COW overlays whose recovery is out of scope.
         bool deferred = !ticket.Force && database.Ancestors.Count == 0;
 
@@ -82,77 +121,64 @@ internal sealed class TableDropper
             CamusDB.Core.Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database);
 
         DeferredPurgeRecord? purge = null;
+        DroppedTableData? purgeData = null;
 
-        if (deferred)
+        if (!deferred)
         {
-            // Retention only: indexes and rows are intentionally NOT dropped so their KV data survives
-            // for recovery. The orphan record is written by the replicated drop's checkpoint (in the
-            // same transaction that deletes the per-table meta key), not here — see
-            // CatalogsManager.PersistDroppedTableAsync — so the detach and the recovery record commit
-            // atomically even if this outer DDL transaction later fails.
-        }
-        else if (overlay is not null)
-        {
-            // Inside a transaction with a private schema nothing is removed here: a ROLLBACK must find
-            // every row and index entry. The purge record commits with the transaction and removes the data
-            // after the publish (DeferredPurgeRecord). It names every index the table has, because a branch
-            // database has no key-space catalog of its own for a table it inherited. Added before the delta,
-            // because the private schema accepts a drop without retention only with its purge record.
+            // Every index the table has, by stable id, so the purge reaches each key space even after a
+            // RENAME INDEX, and also in a branch database, which has no key-space catalog of its own for
+            // a table it inherited. AllIndexes: a GIN index's key space goes with the ordered ones. Read
+            // under the DDL gate, which index DDL also takes, so no index is added meanwhile.
             List<string> indexIds = new(table.AllIndexes.Count);
             foreach (TableIndexSchema index in table.AllIndexes.Values)
                 indexIds.Add(index.KvId);
 
-            purge = overlay.AddDeferredPurge(DeferredPurgeKind.TableData, tableId, table.Schema.EffectiveStorageId, indexIds);
-        }
-        else
-        {
-            // Key-value entries only. The index stays in TableSchema.Indexes and in the descriptor
-            // until the DropTable delta removes the table as a whole, so a refusal of that delta rolls
-            // this transaction back and leaves nothing to repair. The stable index id is the Kahuna
-            // key segment, so the purge reaches the physical key space even after a RENAME INDEX.
-            // AllIndexes: a GIN index's key space is purged with the ordered ones.
-            foreach (TableIndexSchema index in table.AllIndexes.Values)
+            if (overlay is not null)
             {
-                int purged = await table.Store.DropIndexEntries(tx, index.KvId).ConfigureAwait(false);
-                Log.LogIndexEntriesPurged(logger, purged, index.Name);
-            }
-
-            // On a branch database the table's inherited rows live in ancestor keyspaces and are already
-            // unreachable once the schema no longer references this table — no tombstones are needed.
-            // Only the branch-local overlay entries (if any) need to be physically removed.
-            // On a root database every row is in the local keyspace and must be logically deleted so
-            // active transactions see a correct row count and the DML delete path fires correctly.
-            if (database.Ancestors.Count > 0)
-            {
-                await table.Store.PurgeLocalRowOverlayAsync(tx).ConfigureAwait(false);
+                // Inside a transaction with a private schema the purge record commits with the
+                // transaction and removes the data after the publish. Added before the delta, because
+                // the private schema accepts a drop without retention only with its purge record.
+                purge = overlay.AddDeferredPurge(DeferredPurgeKind.TableData, tableId, table.Schema.EffectiveStorageId, indexIds);
             }
             else
             {
-                DeleteTicket deleteTicket = new(
-                    txnState: tx,
-                    databaseName: ticket.DatabaseName,
-                    tableName: ticket.TableName,
-                    where: null,
-                    filters: null
-                );
-
-                // Every index bucket was purged wholesale above, in this same transaction, so the
-                // per-row index deletes the delete path would otherwise issue are wasted mutations.
-                await rowDeleter.Delete(
-                    queryExecutor, database, table, deleteTicket,
-                    allowMaterializedView: true, checkForeignKeys: false, maintainIndexes: false,
-                    // Engine-internal removal of a table's own rows: no user trigger fires.
-                    fireTriggers: false
-                ).ConfigureAwait(false);
+                // Outside a transaction the checkpoint of the delta writes the record; see the class summary.
+                // The delta also removes the sequences the table owns, so the record names their counters.
+                purgeData = new DroppedTableData(table.Schema.EffectiveStorageId, indexIds, OwnedSequenceIds(database, tableId));
             }
         }
 
         // The replicated delta. It is the last step that can refuse the drop; once it returns the
         // table is gone from every node's schema and nothing below may fail the statement.
-        TableSchema? droppedSchema;
         try
         {
-            droppedSchema = await catalogs.DropTableSchema(database, ticket.TableName, tableId, tx, deferred).ConfigureAwait(false);
+            if (TestInterceptBeforeDelta is { } beforeDelta)
+                await beforeDelta().ConfigureAwait(false);
+
+            DeferredPurgeRecord? checkpointed = await catalogs.DropTableSchema(
+                database, ticket.TableName, tableId, tx, deferred, purgeData).ConfigureAwait(false);
+
+            if (overlay is null)
+            {
+                outcome.SchemaDropped = true;
+                outcome.SequencesDroppedWithTable = purgeData is not null;
+
+                // Only a record that is on disk may start a purge: a checkpoint that failed every attempt
+                // leaves the drop pending on this node, and the next checkpoint writes the record.
+                if (!database.SchemaSubsystemDegraded && !database.HasPendingDroppedTable(tableId))
+                    outcome.Purge = checkpointed;
+            }
+        }
+        catch (Exception ex) when (overlay is null && SchemaDeltaApplier.FindRelationById(database.Schema, tableId) is null)
+        {
+            // The delta applied on this node and the failure came after it: the wait for the other nodes'
+            // acknowledgements. The table is gone and the drop stands. The checkpoint, when it committed,
+            // marked the purges due, so the sweep starts the purge; no record is handed to the caller,
+            // because this path cannot tell whether the checkpoint committed.
+            logger.LogWarning(ex, "DROP TABLE of '{TableName}' was applied, but a step after its schema change failed; the drop stands", ticket.TableName);
+
+            outcome.SchemaDropped = true;
+            outcome.SequencesDroppedWithTable = purgeData is not null;
         }
         catch
         {
@@ -174,29 +200,11 @@ internal sealed class TableDropper
 
         Log.LogTableRemovedFromDatabaseSchema(logger, ticket.TableName);
 
-        // Statistics cleanup. Both paths evict the in-memory entry (otherwise it leaks for the
-        // process lifetime, and a pending background flush could re-create the persisted blob
-        // after the drop). The deferred path intentionally keeps the persisted blob: a RELINK
-        // restores the table and reloads it, and the orphan reclaimer purges it otherwise. The
-        // immediate path deletes the blob inside this DDL transaction — nothing else ever would — except
-        // inside a transaction with a private schema, where the purge record deletes it after the publish.
-        if (deferred || purge is not null)
-        {
-            statistics.EvictTableStats(database, tableId);
-        }
-        else
-        {
-            try
-            {
-                await statistics.DropTableStatsAsync(database, tableId, tx).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                // Best-effort: stats are advisory and table ids are never reused, so a leftover
-                // blob is harmless garbage removed by DROP DATABASE; don't fail the drop over it.
-                logger.LogWarning(ex, "Failed to delete stats blob for dropped table '{TableName}'", ticket.TableName);
-            }
-        }
+        // Statistics cleanup. Every path evicts the in-memory entry (otherwise it leaks for the process
+        // lifetime, and a pending background flush could re-create the persisted blob after the drop).
+        // The persisted blob stays: a RELINK of a deferred drop reloads it, and the orphan reclaimer or
+        // the purge record of a drop without retention deletes it with the data.
+        statistics.EvictTableStats(database, tableId);
 
         // In cluster mode delete all persisted coordinator job records for this table so a
         // subsequent leader-change resume cannot replay them against a new table that happens
@@ -240,4 +248,31 @@ internal sealed class TableDropper
 
         return true;
     }
+}
+
+/// <summary>
+/// What <see cref="TableDropper.Drop"/> did, for its caller to read after the DDL transaction ended. Outside
+/// a transaction the <c>DropTable</c> delta and its checkpoint commit before the DDL transaction does, so a
+/// failure of that commit does not undo the drop: the caller reports the drop, drops the owned sequences
+/// and schedules <see cref="Purge"/> all the same.
+/// </summary>
+internal sealed class TableDropOutcome
+{
+    /// <summary>
+    /// True once the delta of a drop outside a transaction applied: the table is out of the schema of every
+    /// node. Stays false inside a transaction with a private schema, where the transaction decides.
+    /// </summary>
+    public bool SchemaDropped { get; set; }
+
+    /// <summary>
+    /// The purge record the checkpoint of a drop without retention wrote, for the caller to schedule once
+    /// the statement's other work is done. Null for a deferred drop and inside a transaction.
+    /// </summary>
+    public DeferredPurgeRecord? Purge { get; set; }
+
+    /// <summary>
+    /// True when the delta removed the table's owned sequences with it, a drop without retention outside a
+    /// transaction; the caller then drops no sequence of its own.
+    /// </summary>
+    public bool SequencesDroppedWithTable { get; set; }
 }

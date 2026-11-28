@@ -49,7 +49,7 @@ namespace CamusDB.Tests.Storage;
 ///   <item>Single-key point ops go through <c>RetryOnMustRetry</c> (private static helper).</item>
 ///   <item>Batch lock/set/delete ops have their own per-key inline retry loops
 ///         (<c>AcquireManyWithRetry</c>, <c>SetManyWithRetry</c>, <c>DeleteManyWithRetry</c>).</item>
-///   <item>Scan ops (<c>ScanRows</c>, <c>ScanIndex</c>, <c>DropIndexEntries</c>) call
+///   <item>Scan ops (<c>ScanRows</c>, <c>ScanIndex</c>) call
 ///         <c>LocateAndScanRange</c> which handles <c>MustRetry</c> internally inside Kahuna's
 ///         <c>KeyValuesManager</c> page-level backoff + cursor-resume loop — no CamusDB-side
 ///         retry is needed or tested here.</item>

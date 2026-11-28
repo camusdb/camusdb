@@ -350,7 +350,8 @@ internal sealed class DatabaseDropper
     /// <summary>
     /// Purges the full keyspace of database <paramref name="id"/>, driven by the persisted keyspace
     /// catalog under <c>{id}/meta/keyspace:{tableId}</c> (which records every index id ever allocated,
-    /// so historically-dropped indexes are still purged), plus an optional
+    /// so historically-dropped indexes are still purged), by the pending <see cref="DeferredPurgeRecord"/>s,
+    /// whose data no catalog may name (a table dropped in a branch database), plus an optional
     /// <paramref name="safetyNetTables"/> pass for live tables not yet in the catalog.
     ///
     /// <para><b>Meta is deleted LAST</b> (row/index/stats first). The keyspace catalog lives in the
@@ -384,10 +385,17 @@ internal sealed class DatabaseDropper
         HashSet<string> sequenceIds = new(StringComparer.Ordinal);
         string sequencePrefix = $"{id}/meta/sequence:";
 
+        // Collected in the same scan too: a pending purge record names data that no catalog and no live
+        // table may name any more. A table dropped in a branch database is one: the branch has no
+        // key-space catalog of its own for a table it inherited, so its own rows are reachable only
+        // through the record, which goes with the meta family below.
+        Dictionary<string, DeferredPurgeRecord> pendingPurges = new(StringComparer.Ordinal);
+        string purgePrefix = MetaKeys.PurgeKeyPrefix(id);
+
         for (int round = 0; round < MaxPurgeScanRounds; round++)
         {
             CatalogScanRoundsForTesting++;
-            int before = catalogByTableId.Count;
+            int before = catalogByTableId.Count + pendingPurges.Count;
             try
             {
                 await foreach ((string key, ReadOnlyKeyValueEntry entry) in kahuna.LocateAndScanRange(
@@ -396,6 +404,20 @@ internal sealed class DatabaseDropper
                 {
                     if (key.StartsWith(sequencePrefix, StringComparison.Ordinal))
                         sequenceIds.Add(key[sequencePrefix.Length..]);
+
+                    if (key.StartsWith(purgePrefix, StringComparison.Ordinal) && entry.Value is { Length: > 0 } purgeBytes)
+                    {
+                        try
+                        {
+                            pendingPurges.TryAdd(key, MetaJsonSerializer.Deserialize(purgeBytes, MetaJsonContext.Default.DeferredPurgeRecord));
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(ex, "Failed to parse the purge record {Key} in database {Id}", key, id);
+                        }
+
+                        continue;
+                    }
 
                     if (!key.StartsWith(catalogPrefix, StringComparison.Ordinal) || entry.Value is not { Length: > 0 })
                         continue;
@@ -419,7 +441,7 @@ internal sealed class DatabaseDropper
             }
 
             // A confirming round that adds nothing new means the catalog is fully collected.
-            if (round > 0 && catalogByTableId.Count == before)
+            if (round > 0 && catalogByTableId.Count + pendingPurges.Count == before)
                 break;
         }
 
@@ -453,6 +475,37 @@ internal sealed class DatabaseDropper
                         if (!string.IsNullOrEmpty(index.KvId))
                             rowIndexPrefixes.Add(BucketOf(KvKeyBuilder.IndexSpaceOf(id, table.Id, index.KvId)));
             }
+        }
+
+        // The data the pending purge records name. A key space the catalog covers already is purged twice,
+        // which costs one empty scan.
+        foreach (DeferredPurgeRecord pending in pendingPurges.Values)
+        {
+            if (pending.Kind == DeferredPurgeKind.SequenceCounter)
+            {
+                if (pending.SequenceId is { Length: > 0 } counterId)
+                    sequenceIds.Add(counterId);
+
+                continue;
+            }
+
+            if (pending.StorageId is not { Length: > 0 } storageId)
+                continue;
+
+            if (pending.Kind == DeferredPurgeKind.TableData)
+            {
+                rowIndexPrefixes.Add(BucketOf(KvKeyBuilder.RowSpaceOf(id, storageId)));
+                rowIndexPrefixes.Add(BucketOf(KvKeyBuilder.LargeValueSpaceOf(id, storageId)));
+
+                if (pending.TableId is { Length: > 0 } droppedTableId)
+                    exactKeys.Add($"{id}:stats:{droppedTableId}");
+
+                if (pending.SequenceIds is not null)
+                    sequenceIds.UnionWith(pending.SequenceIds);
+            }
+
+            foreach (string indexId in pending.IndexIds)
+                rowIndexPrefixes.Add(BucketOf(KvKeyBuilder.IndexSpaceOf(id, storageId, indexId)));
         }
 
         // Track verified completion across every phase — the caller only clears the drop-in-progress
@@ -493,14 +546,17 @@ internal sealed class DatabaseDropper
     private async Task<bool> PurgeOwnedSequencesAsync(IKahuna kahuna, string dbId, string tableId, CancellationToken ct)
     {
         string metaBucket = $"{dbId}/meta";
-        string sequencePrefix = $"{dbId}/meta/sequence:";
+        string sequencePrefix = MetaKeys.SequenceKeyPrefix(dbId);
 
         List<string> ownedIds = [];
+        OwnedSequenceScansForTesting++;
 
         try
         {
+            // Bounded to the sequence records: the meta bucket also holds every table, history and job
+            // record of the database, which this scan has no use for.
             await foreach ((string key, ReadOnlyKeyValueEntry entry) in kahuna.LocateAndScanRange(
-                HLCTimestamp.Zero, metaBucket, null, true, null, true, 512,
+                HLCTimestamp.Zero, metaBucket, sequencePrefix, true, MetaKeys.PrefixUpperBound(sequencePrefix), false, 512,
                 HLCTimestamp.Zero, KeyValueDurability.Persistent, ct).ConfigureAwait(false))
             {
                 if (!key.StartsWith(sequencePrefix, StringComparison.Ordinal) || entry.Value is not { Length: > 0 })
@@ -522,9 +578,24 @@ internal sealed class DatabaseDropper
             return false;
         }
 
+        return await DeleteSequencesAsync(kahuna, dbId, ownedIds, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Test-only: counts the scans of the meta bucket that look for the sequences a relation owned. A test
+    /// reads it to prove that the purge of a record that names its sequences reads none.
+    /// </summary>
+    internal static long OwnedSequenceScansForTesting;
+
+    /// <summary>
+    /// Deletes the counter and then the catalog record of each sequence in <paramref name="sequenceIds"/>,
+    /// and returns true only when all are confirmed gone.
+    /// </summary>
+    private async Task<bool> DeleteSequencesAsync(IKahuna kahuna, string dbId, IReadOnlyCollection<string> sequenceIds, CancellationToken ct)
+    {
         bool complete = true;
 
-        foreach (string sequenceId in ownedIds)
+        foreach (string sequenceId in sequenceIds)
         {
             // The counter first, and the record that names it **only if the counter really went**.
             // The record is the only durable handle on that counter: a later sweep enumerates the
@@ -676,9 +747,25 @@ internal sealed class DatabaseDropper
     /// transaction passes every index it had, because in a branch database the catalog of an inherited
     /// table is absent.
     /// </param>
+    /// <param name="ownedSequenceIds">
+    /// The sequences the relation owned, when the caller knows them: the purge record of a drop outside a
+    /// transaction names them, and an empty list reads no metadata. Null finds them from their catalog keys.
+    /// </param>
+    /// <param name="deleteOrphanRecord">
+    /// False for the purge of a drop without retention, which has no orphan record of its own: a record under
+    /// the relation's id can belong to contents a <c>TRUNCATE</c> retired, which this purge does not remove.
+    /// </param>
+    /// <remarks>
+    /// Only keys of the purged storage generation and of the relation's identity are deleted. The key-space
+    /// catalog under the relation id is left when it differs from the storage id: on a first <c>TRUNCATE</c>
+    /// it is the frozen catalog of the retired generation, or, after a <c>RELINK</c> of that generation, the
+    /// catalog of another relation's live storage.
+    /// </remarks>
     internal async Task<bool> PurgeTableKeyspaceAsync(
         IKahuna kahuna, string dbId, string tableId, string? storageId = null, CancellationToken ct = default,
-        IReadOnlyCollection<string>? knownIndexIds = null)
+        IReadOnlyCollection<string>? knownIndexIds = null,
+        IReadOnlyCollection<string>? ownedSequenceIds = null,
+        bool deleteOrphanRecord = true)
     {
         string dataId = string.IsNullOrEmpty(storageId) ? tableId : storageId;
 
@@ -749,14 +836,15 @@ internal sealed class DatabaseDropper
         // The sequences this relation's identity columns own go with it, and only here: a deferred
         // drop deliberately kept them so a RELINK would bring back a table whose identity column
         // can still issue. Reclaim is the point at which the relation stops being recoverable.
-        complete &= await PurgeOwnedSequencesAsync(kahuna, dbId, tableId, ct).ConfigureAwait(false);
+        complete &= ownedSequenceIds is null
+            ? await PurgeOwnedSequencesAsync(kahuna, dbId, tableId, ct).ConfigureAwait(false)
+            : await DeleteSequencesAsync(kahuna, dbId, ownedSequenceIds, ct).ConfigureAwait(false);
 
         foreach (string key in new[]
         {
             $"{dbId}:stats:{tableId}",
             catalogKey,
             MetaKeys.StorageRewriteKey(dbId, dataId),
-            $"{dbId}/meta/keyspace:{tableId}",
             $"{dbId}/meta/table:{tableId}",
         })
             complete &= await DeleteExactVerifiedAsync(kahuna, key, ct).ConfigureAwait(false);
@@ -765,7 +853,7 @@ internal sealed class DatabaseDropper
         if (!complete)
             return false;
 
-        return await DeleteExactVerifiedAsync(kahuna, $"{dbId}/meta/orphan:{tableId}", ct).ConfigureAwait(false);
+        return !deleteOrphanRecord || await DeleteExactVerifiedAsync(kahuna, $"{dbId}/meta/orphan:{tableId}", ct).ConfigureAwait(false);
     }
 
     /// <summary>

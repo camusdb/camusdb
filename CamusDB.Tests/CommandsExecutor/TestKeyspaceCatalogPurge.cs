@@ -183,6 +183,9 @@ internal sealed class TestKeyspaceCatalogPurge : BaseTest
             operation: AlterIndexOperation.DropIndex
         )));
 
+        // The entries are purged behind the statement; the orphan below must come after that purge.
+        await executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+
         // Inject an orphan under the dropped index's keyspace.
         string indexBucket = $"{dbId}:{tableId}|i:{nameIdxId}";
         string orphanKey = $"{indexBucket}/orphankey";

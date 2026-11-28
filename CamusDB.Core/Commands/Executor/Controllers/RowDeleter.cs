@@ -50,21 +50,6 @@ internal sealed class RowDeleter
         this.triggers = triggers;
     }
 
-    /// <param name="allowMaterializedView">
-    /// True only for the engine's own row removal when a relation is being dropped. A materialized
-    /// view refuses user DML, but dropping one still has to clear its rows, and that removal is the
-    /// consequence of a statement that was already authorized against the materialized view itself.
-    /// </param>
-    /// <param name="checkForeignKeys">
-    /// False only when the whole table goes with the rows — DROP TABLE. A self-referencing table must
-    /// not refuse its own removal, and a table that another table references cannot be dropped at all.
-    /// </param>
-    /// <param name="maintainIndexes">
-    /// False only when the caller has already purged every index bucket of the table wholesale, in
-    /// this same transaction — an immediate DROP TABLE. The per-row index deletes would then only
-    /// repeat work the purge did. The indexes themselves stay in the schema: the table's drop delta
-    /// removes them, so a refused drop leaves them intact.
-    /// </param>
     /// <param name="returning">
     /// The collector of a <c>DELETE … RETURNING</c>, or null. Each written chunk hands its deleted rows
     /// to it after the chunk's batch delete succeeded, and the write phase also decodes the columns the
@@ -79,27 +64,18 @@ internal sealed class RowDeleter
         DatabaseDescriptor database,
         TableDescriptor table,
         DeleteTicket ticket,
-        bool allowMaterializedView = false,
-        bool checkForeignKeys = true,
-        bool maintainIndexes = true,
         DML.WriteReturningPlan.ReturningRowCollector? returning = null,
-        bool fireTriggers = true,
         Kommander.Time.HLCTimestamp? statementTimestamp = null)
     {
-        if (!allowMaterializedView)
-            MaterializedViewAccessGuard.RequireWritable(table);
+        MaterializedViewAccessGuard.RequireWritable(table);
 
         // Built before the first write: it opens and pins the child tables, and an open may throw
         // SchemaCatchingUp, which the dispatcher retries only while nothing has been written.
-        ForeignKeyStatementChecker foreignKeys = checkForeignKeys
-            ? await ForeignKeyStatementChecker.ForParentDeletesAsync(database, table, tableOpener, ticket.TxnState).ConfigureAwait(false)
-            : ForeignKeyStatementChecker.None;
+        ForeignKeyStatementChecker foreignKeys =
+            await ForeignKeyStatementChecker.ForParentDeletesAsync(database, table, tableOpener, ticket.TxnState).ConfigureAwait(false);
 
-        // Bound before the first delete. An engine-internal removal (the rows of a table being
-        // dropped) fires no user trigger.
-        Extensions.StatementTriggers? rowTriggers = fireTriggers
-            ? triggers?.ForStatement(database, table, ticket.TxnState, TriggerEventSet.Delete)
-            : null;
+        // Bound before the first delete.
+        Extensions.StatementTriggers? rowTriggers = triggers?.ForStatement(database, table, ticket.TxnState, TriggerEventSet.Delete);
 
         // The statement checks of a SELECT run on the WHERE too, before any row is read, so an error
         // does not depend on which rows match. The types they decide from the column types stay current
@@ -116,7 +92,6 @@ internal sealed class RowDeleter
         )
         {
             ForeignKeys = foreignKeys,
-            MaintainIndexes = maintainIndexes,
             Returning = returning,
             Triggers = rowTriggers,
             StatementTimestamp = statementTimestamp
@@ -514,7 +489,6 @@ internal sealed class RowDeleter
             Database = state.Database,
             Table = table,
             Transaction = tx,
-            MaintainIndexes = state.MaintainIndexes,
             ForeignKeys = state.ForeignKeys,
             Triggers = state.Triggers,
             Returning = state.Returning,
@@ -545,9 +519,6 @@ internal sealed class RowDeleter
         public required TableDescriptor Table { get; init; }
 
         public required KvTransaction Transaction { get; init; }
-
-        /// <summary>False only when the caller already purged every index bucket of the table; see <see cref="Delete"/>.</summary>
-        public bool MaintainIndexes { get; init; } = true;
 
         public ForeignKeyStatementChecker ForeignKeys { get; init; } = ForeignKeyStatementChecker.None;
 
@@ -602,9 +573,7 @@ internal sealed class RowDeleter
         // re-encoded), plus the columns a RETURNING list reads. Values for those columns are identical
         // to a full decode; other columns are simply never materialized. A predicate or RETURNING
         // column that cannot be named exactly decodes all.
-        List<TableIndexSchema> writableIndexes = delete.MaintainIndexes
-            ? SchemaElementStateRules.CollectWritableIndexes(table.Schema, table.AllIndexes)
-            : [];
+        List<TableIndexSchema> writableIndexes = SchemaElementStateRules.CollectWritableIndexes(table.Schema, table.AllIndexes);
         HashSet<string>? requiredColumns = null;
         // A trigger reads all of OLD, so a table with delete triggers decodes the whole row (null).
         if (delete.Triggers is null && delete.KeepColumns is not null && (delete.Returning is null || delete.Returning.RequiredColumns is not null))

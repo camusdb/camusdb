@@ -245,7 +245,9 @@ auto-increment column.
 ### An owned sequence belongs to its column
 
 - A bare `DROP SEQUENCE` on it is refused with `CADB0548`. Drop the column or the table instead.
-- `DROP TABLE … FORCE` and `ALTER TABLE … DROP COLUMN` take it with them.
+- `DROP TABLE … FORCE` and `ALTER TABLE … DROP COLUMN` take it with them. Outside a transaction,
+  `DROP TABLE … FORCE` removes the sequence from the catalog with the table, in one schema change, and its
+  counter with the table's data, in the background purge after the statement.
 - `DROP TABLE` without `FORCE` is a *deferred* drop. The relation is retained and can be relinked.
   Its sequence is also retained. It goes when the garbage collector reclaims the orphan.
 - `TRUNCATE … RESTART IDENTITY` returns it to its start value.

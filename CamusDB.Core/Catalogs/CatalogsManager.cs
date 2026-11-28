@@ -204,10 +204,13 @@ public sealed class CatalogsManager
 
     /// <summary>
     /// Removes a table from the schema. A deferred drop detaches the relation but retains its
-    /// key-space, writing an orphan record in the same transaction so the data stays reclaimable.
+    /// key-space, writing an orphan record in the same transaction so the data stays reclaimable. A drop
+    /// with <paramref name="purge"/> writes a purge record there instead and returns it; see
+    /// <see cref="RelationCatalog.DropTableSchema"/>.
     /// </summary>
-    public Task<TableSchema?> DropTableSchema(DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred = false)
-        => relations.DropTableSchema(database, tableName, tableId, tx, deferred);
+    internal Task<DeferredPurgeRecord?> DropTableSchema(
+        DatabaseDescriptor database, string tableName, string tableId, KvTransaction tx, bool deferred = false, DroppedTableData? purge = null)
+        => relations.DropTableSchema(database, tableName, tableId, tx, deferred, purge);
 
     public TableSchema GetTableSchema(DatabaseDescriptor database, string tableName)
         => relations.GetTableSchema(database, tableName);
