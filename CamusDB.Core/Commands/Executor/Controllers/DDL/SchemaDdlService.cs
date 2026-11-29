@@ -780,6 +780,16 @@ internal sealed partial class SchemaDdlService
     /// <para>The column goes first, the counter after, for the same reason a dropped table's does:
     /// removing the counter while the column can still be written would fail an insert in that
     /// window, while the other order leaves at worst an unreachable counter.</para>
+    ///
+    /// <para><b>A drop checks the table under the gate.</b> <paramref name="table"/> was opened before
+    /// the gate, and a statement inside the gate can change the table meanwhile. The drop applies by
+    /// name, but its checks, its owned-sequence lookup and its row rewrite read the descriptor. So
+    /// under the gate the name must still name the opened relation
+    /// (<see cref="RequireOpenedRelationIsCurrent"/>), and the drop opens the table again: a
+    /// descriptor opened before a <c>CREATE INDEX</c> on the column does not list that index, and
+    /// the drop would leave an index with no key column. A rename or a replace of the table in
+    /// that window would make the drop remove the column of the new table and the sequence of
+    /// the renamed one.</para>
     /// </remarks>
     internal async Task<bool> AlterColumnWithSequencesAsync(
         DatabaseDescriptor database, TableDescriptor table, AlterTableTicket ticket)
@@ -787,14 +797,25 @@ internal sealed partial class SchemaDdlService
         if (ticket.Operation == AlterTableOperation.AddColumn)
             return await AddColumnAsync(database, table, ticket).ConfigureAwait(false);
 
-        // Resolved before the drop: afterwards the column is gone and nothing links the sequence to
-        // it any more.
-        List<string> orphanedSequences = ticket.Operation == AlterTableOperation.DropColumn
-            ? CollectSequencesOwnedByColumn(database, table, ticket.Column.Name)
-            : [];
+        List<string> orphanedSequences = [];
 
         bool altered = await ExecuteDdlInTransaction(database,
-            tx => tableColumnAlterer.Alter(queryExecutor, database, table, ticket, tx),
+            async tx =>
+            {
+                TableDescriptor current = table;
+
+                if (ticket.Operation == AlterTableOperation.DropColumn)
+                {
+                    RequireOpenedRelationIsCurrent(database, ticket.TableName, table.Id);
+                    current = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
+
+                    // Resolved before the drop: afterwards the column is gone and nothing links the
+                    // sequence to it any more.
+                    orphanedSequences = CollectSequencesOwnedByColumn(database, current, ticket.Column.Name);
+                }
+
+                return await tableColumnAlterer.Alter(queryExecutor, database, current, ticket, tx).ConfigureAwait(false);
+            },
             postCommitInvalidate: () => database.Cache?.InvalidateByTableId(database.Id, table.Id),
             tableNames: [ticket.TableName]
         ).ConfigureAwait(false);

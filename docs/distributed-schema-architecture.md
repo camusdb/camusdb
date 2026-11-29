@@ -331,6 +331,15 @@ matter:
   the same rows. `DROP CONSTRAINT`, `DROP NOT NULL` and `SET STORAGE` read no row, but they persist the
   whole table, as each step of the staged change does. So the statement waits for the hold and then
   runs. The caller of the staged statement itself blocks for the whole build, as it always did.
+- **A statement reads its table again under the gate.** A statement opens its table by name before it
+  enters, and the wait at the gate can be long, so the descriptor it opened can be out of date when it
+  gets in: the table can be renamed, dropped and created again, truncated, or have a new index. `ADD
+  COLUMN`, `CREATE INDEX`, `DROP INDEX`, the constraint statements, `COMMENT ON` and `ALTER TABLE … SET`
+  open the table again under the gate. `DROP TABLE`, `TRUNCATE` and `DROP COLUMN` also require the name
+  to name the relation they opened (`SchemaDdlService.RequireOpenedRelationIsCurrent`): a name that is
+  gone gives `TableDoesntExist`, and a name that another relation took gives `ConcurrentSchemaChange`.
+  `DROP COLUMN` then opens the table again, because a descriptor opened before a `CREATE INDEX` on the
+  column does not list that index, and the drop would leave an index with no key column.
 - **`DROP DATABASE` and a branch create wait for every staged change** (`EnterExclusiveAsync`), as
   they did when the change held the semaphore. The fork then copies the element in `Public` rather
   than being refused by its stability checks for a change about to complete (database-branching.md §7).
