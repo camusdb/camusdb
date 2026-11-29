@@ -60,7 +60,6 @@ internal abstract class TransactionalDdlConcurrencyScenarios : SharedNodeBaseTes
 
 /// <summary><see cref="TransactionalDdlConcurrencyScenarios"/> on an engine that is not in cluster mode.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestTransactionalDdlConcurrencyStandalone : TransactionalDdlConcurrencyScenarios
 {
     protected override bool ClusterMode => false;
@@ -68,7 +67,6 @@ internal sealed class TestTransactionalDdlConcurrencyStandalone : TransactionalD
 
 /// <summary><see cref="TransactionalDdlConcurrencyScenarios"/> on an engine in cluster mode.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestTransactionalDdlConcurrencyCluster : TransactionalDdlConcurrencyScenarios
 {
     protected override bool ClusterMode => true;

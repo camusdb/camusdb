@@ -24,7 +24,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// value). A hand-written <c>LATERAL</c> derived table runs as the caller.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestLateralJoinsAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

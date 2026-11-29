@@ -72,7 +72,6 @@ internal sealed class TestShowOrphan : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanDatabases_EmptyWhenNoneDropped()
     {
         CommandExecutor executor = CreateCommandExecutor();
@@ -80,7 +79,6 @@ internal sealed class TestShowOrphan : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanDatabases_ListsDroppedDatabase()
     {
         (string dbName, _, CommandExecutor executor, _) = await SetupDbWithTable();
@@ -104,7 +102,6 @@ internal sealed class TestShowOrphan : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanDatabases_DisappearsAfterRelink()
     {
         (string dbName, _, CommandExecutor executor, _) = await SetupDbWithTable();
@@ -126,7 +123,6 @@ internal sealed class TestShowOrphan : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanTables_EmptyWhenNoneDropped()
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, _) = await SetupDbWithTable();
@@ -134,7 +130,6 @@ internal sealed class TestShowOrphan : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanTables_ListsDroppedTable()
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, string tableId) = await SetupDbWithTable();
@@ -149,7 +144,6 @@ internal sealed class TestShowOrphan : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowOrphanTables_DisappearsAfterRelink()
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, string tableId) = await SetupDbWithTable();

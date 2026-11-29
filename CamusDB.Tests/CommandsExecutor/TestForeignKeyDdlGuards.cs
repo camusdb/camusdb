@@ -231,7 +231,6 @@ internal static class ForeignKeyDdlGuardScenarios
 
 /// <summary>Foreign-key DDL guards on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyDdlGuards : BaseTest
 {
     [Test] public async Task DropOfAReferencedParentIsRefused() => await Run(ForeignKeyDdlGuardScenarios.DropOfAReferencedParentIsRefused);
@@ -250,7 +249,6 @@ public sealed class TestForeignKeyDdlGuards : BaseTest
 
 /// <summary>Foreign-key DDL guards on a cluster-mode engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyDdlGuardsCluster : SharedNodeBaseTest
 {
     [Test] public async Task DropOfAReferencedParentIsRefused() => await Run(ForeignKeyDdlGuardScenarios.DropOfAReferencedParentIsRefused);

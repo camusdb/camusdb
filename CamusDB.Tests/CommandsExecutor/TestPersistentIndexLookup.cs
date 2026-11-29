@@ -65,7 +65,6 @@ internal sealed class TestPersistentIndexLookup : BaseTest
 
     /// <summary>Core probe: after a committed insert, a fresh transaction must find the row by PK.</summary>
     [Test]
-    [NonParallelizable]
     public async Task TestPersistentLookupByPrimaryKeyAfterCommit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -83,7 +82,6 @@ internal sealed class TestPersistentIndexLookup : BaseTest
 
     /// <summary>Re-inserting the same PK in a later transaction must be rejected (unique enforcement).</summary>
     [Test]
-    [NonParallelizable]
     public async Task TestPersistentDuplicatePrimaryKeyRejectedAfterCommit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -119,7 +117,6 @@ internal sealed class TestPersistentIndexLookup : BaseTest
     /// checkpoint, so the index was only in memory and vanished after the database was closed.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task SqlCreateIndex_PersistsAcrossReopen()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -149,7 +146,6 @@ internal sealed class TestPersistentIndexLookup : BaseTest
     /// for the same reason as <see cref="SqlCreateIndex_PersistsAcrossReopen"/>.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task SqlCreateUniqueIndex_PersistsAcrossReopen()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -177,7 +173,6 @@ internal sealed class TestPersistentIndexLookup : BaseTest
     /// twice must leave a single row — not two physical rows with old/new name_es.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestPersistentUpsertTwiceLeavesSingleRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

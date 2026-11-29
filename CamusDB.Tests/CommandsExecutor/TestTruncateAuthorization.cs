@@ -28,8 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// principal who legitimately holds both.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test, like the other auth fixtures.
-[NonParallelizable]
 internal sealed class TestTruncateAuthorization : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

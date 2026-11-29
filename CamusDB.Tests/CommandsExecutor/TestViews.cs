@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// resolves in a unit test but is never expanded on the real query path would look correct and
 /// return nothing.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestViews : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

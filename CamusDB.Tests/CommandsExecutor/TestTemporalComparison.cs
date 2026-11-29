@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the constant before it builds the index key. Both must return the same rows. Filler rows in 2050
 /// make the 2000 ranges selective, so the planner seeks the index for them.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestTemporalComparison : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)

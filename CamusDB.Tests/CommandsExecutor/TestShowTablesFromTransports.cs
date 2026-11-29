@@ -44,11 +44,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// request names no database, or would try to commit the descriptor the statement never returns when
 /// it names one. Both bugs were live for <c>SHOW GRANTS</c>, which is why these tests drive the
 /// transports rather than the executor.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowTablesFromTransports : BaseTest
 {
     private CommandExecutor executor = null!;

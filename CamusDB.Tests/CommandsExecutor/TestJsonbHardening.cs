@@ -39,7 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </list>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestJsonbHardening : BaseTest
 {
     private static readonly JsonSerializerOptions RequestJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

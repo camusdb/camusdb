@@ -36,7 +36,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// both entries must return the row once.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIndexEntryCheck : SharedNodeBaseTest
 {
     private const int RowCount = 20;

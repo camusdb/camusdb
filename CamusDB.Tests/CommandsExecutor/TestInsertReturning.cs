@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// are read back from storage with a separate SELECT, so a RETURNING value that differs from the
 /// stored value fails here.
 /// </summary>
-[NonParallelizable]
 public sealed class TestInsertReturning : SharedNodeBaseTest
 {
     // -----------------------------------------------------------------------

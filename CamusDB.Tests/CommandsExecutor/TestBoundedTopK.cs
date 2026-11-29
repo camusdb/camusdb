@@ -101,7 +101,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── The operator is chosen, and says so ──────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task OrderByWithLimit_UsesTopKAndReportsIt()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await Setup();
@@ -114,7 +113,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OrderByWithoutLimit_KeepsTheFullSort()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await Setup();
@@ -126,7 +124,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TopK_ReturnsTheSameRowsAsTheFullSort()
     {
         // Unique keys, so the two operators must agree exactly rather than merely on membership.
@@ -142,7 +139,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TopK_HonoursDescendingAndMultipleKeys()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await Setup();
@@ -158,7 +154,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── OFFSET must be ranked, not skipped ───────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TopK_WithOffset_RetainsOffsetPlusLimit()
     {
         // The rows OFFSET skips still have to be ranked first, so k is 5, not 2. A bound of 2 would
@@ -176,7 +171,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── LIMIT 0 must not touch the data ──────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task LimitZero_ReturnsNothingWithoutEvaluatingTheOrdering()
     {
         // The ordering expression would raise on this data: the stored vectors are 4 elements and
@@ -203,7 +197,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── Bounds that cannot be represented must fall back, not wrap ───────────
 
     [Test]
-    [NonParallelizable]
     public async Task OverflowingBound_FallsBackToTheFullSort()
     {
         // offset + limit overflows Int64. Wrapping would produce a small bound and silently drop
@@ -218,7 +211,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task HugeBoundIsKeptWhenThereIsNoSpillPathToFallBackTo()
     {
         // With spill disabled the full sort buffers every row anyway, and the heap only grows as rows
@@ -239,7 +231,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── A row-reducing operator between sort and limit forbids the bound ─────
 
     [Test]
-    [NonParallelizable]
     public async Task AggregateBetweenSortAndLimit_IsNotBounded()
     {
         // COUNT must see every row. Bounding the sort below it would answer with the bound instead
@@ -258,7 +249,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── The spill threshold decides, and the fallback is visible ─────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BoundAboveTheSpillThreshold_FallsBackAndStillReturnsTheSameRows()
     {
         // ForceSpillThresholdRows is a test-only override folded into SpillEffectiveThreshold, so a
@@ -280,7 +270,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── NULL placement and ties ──────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TopK_PlacesNullsWhereTheFullSortDoes()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -299,7 +288,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TiedKeys_AgreeOnMembershipOnly()
     {
         // SQL leaves the order of equal keys unspecified, and the heap need not resolve a tie the
@@ -326,7 +314,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── The query the feature exists for ─────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task NearestNeighbourQuery_IsBoundedAndReturnsTheNearestRows()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -379,7 +366,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BoundedSort_IsCostedByWhatItRetains()
     {
         // Pricing it as a full sort would keep charging for a materialization it no longer performs,
@@ -397,7 +383,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainAnalyze_ShowsRowsExaminedAndRowsRetained()
     {
         // Rows examined is the scan's emitted count; rows retained is the operator's own. Together
@@ -415,7 +400,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DifferentLimits_OnTheSameQueryShape_EachGetTheirOwnBound()
     {
         // The plan cache stores the access-path decision without literals and rebuilds the physical
@@ -436,7 +420,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SameShapeAlternatingBetweenBoundedAndUnbounded_KeepsBothCorrect()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await Setup();
@@ -452,7 +435,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── The filter must run below the bound ──────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SelectiveFilter_RunsBelowTheBound()
     {
         // The rows matching the filter rank last overall. If the bound were applied before the
@@ -471,7 +453,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     // ── Index-order elision still wins over the bound ────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task OrderSatisfiedByAnIndex_NeedsNeitherSortNorTopK()
     {
         // When the scan already produces the requested order there is nothing to bound: adding a
@@ -496,7 +477,6 @@ internal sealed class TestBoundedTopK : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainOfAVectorQuery_MatchesWhatTheDocumentationShows()
     {
         // docs/vector-search.md prints this line. A doc that shows an operator name the engine does

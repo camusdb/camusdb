@@ -50,6 +50,13 @@ public sealed class TestInlineFunctionBudgets
     /// </summary>
     private InlineFunctionProbe stackProbe = null!;
 
+    /// <summary>
+    /// A probe where only the memory can end an allocation loop, for the reason <see cref="stackProbe"/>
+    /// gives: under the 100 ms limit of <see cref="probe"/>, a pause of the process (a full collection
+    /// while the suite runs) lets the deadline arrive before the allocation check.
+    /// </summary>
+    private InlineFunctionProbe memoryProbe = null!;
+
     [OneTimeSetUp]
     public void CreateProbes()
     {
@@ -66,6 +73,13 @@ public sealed class TestInlineFunctionBudgets
             InlineFunctionAllocationLimitBytes = 1L << 30,
             InlineFunctionArrayLimit = 10_000,
         });
+
+        memoryProbe = new InlineFunctionProbe(CamusDBOptions.Default with
+        {
+            InlineFunctionCallTimeoutMs = StackTimeoutMs,
+            InlineFunctionAllocationLimitBytes = 4 * 1024 * 1024,
+            InlineFunctionArrayLimit = 10_000,
+        });
     }
 
     [OneTimeTearDown]
@@ -73,6 +87,7 @@ public sealed class TestInlineFunctionBudgets
     {
         probe.Dispose();
         stackProbe.Dispose();
+        memoryProbe.Dispose();
     }
 
     private CamusDBException Stopped(string body, string reason) =>
@@ -172,7 +187,8 @@ public sealed class TestInlineFunctionBudgets
     [TestCase("var l = new List<long> { 1 }; while (true) { l.AddRange(l); }")]
     [TestCase("var sb = new StringBuilder(\"abcdefgh\"); while (true) { sb.Append(sb.ToString()); }")]
     public void AnAllocationLoop_IsStoppedAtTheMemoryLimit(string body) =>
-        Stopped(body, "inline_function_allocation_limit_bytes");
+        // Still bounded by the short limit plus slack: the memory check must end the call soon.
+        Stopped(memoryProbe, TimeoutMs + SlackMs, body, "inline_function_allocation_limit_bytes");
 
     [Test]
     public void ASizedArray_IsCheckedBeforeItIsAllocated()

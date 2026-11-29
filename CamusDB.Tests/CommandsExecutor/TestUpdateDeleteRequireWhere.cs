@@ -24,7 +24,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// refused with an error that names the rule, nothing changes, and <c>WHERE TRUE</c> is the way to
 /// touch every row on purpose.
 /// </summary>
-[NonParallelizable]
 public sealed class TestUpdateDeleteRequireWhere : SharedNodeBaseTest
 {
     private static async Task Exec(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql, bool ddl = false)

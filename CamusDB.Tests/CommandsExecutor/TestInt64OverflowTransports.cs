@@ -52,7 +52,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// single-node fixture reaches a gather; <c>TestClusterInt64Gather</c> runs it across nodes.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestInt64OverflowTransports : BaseTest
 {
     private static readonly JsonSerializerOptions CamelCase = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

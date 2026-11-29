@@ -91,7 +91,6 @@ public sealed class TestRowUpdaterUnique : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateMany()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();

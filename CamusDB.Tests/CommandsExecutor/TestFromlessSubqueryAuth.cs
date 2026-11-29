@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// body with no FROM runs for a caller who holds only the grant on the view.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestFromlessSubqueryAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

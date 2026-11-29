@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// pair by type would drop matches that the nested loop finds.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestNumericJoinsAndGroups : BaseTest
 {
     public enum Mode { NestedLoop, IndexNestedLoop, Hash, Merge }

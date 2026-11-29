@@ -68,7 +68,7 @@ public sealed class TestCommitTransportFaultUnresolved
     private static async Task<(EmbeddedKahuna node, ThrowingCommitKahuna kahuna, KvTransactionsManager mgr)> CreateAsync(
         string tag, int failures, Func<Exception>? exceptionFactory = null)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 
@@ -157,7 +157,7 @@ public sealed class TestCommitTransportFaultUnresolved
     [NonParallelizable]
     public async Task ARetryAfterALostCommitAnswerReportsTheSameCommitTimestamp()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("TF-04/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;

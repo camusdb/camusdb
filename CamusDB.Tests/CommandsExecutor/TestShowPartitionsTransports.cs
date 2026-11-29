@@ -48,11 +48,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 ///
 /// <para>Many cells of a standalone row are NULL (the follower lag, the hash range of the system
 /// partition), so the tests also check that NULL cells survive each wire encoder.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowPartitionsTransports : BaseTest
 {
     private const int DataPartitions = 2;

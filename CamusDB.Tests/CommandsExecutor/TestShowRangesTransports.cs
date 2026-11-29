@@ -46,7 +46,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// value by one — and the engine would look perfectly healthy while the client decoded nonsense.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowRangesTransports : BaseTest
 {
     // The cases describe a hash-routed standalone node. The routing mode is explicit so that they do

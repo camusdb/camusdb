@@ -87,7 +87,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── The query the whole feature exists for ───────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task NearestNeighbourOrdering_ReturnsRowsNearestFirst()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -107,7 +106,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NearestNeighbourOrdering_WorksThroughAProjectionAlias()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -147,7 +145,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── General expression ordering ──────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ComputedOrdering_OrdersByTheComputedValue()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupNames();
@@ -159,7 +156,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ComputedOrdering_HonoursDescending()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupNames();
@@ -171,7 +167,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MixedKeys_ComputedThenColumn_UseOneComparisonPath()
     {
         // Two names of equal length, so the second key decides. A mixed ordering that resolved its
@@ -193,7 +188,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ComputedOrdering_PlacesNullsLikeAColumnOrdering()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -219,7 +213,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── The carrier column must never escape ─────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SelectStar_ExposesNoInternalSortKey()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupNames();
@@ -238,7 +231,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── A column read only by the ordering must still be decoded ─────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ComputedOrdering_ReadsAColumnThatIsNotProjected()
     {
         // "name" appears only inside the ordering expression. If projection narrowing dropped it,
@@ -253,7 +245,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── In-memory and spilled sorts must agree ───────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SpilledAndInMemorySorts_ReturnTheSameOrder()
     {
         // Two engines, because an engine fixes its configuration when it is constructed: one sorts
@@ -281,7 +272,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SpillOnUnderTheThreshold_ReturnsTheSameRowsAsSpillOff()
     {
         // Spill on with the shipped thresholds: four rows stay far under both caps, so the sort keeps
@@ -305,7 +295,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     // ── The key is materialized once per row, not once per comparison ────────
 
     [Test]
-    [NonParallelizable]
     public async Task VolatileOrdering_ProducesAConsistentPermutation()
     {
         // random() is volatile. Evaluated once per row it yields a fixed key and therefore a valid
@@ -326,7 +315,6 @@ internal sealed class TestOrderByExpressionExecution : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task VolatileOrdering_BypassesTheResultCache()
     {
         // A cached volatile ordering would freeze one permutation forever and replay it as though it

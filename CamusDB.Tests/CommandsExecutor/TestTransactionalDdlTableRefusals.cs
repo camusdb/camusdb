@@ -943,7 +943,6 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
 
 /// <summary><see cref="TransactionalDdlTableRefusalScenarios"/> on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestTransactionalDdlTableRefusalsStandalone : TransactionalDdlTableRefusalScenarios
 {
     protected override bool ClusterMode => false;
@@ -951,7 +950,6 @@ internal sealed class TestTransactionalDdlTableRefusalsStandalone : Transactiona
 
 /// <summary><see cref="TransactionalDdlTableRefusalScenarios"/> on an engine in cluster mode, whose autocommit statements take the staged paths.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestTransactionalDdlTableRefusalsCluster : TransactionalDdlTableRefusalScenarios
 {
     protected override bool ClusterMode => true;

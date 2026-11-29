@@ -104,7 +104,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     [TestCase("i", "-7")]
     [TestCase("s", "text")]
     [TestCase("flag", "true")]
-    [NonParallelizable]
     public async Task EveryEntryPoint_GivesTheSameExactText(string column, string expected)
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupAllTypes();
@@ -123,7 +122,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Concat_MixesTextFormsAndKeepsTheNullRule()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupAllTypes();
@@ -140,7 +138,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TextForm_CastsBackToTheSameValue()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupAllTypes();
@@ -167,7 +164,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DateTime_WithFullTickPrecision_RoundTrips()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -186,7 +182,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     [TestCase(0)]
     [TestCase(1)]
     [TestCase(1024 * 1024)]
-    [NonParallelizable]
     public async Task Bytes_RoundTripThroughText(int length)
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -204,7 +199,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringToBytes_AcceptsBothHexPrefixes()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -225,7 +219,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Array_StillHasNoTextForm()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupAllTypes();
@@ -240,7 +233,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TextForm_FiltersInWhere()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupAllTypes();
@@ -254,7 +246,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TextForm_InColumnDefault()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -267,7 +258,6 @@ internal sealed class TestScalarTextForm : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TextForm_InStoredCheck()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();

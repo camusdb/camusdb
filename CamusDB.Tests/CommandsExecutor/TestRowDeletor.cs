@@ -149,7 +149,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     /*[Test]
-    [NonParallelizable]
     public async Task TestInvalidDatabase()
     {
         var executor = await SetupBasicTable();
@@ -171,7 +170,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }*/
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -194,7 +192,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicDelete()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -227,7 +224,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteUnknownRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -250,7 +246,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDelete()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -295,7 +290,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDelete2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupLargeDataTable();
@@ -340,7 +334,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDeleteParallel()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -388,7 +381,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDeleteCriteria()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -433,7 +425,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDeleteCriteria2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -500,7 +491,6 @@ public class TestRowDeletor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDeleteCriteriaNoRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();

@@ -339,7 +339,7 @@ public sealed class TestKvTableStoreRetry
 
     private static async Task<(EmbeddedKahuna node, FaultInjectingKahuna stub, KvTableStore store)> CreateStoreAsync(string tableId, CamusDBOptions? options = null)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         FaultInjectingKahuna stub = new(node.Kahuna);
@@ -1110,7 +1110,7 @@ public sealed class TestKvTableStoreRetry
     private static async Task<(EmbeddedKahuna node, FaultInjectingKahuna stub, KvTableStore store)> CreateNamedStoreAsync(
         string tableId, string dbName, string tableName)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         FaultInjectingKahuna stub = new(node.Kahuna);

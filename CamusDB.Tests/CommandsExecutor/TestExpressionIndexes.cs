@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// expression, and gives the same rows as a table scan. Each refused expression class reports
 /// <see cref="CamusDBErrorCodes.InvalidIndexExpression"/>.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestExpressionIndexes : BaseTest
 {
     private static async Task ExecDDL(CommandExecutor executor, string dbname, string sql)

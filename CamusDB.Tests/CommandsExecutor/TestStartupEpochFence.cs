@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 internal sealed class TestStartupEpochFence : BaseTest
 {
     [Test]
-    [NonParallelizable]
     public async Task ClearOwnStaleDropIntents_KeepsCurrentEpochFence_ClearsPriorRunFence()
     {
         // Two registries on the SAME node share the node id but each mints a fresh startup epoch — the

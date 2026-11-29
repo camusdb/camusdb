@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// PostgreSQL rules for <c>date + integer</c> and <c>date - date</c>.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestDateArithmetic : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

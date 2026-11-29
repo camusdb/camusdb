@@ -81,7 +81,6 @@ public sealed class TestDropHeadlessPurge : BaseTest
 
     /// <summary>An absent descriptor (empty cache) must purge the keyspace headlessly, not report success.</summary>
     [Test]
-    [NonParallelizable]
     public async Task Drop_AbsentDescriptor_PurgesHeadlessly()
     {
         (string dbId, string tableId, DatabaseDescriptor db) = await CreateDbWithRows();
@@ -101,7 +100,6 @@ public sealed class TestDropHeadlessPurge : BaseTest
 
     /// <summary>A faulted load lazy must also purge headlessly rather than declaring the drop complete.</summary>
     [Test]
-    [NonParallelizable]
     public async Task Drop_FaultedDescriptorLazy_PurgesHeadlessly()
     {
         (string dbId, string tableId, DatabaseDescriptor db) = await CreateDbWithRows();
@@ -129,7 +127,6 @@ public sealed class TestDropHeadlessPurge : BaseTest
     /// deleted while the writer is still live. Once the writer drains, a resume can finish the purge.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Drop_DrainTimeout_WithLiveWriter_DefersPurge()
     {
         (string dbId, string tableId, DatabaseDescriptor db) = await CreateDbWithRows();
@@ -169,7 +166,6 @@ public sealed class TestDropHeadlessPurge : BaseTest
 
     /// <summary>With no shared node to purge through, the drop must report incomplete (keep the marker).</summary>
     [Test]
-    [NonParallelizable]
     public async Task Drop_AbsentDescriptor_NoSharedNode_ReportsIncomplete()
     {
         (string dbId, _, _) = await CreateDbWithRows();

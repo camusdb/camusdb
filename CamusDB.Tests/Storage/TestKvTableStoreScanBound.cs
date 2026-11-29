@@ -51,7 +51,7 @@ public sealed class TestKvTableStoreScanBound
     [Test]
     public async Task ScanIndex_SingleValueSeek_CarriesItsEndKeyToKahuna()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await using EmbeddedKahuna _ = node;
         await node.WaitForLeaderAsync("sb1/warmup", CancellationToken.None);

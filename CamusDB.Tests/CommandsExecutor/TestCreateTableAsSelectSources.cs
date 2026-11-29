@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// materialized view <c>cm</c> = <c>SELECT id, v * 10 AS v FROM t</c>.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCreateTableAsSelectSources : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

@@ -117,7 +117,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     // ── RENAME TABLE ─────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_Ticket_NewNameQueryable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("src");
@@ -130,7 +129,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_Ticket_OldNameGone()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("src2");
@@ -142,7 +140,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_Ticket_DataSurvives()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("bots");
@@ -155,7 +152,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_SQL_RoundTrip()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("gadgets");
@@ -173,7 +169,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_Ticket_NewNameConflict_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("t1");
@@ -197,7 +192,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameTable_Ticket_NonExistentTable_Throws()
     {
         (string dbname, _, CommandExecutor executor) = await SetupDatabase();
@@ -210,7 +204,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     // ── RENAME COLUMN ────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_Ticket_NewNameInSchema()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("units");
@@ -231,7 +224,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_Ticket_VersionBumped()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("vers_tbl");
@@ -252,7 +244,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_Ticket_DataSurvives()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("crew");
@@ -274,7 +265,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_SQL_RoundTrip()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("fleet");
@@ -293,7 +283,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_Ticket_NonExistentColumn_Throws()
     {
         (string dbname, _, CommandExecutor executor) = await SetupTableWithData("scouts");
@@ -310,7 +299,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameColumn_Ticket_DuplicateTarget_Throws()
     {
         (string dbname, _, CommandExecutor executor) = await SetupTableWithData("dupes");
@@ -364,7 +352,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameIndex_Ticket_NewNameInSchema()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithIndex("ixt1");
@@ -386,7 +373,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameIndex_Ticket_VersionUnchanged()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithIndex("ixt2");
@@ -408,7 +394,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameIndex_SQL_RoundTrip()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithIndex("ixt3");
@@ -427,7 +412,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameIndex_Ticket_NonExistentIndex_Throws()
     {
         (string dbname, _, CommandExecutor executor) = await SetupTableWithIndex("ixt4");
@@ -445,7 +429,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RenameIndex_Ticket_DuplicateTarget_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithIndex("ixt5");
@@ -476,7 +459,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     // ── SQL parser sanity ────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SQL_RenameTable_ParsesAndExecutes()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("parse_src");
@@ -494,7 +476,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SQL_RenameColumn_ParsesAndExecutes()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithData("parse_col");
@@ -513,7 +494,6 @@ internal sealed class TestTableRename : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SQL_RenameIndex_ParsesAndExecutes()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableWithIndex("parse_idx");

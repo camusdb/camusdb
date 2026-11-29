@@ -86,7 +86,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CurrentDatabase_WithoutFrom_ReturnsDatabaseName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -100,7 +99,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CurrentDatabase_InProjectionOverTable_ReturnsDatabaseName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -113,7 +111,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CurrentDatabase_InWhereClause_FiltersOnSessionValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -130,7 +127,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CurrentUserAndRole_AreNullWhenAuthenticationIsDisabled()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -149,7 +145,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     /// <c>SELECT * FROM v</c> would fail on a body that reads perfectly well on its own.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task CurrentDatabase_InsideViewBody_ResolvesForTheQueryingStatement()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -174,7 +169,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     /// reach the value/SET expressions the same way it reaches a projection.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task CurrentDatabase_IsUsableInInsertValuesAndUpdateSet()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -207,7 +201,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SessionFunction_IsRejectedAsColumnDefault()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -233,7 +226,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
     /// fail later.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task SessionFunction_IsRejectedInCheckConstraint()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -260,8 +252,6 @@ public class TestSessionScalarFunctions : SharedNodeBaseTest
 /// sessions running the same SQL text must see different values.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test, like the other auth fixtures.
-[NonParallelizable]
 internal sealed class TestSessionScalarFunctionsWithAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

@@ -37,7 +37,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     private const string Id4 = "fffffffffffffffffffffffe";
 
     [Test]
-    [NonParallelizable]
     public async Task WhereIdEquality_StringLiteral_MatchesNativeEncodedKey()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -50,7 +49,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WhereIdEquality_InvalidLiteral_ReturnsNoRowsWithoutThrowing()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -66,7 +64,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task IdRangePredicate_StringLiteral_ReturnsCorrectRows()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -79,7 +76,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task IdInList_StringLiterals_MatchNativeEncodedKeys()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -93,7 +89,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task PrimaryKeyLookup_ByIdLiteral_Works()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -109,7 +104,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DescendingIdIndex_OrderByDesc_StreamsInDescendingOrder()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -123,7 +117,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DescendingIdIndex_ElidesSort()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRefTable();
@@ -137,7 +130,6 @@ internal sealed class TestNativeIdEncoding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DescendingIdPrimaryKey_IsAcceptedAndPersists()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();

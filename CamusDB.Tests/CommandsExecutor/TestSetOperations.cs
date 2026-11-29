@@ -128,7 +128,6 @@ public abstract class SetOperationsTestBase : SharedNodeBaseTest
 /// <para>This fixture runs the engine in cluster mode; <see cref="TestSetOperationsStandalone"/> runs
 /// every test again in standalone mode.</para>
 /// </summary>
-[NonParallelizable]
 public class TestSetOperations : SetOperationsTestBase
 {
     // ── The six forms ──────────────────────────────────────────────────────────
@@ -466,7 +465,6 @@ public class TestSetOperations : SetOperationsTestBase
 }
 
 /// <summary>EXPLAIN, the plan cache, cancellation and the parser limits of the set operations.</summary>
-[NonParallelizable]
 public class TestSetOperationsPlans : SetOperationsTestBase
 {
     private static List<string> Lines(List<QueryResultRow> rows) =>
@@ -773,7 +771,6 @@ public class TestSetOperationsPlans : SetOperationsTestBase
 }
 
 /// <summary>Every <see cref="TestSetOperations"/> case in standalone mode.</summary>
-[NonParallelizable]
 public sealed class TestSetOperationsStandalone : TestSetOperations
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

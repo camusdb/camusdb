@@ -118,7 +118,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Abs_IntegerInput_ReturnsInteger64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -130,7 +129,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Abs_FloatInput_ReturnsFloat64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -146,7 +144,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Abs_MinIntegerValue_ThrowsOverflow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -162,7 +159,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Ceil_AliasCeiling_WorksOnFloat()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -183,7 +179,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Floor_IntegerInput_StaysInteger64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -195,7 +190,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Round_FloatWithoutScale_UsesAwayFromZero()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -210,7 +204,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Round_WithScale_RoundsDecimalPlaces()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -225,7 +218,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Round_ScaleOverflow_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -241,7 +233,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Sqrt_PositiveInput_ReturnsFloat64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -252,7 +243,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Sqrt_NegativeInput_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -264,7 +254,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Pow_AliasPower_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -277,7 +266,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Mod_IntegerInputs_ReturnsInteger64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -289,7 +277,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Mod_DivisionByZero_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -301,7 +288,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Mod_MinValueModMinusOne_ReturnsZero()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -317,7 +303,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Sign_ReturnsInteger64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -336,7 +321,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Random_ReturnsFloatInUnitInterval()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -349,7 +333,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NestedMathCalls_Work()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -364,7 +347,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MathInWhere_FiltersRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -382,7 +364,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MathInProjectionAlias_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -399,7 +380,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongArity_Sqrt_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -411,7 +391,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongType_StringInput_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -427,7 +406,6 @@ public class TestMathScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NullArgument_PropagatesNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();

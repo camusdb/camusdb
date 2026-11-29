@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// values over 6 rows, and over 36 rows of <c>a AS a0 CROSS JOIN a AS a2</c>.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCorrelatedSubqueryResultCache : BaseTest
 {
     private const string Joined = "FROM a AS a0 CROSS JOIN a AS a2";

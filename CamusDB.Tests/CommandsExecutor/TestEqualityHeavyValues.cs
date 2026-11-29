@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>warm</c> on 20 percent, and 400 values that each appear once on the rest.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestEqualityHeavyValues : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>Range scan ... over '_system/dbregistry' ... failed with Aborted</c>. These tests drive the
 /// descendant scan, and DROP DATABASE itself, while other sessions write the registry.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestDropDatabaseUnderRegistryWriters : BaseTest
 {
     /// <summary>
@@ -39,7 +38,6 @@ internal sealed class TestDropDatabaseUnderRegistryWriters : BaseTest
     /// drop it, on one engine. Every drop must succeed and every name must be gone afterwards.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task ParallelCreateAndDrop_EveryDropSucceeds()
     {
         const int Workers = 8;
@@ -81,7 +79,6 @@ internal sealed class TestDropDatabaseUnderRegistryWriters : BaseTest
     /// by an unbounded writer.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task HasLiveDescendants_SurvivesConcurrentRegistryWriters()
     {
         CommandExecutor executor = CreateCommandExecutor();
@@ -134,7 +131,6 @@ internal sealed class TestDropDatabaseUnderRegistryWriters : BaseTest
     /// scan, never from its cache, and must report the branch.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task HasLiveDescendants_SeesBranchMissingFromLocalCache()
     {
         await using DatabaseRegistry staleRegistry = await DatabaseRegistry.OpenAsync(TestNode!, Options);

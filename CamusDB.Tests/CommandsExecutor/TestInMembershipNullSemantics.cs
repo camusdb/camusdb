@@ -41,7 +41,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// join that a top-level <c>NOT IN (SELECT …)</c> over an indexed column uses, DML, projections,
 /// and CHECK constraints.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestInMembershipNullSemantics : BaseTest
 {
     /// <summary>A list shape: its SQL text and the values it holds (null is SQL NULL).</summary>

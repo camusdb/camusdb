@@ -46,7 +46,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// engine while being unreadable on the wire.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowStatisticsTransports : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

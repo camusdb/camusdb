@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// PostgreSQL. This fixture runs in cluster mode on a shared node; <see cref="TestValuesRelationStandalone"/>
 /// runs the same tests in standalone mode.
 /// </summary>
-[NonParallelizable]
 internal class TestValuesRelation : SharedNodeBaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)
@@ -346,7 +345,6 @@ internal class TestValuesRelation : SharedNodeBaseTest
 }
 
 /// <summary>The <see cref="TestValuesRelation"/> tests in standalone mode.</summary>
-[NonParallelizable]
 internal sealed class TestValuesRelationStandalone : TestValuesRelation
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

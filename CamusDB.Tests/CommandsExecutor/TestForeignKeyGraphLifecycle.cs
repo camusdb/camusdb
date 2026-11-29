@@ -184,7 +184,6 @@ internal static class ForeignKeyGraphScenarios
 
 /// <summary>The graph lifecycle on a standalone engine (<c>isClusterMode: false</c>).</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyGraphLifecycle : BaseTest
 {
     [Test]
@@ -214,7 +213,6 @@ public sealed class TestForeignKeyGraphLifecycle : BaseTest
 
 /// <summary>The graph lifecycle on a cluster-mode engine, where DDL is a replicated schema delta.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyGraphLifecycleCluster : SharedNodeBaseTest
 {
     [Test]

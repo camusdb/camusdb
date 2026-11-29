@@ -46,8 +46,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// transport that answers with rows but never commits — or commits rows it refused to send — fails.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestInsertReturningTransports : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// stored definition is accepted at DDL, and the statement that uses it fails.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestConstantDivisionByZero : BaseTest
 {
     private const string Refused = "CADB0400: Division by zero";

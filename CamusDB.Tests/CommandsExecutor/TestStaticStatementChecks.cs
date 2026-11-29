@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// and at each expression position. The positive cases guard the other side: a check that refuses a
 /// correct statement is worse than no check, so each rule also has a statement it must accept.
 /// </summary>
-[NonParallelizable]
 public sealed class TestStaticStatementChecks : SharedNodeBaseTest
 {
     private static async Task Ddl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

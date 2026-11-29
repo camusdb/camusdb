@@ -39,7 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// materialized views, a view over a view, a table rename under a stored body, INSERT ... SELECT,
 /// CREATE TABLE ... AS SELECT, and the forms that are refused.
 /// </summary>
-[NonParallelizable]
 public sealed class TestOuterJoinAcceptance : SharedNodeBaseTest
 {
     private sealed record Fixture(string DbName, DatabaseDescriptor Database, CommandExecutor Executor);

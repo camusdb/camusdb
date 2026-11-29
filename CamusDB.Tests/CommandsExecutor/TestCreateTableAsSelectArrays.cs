@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>SHOW CREATE TABLE</c> could not render.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCreateTableAsSelectArrays : BaseTest
 {
     // Committed: CREATE TABLE ... AS SELECT loads its rows in the caller's transaction.

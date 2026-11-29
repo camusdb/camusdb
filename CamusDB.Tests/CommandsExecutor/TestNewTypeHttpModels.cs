@@ -88,7 +88,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── CreateTableColumn DTO JSON deserialization ────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public void CreateTableColumn_Deserialize_NewTypes()
     {
         string json = """
@@ -117,7 +116,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void CreateTableColumn_Deserialize_Aliases()
     {
         string json = """
@@ -142,7 +140,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── ColumnValue JSON — bytes round-trip (base64) ──────────────────────────
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_Bytes_SerializesAsBase64()
     {
         byte[] data = [0x01, 0x02, 0x03];
@@ -159,7 +156,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── ColumnValue JSON — Date IsoValue ─────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_Date_HasIsoValue()
     {
         DateTime dt = new(2026, 7, 4, 0, 0, 0, DateTimeKind.Utc);
@@ -169,7 +165,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_Date_JsonContainsIsoValue()
     {
         DateTime dt = new(2026, 3, 15, 0, 0, 0, DateTimeKind.Utc);
@@ -182,7 +177,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_Date_RoundTripsViaJson()
     {
         DateTime dt = new(2026, 1, 31, 0, 0, 0, DateTimeKind.Utc);
@@ -199,7 +193,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── ColumnValue JSON — DateTime IsoValue ─────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_DateTime_HasIsoValue()
     {
         DateTime dt = new(2026, 3, 15, 10, 20, 30, DateTimeKind.Utc);
@@ -210,7 +203,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_DateTime_JsonContainsIsoValue()
     {
         DateTime dt = new(2026, 12, 31, 23, 59, 59, DateTimeKind.Utc);
@@ -223,7 +215,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_OtherTypes_NoIsoValue()
     {
         Assert.IsNull(new ColumnValue(ColumnType.Integer64, 42L).IsoValue);
@@ -235,7 +226,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── ColumnValue JSON — Array round-trip ──────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public void ColumnValue_Array_SerializesAsJsonArray()
     {
         ColumnValue arr = ColumnValue.FromArray(ColumnType.Integer64,
@@ -258,7 +248,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     // ── End-to-end: create table via ColumnInfo (mirrors HTTP controller) ─────
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_StringWithMaxLength_EnforcedOnInsert()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(
@@ -279,7 +268,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_ArrayColumn_InsertAndQuery()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(
@@ -306,7 +294,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_DateColumn_InsertAndQuery()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(
@@ -328,7 +315,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_DateTimeColumn_InsertAndQuery()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(
@@ -351,7 +337,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_Float32Column_InsertAndQuery()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(
@@ -368,7 +353,6 @@ internal sealed class TestNewTypeHttpModels : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_BytesColumn_InsertAndQuery()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTableViaColumnInfo(

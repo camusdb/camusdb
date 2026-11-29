@@ -98,7 +98,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_Literals_StoreExactly()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -120,7 +119,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_MoreThanNineFractionalDigits_RoundsHalfAwayFromZero()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -132,7 +130,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_RangeBounds_AcceptedAndOneUnitPastRefused()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -162,7 +159,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_NotANumber_Refused()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -173,7 +169,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_ComputedFloat_ConvertsFromItsBinaryValue()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -186,7 +181,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Update_SetsTheExactLiteral()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -199,7 +193,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Where_SameTypeComparison_FiltersRows()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -216,7 +209,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DecimalAlias_CreatesANumericColumn()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -233,7 +225,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     [TestCase("DECIMAL(10,2)")]
     [TestCase("NUMERIC(10)")]
     [TestCase("decimal(5, 5)")]
-    [NonParallelizable]
     public async Task ParameterizedForm_Refused(string type)
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -244,7 +235,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AlterAddColumn_Numeric_BackfillsTheExactDefault()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -261,7 +251,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayOfNumeric_Refused()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -271,7 +260,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Default_IsExact_AndRendersAsATypedLiteral()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -296,7 +284,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_BothDirections()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -318,7 +305,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_ToFloat32_RoundsOnce()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -335,7 +321,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     /// in-memory answer.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Queries_ThatSpill_CarryNumericCells()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) =
@@ -361,7 +346,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CompactJsonForm_IsTheCanonicalString()
     {
         Assert.AreEqual("1.1", CompactRowEncoder.EncodeValue(ColumnValue.FromNumericString("1.10")));
@@ -370,7 +354,6 @@ internal sealed class TestNumericType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Values_SurviveCloseAndReopen()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(

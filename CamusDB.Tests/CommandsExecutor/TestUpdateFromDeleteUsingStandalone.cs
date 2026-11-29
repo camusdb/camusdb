@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// engine persists schema and writes in the single-node path, so the join of the read phase, the
 /// primary-key lookup and the writes of the write phase run without the replicated schema log.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestUpdateFromDeleteUsingStandalone : BaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)

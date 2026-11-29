@@ -49,7 +49,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// not checked.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestJoinOutputNames : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

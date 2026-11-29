@@ -120,7 +120,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Length_ReturnsInteger64()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -133,7 +132,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task LowerAndUpper_UseInvariantCasing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -148,7 +146,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TrimVariants_RemoveWhitespace()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -166,7 +163,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Substring_OneBasedPositions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -181,7 +177,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Substring_StartBeyondStringLength_ReturnsEmptyString()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -196,7 +191,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Replace_ReplacesAllOccurrences()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -216,7 +210,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     /// instead, for an empty literal and for a column that holds an empty string.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Replace_EmptySearchStringReturnsTheInput()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -233,7 +226,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Concat_IsVariadicAndCoercesScalars()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -248,7 +240,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Concat_TreatsNullArgumentsAsEmptyStrings()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -263,7 +254,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Concat_AllNullArguments_ReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -278,7 +268,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringPredicates_UseOrdinalComparison()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -296,7 +285,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NestedStringCalls_Work()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -311,7 +299,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringFunctionsInWhere_FilterRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -327,7 +314,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringFunctionsInProjectionAlias_Work()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -342,7 +328,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EmptyStringInputs_Work()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -357,7 +342,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NullStringInput_PropagatesNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -372,7 +356,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Substring_PositionBelowOne_StartsAtTheFirstCharacter()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -387,7 +370,6 @@ public class TestStringScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Substring_InvalidLength_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();

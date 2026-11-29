@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// a bad argument. One test reads an out-of-line column, and one stores a result in a <c>bytes(N)</c>
 /// column.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestBytesScalarFunctions : SharedNodeBaseTest
 {
     private static async Task ExecDDL(CommandExecutor executor, DatabaseDescriptor db, string sql)

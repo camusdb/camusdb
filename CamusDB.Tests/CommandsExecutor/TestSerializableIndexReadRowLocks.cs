@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture(KeyValueTransactionLocking.Pessimistic)]
 [TestFixture(KeyValueTransactionLocking.Optimistic)]
-[NonParallelizable]
 internal sealed class TestSerializableIndexReadRowLocks : BaseTest
 {
     private readonly KeyValueTransactionLocking locking;

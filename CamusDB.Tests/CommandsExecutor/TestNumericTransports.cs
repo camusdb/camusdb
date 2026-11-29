@@ -49,8 +49,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// as a string fails.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestNumericTransports : BaseTest
 {
     /// <summary>20 integer digits and 9 fraction digits: a double keeps only about 17 of them.</summary>

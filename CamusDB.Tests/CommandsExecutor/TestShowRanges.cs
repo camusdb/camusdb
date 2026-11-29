@@ -33,11 +33,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// feature. The multi-span arm lives in <c>TestShowRangesAcrossSplit</c>, which derives from the
 /// key-range split fixture; a standalone-only fixture would leave the shape that motivates the
 /// statement unverified.</para>
-///
-/// <para><c>[NonParallelizable]</c> because each test boots an embedded Kahuna node.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowRanges : BaseTest
 {
     // The cases describe a hash-routed standalone node. The routing mode is explicit so that they do

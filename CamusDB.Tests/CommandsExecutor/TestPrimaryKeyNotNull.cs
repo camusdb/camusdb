@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// insert with a NULL key is rejected, and the planner still takes the prefix range scan a
 /// composite key offers. The cluster twin lives in <see cref="TestPrimaryKeyNotNullCluster"/>.
 /// </summary>
-[NonParallelizable]
 public class TestPrimaryKeyNotNull : BaseTest
 {
     internal static async Task AssertPrimaryKeyColumnsAreNotNull(
@@ -149,7 +148,6 @@ public class TestPrimaryKeyNotNull : BaseTest
 /// Cluster twin of <see cref="TestPrimaryKeyNotNull"/>: table creation is replicated through the
 /// schema log and the rule must reach the persisted schema on that path too.
 /// </summary>
-[NonParallelizable]
 public class TestPrimaryKeyNotNullCluster : SharedNodeBaseTest
 {
     [Test]

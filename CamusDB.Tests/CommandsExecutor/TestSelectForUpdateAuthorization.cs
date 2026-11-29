@@ -28,8 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the one that proves the pair is checked one privilege at a time.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestSelectForUpdateAuthorization : BaseTest
 {
     private const string LockOne = "SELECT id FROM t WHERE id = 1 FOR UPDATE";

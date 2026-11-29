@@ -45,8 +45,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// that answers with rows but never commits — or runs the write in a read-only snapshot — fails.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestUpdateDeleteReturningTransports : BaseTest
 {
     private CommandExecutor executor = null!;

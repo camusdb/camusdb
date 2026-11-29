@@ -91,7 +91,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     /*[Test]
-    [NonParallelizable]
     public async Task TestInvalidDatabase()
     {
         var executor = await SetupBasicTable();
@@ -113,7 +112,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }*/
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -142,7 +140,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateNotNullColumWithNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -171,7 +168,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateNotNullColumWithNull2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -200,7 +196,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateByIdSingleRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -242,7 +237,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateUnknownRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -271,7 +265,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateByIdSingleRowTwice()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -346,7 +339,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiUpdate()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -394,7 +386,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiUpdateSameTransaction()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -428,7 +419,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiUpdateParallel()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<(string TableName, string RowId)> rows) =
@@ -616,7 +606,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicUpdate()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -658,7 +647,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateMany()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -747,7 +735,6 @@ public sealed class TestRowUpdater : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateNone()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();

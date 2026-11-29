@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// every other transaction shape reads the row again.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestWriteReusesTransactionRead : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults)

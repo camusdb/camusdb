@@ -268,7 +268,6 @@ internal static class ForeignKeyAcceptanceScenarios
 
 /// <summary>The cross-cutting acceptance checks on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyAcceptance : BaseTest
 {
     [Test] public async Task EveryConstraintAndTheGraphSurviveAReopen() => await Run(ForeignKeyAcceptanceScenarios.EveryConstraintAndTheGraphSurviveAReopen);
@@ -285,7 +284,6 @@ public sealed class TestForeignKeyAcceptance : BaseTest
 
 /// <summary>The cross-cutting acceptance checks on a cluster-mode engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyAcceptanceCluster : SharedNodeBaseTest
 {
     [Test] public async Task EveryConstraintAndTheGraphSurviveAReopen() => await Run(ForeignKeyAcceptanceScenarios.EveryConstraintAndTheGraphSurviveAReopen);

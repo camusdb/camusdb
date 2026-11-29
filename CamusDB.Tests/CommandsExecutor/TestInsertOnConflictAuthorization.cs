@@ -25,8 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// executor with authentication on, and check that a refused statement wrote nothing.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestInsertOnConflictAuthorization : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

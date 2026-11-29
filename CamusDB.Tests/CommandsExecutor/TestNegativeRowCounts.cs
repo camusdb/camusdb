@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// PostgreSQL 16.11 with the same rows, unless the test says that CamusDB differs by decision.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestNegativeRowCounts : BaseTest
 {
     private const string NegativeLimit = "CADB0400: LIMIT must not be negative";

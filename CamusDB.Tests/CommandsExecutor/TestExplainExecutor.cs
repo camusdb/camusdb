@@ -30,9 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 ///   - No table rows are scanned (the plan is built but the data cursor is never opened).
 ///   - The node sequence matches the expected physical plan shape.
 /// </summary>
-// Serial: shares one embedded Kahuna node across the fixture, so concurrent fixtures would
-// interleave transactions and database names on the same node.
-[NonParallelizable]
 public class TestExplainExecutor : SharedNodeBaseTest
 {
     // ── Fixture helpers ───────────────────────────────────────────────────────
@@ -177,7 +174,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     // ── Column schema tests ───────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainRowHasCorrectColumns()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -191,7 +187,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainEstimatedColumnsPresent()
     {
         // Estimated_rows and estimated_cost are now populated by the cost model.
@@ -219,7 +214,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     // ── Stage label tests ─────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainStageIsPhysical()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -233,7 +227,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainPhysicalStageLabel()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -247,7 +240,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainLogicalStageLabel()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -263,7 +255,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     // ── Plan shape tests ──────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainFullTableScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -277,7 +268,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainIndexLookup()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -292,7 +282,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainIndexLookupDoesNotReadRows()
     {
         // EXPLAIN must not open the data cursor — we verify by checking the rows returned
@@ -312,7 +301,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainIndexRangeScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsWithYearIndex();
@@ -326,7 +314,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainAggregate()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -342,7 +329,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainNodeOrder_ParentBeforeChild()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -361,7 +347,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainSort()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -376,7 +361,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainLimit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -390,7 +374,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainJoin()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTwoTables();
@@ -408,7 +391,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainJoin_HasTableScanChildren()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTwoTables();
@@ -422,7 +404,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainDetailNotEmpty_ForTableScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -436,7 +417,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainDetailContainsIndexName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -516,7 +496,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainWithInSubquery_ReturnsExplainRows()
     {
         // Documents pinned behaviour: the inner subquery (SELECT year FROM valid_years)
@@ -545,7 +524,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainWithInSubquery_StageIsPhysical()
     {
         // Stage label is correct even when a subquery is present.
@@ -562,7 +540,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     // ── Normal SELECT is unchanged ─────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task TestNormalSelectUnaffectedByExplain()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();
@@ -619,7 +596,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Explain_IndexOnly_True_WhenProjectionCoveredByIndex()
     {
         // SELECT year FROM robots WHERE year = 2024 — year_idx covers the only required column.
@@ -635,7 +611,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Explain_IndexOnly_False_WhenPkColumnSelected()
     {
         // SELECT id FROM robots WHERE year = 2024 — the id column is a user-supplied logical
@@ -653,7 +628,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Explain_IndexOnly_False_WhenNonIndexedColumnRequired()
     {
         // SELECT name, enabled FROM robots WHERE year = 2024
@@ -670,7 +644,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Explain_IndexOnly_False_ForSelectStar()
     {
         // SELECT * — ScanRequiredColumns is null; never covering.
@@ -696,7 +669,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainHintedQuery_CacheEnabled_ReportsEligible()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(CacheOn);
@@ -711,7 +683,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainHintedQuery_WithTtlAndStrict_ReportsOptions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(CacheOn);
@@ -724,7 +695,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainHintedQuery_CacheDisabled_ReportsBypass()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(CacheOff);
@@ -737,7 +707,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainJoinWithHint_ReportsBypassJoin()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTwoTables(CacheOn);
@@ -751,7 +720,6 @@ public class TestExplainExecutor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExplainQueryWithoutHint_HasNoCacheRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable();

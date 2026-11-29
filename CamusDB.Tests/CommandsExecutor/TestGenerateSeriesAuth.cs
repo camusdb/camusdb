@@ -23,7 +23,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// needs no privilege of its own; a table joined to it still needs <c>SELECT</c> on that table.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestGenerateSeriesAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

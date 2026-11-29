@@ -109,7 +109,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToString_FromInteger_ReturnsString()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -122,7 +121,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastAsString_FromName_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -134,7 +132,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastAsFloat64_FromInteger_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -147,7 +144,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NestedCast_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -162,7 +158,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToInt64_FromBool_ReturnsZeroOrOne()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -174,7 +169,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToBool_FromString_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -186,7 +180,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToId_FromString_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, string objectId) = await SetupBasicTable();
@@ -202,7 +195,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StrId_IsAliasForToId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, string objectId) = await SetupBasicTable();
@@ -219,7 +211,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastIdAlias_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, string objectId) = await SetupBasicTable();
@@ -235,7 +226,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NullInput_ReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -247,7 +237,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToInt64_Overflow_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -262,7 +251,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToInt64_Float64UpperBoundOverflow_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -278,7 +266,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToId_InvalidHex_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -294,7 +281,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToBool_InvalidString_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -310,7 +296,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastToUuid_InvalidString_QuotesValueAndHint()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -328,7 +313,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToInt64_InvalidString_QuotesValueAndHint()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -345,7 +329,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToFloat64_InvalidString_QuotesValueAndHint()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -362,7 +345,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastUnknownTargetType_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -378,7 +360,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastInWhere_FiltersRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -394,7 +375,6 @@ public class TestCastScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CastInProjectionAlias_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();

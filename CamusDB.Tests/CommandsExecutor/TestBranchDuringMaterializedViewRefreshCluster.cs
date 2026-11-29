@@ -18,7 +18,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// through replicated DDL and the swap is a replicated schema change. The metadata copy reads shared
 /// KV at the fork timestamp, so the exclusion of the parent's refresh work must hold here too.
 /// </summary>
-[TestFixture, NonParallelizable]
+[TestFixture]
 internal sealed class TestBranchDuringMaterializedViewRefreshCluster : SharedNodeBaseTest
 {
     [Test]

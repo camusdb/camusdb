@@ -53,7 +53,6 @@ internal sealed class TestRelinkHardening : BaseTest
     /// old Version-0 reattach this threw <c>SystemSpaceCorrupt</c> on the post-ALTER rows.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RelinkAlteredTable_RecoversRowsFromEveryVersion()
     {
         string dbName = "db_" + Guid.NewGuid().ToString("n");
@@ -98,7 +97,6 @@ internal sealed class TestRelinkHardening : BaseTest
     /// idempotent success; to a different name it is rejected.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RelinkDatabase_RepeatedById_IsIdempotentAndRejectsSecondName()
     {
         string dbName = "db_" + Guid.NewGuid().ToString("n");
@@ -141,7 +139,6 @@ internal sealed class TestRelinkHardening : BaseTest
     /// table keyspace under two names.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RelinkTable_SecondAliasForSameId_Rejected()
     {
         string dbName = "db_" + Guid.NewGuid().ToString("n");

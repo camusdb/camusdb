@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// equality (which must match <c>IN</c>), and the places a CHECK constraint needs them — a length
 /// limit and a banned value — where the stored condition text is parsed again on every write.
 /// </summary>
-[NonParallelizable]
 public sealed class TestArrayScalarFunctions : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

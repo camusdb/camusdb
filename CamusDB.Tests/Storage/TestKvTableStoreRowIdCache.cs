@@ -53,7 +53,7 @@ public sealed class TestKvTableStoreRowIdCache
 
     private static async Task<(EmbeddedKahuna node, KvTableStore store)> CreateStoreAsync(string tableId, CamusDBOptions options)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         return (node, new KvTableStore(node.Kahuna, options, "testdb", tableId));

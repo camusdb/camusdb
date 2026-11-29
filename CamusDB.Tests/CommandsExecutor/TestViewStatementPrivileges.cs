@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// nothing — is what this fixture exists to catch.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestViewStatementPrivileges : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

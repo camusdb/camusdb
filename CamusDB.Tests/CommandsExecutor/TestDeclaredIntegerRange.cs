@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>BIGINT</c> and <c>DOUBLE PRECISION</c> were refused. Everything is driven through SQL tickets.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestDeclaredIntegerRange : BaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)

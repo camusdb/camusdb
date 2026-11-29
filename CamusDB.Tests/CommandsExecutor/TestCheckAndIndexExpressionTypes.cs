@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// accepts, and an index stored a key that a SELECT of the same expression does not compute. Each test
 /// here gives an answer that only the column types give.
 /// </summary>
-[NonParallelizable]
 public sealed class TestCheckAndIndexExpressionTypes : SharedNodeBaseTest
 {
     // ── CHECK constraints ───────────────────────────────────────────────────

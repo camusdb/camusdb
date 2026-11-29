@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the count, the rows, and <c>NOT IN</c>, since a filter that matches nothing makes <c>NOT IN</c>
 /// return every row.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestInListHighSelectivity : BaseTest
 {
     private static readonly int[] Percentages = [1, 2, 10, 25, 49, 50, 51, 75, 100];

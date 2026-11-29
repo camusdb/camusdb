@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// an error.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestFromlessSubquery : BaseTest
 {
     private static string Render(ColumnValue value) => value.Type switch

@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>SELECT id, w FROM r2</c>. A boolean renders as <c>t</c> or <c>f</c>, as psql prints it.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCorrelatedValueSubqueries : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

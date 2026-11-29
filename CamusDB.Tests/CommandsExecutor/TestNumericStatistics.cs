@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the unscaled value, so a comparison or distinct key that reads only the low half fails.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestNumericStatistics : BaseTest
 {
     private const string Min = "-99999999999999999999999999999.999999999";

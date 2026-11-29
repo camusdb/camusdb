@@ -43,19 +43,48 @@ public sealed class TestInlineTriggerBodies
         new("price", "price", ColumnType.Integer64, notNull: false, defaultValue: null),
     ];
 
+    /// <summary>
+    /// The time limit of <see cref="budgetRuntime"/>. It is far above the time a body takes to reach
+    /// the memory or stack limit, also on a slow CI runner under the load of the whole suite.
+    /// </summary>
+    private const int BudgetTimeoutMs = 60_000;
+
     private InlineFunctionRuntime runtime = null!;
 
+    /// <summary>
+    /// A runtime where only the memory or the stack can end a fire. With the 200 ms limit of
+    /// <see cref="runtime"/>, a body that allocates or recurses races the deadline: a pause of the
+    /// process (a full collection, a late pool thread after an await) lets the deadline arrive first,
+    /// and the fire stops with the time reason instead of the one under test.
+    /// </summary>
+    private InlineFunctionRuntime budgetRuntime = null!;
+
     [OneTimeSetUp]
-    public void CreateRuntime() => runtime = new InlineFunctionRuntime(CamusDBOptions.Default with
+    public void CreateRuntime()
     {
-        InlineTriggersEnabled = true,
-        InlineFunctionCallTimeoutMs = TimeoutMs,
-        InlineFunctionAllocationLimitBytes = 4 * 1024 * 1024,
-        InlineFunctionArrayLimit = 10_000,
-    }, logger: null);
+        runtime = new InlineFunctionRuntime(CamusDBOptions.Default with
+        {
+            InlineTriggersEnabled = true,
+            InlineFunctionCallTimeoutMs = TimeoutMs,
+            InlineFunctionAllocationLimitBytes = 4 * 1024 * 1024,
+            InlineFunctionArrayLimit = 10_000,
+        }, logger: null);
+
+        budgetRuntime = new InlineFunctionRuntime(CamusDBOptions.Default with
+        {
+            InlineTriggersEnabled = true,
+            InlineFunctionCallTimeoutMs = BudgetTimeoutMs,
+            InlineFunctionAllocationLimitBytes = 4 * 1024 * 1024,
+            InlineFunctionArrayLimit = 10_000,
+        }, logger: null);
+    }
 
     [OneTimeTearDown]
-    public void DisposeRuntime() => runtime.Dispose();
+    public void DisposeRuntime()
+    {
+        runtime.Dispose();
+        budgetRuntime.Dispose();
+    }
 
     /// <summary>A trigger source on (id, title, slug, price), with one function <c>slugify(s STRING) RETURNS STRING</c>.</summary>
     private static InlineTriggerSource Source(string body) => new()
@@ -94,10 +123,13 @@ public sealed class TestInlineTriggerBodies
     /// <summary>
     /// Fires <paramref name="body"/> once on a 1.5 MB thread, as the engine does after the bind: the
     /// unit, the guard, and a stub for <c>slugify</c> that prefixes "slug:". Throws what the fire throws.
+    /// Fires on <see cref="runtime"/> unless <paramref name="on"/> names another.
     /// </summary>
     private void Fire(string body, TriggerTiming timing, TriggerOperation operation,
-        Dictionary<string, ColumnValue>? oldRow, Dictionary<string, ColumnValue>? newRow, FakeSession? session = null)
+        Dictionary<string, ColumnValue>? oldRow, Dictionary<string, ColumnValue>? newRow, FakeSession? session = null,
+        InlineFunctionRuntime? on = null)
     {
+        InlineFunctionRuntime runtime = on ?? this.runtime;
         InlineFunctionUnit unit = runtime.AcquireTrigger(Source(body), "probe.posts.tg");
 
         try
@@ -140,10 +172,10 @@ public sealed class TestInlineTriggerBodies
         }
     }
 
-    private CamusDBException Stopped(string body, string reason, FakeSession? session = null)
+    private CamusDBException Stopped(string body, string reason, FakeSession? session = null, InlineFunctionRuntime? on = null)
     {
         CamusDBException stopped = Assert.Throws<CamusDBException>(
-            () => Fire(body, TriggerTiming.Before, TriggerOperation.Insert, null, Row(1, "a"), session))!;
+            () => Fire(body, TriggerTiming.Before, TriggerOperation.Insert, null, Row(1, "a"), session, on))!;
 
         Assert.AreEqual(CamusDBErrorCodes.InlineFunctionBudgetExceeded, stopped.Code, stopped.Message);
         StringAssert.Contains("Trigger 'tg'", stopped.Message);
@@ -323,7 +355,7 @@ public sealed class TestInlineTriggerBodies
 
     [TestCase("long Deeper(long x) => Deeper(x + 1) + 1; NEW!.price = Deeper(1);")]
     [TestCase("Func<long, long> deeper = null!; deeper = x => deeper(x + 1) + 1; NEW!.price = deeper(1);")]
-    public void ARecursion_IsStopped_OnASmallStack(string body) => Stopped(body, "nested too deeply");
+    public void ARecursion_IsStopped_OnASmallStack(string body) => Stopped(body, "nested too deeply", on: budgetRuntime);
 
     /// <summary>
     /// A <c>catch</c> or a <c>finally</c> block runs on top of the stack of the frame that threw. Each
@@ -361,14 +393,15 @@ public sealed class TestInlineTriggerBodies
 
     [Test]
     public void AnAllocationLoop_IsStopped() =>
-        Stopped("var l = new List<string>(); while (true) l.Add(new string(new char[1000]));", "inline_function_allocation_limit_bytes");
+        Stopped("var l = new List<string>(); while (true) l.Add(new string(new char[1000]));", "inline_function_allocation_limit_bytes",
+            on: budgetRuntime);
 
     [Test]
     public void AnAllocationAfterAnAwait_Counts()
     {
         // The session continues on another thread; the bytes allocated after it still count.
         Stopped("await Sql.ExecuteAsync(\"DELETE FROM x\"); var l = new List<string>(); while (true) l.Add(new string(new char[1000]));",
-            "inline_function_allocation_limit_bytes", new FakeSession { Yield = true });
+            "inline_function_allocation_limit_bytes", new FakeSession { Yield = true }, on: budgetRuntime);
     }
 
     [Test]

@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// Both runs must give the same keys, in the same order, with the same values. The SQL tests run the same
 /// shapes end to end: hidden window columns, a chain of CTEs over a join, and <c>RETURNING *, expr</c>.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestStarProjectionRows : SharedNodeBaseTest
 {
     private static List<NodeAst> Items(string selectList) =>

@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// that CamusDB differs.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIntervalFunctions : BaseTest
 {
     private static async Task Commit(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

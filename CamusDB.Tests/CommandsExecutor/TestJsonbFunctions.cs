@@ -163,7 +163,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EveryScalarCase_MatchesPostgreSql()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -189,7 +188,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EverySetReturningCase_MatchesPostgreSql()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -215,7 +213,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SetReturning_ColumnNamesFollowPostgreSql_AndTheAliasRenamesFromTheLeft()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -265,7 +262,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Aggregates_Global_MatchPostgreSql()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupRows();
@@ -284,7 +280,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Aggregates_Grouped_AndSpilled_MatchTheInMemoryAnswer()
     {
         foreach (bool spill in new[] { false, true })
@@ -320,7 +315,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
         array.JsonValue!.Trim('[', ']').Split(", ");
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTableAs_TypesFunctionsAndAggregates()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupRows();
@@ -354,7 +348,6 @@ internal sealed class TestJsonbFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MySqlStyleFunctions_AcceptDocuments_WithTheirOwnBehavior()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupRows();

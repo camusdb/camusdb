@@ -107,7 +107,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── COALESCE(SUM(x), 0) — non-empty set ─────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CoalesceSum_NonEmptySet_ReturnsSumValue()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -127,7 +126,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── COALESCE(SUM(x), 0) — empty table ───────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CoalesceSum_EmptyTable_ReturnsZeroNotNull()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -145,7 +143,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── SUM(x) + 1 ───────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SumPlusOne_ReturnsCorrectResult()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -164,7 +161,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── SUM(a) / SUM(b) — integer division ───────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task SumDivSum_IntegerDivision_ReturnsCorrectResult()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -184,7 +180,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Grouped: SELECT category, COALESCE(SUM(amount), 0) GROUP BY category ─
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedCoalesceSum_ReturnsPerGroupResult()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -212,7 +207,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Grouped: group whose only rows have NULL amount → COALESCE yields 0 ──
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedCoalesceSum_AllNullGroup_ReturnsZero()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -236,7 +230,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Alias on compound aggregate is preserved ─────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CoalesceSum_WithAlias_OutputNameIsAlias()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -254,7 +247,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Compound aggregate in a derived table (subquery-in-FROM) ─────────────
 
     [Test]
-    [NonParallelizable]
     public async Task DerivedTable_CoalesceSum_CorrectValueAndType()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -277,7 +269,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DerivedTable_CoalesceSum_EmptyInner_ReturnsZero()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -294,7 +285,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Arithmetic-topped compound aggregate in a derived table ──────────────
 
     [Test]
-    [NonParallelizable]
     public async Task DerivedTable_SumPlusOne_TypedAsInteger64()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -315,7 +305,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DerivedTable_SumDivSum_TypedAsInteger64()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -336,7 +325,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── ORDER BY over compound aggregate ─────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task GroupBy_OrderByCompoundAggregate_SortsCorrectly()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -364,7 +352,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── HAVING over compound aggregate (global) ───────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Having_CoalesceSum_FiltersGroupsCorrectly()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -386,7 +373,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Having_SumPlusOne_FiltersGroupsCorrectly()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -404,7 +390,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Having_CompoundAggInSelect_LooksUpPrecomputedValue()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -428,7 +413,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // for division here is COALESCE(SUM(a),0)/COALESCE(SUM(b),1).
 
     [Test]
-    [NonParallelizable]
     public async Task CoalesceSumDivCoalesceSum_EmptyTable_ReturnsZero()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -443,7 +427,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CoalesceSumDivCoalesceSum_NonEmptyTable_ReturnsRatio()
     {
         var (dbname, database, executor) = await SetupTable();
@@ -464,7 +447,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // names in the schema must be lowercase to match what the parser produces from EF-generated SQL.
 
     [Test]
-    [NonParallelizable]
     public async Task EfShape_CoalesceSumWithParams_MatchingRows_ReturnsSum()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -540,7 +522,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EfShape_CoalesceSumWithParams_NoMatchingRows_ReturnsZero()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -607,7 +588,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── BETWEEN-bounds dedup: full-pipeline coverage ─────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task MaxBetweenDifferentBounds_FullPipeline_ReturnsFalse()
     {
         // End-to-end: SELECT MAX(amount BETWEEN 10 AND 20) = MAX(amount BETWEEN 30 AND 40) FROM sales
@@ -629,7 +609,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     // ── Grouped compound projection: group key inside compound expression ─────
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedCompound_GroupKeyPlusSum_ReturnsCorrectValues()
     {
         // SELECT qty + SUM(amount) AS v FROM sales GROUP BY qty
@@ -653,7 +632,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedCompound_GroupKeyAlsoSelectedSeparately_StillWorks()
     {
         // SELECT qty, qty + SUM(amount) AS v FROM sales GROUP BY qty
@@ -678,7 +656,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedCompound_MultiGroupKey_AllKeysResolveInCompound()
     {
         // SELECT qty + SUM(amount) + qty AS v FROM sales GROUP BY qty
@@ -698,7 +675,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SharedAggregateAcrossProjections_ProducesCorrectValues()
     {
         // SELECT SUM(amount)+1, SUM(amount)+2 GROUP BY qty
@@ -721,7 +697,6 @@ public class TestCompoundAggregates : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task SharedAggregateBetweenBareAndCompoundProjection_ProducesCorrectValues()
     {
         // SELECT SUM(amount), SUM(amount)+1 GROUP BY qty

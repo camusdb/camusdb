@@ -39,7 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// not doing it either.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestMaterializedViewCacheInvalidation : BaseTest
 {
     private QueryResultCache? cache;

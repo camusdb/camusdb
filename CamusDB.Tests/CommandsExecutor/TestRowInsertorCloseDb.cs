@@ -64,7 +64,6 @@ internal sealed class TestRowInsertorCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicInsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupMultiIndexTable();
@@ -116,7 +115,6 @@ internal sealed class TestRowInsertorCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestSuccessfulTwoMultiParallelInserts()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupMultiIndexTable();
@@ -226,7 +224,6 @@ internal sealed class TestRowInsertorCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulMultiInsert()
     {
         int i;
@@ -331,7 +328,6 @@ internal sealed class TestRowInsertorCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulMultiInsert2()
     {
         int i;

@@ -46,7 +46,7 @@ public sealed class TestKvIndexEntryBatch
     [OneTimeSetUp]
     public async Task StartNode()
     {
-        node = new EmbeddedKahuna();
+        node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("entrybatch/warmup", CancellationToken.None);
         kahuna = new CountingKahuna(node.Kahuna);

@@ -139,7 +139,6 @@ public abstract class WindowFunctionsTestBase : SharedNodeBaseTest
 /// which follows the engine's ORDER BY.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestWindowFunctions : WindowFunctionsTestBase
 {
     [Test]

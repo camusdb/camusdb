@@ -134,7 +134,6 @@ public sealed class TestJoinRightSideResidual : SharedNodeBaseTest
     /// test would fail if the filter were silently dropped rather than merely evaluated identically.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RightSideResidualFilter_IndexAndNestedLoop_ProduceIdenticalRows()
     {
         const string sql =
@@ -178,7 +177,6 @@ public sealed class TestJoinRightSideResidual : SharedNodeBaseTest
     /// layout persists across every left row of the join.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RightSideResidualFilter_AcrossMixedSchemaVersions_ReadsCorrectPerRowValues()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

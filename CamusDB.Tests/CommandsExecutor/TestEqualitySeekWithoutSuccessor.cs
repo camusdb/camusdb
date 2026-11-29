@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// probed one, the largest int64 minus one), so an end bound that is too wide or too narrow shows as a
 /// wrong row.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestEqualitySeekWithoutSuccessor : SharedNodeBaseTest
 {
     private const int RowCount = 60;

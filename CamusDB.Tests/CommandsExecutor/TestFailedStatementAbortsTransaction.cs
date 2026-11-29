@@ -41,7 +41,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// cannot tell the two apart. The storage-level proof that a refused batch stages nothing lives in the
 /// KvTableStore retry fixture; this fixture pins the engine contract.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestFailedStatementAbortsTransaction : BaseTest
 {
     private static readonly JsonSerializerOptions WireJson = new()

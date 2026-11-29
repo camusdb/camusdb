@@ -80,7 +80,7 @@ public sealed class TestScanIdentity
 
     private static async Task<(EmbeddedKahuna node, RecordingKahuna stub, KvTableStore store)> CreateStoreAsync(string tableId)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         RecordingKahuna stub = new(node.Kahuna);

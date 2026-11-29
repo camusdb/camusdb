@@ -71,7 +71,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── float32 ───────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Float32_InsertFloatLiteral_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -86,7 +85,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Float32_InsertIntegerLiteral_Coerces()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -103,7 +101,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── date ──────────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Date_InsertStringLiteral_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -123,7 +120,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Date_InsertUnparseableString_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -139,7 +135,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── datetime ──────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task DateTime_InsertStringLiteral_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -160,7 +155,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DateTime_WithMilliseconds_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -176,7 +170,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DateTime_InsertUnparseableString_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -192,7 +185,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── bytes ─────────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Bytes_Insert0xLiteral_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -208,7 +200,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Bytes_InsertUppercaseHex_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -221,7 +212,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Bytes_InsertInvalidLiteral_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -237,7 +227,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── CAST to new scalar types ──────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_Float32_FromFloat64()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -251,7 +240,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_Date_FromString()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -269,7 +257,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_DateTime_FromString()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -287,7 +274,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_Bytes_FromHexString()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -302,7 +288,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_BytesSized_FromHexString()
     {
         // A sized CAST target keeps the first N bytes, so a two-byte value under bytes(3072) comes
@@ -319,7 +304,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Cast_Date_UnparseableString_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -335,7 +319,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── to_float32 / to_date / to_datetime / to_bytes function aliases ────────
 
     [Test]
-    [NonParallelizable]
     public async Task ToFloat32_Function_Works()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -349,7 +332,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ToDate_Function_Works()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -366,7 +348,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── parameterized insert — array round-trip ───────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Array_ParameterInsert_RoundTrips()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -400,7 +381,6 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
     // ── UPDATE coercion ───────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Date_UpdateStringLiteral_Coerces()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(

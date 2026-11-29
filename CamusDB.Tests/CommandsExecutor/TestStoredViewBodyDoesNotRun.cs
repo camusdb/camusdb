@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// PostgreSQL 16.11 with the same rows, unless the test says that CamusDB differs by decision.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestStoredViewBodyDoesNotRun : BaseTest
 {
     private const string DivisionByZero = "CADB0400: Division by zero";

@@ -24,7 +24,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// already follow. A subquery the caller writes still reads as the caller.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestUpdatableViewsAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

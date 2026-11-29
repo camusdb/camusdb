@@ -36,7 +36,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// counting every row.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestSlowQueryLogStatements : BaseTest
 {
     private static CamusDBOptions Logging(CamusDBOptions options) =>

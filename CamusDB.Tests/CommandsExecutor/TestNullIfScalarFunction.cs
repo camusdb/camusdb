@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// must keep <c>a</c> (UNKNOWN is not TRUE), and the call must work where a stored expression is
 /// parsed again on every write (a CHECK constraint).
 /// </summary>
-[NonParallelizable]
 public sealed class TestNullIfScalarFunction : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

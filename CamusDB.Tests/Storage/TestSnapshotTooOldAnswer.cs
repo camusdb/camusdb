@@ -175,7 +175,7 @@ public sealed class TestSnapshotTooOldAnswer
 
         public static async Task<Harness> StartAsync(string tableId)
         {
-            EmbeddedKahuna node = new();
+            EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
             await node.StartAsync(CancellationToken.None);
             await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
 

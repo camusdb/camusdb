@@ -55,7 +55,7 @@ public sealed class TestSerializableLockEscalation
     {
         CamusDBOptions effective = options ?? EscalatingOptions;
 
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
         KvTransactionsManager mgr = new(node.Kahuna, effective);

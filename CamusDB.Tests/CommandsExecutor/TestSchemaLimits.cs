@@ -77,7 +77,6 @@ public sealed class TestSchemaLimits : BaseTest
     // ── identifier length ──────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_NameTooLong_ThrowsSchemaLimitExceeded()
     {
         // The database is created under the default limit — its auto-generated name is 32 chars — and
@@ -94,7 +93,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_NameAtLimit_Succeeds()
     {
         (string dbname, _, _) = await CreateDatabase();
@@ -104,7 +102,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateDatabase_NameTooLong_ThrowsSchemaLimitExceeded()
     {
         CommandExecutor executor = ExecutorWithIdentifierLimit(6);
@@ -115,7 +112,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AlterTable_ColumnNameTooLong_ThrowsSchemaLimitExceeded()
     {
         // The table is created under the default ceiling; the ALTER runs through an engine whose
@@ -137,7 +133,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AlterIndex_IndexNameTooLong_ThrowsSchemaLimitExceeded()
     {
         // The table is created under the default ceiling; the index is added through an engine whose
@@ -153,7 +148,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void IdentifierLimitDisabled_ZeroMeansNoCheck()
     {
         // Zero means "no ceiling", so a name far past any previous limit must be accepted.
@@ -168,7 +162,6 @@ public sealed class TestSchemaLimits : BaseTest
     // ── columns per table ──────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_TooManyColumns_ThrowsSchemaLimitExceeded()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxColumnsPerTable = 3 });
@@ -181,7 +174,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_AtColumnLimit_Succeeds()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxColumnsPerTable = 3 });
@@ -192,7 +184,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AlterTable_AddColumnExceedsLimit_ThrowsSchemaLimitExceeded()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxColumnsPerTable = 2 });
@@ -213,7 +204,6 @@ public sealed class TestSchemaLimits : BaseTest
     // ── indexes per table ──────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task AlterIndex_TooManyIndexes_ThrowsSchemaLimitExceeded()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxIndexesPerTable = 1 });
@@ -230,7 +220,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AlterIndex_PrimaryKeyDoesNotCountTowardLimit()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxIndexesPerTable = 1 });
@@ -245,7 +234,6 @@ public sealed class TestSchemaLimits : BaseTest
     // ── tables per database ────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_TooManyTables_ThrowsSchemaLimitExceeded()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxTablesPerDatabase = 2 });
@@ -260,7 +248,6 @@ public sealed class TestSchemaLimits : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_IfNotExists_ExistingTableAtLimit_IsNoOp()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxTablesPerDatabase = 1 });

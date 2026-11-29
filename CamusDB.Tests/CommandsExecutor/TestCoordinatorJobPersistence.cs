@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// test the lock timeout instead of the retry.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestCoordinatorJobPersistence : SharedNodeBaseTest
 {
     private const string TableId = "T1";

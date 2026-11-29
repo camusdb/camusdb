@@ -39,7 +39,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_ReplayedEntryIsNoOp()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -59,7 +59,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_SetColumnStorage_SetsTheStrategyOnEveryReplay()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -102,7 +102,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_OutOfOrderEntryThrows()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -122,7 +122,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_SameTargetVersionDifferentDeltaThrowsStaleVersion()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -152,7 +152,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_ReplayedSameTargetVersionSameDeltaIsNoOp()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -172,7 +172,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_RecordsSchemaAckAfterSuccessfulApply()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -200,7 +200,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task Register_RecordsLoadedSchemaVersionAck()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -224,7 +224,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_IgnoresEntriesForOtherDatabases()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -242,7 +242,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_ForeignDatabaseEntryCostsNoDecodeAndNoAllocation()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -278,7 +278,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_RedeliveredEntryCostsNoSecondDecode()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -311,7 +311,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_PreFramingForeignDatabaseEntryStillDecodes()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -332,7 +332,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_CorruptFramedEntryFailsLoudly()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -353,7 +353,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task RestoreAsync_ForeignDatabaseEntryCostsNoDecodeAndNoAllocation()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -379,7 +379,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task RestoreAsync_EntryAlreadyInTheCheckpointCostsNoDecode()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -400,7 +400,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task RestoreAsync_ReplaysPreFramingAndFramedEntriesInOneChain()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -423,7 +423,7 @@ public sealed class TestSchemaReplicator
         // mutate in-memory schema and never issue checkpoint KV writes (which would re-enter
         // the same partition and deadlock). The durable checkpoint is written separately by
         // the proposer (CatalogsManager.ReplicateAndWaitLocalApplyAsync).
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -452,7 +452,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task ApplyAsync_DropTableInvalidatesOpenDescriptorCache()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -486,7 +486,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task RestoreAsync_AppliesInMemoryWithoutCheckpointPersist()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -514,7 +514,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task RestoreAsync_ResumesCommittedElementStateTransition()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -567,7 +567,7 @@ public sealed class TestSchemaReplicator
     {
         // F1b policy: gaps in the committed log are data-corruption or bugs, not silent skips.
         // RestoreAsync must throw CamusDBException so the caller surfaces the inconsistency.
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -586,7 +586,7 @@ public sealed class TestSchemaReplicator
     [Test]
     public async Task DatabaseDescriptor_DisposesSchemaReplicationSubscriptionBeforeSchema()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
 
         string db = $"db_{Guid.NewGuid():N}";
         DatabaseDescriptor database = CreateDescriptor(db, kahuna);

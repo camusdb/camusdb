@@ -105,7 +105,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task GenId_ReturnsUniqueObjectIds()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -125,7 +124,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StrId_ConvertsStringParameterToId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectIds) = await SetupBasicTable();
@@ -142,7 +140,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StrId_AcceptsIdArgument()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectIds) = await SetupBasicTable();
@@ -157,7 +154,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StrId_NullArgument_ReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -172,7 +168,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CurrentTimestamp_ReturnsIso8601UtcString()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -190,7 +185,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Now_IsCaseInsensitiveAliasForCurrentTimestamp()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -207,7 +201,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UnknownFunction_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -231,7 +224,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongArity_GenIdWithArgument_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -255,7 +247,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongArity_AliasUsesCalledNameInError()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -280,7 +271,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongArity_StrIdWithoutArgument_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -304,7 +294,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task WrongType_StrIdWithInteger_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -328,7 +317,6 @@ public class TestScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void PropagateNull_ReturnsNullWhenAnyArgumentIsNull()
     {
         ColumnValue? result = ScalarFunctionArguments.PropagateNull(

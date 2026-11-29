@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>CHECK</c>, a view body that must survive a close and reopen, <c>EXPLAIN</c> and the column types of
 /// a <c>CREATE TABLE … AS SELECT</c>.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestConcatAndBitwiseOperators : SharedNodeBaseTest
 {
     private static async Task Exec(CommandExecutor executor, DatabaseDescriptor db, string sql, bool ddl = false)

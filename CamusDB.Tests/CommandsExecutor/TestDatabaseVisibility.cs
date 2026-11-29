@@ -29,8 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>SHOW CREATE MATERIALIZED VIEW</c> and <c>SHOW ORPHAN DATABASES</c>.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestDatabaseVisibility : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

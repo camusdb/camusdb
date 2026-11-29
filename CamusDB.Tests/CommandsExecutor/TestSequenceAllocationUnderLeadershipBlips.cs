@@ -39,7 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// most likely to still be electing.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestSequenceAllocationUnderLeadershipBlips : BaseTest
 {
     private const string TableSequence = "_system/tableseq";

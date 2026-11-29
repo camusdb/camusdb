@@ -654,9 +654,6 @@ public class TestPlanDistributedProperties
 /// future distributed sharding pass begins populating these properties for join plans, these
 /// tests must be updated to reflect the new contract.
 /// </summary>
-// Serial: shares one embedded Kahuna node across the fixture, so concurrent fixtures would
-// interleave transactions and database names on the same node.
-[NonParallelizable]
 public class TestPlanJoinDistributedPropertiesLimitation : SharedNodeBaseTest
 {
     // ── fixture ───────────────────────────────────────────────────────────────
@@ -719,7 +716,6 @@ public class TestPlanJoinDistributedPropertiesLimitation : SharedNodeBaseTest
     // ── pinning tests ─────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task JoinPlan_JoinNode_OutputOrdering_IsNull()
     {
         // EXPLAIN returns EXPLAIN rows, not plan nodes directly. We use it to confirm
@@ -747,7 +743,6 @@ public class TestPlanJoinDistributedPropertiesLimitation : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JoinPlan_ChildTableScans_HaveNoOutputOrdering()
     {
         // This test documents the limitation: child scans inside join plans never have
@@ -781,7 +776,6 @@ public class TestPlanJoinDistributedPropertiesLimitation : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JoinNode_CanDecomposeToLocalPlusMerge_IsFalse()
     {
         // Documents that join nodes are not decomposable (base class default = false,

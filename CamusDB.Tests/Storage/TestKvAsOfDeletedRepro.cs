@@ -52,7 +52,7 @@ public sealed class TestKvAsOfDeletedRepro
     [Test]
     public async Task DeletedRowVisibleAtPreDeleteSnapshot()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("asofdel/warmup", CancellationToken.None);
 

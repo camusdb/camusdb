@@ -33,7 +33,6 @@ internal sealed class TestAuthGrantUserBinding : BaseTest
     private Task<AuthCatalog> OpenAsync() => AuthCatalog.OpenAsync(TestNode!, Options, isClusterMode: true);
 
     [Test]
-    [NonParallelizable]
     public async Task GrantRecordsTheIdOfTheUserItWasWrittenFor()
     {
         AuthCatalog auth = await OpenAsync();
@@ -51,7 +50,6 @@ internal sealed class TestAuthGrantUserBinding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ARecreatedUserDoesNotInheritAGrantLeftBehindByTheDroppedOne()
     {
         AuthCatalog auth = await OpenAsync();
@@ -81,7 +79,6 @@ internal sealed class TestAuthGrantUserBinding : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AGrantWrittenBeforeTheBindingExistedIsStillHonored()
     {
         AuthCatalog auth = await OpenAsync();

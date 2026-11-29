@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// database open and failed. These tests pin the parity so the lists cannot silently diverge again.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestServerLevelStatementParity : BaseTest
 {
     private static ExecuteSQLTicket Sql(string database, string sql)

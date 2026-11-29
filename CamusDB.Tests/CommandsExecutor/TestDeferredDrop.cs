@@ -109,7 +109,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task DropTable_Deferred_DetachesButRetainsDataAndWritesOrphan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -137,7 +136,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DropTable_Force_PurgesDataAndWritesNoOrphan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -157,7 +155,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DropTable_ForceViaSql_Parses()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -180,7 +177,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task DropDatabase_Deferred_DetachesButRetainsKeyspaceAndWritesOrphan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, string tableId) =
@@ -210,7 +206,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DropDatabase_Force_PurgesKeyspaceAndWritesNoOrphan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, string tableId) =
@@ -233,7 +228,6 @@ internal sealed class TestDeferredDrop : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DropDatabase_Deferred_FreesNameForFreshCreateWithNewId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(1);

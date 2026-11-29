@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// against itself and pass while verifying nothing.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowVariables : BaseTest
 {
     /// <summary>

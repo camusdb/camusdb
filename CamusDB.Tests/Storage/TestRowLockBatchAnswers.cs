@@ -72,7 +72,7 @@ public sealed class TestRowLockBatchAnswers
 
     private static async Task<(EmbeddedKahuna node, StoppingKahuna stub, KvTableStore store)> CreateStoreAsync(string tableId, CamusDBOptions? options = null)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         StoppingKahuna stub = new(node.Kahuna);

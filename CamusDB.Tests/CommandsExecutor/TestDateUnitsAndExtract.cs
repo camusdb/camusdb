@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// evaluator are all on the path. The dates sit on the edges that break a naive rule: ISO week 53,
 /// the ISO year that differs from the calendar year, leap days, quarter limits and Sundays.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDateUnitsAndExtract : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)

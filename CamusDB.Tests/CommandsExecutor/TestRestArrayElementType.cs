@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// carries the same integer encoding as <c>type</c>.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestRestArrayElementType : BaseTest
 {
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);

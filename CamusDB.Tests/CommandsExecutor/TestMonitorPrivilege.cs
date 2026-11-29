@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// monitoring account must not be able to list every database because it may read a disk gauge.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestMonitorPrivilege : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

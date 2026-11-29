@@ -33,9 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// NULL-to-value, value-to-NULL), and that the SpillEffectiveThreshold chunking produces correct
 /// results even when rows span multiple chunks.
 /// </summary>
-// Serial: shares one embedded Kahuna node across the fixture, so concurrent fixtures would
-// interleave transactions and database names on the same node.
-[NonParallelizable]
 public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupDatabase(
@@ -214,7 +211,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_ManyRows_AllUpdated()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> ids) =
@@ -244,7 +240,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_ChunkedBySpillThreshold_AllUpdated()
     {
         // Drive the chunk boundary by forcing a small spill threshold so 20 rows span
@@ -277,7 +272,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_UniqueIndex_UpdatedValueQueryable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> ids) =
@@ -317,7 +311,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_UniqueIndex_DuplicateValueThrows()
     {
         // Insert two rows with unique codes. Update the second row's code to match the first.
@@ -343,7 +336,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_NullToValueUniqueIndex_AddsIndexEntry()
     {
         // Row 0 starts with a NULL code — no unique index entry. Update it to a real value
@@ -383,7 +375,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_ValueToNullUniqueIndex_RemovesIndexEntry()
     {
         // Row 1 starts with code "CODE-1". Update it to NULL. The unique index entry must be
@@ -422,7 +413,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_SequentialSingleRowUpdates_UniqueIndexStaysConsistent()
     {
         // A sequence of 12 independent single-row UPDATE statements (each its own transaction),
@@ -497,7 +487,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_MultiRowChunk_IntUniqueIndex_DistinctExprValues()
     {
         // 12 rows through a unique index in ONE statement, forced into 4 chunks of 3. Each row gets
@@ -523,7 +512,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_SingleChunk_IntUniqueIndex_OverlappingShift()
     {
         // val = val + 1 shifts every row's unique value onto the next row's OLD value (0..4 → 1..5).
@@ -548,7 +536,6 @@ public sealed class TestRowUpdaterBatch : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BatchUpdate_ExceedsMutationLimit_ThrowsAndRollsBack()
     {
         // A batched UPDATE that reserves more mutations than MaxMutationsPerTransaction must fail with

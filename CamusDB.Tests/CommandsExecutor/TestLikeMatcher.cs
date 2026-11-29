@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// gave an error.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestLikeMatcher : BaseTest
 {
     private static string Render(ColumnValue value) => value.Type switch

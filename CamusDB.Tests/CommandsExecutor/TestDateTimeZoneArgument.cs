@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// by half an hour (Australia/Lord_Howe). The expected values were checked against the OS tzdata
 /// (2026f) through <c>TimeZoneInfo</c>, a source independent of the engine's.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDateTimeZoneArgument : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)

@@ -33,9 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// so row + indexes share a partition and the bug is masked. This fixture spins up its own node with
 /// many partitions to exercise cross-partition unique-index lookups and 2PC.
 /// </summary>
-// Serial: boots an embedded Kahuna node per test. Running node-booting fixtures concurrently
-// multiplies live nodes and is what exhausted memory in the suite before they were serialized.
-[NonParallelizable]
 internal sealed class TestMultiPartitionUniqueIndex : BaseTest
 {
     private const string Id = "1e8921c8-58ed-483e-b4f2-c0f43cbc6c22";
@@ -121,7 +118,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionLookupByPrimaryKeyAfterCommit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -137,7 +133,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionDuplicatePrimaryKeyRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -173,7 +168,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     /// even though id didn't change; if that leaves the entry tombstoned, the by-id lookup returns 0.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionLookupByIdAfterInPlaceUpdate()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -207,7 +201,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     /// leaves exactly one row reachable by id.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionRepeatedDeleteReinsertKeepsIndexConsistent()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -244,7 +237,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     /// `code` entry that blocked the new insert.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionDeleteFreesUniqueNonPkIndexForReinsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -275,7 +267,6 @@ internal sealed class TestMultiPartitionUniqueIndex : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiPartitionUpsertTwiceLeavesSingleRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

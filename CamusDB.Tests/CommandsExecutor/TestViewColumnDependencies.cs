@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// test that inspected the recorded id list would pass while the statement it is supposed to block
 /// went through.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestViewColumnDependencies : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

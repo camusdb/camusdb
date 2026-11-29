@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// other tables.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestTransactionalDdlPrivileges : SharedNodeBaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) =>

@@ -41,7 +41,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// seeded, so no data is needed for a plan test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestJoinOrderConjunctGraph : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

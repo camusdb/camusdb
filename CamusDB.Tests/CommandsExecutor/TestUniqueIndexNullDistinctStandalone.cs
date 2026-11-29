@@ -75,7 +75,6 @@ public class TestUniqueIndexNullDistinctStandalone : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BackfillOverExistingNulls_Succeeds()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -105,7 +104,6 @@ public class TestUniqueIndexNullDistinctStandalone : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BackfilledIndexServesPointLookupsAndOrderBy()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -127,7 +125,6 @@ public class TestUniqueIndexNullDistinctStandalone : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NonUniqueIndexBackfill_KeepsNullRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();

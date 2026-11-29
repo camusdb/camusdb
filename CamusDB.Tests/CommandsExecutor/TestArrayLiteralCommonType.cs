@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// statement gets the same element type, also a row where a NULL hides a column's type. Before, the
 /// first non-NULL element of each row decided it, and every other element had to match it exactly.
 /// </summary>
-[NonParallelizable]
 public sealed class TestArrayLiteralCommonType : SharedNodeBaseTest
 {
     // ── The PostgreSQL table ────────────────────────────────────────────────

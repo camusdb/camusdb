@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// it wrote; the update then writes the branch's own copy and leaves the ancestor unchanged. A key the
 /// branch deleted is a tombstone at the branch's level and does not conflict.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestInsertOnConflictBranch : SharedNodeBaseTest
 {
     private static string NewName() => "db_" + Guid.NewGuid().ToString("n");

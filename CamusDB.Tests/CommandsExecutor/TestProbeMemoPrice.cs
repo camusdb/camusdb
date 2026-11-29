@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rows against a hash join that scans the parts and pays one unit for each order.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestProbeMemoPrice : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

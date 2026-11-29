@@ -147,7 +147,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task FullScan_CancelledMidStream_StopsBeforeReadingTheWholeTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -173,7 +172,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task FullScan_TokenAlreadyCancelled_DeliversNoRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -199,7 +197,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task FullScan_ParallelDecode_CancelledMidStream_Stops()
     {
         // Parallelism is fixed when the engine is constructed, so it must be set on the options the
@@ -227,7 +224,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task IndexScan_CancelledMidStream_Stops()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -254,7 +250,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Join_CancelledMidStream_Stops()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -325,7 +320,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task CancelledSerializableScan_RollsBack_AndReleasesTheRangeLock()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -372,7 +366,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task CancelAfterTheRead_StillCommits()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -422,7 +415,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task NoToken_ScanDeliversEveryRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSeededTable();
@@ -454,7 +446,6 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
 public sealed class TestQueryCancellationPerTestNode : BaseTest
 {
     [Test]
-    [NonParallelizable]
     public async Task FullScan_CancelledMidStream_StopsBeforeReadingTheWholeTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -476,7 +467,6 @@ public sealed class TestQueryCancellationPerTestNode : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CancelledSerializableScan_RollsBack_AndReleasesTheRangeLock()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

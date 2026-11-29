@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// its code point and position, and the ASCII character to type when there is a clear match. CAST, a
 /// typed literal, a comparison and an INSERT share one parse, so each must give the hint.
 /// </summary>
-[NonParallelizable]
 public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)

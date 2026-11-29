@@ -24,7 +24,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the columns a statement reads. Without SELECT on a source table, the statement would be a way to read
 /// it: which rows change depends on its rows.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestJoinedDmlPrivileges : SharedNodeBaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => ForeignKeyPrivilegeScenarios.WithAuthentication(defaults);

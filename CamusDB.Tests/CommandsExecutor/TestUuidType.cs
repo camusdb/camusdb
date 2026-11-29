@@ -78,7 +78,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     private static char VersionNibble(string canonical) => canonical[14];
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_CreateInsertSelect_RoundTrips()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -94,7 +93,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_GuidKeyword_Works()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -108,7 +106,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_InsertUnhyphenated_Coerces()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -121,7 +118,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_InvalidLiteral_Rejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -135,7 +131,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // Inserting the same UUID primary key twice must be rejected — this exercises the
     // order-preserving key encoding end to end (encode on insert, match on the unique probe).
     [Test]
-    [NonParallelizable]
     public async Task Uuid_PrimaryKey_DuplicateRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -149,7 +144,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_UniqueSecondaryIndex_DuplicateRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -165,7 +159,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task GenUuidV4_WellFormedAndDistinct()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -187,7 +180,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // every value must carry version 7. (Full-value monotonicity is not asserted because the random
     // tail can reorder two values generated within the same millisecond.)
     [Test]
-    [NonParallelizable]
     public async Task GenUuidV7_TimeOrderedAndWellFormed()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -212,7 +204,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_CastStringInWhere_Matches()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -231,7 +222,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // Bare string equality on a uuid PRIMARY KEY (unique) — the constant is coerced in the index
     // selector so the unique-lookup key is built in the column's type, not as a String.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_BareStringEquality_PrimaryKey_Matches()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -250,7 +240,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // Bare string equality on a NON-unique uuid secondary index — exercises the fixed-width
     // successor upper bound ([v, v+1)) in the index selector.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_BareStringEquality_NonUniqueIndex_Matches()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -271,7 +260,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // Bare string range comparison on a non-indexed uuid column — exercises the filter-eval coercion
     // (a full scan, no index), and confirms the ordering matches canonical big-endian order.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_BareStringRange_FullScan_Filters()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -294,7 +282,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_Parameter_Matches()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -316,7 +303,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     // A literal uuid DEFAULT must survive schema persistence (the source-generated JSON round-trip of
     // the new UuidHigh backing field) and be applied to rows that omit the column.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_LiteralDefault_AppliedAndPersisted()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -337,7 +323,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // The requested feature: a volatile function default on a uuid PK, evaluated per inserted row.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_GeneratesDistinctValuePerRow()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -361,7 +346,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // A multi-row INSERT must also get distinct per-row values from the function default.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_DistinctAcrossMultiRowInsert()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -376,7 +360,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // An explicitly supplied value must override the function default.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_ExplicitValueOverrides()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -391,7 +374,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // A function whose return type does not match the column type is rejected at CREATE.
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_TypeMismatch_Rejected()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -406,7 +388,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // A volatile default that is not a bare zero-argument call is rejected (scope guard).
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_UnknownFunction_Rejected()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -419,7 +400,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Uuid_FunctionDefault_ShowColumns_RendersCall()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -432,7 +412,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
 
     // gen_id() as a per-row default on an oid column (proves the mechanism is not uuid-specific).
     [Test]
-    [NonParallelizable]
     public async Task GenId_FunctionDefault_OnOidColumn_DistinctPerRow()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -453,7 +432,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     /// signed, gives wrong rows.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Queries_ThatSpill_CarryUuidCells()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) =
@@ -492,7 +470,6 @@ internal sealed class TestUuidType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowColumns_ReportsUuidType()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(

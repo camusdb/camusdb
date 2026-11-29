@@ -111,7 +111,7 @@ public sealed class TestTransactionLifecycleMetrics
     private static async Task<(EmbeddedKahuna Node, KvTransactionsManager Manager)> CreateAsync(
         string warmupKey, CamusDBOptions? options = null)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{warmupKey}/warmup", CancellationToken.None);
 

@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// percent, <c>(voice) (uncredited)</c> on 10 percent, and a distinct value on the rest.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestPatternSelectivity : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

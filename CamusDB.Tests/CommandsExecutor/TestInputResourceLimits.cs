@@ -44,7 +44,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// touch.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestInputResourceLimits : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

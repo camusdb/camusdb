@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>They also pin the three-valued semantics the rewrite must preserve: a NULL boolean
 /// satisfies neither the bare form nor its negation.</para>
 /// </summary>
-[NonParallelizable]
 public class TestBareBooleanPredicateIndexUse : BaseTest
 {
     private const string IndexName = "enabled_kind_nextfire_idx";

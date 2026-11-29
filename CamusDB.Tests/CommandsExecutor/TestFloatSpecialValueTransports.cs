@@ -44,7 +44,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// The controllers and the service run in-process, with no HTTP pipeline.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestFloatSpecialValueTransports : BaseTest
 {
     private static readonly JsonSerializerOptions CamelCase = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

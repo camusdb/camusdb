@@ -103,7 +103,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCopyEveryRowAndValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 5);
@@ -131,7 +130,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// the target column list must land in the order the TARGET list gives.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestMappingIsPositionalNotByName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -189,7 +187,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestSubsetOfColumnsLeavesTheRestNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
@@ -216,7 +213,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// gets N distinct values — the same guarantee the VALUES form gives.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestFunctionDefaultIsEvaluatedPerRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 4);
@@ -255,7 +251,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestArityMismatchIsRejectedAndInsertsNothing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
@@ -277,7 +272,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDuplicateTargetColumnIsRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 1);
@@ -298,7 +292,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// exactly as a VALUES literal would be.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestValuesAreCoercedToTheTargetColumnType()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 2);
@@ -338,7 +331,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// the source is left behind.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestConstraintViolationInsertsNothing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 4);
@@ -377,7 +369,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestEmptySourceInsertsNothingAndSucceeds()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
@@ -393,7 +384,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestWhereAndLimitInTheSource()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 10);
@@ -409,7 +399,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestAggregateSource()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 6);
@@ -453,7 +442,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// this pins that the two agree — a mismatch would insert NULLs and still report success.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestJoinSource()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 4);
@@ -515,7 +503,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// behave like the equivalent VALUES statement.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestFromlessSource()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 0);
@@ -534,7 +521,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestParametersInTheSourceQuery()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 8);
@@ -557,7 +543,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// first and inserts exactly N.
     /// </summary>
     [Test]
-    [NonParallelizable]
     [Timeout(120_000)]
     public async Task TestSelfInsertDoublesTheTableExactlyOnce()
     {
@@ -583,7 +568,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// would keep finding its own writes.
     /// </summary>
     [Test]
-    [NonParallelizable]
     [Timeout(120_000)]
     public async Task TestSelfInsertWithMatchingWhereStillDoublesOnce()
     {
@@ -605,7 +589,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// rollback discards them.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestRollbackDiscardsTheCopiedRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
@@ -627,7 +610,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// configuration when it is constructed.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestMutationLimitIsEnforced()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -696,7 +678,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// materialized view's population, which loads through the same path, both succeed.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestZeroMutationLimitDisablesTheCeiling()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -734,7 +715,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// clause is accepted on this path and does not resolve to "now".
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestAsOfSystemTimeSourceIsAccepted()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
@@ -756,7 +736,6 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
     /// finds the inserted rows.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestTargetIndexesArePopulated()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 5);

@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// and <c>NULLS LAST</c> for a descending one, which is the CamusDB rule written out.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestNullSortOrder : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

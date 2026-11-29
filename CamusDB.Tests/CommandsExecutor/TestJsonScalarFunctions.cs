@@ -129,7 +129,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonValid_DetectsValidAndInvalidJson()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -151,7 +150,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonValid_NullInput_ReturnsFalse()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -167,7 +165,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonType_ReturnsTypeNamesOrNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -197,7 +194,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonExtract_ReturnsJsonTextAtPath()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -236,7 +232,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonValue_ReturnsScalarColumnValues()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -278,7 +273,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonValue_LargeNumber_ReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -293,7 +287,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonArrayLength_ReturnsRootAndNestedLengths()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -320,7 +313,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonContains_MatchesStructuralContainment()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -353,7 +345,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonFunctions_UnsupportedPath_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -369,7 +360,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonFunctions_InWhereClause_FiltersRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -385,7 +375,6 @@ public class TestJsonScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task JsonFunctions_NullInput_ReturnsNullExceptJsonValid()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();

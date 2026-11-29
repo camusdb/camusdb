@@ -41,7 +41,6 @@ internal sealed class TestSemiJoinIndexProbeTypes : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     [TestCaseSource(nameof(Types))]
     public async Task InAndNotInSubqueriesMatchThroughAnIndex(string type, string matched, string unmatched)
     {

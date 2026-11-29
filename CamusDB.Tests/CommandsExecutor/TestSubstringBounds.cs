@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// also gave an error.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestSubstringBounds : BaseTest
 {
     private static string Render(ColumnValue value) => value.Type switch

@@ -37,7 +37,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// operator. These tables and <c>TestSQLParserOperatorPrecedence</c> are the only protection.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestOperatorPrecedence : BaseTest
 {
     private static string Render(ColumnValue value) => value.Type switch

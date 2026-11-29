@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// cannot hold half of a pair.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestStringCodePoints : BaseTest
 {
     private const string Smile = "\U0001F642";

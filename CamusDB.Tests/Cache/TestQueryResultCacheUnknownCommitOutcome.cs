@@ -102,7 +102,7 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
 
     private static async Task<EmbeddedKahuna> StartNodeAsync(string warmupKey)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{warmupKey}/warmup", CancellationToken.None);
         return node;

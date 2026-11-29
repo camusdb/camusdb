@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// and run as the caller, so a subquery there is refused when the caller cannot read its table.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestDerivedTableSubqueriesAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

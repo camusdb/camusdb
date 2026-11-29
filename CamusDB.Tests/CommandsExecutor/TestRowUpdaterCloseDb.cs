@@ -90,7 +90,6 @@ public sealed class TestRowUpdaterCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicUpdateById()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -152,7 +151,6 @@ public sealed class TestRowUpdaterCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiUpdate()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -223,7 +221,6 @@ public sealed class TestRowUpdaterCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicUpdateByIdTwice()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();

@@ -77,7 +77,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MultipleExplicitNulls_AreAllowed()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -91,7 +90,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OmittedNullableUniqueColumn_IsAllowed()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -105,7 +103,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DuplicateNonNullValue_IsStillRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -119,7 +116,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DistinctNonNullValues_RemainLookupable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -139,7 +135,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UpdateValueToNull_FreesTheValueAndCoexistsWithOtherNulls()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -162,7 +157,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UpdateNullToCollidingValue_IsRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -178,7 +172,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DeleteNullRow_DoesNotErrorAndLeavesConstraintIntact()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupUsers();
@@ -199,7 +192,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OrderByNullableUniqueColumn_KeepsNullRows()
     {
         // Sort-elision fence: ORDER BY over a nullable unique column must not silently drop NULL rows.
@@ -215,7 +207,6 @@ public class TestUniqueIndexNullDistinct : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BackfillOverExistingNulls_Succeeds()
     {
         // Build the unique index AFTER inserting rows, including multiple NULLs (coordinator backfill).

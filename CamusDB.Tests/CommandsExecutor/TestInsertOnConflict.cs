@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// with a separate SELECT after the statement committed, so a statement that reports one thing and
 /// stores another fails here.
 /// </summary>
-[NonParallelizable]
 public sealed class TestInsertOnConflict : SharedNodeBaseTest
 {
     // -----------------------------------------------------------------------

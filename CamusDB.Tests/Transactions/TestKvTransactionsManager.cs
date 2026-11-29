@@ -71,7 +71,7 @@ public sealed class TestKvTransactionsManager
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr, KvTableStore store)>
         CreateAsync(string tableId)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
 
@@ -345,7 +345,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_WithTransientMustRetry_RetriesAndSucceeds()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("fault-a/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -390,7 +390,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_WithPersistentMustRetry_ThrowsFinalizeUnresolved_StaysFinalizing()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("fault-b/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -429,7 +429,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_MustRetryThenResolves_CommitsOnSameHandle()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("fault-c/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -467,7 +467,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task RollbackAsync_MustRetryThenResolves_RollsBackOnSameHandle()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("fault-d/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -505,7 +505,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_CapturesRecordAnchor_AndCarriesItOnFinalizeRetry()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("anchor-a/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -543,7 +543,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_BestEffortNullAnchor_LeavesHandleAnchorNull()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("anchor-b/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
@@ -568,7 +568,7 @@ public sealed class TestKvTransactionsManager
     [Test]
     public async Task CommitAsync_SourcesCacheInvalidationFromFrozenServerWorkingSet()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("closeset/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;

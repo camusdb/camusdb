@@ -140,7 +140,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     // ── RENAME TABLE via ExecuteDDLSQL ───────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameTable_NewNameAccessible()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -155,7 +154,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameTable_OldNameRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -173,7 +171,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameTable_DataSurvivesUnderNewName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -188,7 +185,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameTable_MissingNewName_Throws()
     {
         // The parser sees no identifier after TO — a SqlSyntaxError before validation runs.
@@ -204,7 +200,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     // ── RENAME COLUMN via ExecuteDDLSQL ──────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameColumn_NewNameInSchema()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -221,7 +216,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameColumn_OldNameAbsentFromQueryResults()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -240,7 +234,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameColumn_SelfRename_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -254,7 +247,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameColumn_NonExistent_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -270,7 +262,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     // ── RENAME INDEX via ExecuteDDLSQL ───────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameIndex_NewNameInSchema()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -287,7 +278,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameIndex_OldNameRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -303,7 +293,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameIndex_SelfRename_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -317,7 +306,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameIndex_NonExistent_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -333,7 +321,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     // ── Validator guards through the SQL path ────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameTable_SelfRename_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -347,7 +334,6 @@ internal sealed class TestRenameSQL : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteDDLSQL_RenameColumn_TooLongNewName_Throws()
     {
         // Validator rejects NewName > 255 chars; parser accepts long identifiers.

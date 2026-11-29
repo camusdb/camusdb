@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rendered DDL and compare the re-rendered text, which is what a dump-and-restore does.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowCreateTableSequenceDefaults : BaseTest
 {
     private static async Task<List<QueryResultRow>> QueryAsync(CommandExecutor executor, string dbname, string sql)

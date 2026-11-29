@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// failed after the page retry budget, because their owner was the transaction waiting for the scan.
 /// Each test reads more than one 512-row page of freshly written rows, the shape that failed.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestWriteDrivingScanOwnLocks : SharedNodeBaseTest
 {
     private const int Rows = 10_000;

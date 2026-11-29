@@ -36,7 +36,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// that is too wide or too narrow shows as a wrong row. <c>rows_read</c> of the scan must equal
 /// the matching entries: the scan starts at the bound and stops at the end of the prefix.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestEqualityPrefixRangeIndexChoice : SharedNodeBaseTest
 {
     private const int RowCount = 300;

@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// that begins with a digit exactly like a value that begins with a letter. The lookup path must
 /// not treat the constant as numeric because of its first character.
 /// </summary>
-[NonParallelizable]
 public class TestSecondaryIndexDigitLeadingString : SharedNodeBaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupUsersTable()

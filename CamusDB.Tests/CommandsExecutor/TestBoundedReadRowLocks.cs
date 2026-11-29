@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture(KeyValueTransactionLocking.Pessimistic)]
 [TestFixture(KeyValueTransactionLocking.Optimistic)]
-[NonParallelizable]
 internal sealed class TestBoundedReadRowLocks : BaseTest
 {
     private const int Owners = 4;

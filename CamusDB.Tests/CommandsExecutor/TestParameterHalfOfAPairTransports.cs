@@ -43,7 +43,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// of a pair as U+FFFD before the request is sent.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestParameterHalfOfAPairTransports : BaseTest
 {
     private const string Smile = "\U0001F642";

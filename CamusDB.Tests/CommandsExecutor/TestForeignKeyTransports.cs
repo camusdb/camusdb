@@ -272,7 +272,6 @@ internal sealed class ForeignKeyTransportScenarios
 
 /// <summary>Foreign keys through HTTP and gRPC on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyTransports : BaseTest
 {
     [Test] public Task CreateTableOverHttpAddsTheForeignKey() => Host().CreateTableOverHttpAddsTheForeignKey();
@@ -286,7 +285,6 @@ public sealed class TestForeignKeyTransports : BaseTest
 
 /// <summary>Foreign keys through HTTP and gRPC on a cluster-mode engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyTransportsCluster : SharedNodeBaseTest
 {
     [Test] public Task CreateTableOverHttpAddsTheForeignKey() => Host().CreateTableOverHttpAddsTheForeignKey();

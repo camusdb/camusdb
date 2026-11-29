@@ -627,7 +627,6 @@ public abstract class FloatSpecialValueTests : BaseTest
 
 /// <summary>The float rule on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestFloatSpecialValues : FloatSpecialValueTests;
 
 /// <summary>
@@ -635,7 +634,6 @@ public sealed class TestFloatSpecialValues : FloatSpecialValueTests;
 /// infinity travels in a schema-change payload) and a write runs through the cluster commit path.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestFloatSpecialValuesCluster : FloatSpecialValueTests
 {
     private EmbeddedKahuna? node;

@@ -36,11 +36,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// server itself writes it, and check that the begun transaction carries it as its
 /// statement-timestamp floor with all three HLC components. The commit of an explicit transaction
 /// returns its token too, so a client can floor its next transaction on it.
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestHttpStartTransactionCausalToken : BaseTest
 {
     /// <summary>The JSON options of an ASP.NET Core MVC app: camelCase names, as a client receives them.</summary>

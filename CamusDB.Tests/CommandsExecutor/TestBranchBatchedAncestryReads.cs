@@ -34,8 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// ids survive, and a unique key that already exists in an ancestor is still a duplicate.
 /// </para>
 /// </summary>
-// Serial: boots an embedded Kahuna node per test, like the sibling branch fixtures.
-[NonParallelizable]
 internal sealed class TestBranchBatchedAncestryReads : BaseTest
 {
     private static string NewName() => "db_" + Guid.NewGuid().ToString("n");
@@ -85,7 +83,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// repeated id, and an id that exists nowhere.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchGetRowsBatch_MatchesPerRowGetRow_AcrossAncestryLevels()
     {
         (string rootName, DatabaseDescriptor rootDb, CommandExecutor executor) =
@@ -176,7 +173,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// break by carrying an already-answered position into the next level.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchGetRowsBatch_TombstoneAtOneLevelSuppressesOlderValue()
     {
         (string rootName, DatabaseDescriptor rootDb, CommandExecutor executor) =
@@ -221,7 +217,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// The result must not depend on the page size.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchIndexScan_ReturnsInheritedRows_AtEveryPageSize()
     {
         List<string>? reference = null;
@@ -279,7 +274,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// reject it, and must still accept a key whose ancestor entry was tombstoned in the branch.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchInsert_UniqueKeyInheritedFromAncestor_IsRejected()
     {
         (string rootName, DatabaseDescriptor rootDb, CommandExecutor executor) =
@@ -316,7 +310,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// for every row of a multi-row statement.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchInsert_TombstonedInheritedUniqueKey_IsReusable()
     {
         (string rootName, DatabaseDescriptor rootDb, CommandExecutor executor) =
@@ -356,7 +349,6 @@ internal sealed class TestBranchBatchedAncestryReads : BaseTest
     /// Moving several rows onto free codes must succeed; moving one onto an inherited code must fail.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchUpdate_ResolvesInheritedUniqueKeys()
     {
         (string rootName, DatabaseDescriptor rootDb, CommandExecutor executor) =

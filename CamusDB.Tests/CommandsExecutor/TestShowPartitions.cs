@@ -27,11 +27,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// endpoint, as <c>EmbeddedKahuna.BuildSpan</c> reports for <c>SHOW RANGES</c>. The cluster behavior
 /// (leaders that differ by node, partitions a node does not host, a leadership transfer) is in
 /// <c>TestClusterShowPartitions</c>.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowPartitions : BaseTest
 {
     /// <summary>More than one data partition, so the order and the per-partition values are tested.</summary>

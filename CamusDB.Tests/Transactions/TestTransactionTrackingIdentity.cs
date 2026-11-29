@@ -38,7 +38,7 @@ public sealed class TestTransactionTrackingIdentity
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr)> CreateAsync(
         string tag, CamusDBOptions? options = null, bool withLocalMinter = true)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 

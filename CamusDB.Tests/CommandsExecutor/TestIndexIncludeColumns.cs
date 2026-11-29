@@ -26,9 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// DDL surface (metadata only): parsing, validation, persistence of <c>IncludeColumnIds</c>, and
 /// re-resolution to <c>IncludeColumns</c> after a close/reopen.
 /// </summary>
-// Serial: boots an embedded Kahuna node per test. Running node-booting fixtures concurrently
-// multiplies live nodes and is what exhausted memory in the suite before they were serialized.
-[NonParallelizable]
 internal sealed class TestIndexIncludeColumns : BaseTest
 {
     private const string TableName = "orders";
@@ -97,7 +94,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateIndexWithInclude_PopulatesIncludeColumns()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersTable();
@@ -113,7 +109,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task IncludeColumns_SurviveCloseReopen()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -137,7 +132,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UniqueIndexWithInclude_PopulatesIncludeColumns()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -154,7 +148,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Covered reads (rows_read == 0) ───────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task CoveredRangeScan_ReturnsIncludeValues_WithZeroRowFetches()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -176,7 +169,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CoveredUniqueLookup_ReturnsIncludeValues_WithZeroRowFetches()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -197,7 +189,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NotCovered_FetchesRow_WhenProjectingNonIncludedColumn()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -218,7 +209,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UpdateTouchingIncludeColumn_RefreshesCoveredRead()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -240,7 +230,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task UpdateTouchingIncludeColumn_UniqueIndex_RefreshesCoveredRead()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -265,7 +254,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Inline CREATE TABLE + SHOW rendering ─────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task InlineCreateTableKey_WithInclude_CreatesCoveringIndex()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -279,7 +267,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task InlineCreateTableKey_Include_RejectsKeyOverlap()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -290,7 +277,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowCreateTable_RendersInclude_AndReparses()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -313,7 +299,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowIndexes_RendersIncludeColumn()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -328,7 +313,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Validation ──────────────────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Include_RejectsColumnAlsoInKey()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -340,7 +324,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Include_RejectsUnknownColumn()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -352,7 +335,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Include_RejectsDuplicateColumn()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -364,7 +346,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Include_RejectsDirection()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -378,7 +359,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Backfill / restart / drop-column ─────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Backfill_OverExistingRows_CoveredReadReturnsIncludeValues()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -399,7 +379,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Backfill_WithNullIncludeValue_CoveredReadReturnsNull()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -422,7 +401,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Restart_CoveredReadStillWorks()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -443,7 +421,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DropColumn_UsedByInclude_IsRejected()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -463,7 +440,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     /// reopen. This exercises the full path: rename, then DML, then close/reopen, then covered reads.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task RenameCoveringIndex_PreservesInclude_AcrossDmlAndReopen()
     {
         (string dbname, _, CommandExecutor executor) = await CreateOrdersTable();
@@ -518,7 +494,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Covered_ProjectingOnlyTrailingInclude_SkipsEarlierIncludes()
     {
         (string dbname, CommandExecutor executor) = await CreateWideCoveringTable();
@@ -535,7 +510,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Covered_ProjectingMiddleInclude_SkipsAroundIt()
     {
         (string dbname, CommandExecutor executor) = await CreateWideCoveringTable();
@@ -551,7 +525,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Covered_ProjectingOnlyKeyColumn_DoesNotDecodeAnyInclude()
     {
         (string dbname, CommandExecutor executor) = await CreateWideCoveringTable();
@@ -570,7 +543,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Limits (E3): column-count and payload-byte ceilings ──────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ColumnCountLimit_RejectsIndex_ExceedingKeyPlusIncludeCeiling()
     {
         // key(1) + include(2) = 3, one past this engine's ceiling of 2.
@@ -584,7 +556,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ColumnCountLimit_RejectsInlineCreateTableIndex()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase(Options with { MaxIndexColumns = 2 });
@@ -597,7 +568,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task PayloadByteLimit_RejectsInsert_WithOversizedIncludeTuple()
     {
         // An 8-byte payload ceiling — even a short status string encodes larger than that.
@@ -623,7 +593,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     // ── Lazy DML serialization (E5) ──────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_NullUniqueKey_DoesNotSerializeOrCheckIncludePayload()
     {
         // An 8-byte payload ceiling — any real 'big' string encodes larger than that.
@@ -653,7 +622,6 @@ internal sealed class TestIndexIncludeColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Update_UnrelatedColumn_LeavesCoveredReadCorrect()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();

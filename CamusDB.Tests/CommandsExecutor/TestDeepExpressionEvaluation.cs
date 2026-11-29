@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// run the real SQL entry points, against a table that holds rows so the per-row evaluators run, and
 /// assert the rows — a pass means the process survived <em>and</em> the answer is right.</para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestDeepExpressionEvaluation : BaseTest
 {
     /// <summary>Far past the measured overflow of the old left-deep evaluators (about 6,500 terms).</summary>

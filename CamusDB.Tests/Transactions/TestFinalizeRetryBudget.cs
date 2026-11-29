@@ -76,7 +76,7 @@ public sealed class TestFinalizeRetryBudget
     private static async Task<(EmbeddedKahuna node, UnresolvedFinalizeKahuna kahuna, KvTransactionsManager mgr)> CreateAsync(
         string tag, int finalizeRetryBudgetMs)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 
@@ -128,7 +128,7 @@ public sealed class TestFinalizeRetryBudget
     [NonParallelizable]
     public async Task ACommittedTransactionLeavesNothingUnfinished()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await using EmbeddedKahuna __ = node;
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("FB-03/warmup", CancellationToken.None);

@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>Cluster mode here; <see cref="TestRenameColumnAcrossReopenStandalone"/> runs every case in
 /// standalone mode.</para>
 /// </summary>
-[NonParallelizable]
 public class TestRenameColumnAcrossReopen : SetOperationsTestBase
 {
     private static async Task<DatabaseDescriptor> Reopen(CommandExecutor executor, string dbname)
@@ -146,7 +145,6 @@ public class TestRenameColumnAcrossReopen : SetOperationsTestBase
 }
 
 /// <summary>Every <see cref="TestRenameColumnAcrossReopen"/> case in standalone mode.</summary>
-[NonParallelizable]
 public sealed class TestRenameColumnAcrossReopenStandalone : TestRenameColumnAcrossReopen
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

@@ -52,7 +52,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// short list and scans for a long one, so each test walks the list size across that switch.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIdParameterAgainstUuidColumn : BaseTest
 {
     private static readonly int[] Percentages = [1, 2, 10, 25, 49, 50, 51, 75, 100];

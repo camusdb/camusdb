@@ -143,7 +143,6 @@ internal static class ForeignKeyPrivilegeScenarios
 
 /// <summary>Foreign-key privileges on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestForeignKeyPrivileges : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => ForeignKeyPrivilegeScenarios.WithAuthentication(defaults);
@@ -160,7 +159,6 @@ internal sealed class TestForeignKeyPrivileges : BaseTest
 
 /// <summary>Foreign-key privileges on a cluster-mode engine: the check runs before a forward to the leader.</summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestForeignKeyPrivilegesCluster : SharedNodeBaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => ForeignKeyPrivilegeScenarios.WithAuthentication(defaults);

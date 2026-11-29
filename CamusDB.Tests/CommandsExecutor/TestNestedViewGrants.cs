@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// was replaced.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestNestedViewGrants : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

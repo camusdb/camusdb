@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// row, so several tests return columns that are in no index and not in the WHERE: those values must
 /// come back, not NULL.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDeleteReturning : SharedNodeBaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupRobots(CamusDBOptions? options = null)

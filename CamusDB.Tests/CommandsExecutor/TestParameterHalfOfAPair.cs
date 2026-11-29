@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// metadata as UTF-8, so half of a pair in one reaches the test as U+FFFD.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestParameterHalfOfAPair : BaseTest
 {
     private const string Smile = "\U0001F642";

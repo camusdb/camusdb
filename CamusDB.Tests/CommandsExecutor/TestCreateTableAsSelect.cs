@@ -90,7 +90,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreatesTableAndLoadsEveryRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 4);
@@ -118,7 +117,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// key is an oid that is present, non-null and distinct per row.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestDerivedColumnTypesAndSynthesizedKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 3);
@@ -151,7 +149,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// The fallback must also avoid <c>_id</c>, which the create-table validator reserves.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestSynthesizedKeyAvoidsCollisionWithProjectedId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -178,7 +175,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestAggregateSourceTypesTheColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 5);
@@ -198,7 +194,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestWithNoDataCreatesAnEmptyTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 4);
@@ -221,7 +216,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestWithDataIsTheDefaultAndMayBeExplicit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 3);
@@ -241,7 +235,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// by pointing the source at the target itself, which would otherwise copy rows into it.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestIfNotExistsOverExistingTableDoesNothing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 4);
@@ -263,7 +256,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreatingAnExistingTableWithoutIfNotExistsFails()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -282,7 +274,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUnaliasedExpressionIsRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -305,7 +296,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestNullProjectionIsRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -322,7 +312,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDuplicateOutputNamesAreRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -343,7 +332,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// The statement is refused with an explanation rather than creating odd columns.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestSelectStarOverJoinIsRejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -383,7 +371,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// An explicit, aliased projection over a join is the supported form and must work.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestAliasedJoinProjectionIsSupported()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 3);
@@ -444,7 +431,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// the new table, which is what standard CTAS does.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestConstraintsAndIndexesAreNotInherited()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -475,7 +461,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// that the copy cannot fit.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestFailedLoadDropsTheTableItCreated()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
@@ -539,7 +524,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// statement to whichever one they use for those.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestReachableThroughTheNonQueryEndpoint()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 3);
@@ -561,7 +545,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// predating this test's database yields an empty (but correctly shaped) table.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestAsOfSystemTimeSourceIsAccepted()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 2);
@@ -586,7 +569,6 @@ public sealed class TestCreateTableAsSelect : SharedNodeBaseTest
     /// persisted, not just registered in memory.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestCreatedTableSurvivesReopen()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSource(rows: 3);

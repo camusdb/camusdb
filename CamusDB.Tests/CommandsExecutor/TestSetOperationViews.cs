@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>Cluster mode here; <see cref="TestSetOperationViewsStandalone"/> runs every case in
 /// standalone mode.</para>
 /// </summary>
-[NonParallelizable]
 public class TestSetOperationViews : SetOperationsTestBase
 {
     private static async Task<CamusDBException> DdlFails(
@@ -232,7 +231,6 @@ public class TestSetOperationViews : SetOperationsTestBase
 }
 
 /// <summary>Every <see cref="TestSetOperationViews"/> case in standalone mode.</summary>
-[NonParallelizable]
 public sealed class TestSetOperationViewsStandalone : TestSetOperationViews
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

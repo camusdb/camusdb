@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// check two things: the answers equal those of the equivalent <c>IN</c> form, NULL cases included,
 /// and the rendered form re-parses where text is stored (a CHECK constraint and a view body).
 /// </summary>
-[NonParallelizable]
 public sealed class TestQuantifiedComparisons : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

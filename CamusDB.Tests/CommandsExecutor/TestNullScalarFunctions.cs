@@ -105,7 +105,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_NonNullColumn_ReturnsColumnValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -119,7 +118,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_NullColumn_ReturnsFallback()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -133,7 +131,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_VariadicAllNull_ReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -146,7 +143,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_VariadicPicksFirst()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -159,7 +155,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_NullableLiteralFirst_ReturnsSecond()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -173,7 +168,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task IfNull_NonNullColumn_ReturnsColumnValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -186,7 +180,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task IfNull_NullColumn_ReturnsFallback()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -199,7 +192,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Nvl_Alias_WorksIdenticallyToIfNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -212,7 +204,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_IntegerColumn_NullableFallback()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -228,7 +219,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_MixedNumericAndString_ThrowsInvalidInput()
     {
         // Integer64 + String is an incompatible mix: inference rejects it so the declared
@@ -244,7 +234,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_MixedIdAndString_ThrowsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -258,7 +247,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_MixedNumericAndString_InDerivedTable_ThrowsInvalidInput()
     {
         // The derived-table path calls InferReturnType statically at schema-build time,
@@ -274,7 +262,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_NullFirstArg_ColumnSuppliesValue_TypeMatches()
     {
         // NULL + Integer64: inference skips the Null arg, infers Integer64 — no WiderType call.
@@ -289,7 +276,6 @@ public class TestNullScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Coalesce_MixedNumeric_IntegerAndFloat_CoercedToFloat()
     {
         // COALESCE(score, 3.5): inferred return type is Float64 (widest). When score is non-null

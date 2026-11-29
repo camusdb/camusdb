@@ -90,7 +90,6 @@ public class TestDivisionExpr : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Division_IntegerByInteger_TruncatesToInteger()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -104,7 +103,6 @@ public class TestDivisionExpr : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Division_FloatByFloat_ReturnsFloat()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -118,7 +116,6 @@ public class TestDivisionExpr : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Division_LiteralInteger_Works()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -132,7 +129,6 @@ public class TestDivisionExpr : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Division_ByZeroInteger_Throws()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTable();
@@ -145,7 +141,6 @@ public class TestDivisionExpr : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Division_ChainedWithAdd_Parses()
     {
         // (a / b) + 1  — tests operator precedence and chaining

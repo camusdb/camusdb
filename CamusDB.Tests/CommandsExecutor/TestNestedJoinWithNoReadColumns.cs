@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 internal sealed class TestNestedJoinWithNoReadColumns : BaseTest
 {
     [Test]
-    [NonParallelizable]
     public async Task ThreeCrossJoinsThatReadOnlyTheLastTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -43,7 +42,6 @@ internal sealed class TestNestedJoinWithNoReadColumns : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task APaddedRightJoinUnderACrossJoin()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

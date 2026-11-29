@@ -97,7 +97,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     // ── string(N) on INSERT ───────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_InsertAtLimit_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedString(10);
@@ -113,7 +112,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_InsertOverLimit_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedString(10);
@@ -133,7 +131,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_InsertNull_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedString(5);
@@ -150,7 +147,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     // ── bare string — DefaultStringMaxLength ─────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BareString_InsertAtDefaultLimit_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithBareString();
@@ -166,7 +162,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BareString_InsertOverDefaultLimit_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithBareString();
@@ -185,7 +180,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     // ── bare bytes — DefaultBytesMaxLength ────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BareBytes_InsertAtDefaultLimit_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithBareBytes();
@@ -201,7 +195,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BareBytes_InsertOverDefaultLimit_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithBareBytes();
@@ -219,7 +212,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BareBytes_InsertNull_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithBareBytes();
@@ -236,7 +228,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     // ── bytes(N) on INSERT ────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_InsertAtLimit_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedBytes(3072);
@@ -251,7 +242,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_InsertOverLimit_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedBytes(3072);
@@ -268,7 +258,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_InsertUnderLimit_Succeeds()
     {
         // The declared size is a ceiling, not an exact width. A shorter value is accepted here;
@@ -287,7 +276,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     // ── UPDATE path ───────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_UpdateWithinBound_Succeeds()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedString(20);
@@ -305,7 +293,6 @@ internal sealed class TestLengthEnforcement : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_UpdateOverBound_Throws()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupWithSizedString(20);

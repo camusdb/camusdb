@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>pi()</c> are compared exactly, because their exactness is the behavior under test.
 /// </para>
 /// </summary>
-[NonParallelizable]
 public sealed class TestTrigonometricFunctions : SharedNodeBaseTest
 {
     private const string Infinity = "CAST('Infinity' AS float64)";

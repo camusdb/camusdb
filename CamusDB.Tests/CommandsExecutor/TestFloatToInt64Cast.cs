@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// Everything is driven through SQL tickets.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestFloatToInt64Cast : BaseTest
 {
     /// <summary>The largest double below one half. Adding 0.5 and then taking the floor gives 1 for it.</summary>

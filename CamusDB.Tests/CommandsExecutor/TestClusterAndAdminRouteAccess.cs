@@ -37,7 +37,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// active in that database on the node, so it is not a read-only convenience.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestClusterAndAdminRouteAccess : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

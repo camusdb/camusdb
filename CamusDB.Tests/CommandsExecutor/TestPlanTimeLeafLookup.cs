@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// share it priced.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestPlanTimeLeafLookup : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

@@ -46,7 +46,7 @@ public sealed class TestIsolationLevelPlumbing
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr)> CreateAsync(
         string tag, CamusDBOptions? options = null)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
         return (node, new KvTransactionsManager(node.Kahuna, options ?? TransactionOptions));
@@ -385,7 +385,7 @@ public sealed class TestIsolationLevelPlumbing
     [Test]
     public async Task ApplyLocking_BeforeStatement_ChangesLockingMode()
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync("locking-apply/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;

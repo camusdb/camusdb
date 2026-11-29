@@ -43,11 +43,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the write was lost. Now the statement fails with <see cref="CamusDBErrorCodes.ReadOnlyTransaction"/>
 /// (HTTP 400; gRPC <c>FAILED_PRECONDITION</c> with the code in the trailer), the commit of an explicit
 /// transaction fails, and the table is unchanged.
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestReadOnlyTransactionTransports : BaseTest
 {
     private static readonly JsonSerializerOptions WireJson = new()

@@ -36,7 +36,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// and a conditional reads it as an unknown type.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestConditionalFunctionCallTypes : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

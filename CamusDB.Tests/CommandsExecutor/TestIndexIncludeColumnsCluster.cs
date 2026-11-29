@@ -72,7 +72,6 @@ internal sealed class TestIndexIncludeColumnsCluster : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ClusterCreateIndexWithInclude_ReplicatesMetadata_AndCoversReads()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -117,7 +116,6 @@ internal sealed class TestIndexIncludeColumnsCluster : SharedNodeBaseTest
     /// change and used after publish" window the review flagged as unverified.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Follower_PreOpenedTable_SeesIncludeMetadata_AfterLeaderCreatesIndex()
     {
         (string dbname, _, CommandExecutor leader) = await CreateDatabase();

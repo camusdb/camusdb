@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rows, <c>score</c> runs from 0 to 999, and only <c>year</c> has an index.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestAnalyzeNonIndexedColumns : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

@@ -147,7 +147,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteUpdateNoConditions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -186,7 +185,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteUpdateMatchOne()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -224,7 +222,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteUpdateMatchOnePlaceholders()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -266,7 +263,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteUpdateNoMatches()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -304,7 +300,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteUpdateIncrement()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -342,7 +337,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteDeleteNoConditions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -375,7 +369,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteDeleteMatchesAll()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -408,7 +401,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteDeleteMatche1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -441,7 +433,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWithMixedCaseIdentifiers()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -468,7 +459,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableWithMixedCaseIdentifiers()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -513,7 +503,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     // DELETE LIMIT tests
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteLimit1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -545,7 +534,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteLimitZeroDeletesNothing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -577,7 +565,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteLimitExceedsMatchCount()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -610,7 +597,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteLimitParameterized()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -644,7 +630,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     // UPDATE LIMIT tests
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateLimit1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -676,7 +661,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateLimitZeroUpdatesNothing()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -708,7 +692,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateLimitLeavesOtherRowsIntact()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -752,7 +735,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     // Index integrity after limited delete/update
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteLimitIndexIntegrity()
     {
         // Table with a unique index on 'name'; limited delete must leave untouched rows queryable
@@ -829,7 +811,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateLimitIndexIntegrity()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -908,7 +889,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     // No-limit regression — existing DELETE/UPDATE behavior unchanged
 
     [Test]
-    [NonParallelizable]
     public async Task TestDeleteWithoutLimitStillDeletesAllMatches()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -929,7 +909,6 @@ public sealed class TestExecuteSql : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateWithoutLimitStillUpdatesAllMatches()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();

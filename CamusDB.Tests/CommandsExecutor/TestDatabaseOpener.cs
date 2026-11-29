@@ -24,7 +24,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 public sealed class TestDatabaseOpener : BaseTest
 {    
     [Test]
-    [NonParallelizable]
     public async Task TestOpenDatabase()
     {
         (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase();
@@ -44,7 +43,6 @@ public sealed class TestDatabaseOpener : BaseTest
     /// other databases on the same node must remain usable.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task ClusterMode_CloseOneDatabase_OtherDatabaseStillWorks()
     {
         await using EmbeddedKahuna clusterNode = new(new EmbeddedKahunaOptions

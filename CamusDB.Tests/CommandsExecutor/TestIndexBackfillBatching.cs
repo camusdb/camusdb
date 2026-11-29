@@ -110,7 +110,6 @@ internal sealed class TestIndexBackfillBatching : BaseTest
     /// after the first batch would lose.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task BackfillAcrossBatches_IndexesEveryRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -153,7 +152,6 @@ internal sealed class TestIndexBackfillBatching : BaseTest
     /// is removed the same index builds cleanly and indexes every row.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UniqueBackfillAcrossBatches_RejectsDuplicateAndLeavesNoIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

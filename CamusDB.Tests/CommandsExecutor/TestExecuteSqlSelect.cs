@@ -254,7 +254,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGenericWhere()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -275,7 +274,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereBool()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -296,7 +294,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereBool2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -320,7 +317,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereBool3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -344,7 +340,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereBool4()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -368,7 +363,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsInteger()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -393,7 +387,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsInteger2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -418,7 +411,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsString()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -441,7 +433,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsString2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -464,7 +455,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnNotEqualsInteger()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -487,7 +477,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnNotEqualsInteger2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -510,7 +499,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsIntegerOr()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -533,7 +521,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnEqualsIntegerOr2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -556,7 +543,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnGreaterInteger()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -579,7 +565,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereColumnLessInteger()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -602,7 +587,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereEqualsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -623,7 +607,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereEqualsNull2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -644,7 +627,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereEqualsId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectIds) = await SetupBasicTable();
@@ -668,7 +650,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereEqualsId2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectIds) = await SetupBasicTable();
@@ -692,7 +673,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereLike()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -716,7 +696,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereLike2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -740,7 +719,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereLike3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -764,7 +742,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereLike4()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -788,7 +765,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereILike()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -812,7 +788,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectWhereILike2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -836,7 +811,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -865,7 +839,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
 
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -892,7 +865,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -919,7 +891,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy4()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -946,7 +917,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderByThreeColumns()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -989,7 +959,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy5()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1016,7 +985,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderBy6()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1043,7 +1011,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectBoundParameters1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1067,7 +1034,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregate1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1093,7 +1059,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregate2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1119,7 +1084,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateWithConditions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1145,7 +1109,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateSum()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1169,7 +1132,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateSumWithConditions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1193,7 +1155,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateAverage()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1217,7 +1178,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateMinMax()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1254,7 +1214,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateWithAlias()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1278,7 +1237,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectProjection1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1310,7 +1268,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectProjectionWithSingleTableAlias()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1342,7 +1299,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectProjection2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1375,7 +1331,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectProjection3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1408,7 +1363,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectProjectionAlias1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1441,7 +1395,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1464,7 +1417,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1487,7 +1439,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1510,7 +1461,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit4()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1537,7 +1487,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit5()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectIds) = await SetupBasicTable();
@@ -1562,7 +1511,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit6()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1588,7 +1536,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectLimit7()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1615,7 +1562,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectForceIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1637,7 +1583,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectSecondaryIndexEqualityScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithYearIndex();
@@ -1660,7 +1605,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectRangePredicateExactRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1686,7 +1630,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectBetweenPredicateExactRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1712,7 +1655,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectSecondaryIndexRangeScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithYearIndex();
@@ -1738,7 +1680,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCompositeIndexEqualityScan()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithCompositeIndex();
@@ -1775,7 +1716,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCompositeIndexPrefixRangeDoesNotLeakLaterPrefixValues()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithCompositeIndex();
@@ -1811,7 +1751,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNonUniqueStringIndexEqualityDoesNotScanSuffixKeys()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupNamedRobotsWithNameIndex();
@@ -1846,7 +1785,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateCountWithAlias()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1870,7 +1808,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderByLimitExactRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1895,7 +1832,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectIsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1916,7 +1852,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectIsNotNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -1939,7 +1874,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectIsNullAll()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithNulls();
@@ -1962,7 +1896,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectIsNotNullNone()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithNulls();
@@ -2128,7 +2061,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByOrderByGroupColumnNotInSelect()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2157,7 +2089,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByOrderByAggregateAlias()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2182,7 +2113,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByOrderByAggregateExpression()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2205,7 +2135,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByRoleOnly()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2228,7 +2157,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByRoleCount()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2257,7 +2185,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByAndOrderByOrdinals()
     {
         RobotsUserRobotsFixture fixture = await SetupRobotsAndUserRobots();
@@ -2280,7 +2207,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByHavingAggregateAlias()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2305,7 +2231,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByHavingAggregateExpression()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2328,7 +2253,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByHavingGroupKey()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2350,7 +2274,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByHavingRunsAfterWhere()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2373,7 +2296,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateOnlyHavingAlias()
     {
         (_, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -2427,7 +2349,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateOnlyHavingExpression()
     {
         (_, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -2476,7 +2397,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByEnabledSumAvg()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -2507,7 +2427,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectGroupByCountNullHandling()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithNulls();
@@ -2534,7 +2453,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinPending()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2570,7 +2488,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinWithWherePushdown()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2595,7 +2512,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinWithMixedOnAndWherePredicates()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2620,7 +2536,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinCountStar()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2642,7 +2557,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinGroupByRoleCount()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2667,7 +2581,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinIndexedMatchesNestedLoop()
     {
         const string sql =
@@ -2704,7 +2617,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectScalarSubqueryInWhere()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -2726,7 +2638,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectScalarSubqueryZeroRowsReturnsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -2747,7 +2658,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectScalarSubqueryMultipleRowsThrows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -2768,7 +2678,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInSubquery()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2784,7 +2693,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInSubqueryMultipleColumnsThrows()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -2806,7 +2714,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotInSubqueryExcludesMatchingRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -2854,7 +2761,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotInSubqueryEmptyReturnsAllRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -2891,7 +2797,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotInSubqueryNullInSubqueryFiltersUnknownRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -2938,7 +2843,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotInSubqueryMatchingValueStillFilteredWhenSubqueryContainsNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -2984,7 +2888,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotInSubqueryMultipleColumnsThrows()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3006,7 +2909,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectExistsSubquery()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3023,7 +2925,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectExistsSubqueryCorrelatedToOuterDerivedTable()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3038,7 +2939,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectUncorrelatedExistsSelectStar()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3051,7 +2951,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectUncorrelatedExistsMultiColumnProjection()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3081,7 +2980,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotExistsCorrelatedSubquery()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3109,7 +3007,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotExistsCorrelatedSubqueryWithParameter()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3129,7 +3026,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectExistsAndNotExistsCorrelatedComposite()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3148,7 +3044,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotOverOrWithCorrelatedExists()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3166,7 +3061,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotExistsUncorrelatedSubquery()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3181,7 +3075,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectNotOverNonBooleanWithCorrelatedExistsThrows()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3208,7 +3101,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExplainNotExistsCorrelatedSubquery()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3227,7 +3119,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectJoinAggregatedDerivedTable()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3254,7 +3145,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectFromDerivedTableOnly()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3272,7 +3162,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectFromDerivedTableOnlyWithUnqualifiedWhere()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3287,7 +3176,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectFromDerivedTableOnlyWithQualifiedWhere()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3302,7 +3190,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDerivedTableJoinBaseTable()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3328,7 +3215,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectJoinDerivedTableWithDerivedWherePushdown()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3460,7 +3346,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCommaJoinMatchesExplicitJoin()
     {
         RobotsUserRobotsFixture fixture = await SetupRobotsAndUserRobots();
@@ -3485,7 +3370,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCommaJoinWithSingleSourceFilter()
     {
         RobotsUserRobotsFixture fixture = await SetupRobotsAndUserRobots();
@@ -3503,7 +3387,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCommaJoinIndexedMatchesNestedLoop()
     {
         RobotsUserRobotsFixture nestedLoopFixture = await SetupRobotsAndUserRobots(indexRobotsId: false);
@@ -3526,7 +3409,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectCommaJoinWithAliasedProjection()
     {
         RobotsUserRobotsFixture fixture = await SetupRobotsAndUserRobots();
@@ -3599,7 +3481,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctSingleColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3622,7 +3503,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctMultiColumnTuple()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3650,7 +3530,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctNullDuplicates()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3672,7 +3551,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctOrderByLimitAfterDedup()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3694,7 +3572,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctOrderByNonProjectedColumn_throwsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3715,7 +3592,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctOrderByProjectedColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDistinctDupItems();
@@ -3738,7 +3614,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctStarRemovesExactDuplicates()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -3768,7 +3643,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     /// positional reader the same value at both ordinals.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDuplicateAliasKeepsBothValues()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -3801,7 +3675,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     /// columns, as the select list asked for, and both hold the column's value.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectSameColumnTwiceHasTwoOutputColumns()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) = await SetupBasicTable();
@@ -3831,7 +3704,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateCountWithLimitCountsAllRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -3854,7 +3726,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateSumWithLimitOffsetOnOutputRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -3877,7 +3748,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectAggregateOffsetSkipsTheOutputRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -3899,7 +3769,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectInnerJoinAggregateWithLimitCountsAllRows()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3921,7 +3790,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOffsetWithoutLimit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -3942,7 +3810,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectOrderByOffsetWithoutLimit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -3967,7 +3834,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectJoinAliasCaseInsensitiveQualifiedColumns()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
@@ -3996,7 +3862,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectDistinctOnDescendingIndexHonorsOrderBy()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -4082,7 +3947,6 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSelectJoinDuplicateAliasDifferentCaseRejected()
     {
         AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();

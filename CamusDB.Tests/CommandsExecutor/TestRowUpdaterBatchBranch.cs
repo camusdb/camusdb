@@ -29,9 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// ancestry probe (<c>ResolveBranchUniqueFlagsBatchAsync</c>), and branch writes must stay isolated from
 /// the ancestor. The root-only tests in <see cref="TestRowUpdaterBatch"/> never take this path.
 /// </summary>
-// Serial: boots an embedded Kahuna node per test. Running node-booting fixtures concurrently
-// multiplies live nodes and is what exhausted memory in the suite before they were serialized.
-[NonParallelizable]
 internal sealed class TestRowUpdaterBatchBranch : BaseTest
 {
     private static string NewName() => "db_" + Guid.NewGuid().ToString("n");
@@ -94,7 +91,6 @@ internal sealed class TestRowUpdaterBatchBranch : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchUpdate_NonIndexedColumn_MultipleRows_SpanningChunks_RootUnchanged()
     {
         // Non-indexed column update on a branch, forced into chunks. Exercises the branch row-blob
@@ -123,7 +119,6 @@ internal sealed class TestRowUpdaterBatchBranch : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchUpdate_UniqueIndex_MultiRowChunk_BranchIsolatedFromRoot()
     {
         // Unique-index update on a branch across multiple chunks with distinct per-row values.
@@ -157,7 +152,6 @@ internal sealed class TestRowUpdaterBatchBranch : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BranchBatchUpdate_UniqueIndex_DuplicateAgainstInheritedValue_Throws()
     {
         // A branch row updated to a unique value that exists only in the ancestor (never touched on

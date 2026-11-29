@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// delta by delta, so the property that matters is that it never drifts from the forward lists it is
 /// derived from: after any DDL, and after a reopen, it equals an index rebuilt from those lists.
 /// </summary>
-[NonParallelizable]
 public sealed class TestViewDependencyIndex : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

@@ -76,7 +76,7 @@ public sealed class TestOptimisticLockAudit
 
     private static async Task<(EmbeddedKahuna node, CountingKahuna stub, KvTableStore store)> CreateStoreAsync(string tableId)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         CountingKahuna stub = new(node.Kahuna);

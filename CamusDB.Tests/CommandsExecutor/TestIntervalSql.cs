@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// a string. Each expected value follows the PostgreSQL rules.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIntervalSql : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

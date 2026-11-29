@@ -70,7 +70,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     // ── octet_length ──────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task OctetLength_Bytes_ReturnsByteCount()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -85,7 +84,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OctetLength_String_CountsUtf8BytesNotCharacters()
     {
         // 'áé' is 2 characters and 4 UTF-8 bytes. A character count here would be a real defect,
@@ -103,7 +101,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OctetLength_Null_ReturnsNull()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -116,7 +113,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task OctetLength_RejectsATypeItCannotMeasure()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -134,7 +130,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     // ── vector_dims ───────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task VectorDims_ReturnsElementCount()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -147,7 +142,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task VectorDims_Null_ReturnsNull()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -160,7 +154,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task VectorDims_ByteCountNotDivisibleByFour_RaisesMalformedVector()
     {
         // 3070 bytes would floor to 767 dimensions and quietly satisfy a check written for 767.
@@ -176,7 +169,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task VectorDims_RejectsString()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -191,7 +183,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task VectorDims_FiltersInWhereClause()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -211,7 +202,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     // ── CHECK constraints — the reason both functions exist ───────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Check_VectorDims_AcceptsTheExactWidth()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -225,7 +215,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Check_VectorDims_RejectsAShortVector()
     {
         // 767 floats fit inside bytes(3072), so the column's own maximum accepts this row.
@@ -242,7 +231,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Check_OctetLength_RejectsAShortVector()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -256,7 +244,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Check_VectorDims_NullPassesUnderThreeValuedLogic()
     {
         // vector_dims(NULL) is NULL, so `NULL = 768` is unknown, and a CHECK is violated only on
@@ -273,7 +260,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Check_VectorDims_StillEnforcedAfterCloseAndReopen()
     {
         // The stored condition is text; the AST is re-parsed at table open. A dimension check that
@@ -389,7 +375,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_MatchAnIndependentReference()
     {
         // Fixed seed: a failure must be reproducible.
@@ -411,7 +396,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task L2Distance_OfIdenticalVectorsIsZero()
     {
         float[] elements = RandomElements(new Random(7), 128);
@@ -423,7 +407,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CosineDistance_OfIdenticalVectorsIsZeroAndNeverNegative()
     {
         // Without clamping, rounding can push the similarity a few ulps past 1 and produce a small
@@ -440,7 +423,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CosineDistance_OfOppositeVectorsIsTwo()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupVectorTable();
@@ -450,7 +432,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_RankInTheDocumentedDirection()
     {
         // near is closer to the query than far. L2 and cosine must report near as smaller;
@@ -482,7 +463,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_DoNotOverflowOnExtremeFiniteValues()
     {
         // Every intermediate is widened to double before multiplying. In float, MaxValue squared is
@@ -500,7 +480,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_RejectMismatchedDimensions()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupVectorTable();
@@ -515,7 +494,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_RejectANonFiniteElement()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupVectorTable();
@@ -528,7 +506,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CosineDistance_RejectsAZeroMagnitudeOperand()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupVectorTable();
@@ -542,7 +519,6 @@ internal sealed class TestVectorScalarFunctions : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Metrics_ReturnNullForANullOperand()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupVectorTable();

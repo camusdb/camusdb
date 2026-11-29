@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// with no GROUP BY. Expected values were measured on PostgreSQL 16 and written here by hand, so this
 /// fixture does not compare the engine with itself.
 /// </summary>
-[NonParallelizable]
 public sealed class TestSqlCompatibilityRules : SharedNodeBaseTest
 {
     private async Task<(string, DatabaseDescriptor, CommandExecutor)> Seed()

@@ -42,7 +42,7 @@ public sealed class TestTransactionPriority
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr)> CreateAsync(
         string tag, CamusDBOptions? options = null, EmbeddedKahunaOptions? nodeOptions = null)
     {
-        EmbeddedKahuna node = nodeOptions is null ? new() : new(nodeOptions);
+        EmbeddedKahuna node = nodeOptions is null ? TestNodeDefaults.InMemoryNode() : new(nodeOptions);
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 

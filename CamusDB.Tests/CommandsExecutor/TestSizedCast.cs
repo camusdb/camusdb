@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>varchar(N)</c> does in PostgreSQL. A shorter value and NULL pass through. The size stays in the
 /// stored text of a view, a CHECK constraint and an index expression, across a reopen.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestSizedCast : BaseTest
 {
     private static async Task ExecDDL(CommandExecutor executor, string dbname, string sql)

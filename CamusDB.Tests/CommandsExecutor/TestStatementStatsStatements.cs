@@ -32,7 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// prove the probe exists for statement statistics on its own.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestStatementStatsStatements : BaseTest
 {
     private CamusDBOptions Recording(int maxShapes = 2000) =>

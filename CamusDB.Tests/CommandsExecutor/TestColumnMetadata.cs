@@ -42,7 +42,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── Basic new scalar types ────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task Float32Column_HasCorrectType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -57,7 +56,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesColumn_HasCorrectType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -72,7 +70,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DateColumn_HasCorrectType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -87,7 +84,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DateTimeColumn_HasCorrectType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -104,7 +100,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── string(N) — sized string ──────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_YieldsMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -119,7 +114,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BareString_YieldsNullMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -134,7 +128,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_LargeN_YieldsCorrectMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -148,7 +141,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_ViaAlterAddColumn_YieldsMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -165,7 +157,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── bytes(N) — sized bytes ────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_YieldsMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -180,7 +171,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_ViaAlterAddColumn_YieldsMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -195,7 +185,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BareBytes_YieldsNullMaxLength()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -209,7 +198,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_AboveDefaultCap_IsAcceptedAsTheCeiling()
     {
         // An explicit N is the column ceiling, matching string(N). It is not clamped to
@@ -225,7 +213,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_ZeroSize_IsRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -239,7 +226,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_SizeAboveInt32Range_IsRejected()
     {
         // int.TryParse fails rather than wrapping, so an out-of-range size is a client error.
@@ -254,7 +240,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_ViaAlterAddColumn_ZeroSize_IsRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -275,7 +260,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     [TestCase(ColumnType.Bytes, 0)]
     [TestCase(ColumnType.Bytes, -1)]
     [TestCase(ColumnType.String, 0)]
-    [NonParallelizable]
     public async Task SizedColumn_ViaCreateTableTicket_NonPositiveSize_IsRejected(ColumnType type, int size)
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -299,7 +283,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_ViaAlterTableTicket_ZeroSize_IsRejected()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -314,7 +297,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task MaxLengthOnNonSizedType_ViaTicket_IsIgnored()
     {
         // MaxLength only has meaning for string and bytes. A client that sends one on another type
@@ -341,7 +323,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── array<T> — element type plumbing ─────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayInt64_YieldsArrayTypeAndElementType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -356,7 +337,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayString_YieldsArrayTypeAndStringElementType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -370,7 +350,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayFloat32_YieldsArrayTypeAndFloat32ElementType()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, CatalogsManager catalogs) = await Setup();
@@ -386,7 +365,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── nested array rejection ────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task NestedArray_IsRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -402,7 +380,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── array-in-index rejection ──────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayInPrimaryKey_IsRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -416,7 +393,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayInInlineUniqueConstraint_IsRejected()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -446,7 +422,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     // ── Schema persist/reload round-trip ─────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BytesSized_PersistsAndReloads()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -462,7 +437,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task StringSized_PersistsAndReloads()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();
@@ -479,7 +453,6 @@ internal sealed class TestColumnMetadata : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ArrayColumn_PersistsAndReloads()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor, _) = await Setup();

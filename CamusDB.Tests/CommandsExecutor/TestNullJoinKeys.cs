@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// every second one has no character (a NULL key), five roles per movie.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestNullJoinKeys : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

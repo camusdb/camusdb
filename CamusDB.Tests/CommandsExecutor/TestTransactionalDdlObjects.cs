@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// nothing.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) =>

@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// supplied for identity columns and draws from their sequences instead.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestInsertOverriding : BaseTest
 {
     private const string TableDdl =

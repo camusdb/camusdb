@@ -66,7 +66,6 @@ internal sealed class TestIndexIncludeCoordinatorResume : SharedNodeBaseTest
     /// only on WriteOnly → Public).
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task ResumeDescendingCoveringIndex_ReplicatesDirectionsAndIncludes()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

@@ -48,7 +48,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// transport's decoders expect, in both encodings, including the terminal stats frame.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestQueryFragmentControllerWire : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

@@ -134,7 +134,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndDropColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -212,7 +211,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableFillAndDropColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, _) = await SetupBasicTable();
@@ -285,7 +283,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddExistingColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -346,7 +343,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddNewColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -420,7 +416,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableFillAndAddColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, _) = await SetupBasicTable();
@@ -541,7 +536,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -586,7 +580,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddDuplicatedIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -608,7 +601,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddTwoIndexes()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -652,7 +644,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableFillAndAddIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, _) = await SetupBasicTable();
@@ -718,7 +709,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableFillRepeatedAndAddIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, _) = await SetupTableRepeatedData();
@@ -747,7 +737,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddUniqueIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -775,7 +764,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableFillRepeatedAndAddUniqueIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, _) = await SetupTableRepeatedData();
@@ -801,7 +789,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddDropIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -844,7 +831,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddDropPrimaryKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -873,7 +859,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableAndAddDropPrimaryKeyAndAddItAgain()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -922,7 +907,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     /// AddPrimaryKey tests above bypass the parser, so this exercises ExecuteDDLSQL end to end.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExistingRowsReturnDefaultValueAfterAddColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager _, List<string> _) = await SetupBasicTable();
@@ -972,7 +956,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExistingRowsReturnDefaultValueAfterAddColumnViaSql()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager _, List<string> _) = await SetupBasicTable();
@@ -1022,7 +1005,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestAddColumnWithDefaultValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -1051,7 +1033,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSqlAddColumnWithDefaultValue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -1080,7 +1061,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteSqlAddPrimaryKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager _) = await SetupEmptyTable();
@@ -1119,7 +1099,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestAddColumnNotNullWithDefault()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();
@@ -1149,7 +1128,6 @@ internal sealed class TestTableAlterer : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestAddColumnWithDefaultBeforeNotNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupEmptyTable();

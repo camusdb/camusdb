@@ -30,8 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// otherwise runs. These tests exist to keep that path honest.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test, like the other auth fixtures.
-[NonParallelizable]
 internal sealed class TestMaterializedViewAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

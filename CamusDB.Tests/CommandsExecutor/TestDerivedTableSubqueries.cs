@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>Cluster mode here; <see cref="TestDerivedTableSubqueriesStandalone"/> runs every case in
 /// standalone mode.</para>
 /// </summary>
-[NonParallelizable]
 public class TestDerivedTableSubqueries : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)
@@ -358,7 +357,6 @@ public class TestDerivedTableSubqueries : SharedNodeBaseTest
 }
 
 /// <summary>Every <see cref="TestDerivedTableSubqueries"/> case in standalone mode.</summary>
-[NonParallelizable]
 public sealed class TestDerivedTableSubqueriesStandalone : TestDerivedTableSubqueries
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

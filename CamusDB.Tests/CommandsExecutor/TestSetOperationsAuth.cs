@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// would be a privilege bypass; these tests are the guard against it.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestSetOperationsAuth : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// name rules (a CTE hides a table, sees the CTEs before it, and does not see itself), column lists,
 /// the write statements and a view whose body has a WITH.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestCommonTableExpressions : BaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)

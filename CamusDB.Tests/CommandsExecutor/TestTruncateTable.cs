@@ -155,7 +155,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_EmptiesTheRelationAndKeepsItsIdentity()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -185,7 +184,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_ScansNoRowsAndRetainsTheOldGeneration()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -214,7 +212,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_LeavesTheRelationWritable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(5);
@@ -242,7 +239,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_OfAnEmptyTable_StillMakesANewGeneration()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(0);
@@ -256,7 +252,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_Twice_RetiresTwoDistinctGenerations()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs, string tableId) =
@@ -280,7 +275,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_ViaSql_BothSpellingsReachTheSameExecutor()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(4);
@@ -301,7 +295,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_ExceedsNoMutationLimit()
     {
         // Well above MaxMutationsPerTransaction would take too long to insert here; the point the test
@@ -324,7 +317,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_OfAMissingTable_Fails()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -336,7 +328,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public void Truncate_WithEmptyNames_FailsValidation()
     {
         CommandValidator validator = new(Options);
@@ -346,7 +337,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_InsideAnExplicitTransaction_IsRefused()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(2);
@@ -365,7 +355,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_OfAMaterializedView_IsRefusedAndNamesRefresh()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(3);
@@ -383,7 +372,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_OfAView_IsRefused()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(3);
@@ -404,7 +392,6 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Truncate_LeavesAMaterializedViewStaleAndAPlainViewEmpty()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _, _) = await SetupTableWithRows(6);

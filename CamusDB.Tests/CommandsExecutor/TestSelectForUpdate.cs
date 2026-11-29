@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture(false)]
 [TestFixture(true)]
-[NonParallelizable]
 internal sealed class TestSelectForUpdate : BaseTest
 {
     private const int Jobs = 10;

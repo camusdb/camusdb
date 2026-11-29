@@ -488,7 +488,6 @@ internal sealed class TestJsonbOperators : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EveryOperatorCase_MatchesPostgreSql()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();

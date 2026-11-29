@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// cast does. A timestamp literal takes the text form the cast takes, ISO-8601 UTC such as
 /// <c>2024-02-29T10:30:00Z</c>.
 /// </summary>
-[NonParallelizable]
 public sealed class TestTemporalTypedLiterals : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)

@@ -398,7 +398,6 @@ public abstract class Int64OverflowTests : BaseTest
 
 /// <summary>Integer64 overflow on a standalone engine.</summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestInt64Overflow : Int64OverflowTests;
 
 /// <summary>
@@ -407,7 +406,6 @@ public sealed class TestInt64Overflow : Int64OverflowTests;
 /// statement that overflows stores nothing there too.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestInt64OverflowCluster : Int64OverflowTests
 {
     private EmbeddedKahuna? node;

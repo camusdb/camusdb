@@ -21,7 +21,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// NULL-keyed row carries no unique entry is enforced separately in each. The standalone fixture
 /// alone cannot prove the cluster backfill omits the same rows the planner must account for.
 /// </summary>
-[NonParallelizable]
 public class TestIndexSelectionDifferentialCluster : SharedNodeBaseTest
 {
     private async Task RunCase(string query, string indexDdl, string expected, bool extraRowInGroupOne = false)

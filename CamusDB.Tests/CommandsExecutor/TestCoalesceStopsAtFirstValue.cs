@@ -37,7 +37,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// one is seen. <c>docs/postgresql-differences.md</c> gives the reasons.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCoalesceStopsAtFirstValue : BaseTest
 {
     private static readonly (string Sql, string Expected)[] Constants =

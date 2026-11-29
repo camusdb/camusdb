@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// of a join, and with ANALYZE each level has its row count and its time.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestExplainDerivedTablePlans : SharedNodeBaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)

@@ -43,7 +43,7 @@ public sealed class TestSerializableTransactionDeadline
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr, KvTableStore store)>
         CreateAsync(string tag, int deadlineMs)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 

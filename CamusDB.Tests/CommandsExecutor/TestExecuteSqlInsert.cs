@@ -149,7 +149,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertDiffFieldsAndValues()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -168,7 +167,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertMoreValuesThanFields()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -190,7 +188,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert1()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -231,7 +228,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -275,7 +271,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert3()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -316,7 +311,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert4()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -364,7 +358,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert5()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -405,7 +398,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert6()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTable();
@@ -452,7 +444,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert7()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithDefaults();
@@ -499,7 +490,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert8()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithDefaults();
@@ -546,7 +536,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsert9()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> _) = await SetupBasicTableWithDefaults();
@@ -688,7 +677,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     ///   CREATE TABLE teams (id STRING NOT NULL, code STRING NOT NULL, ..., PRIMARY KEY (id), UNIQUE KEY (code))
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertDuplicateStringPrimaryKeyAcrossTransactions()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -745,7 +733,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// after coordinator loss can reach the durable decision.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertWithDurableDecision()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -780,7 +767,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// implicit point lock, prepare would abort (empty lock set) and the row would never persist.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestOptimisticInsertCommitsAndIsReadable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -816,7 +802,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// the same guarantee the pessimistic path gives, reached by validation instead of blocking.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestOptimisticConcurrentDuplicatePrimaryKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -872,7 +857,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// which plan shape answered the read.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestOptimisticReadWriteConflictAbortsAtCommit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -937,7 +921,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// register nothing.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestOptimisticQueryScanFoldsIntoReadSet()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -996,7 +979,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// disjoint rows — which is why the locate scan's read-set folding is load-bearing here.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestUpdateLocateScanStillFoldsScannedRows()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -1046,7 +1028,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// modification of the read row, the optimistic transaction's read-set validates and it commits.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestOptimisticReadThenWriteCommitsWhenNoConflict()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -1087,7 +1068,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// realistic web-app race (e.g. two simultaneous requests with the same id).
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertDuplicatePrimaryKeyConcurrent()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -1140,7 +1120,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// (name, NAME) is a duplicate too; TestRepeatedAssignmentTarget covers that form.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestInsertDuplicateTargetColumn_ThrowsAndInsertsNoRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -1178,7 +1157,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// Mirrors the reported `teams` symptom (one physical row shown twice: name_es null + Belgica).
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestFullScanAfterUpdateReturnsRowOnce()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
@@ -1272,7 +1250,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// index entry), so this count is the largest a default-configured transaction accepts.</para>
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertAtMutationBudgetRowCount()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEmptyRobotsTable();
@@ -1299,7 +1276,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// of returning an error the caller can act on.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertOverMutationBudgetFailsCleanly()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEmptyRobotsTable();
@@ -1322,7 +1298,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// defaults, and it is what the <c>Position</c> of an arity error counts.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertPreservesRowOrder()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEmptyRobotsTable();
@@ -1353,7 +1328,6 @@ public sealed class TestExecuteSqlInsert : SharedNodeBaseTest
     /// VALUES list, and a row late in a long list must report the same way as an early one.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteInsertArityErrorReportsPosition()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEmptyRobotsTable();

@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>INSERT ... VALUES</c>, a view body, a column <c>DEFAULT</c> and a stored <c>CHECK</c>. The
 /// pattern engine itself has unit tests in <see cref="TestDatePattern"/>.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDatePatternFunctions : SharedNodeBaseTest
 {
     private static async Task ExecDdl(CommandExecutor executor, DatabaseDescriptor database, string sql)

@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>SHOW VIEWS</c> and <c>SHOW MATERIALIZED VIEWS</c>. A view stored a comment field that no
 /// statement could set.
 /// </summary>
-[NonParallelizable]
 public sealed class TestViewComments : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// relation shows the refusal; the counting rules on parsed trees are in <c>TestStatementTableCount</c>.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestStatementTableLimit : BaseTest
 {
     private const int Limit = 4;
@@ -347,7 +346,6 @@ internal sealed class TestStatementTableLimit : BaseTest
 /// current options for each statement, so a published change applies to the next statement without a
 /// restart.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestStatementTableLimitIsARuntimeSetting : BaseTest
 {
     [Test]

@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 ///
 /// Every case asserts the expected rows on both sides, not only that the two sides agree.
 /// </summary>
-[NonParallelizable]
 public class TestIndexSelectionDifferential : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> Setup(bool extraRowInGroupOne = false)

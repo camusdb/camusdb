@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the behavior changes. The PostgreSQL side of an entry is a recorded measurement, and this fixture
 /// does not need a PostgreSQL server.
 /// </summary>
-[NonParallelizable]
 public sealed class TestPostgreSqlDivergences : SharedNodeBaseTest
 {
     private static IEnumerable<TestCaseData> Entries() =>

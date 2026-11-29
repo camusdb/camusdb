@@ -50,7 +50,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// The seek tests check the plan and the error on a table large enough for the index to win.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIncomparableTypeComparison : BaseTest
 {
     private static readonly string[] Operators = ["=", "<>", "!=", "<", ">", "<=", ">="];

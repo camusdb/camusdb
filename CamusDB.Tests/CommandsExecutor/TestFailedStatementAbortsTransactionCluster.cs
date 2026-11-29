@@ -32,8 +32,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// batch stages nothing on any actor, and the failed statement aborts the transaction as it does on a
 /// single node.
 /// </summary>
-// Serial: boots an embedded Kahuna node for the fixture, as every node-booting fixture does.
-[NonParallelizable]
 internal sealed class TestFailedStatementAbortsTransactionCluster : BaseTest
 {
     private EmbeddedKahuna? node;

@@ -39,8 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// than a failed ALTER.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test, like every other node-booting fixture.
-[NonParallelizable]
 public sealed class TestTtlTableSettings : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupSessionsTable()

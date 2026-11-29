@@ -55,7 +55,6 @@ public sealed class TestDropFenceClosed : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ClusterDrop_FailsClosed_WhenFenceAcquireThrows()
     {
         // Create a root database through the normal cluster executor / shared registry.

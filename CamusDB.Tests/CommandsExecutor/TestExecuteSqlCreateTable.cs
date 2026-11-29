@@ -40,7 +40,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -92,7 +91,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTable2()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -141,7 +139,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableIfNotExists()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -200,7 +197,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableConstraints()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -252,7 +248,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableInlineUnique()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -284,7 +279,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateUniqueIndexIfNotExists()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -328,7 +322,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableDoublePk()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -347,7 +340,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestExecuteCreateTableInlinePrimaryKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -386,7 +378,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     /// confirming the index is rebuilt correctly from tableSchema.Indexes.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task TestInlineConstraintsPersistedAfterDescriptorEviction()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -447,7 +438,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInlineColumnPrimaryKeyPersistedAfterDescriptorEviction()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -493,7 +483,6 @@ public class TestExecuteSqlCreateTable : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInlineUniqueIndexPersistedAfterDescriptorEviction()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();

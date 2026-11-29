@@ -66,7 +66,7 @@ public sealed class TestBranchKvTombstone
 
     private static async Task<(EmbeddedKahuna node, KvTableStore store)> CreateStoreAsync(string tableId)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         return (node, new KvTableStore(node.Kahuna, CamusDBOptions.Default, "testdb", tableId));

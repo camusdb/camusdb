@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// whole-bucket rule sees no heavy value here; the list names the twenty.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestTopValues : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

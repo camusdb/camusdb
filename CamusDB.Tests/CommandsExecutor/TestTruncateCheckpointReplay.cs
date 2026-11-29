@@ -45,7 +45,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// replaying. What these tests do cover is the half that decides whether a retired key-space is
 /// reachable at all.</para>
 /// </summary>
-[NonParallelizable]
 internal sealed class TestTruncateCheckpointReplay : BaseTest
 {
     private async Task<int> CountKeysAsync(DatabaseDescriptor db, string storageId)

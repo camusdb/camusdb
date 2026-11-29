@@ -60,7 +60,7 @@ public sealed class TestKvTableStoreIndex
     {
         options ??= CamusDBOptions.Default;
 
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tableId}/warmup", CancellationToken.None);
         return (node, new KvTableStore(node.Kahuna, options, "testdb", tableId));

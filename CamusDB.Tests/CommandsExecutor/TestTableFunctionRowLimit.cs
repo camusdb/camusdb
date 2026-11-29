@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <see cref="CamusDBErrorCodes.TableFunctionRowLimitExceeded"/>. Every case goes through SQL. Most cases
 /// use a limit of 100 rows, so a series of 101 rows shows the refusal.
 /// </summary>
-[NonParallelizable]
 public sealed class TestTableFunctionRowLimit : BaseTest
 {
     private const long Limit = 100;
@@ -214,7 +213,6 @@ public sealed class TestTableFunctionRowLimit : BaseTest
 /// options at the start of each read, so a published change applies to the next statement without a
 /// restart.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestTableFunctionRowLimitIsARuntimeSetting : BaseTest
 {
     [Test]

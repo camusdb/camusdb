@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the cluster half (fragmentation actually engaging after a split) lives in the cluster test
 /// project.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDistributedQueryGating : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults)

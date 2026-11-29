@@ -40,7 +40,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture(false)]
 [TestFixture(true)]
-[NonParallelizable]
 internal sealed class TestReadCommittedWriteStatementSnapshot : BaseTest
 {
     private const int Accounts = 20;

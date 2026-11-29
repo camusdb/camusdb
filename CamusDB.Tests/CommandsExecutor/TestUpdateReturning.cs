@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// back from storage with a separate SELECT, so a returned value that differs from the stored value
 /// fails here.
 /// </summary>
-[NonParallelizable]
 public sealed class TestUpdateReturning : SharedNodeBaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupRobots(CamusDBOptions? options = null)

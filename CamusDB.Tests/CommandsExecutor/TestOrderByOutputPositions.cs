@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// measurement wrote NULLS FIRST or NULLS LAST where a NULL takes part in the order.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestOrderByOutputPositions : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

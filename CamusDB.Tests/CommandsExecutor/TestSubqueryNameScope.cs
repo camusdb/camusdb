@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rows. A correlated scalar, <c>IN</c> or quantified subquery reads the outer name by the same rule.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestSubqueryNameScope : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

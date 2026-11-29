@@ -76,7 +76,6 @@ internal sealed class TestSchemaRestoreF1b : BaseTest
     /// PersistFullSchemaCheckpointAsync. Schema must be at version 1 and the table present.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task ReopenRestoresSchemaVersionFromWal()
     {
         (string dbname, DatabaseDescriptor db1, CommandExecutor executor) = await SetupTableAsync();
@@ -109,7 +108,6 @@ internal sealed class TestSchemaRestoreF1b : BaseTest
     /// method is idempotent and that its output is a valid, loadable checkpoint.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task PersistFullCheckpointIsIdempotentAndLoadableAfterReopen()
     {
         (string dbname, _, CommandExecutor executor) = await SetupTableAsync();
@@ -146,7 +144,6 @@ internal sealed class TestSchemaRestoreF1b : BaseTest
     /// operators can identify this as a data-integrity issue rather than a transient error.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task GapInRestoreThrowsTypedCamusDbException()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableAsync();

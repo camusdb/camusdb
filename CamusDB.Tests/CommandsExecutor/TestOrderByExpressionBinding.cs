@@ -72,7 +72,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     // ── Rejected shapes: a caller error must never read as an engine fault ────
 
     [Test]
-    [NonParallelizable]
     public async Task AggregateOrdering_WithoutGroupBy_IsRejected()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupRows();
@@ -84,7 +83,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ComputedOrdering_WithGroupBy_IsRejectedWithAGuidingMessage()
     {
         // A grouped query sorts after projection, so a base column the expression names no longer
@@ -101,7 +99,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     // ── One alias-precedence rule, proven on both sort paths ─────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task PlainSelect_AliasOutranksABaseColumnOfTheSameName()
     {
         // "a" is both a real column and the alias of b. Standard SQL gives the select-list alias
@@ -114,7 +111,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task GroupedSelect_AliasOutranksABaseColumnOfTheSameName()
     {
         // The same rule, reached through the post-projection resolver. If the two paths disagreed,
@@ -127,7 +123,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task PlainSelect_AliasWithNoMatchingColumn_NowOrders()
     {
         // Before the alias was resolved, this looked up a column "n" that no row carries and failed
@@ -142,7 +137,6 @@ internal sealed class TestOrderByExpressionBinding : SharedNodeBaseTest
     // ── Unchanged behavior ───────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task PlainColumnOrdering_IsUnchanged()
     {
         (DatabaseDescriptor db, CommandExecutor executor) = await SetupRows();

@@ -80,7 +80,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     // ── DDL gate: fixed-width DESC accepted, variable-width DESC rejected ────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task FixedWidthDescendingIndex_IsAcceptedAndPersists()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRobotsTable();
@@ -96,7 +95,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DescendingStringIndex_ViaCreateIndexSql_Rejected()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateRobotsTable();
@@ -112,7 +110,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task DescendingStringColumn_InInlineConstraint_Rejected()
     {
         (string dbname, _, CommandExecutor executor) = await CreateDatabase();
@@ -143,7 +140,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     // ── End-to-end query behavior ───────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task OrderByDescending_ReturnsRowsInDescendingOrder()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRobotsTable();
@@ -161,7 +157,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     /// index with no in-memory sort node in the plan.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task OrderByDescending_ElidesSortWhenDescendingIndexMatches()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRobotsTable();
@@ -178,7 +173,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     /// <summary>An ascending ORDER BY must NOT be served by a descending index (it would reverse the
     /// result); the planner keeps the sort, so the answer is still correctly ascending.</summary>
     [Test]
-    [NonParallelizable]
     public async Task OrderByAscending_WithOnlyDescendingIndex_StillReturnsAscending()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRobotsTable();
@@ -192,7 +186,6 @@ internal sealed class TestDescendingIndexOrder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task EqualityLookup_OnDescendingIndex_ReturnsMatchingRow()
     {
         (string dbname, _, CommandExecutor executor) = await CreateRobotsTable();

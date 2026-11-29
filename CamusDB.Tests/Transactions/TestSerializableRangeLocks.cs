@@ -48,7 +48,7 @@ public sealed class TestSerializableRangeLocks
     private static async Task<(EmbeddedKahuna node, KvTransactionsManager mgr, KvTableStore store)>
         CreateAsync(string tag)
     {
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
         KvTransactionsManager mgr = new(node.Kahuna, CamusDBOptions.Default);

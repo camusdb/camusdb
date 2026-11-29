@@ -37,7 +37,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// most 400 people.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestProbeKeyBound : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

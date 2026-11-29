@@ -28,11 +28,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>The flush cases build their engines with a deliberately long authorization cache lifetime, so
 /// what they prove is the flush and not an expiry that would have happened anyway. A setting is fixed
 /// when the engine is constructed, which is why each arm builds its own.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowUsersAndFlush : BaseTest
 {
     /// <summary>

@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// view whose body has one. This fixture runs in cluster mode on a shared node;
 /// <see cref="TestRecursiveCommonTableExpressionsStandalone"/> runs the same tests in standalone mode.
 /// </summary>
-[NonParallelizable]
 internal class TestRecursiveCommonTableExpressions : SharedNodeBaseTest
 {
     internal static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)
@@ -554,7 +553,6 @@ internal class TestRecursiveCommonTableExpressions : SharedNodeBaseTest
 }
 
 /// <summary>The tests of <see cref="TestRecursiveCommonTableExpressions"/> on an engine in standalone mode.</summary>
-[NonParallelizable]
 internal sealed class TestRecursiveCommonTableExpressionsStandalone : TestRecursiveCommonTableExpressions
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)
@@ -570,7 +568,6 @@ internal sealed class TestRecursiveCommonTableExpressionsStandalone : TestRecurs
 /// The two limits are runtime settings: the recursive UNION reads them from its database's options each
 /// time it runs, so a published change applies to the next statement without a restart.
 /// </summary>
-[NonParallelizable]
 internal sealed class TestRecursiveCteLimitsAreRuntimeSettings : BaseTest
 {
     [Test]

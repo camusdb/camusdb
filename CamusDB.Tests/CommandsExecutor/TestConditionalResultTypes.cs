@@ -30,7 +30,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// INT64 in one row and a STRING in the next. IF did not exist.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestConditionalResultTypes : BaseTest
 {
     // Pairs with no common type: an expression of each side, typed from the statement.

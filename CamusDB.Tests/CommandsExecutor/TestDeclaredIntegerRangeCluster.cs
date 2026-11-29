@@ -29,8 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// added column goes through the schema-change coordinator. A width that a payload forgets would leave
 /// the check off in cluster mode only, which no standalone test can see.
 /// </summary>
-// Serial: boots an embedded Kahuna node for the fixture, as every node-booting fixture does.
-[NonParallelizable]
 internal sealed class TestDeclaredIntegerRangeCluster : BaseTest
 {
     private EmbeddedKahuna? node;

@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// used.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestOrderByOutputNames : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

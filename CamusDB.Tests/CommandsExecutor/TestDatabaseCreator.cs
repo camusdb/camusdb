@@ -18,7 +18,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 internal class TestDatabaseCreator : BaseTest
 {
     [Test]
-    [NonParallelizable]
     public async Task TestCreateDatabase()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -28,7 +27,6 @@ internal class TestDatabaseCreator : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateDatabaseIfNotExists()
     {
         (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase();

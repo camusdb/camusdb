@@ -33,7 +33,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -81,7 +80,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableNoColumns()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -101,7 +99,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableNoDatabase()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -127,7 +124,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableNoTableName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -153,7 +149,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableDuplicateColumn()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -179,7 +174,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableDuplicatePrimaryKey()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -206,7 +200,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableInvalidTableName()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -232,7 +225,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableInvalidTableNameCharacters()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -258,7 +250,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableTwice()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -290,7 +281,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCreateTableIfNotExists()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -345,7 +335,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_AssignsShortBase62TableId()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();
@@ -388,7 +377,6 @@ internal sealed class TestTableCreator : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task CreateTable_TableIdsAreMonotonicAcrossCreates()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, CatalogsManager catalogs) = await SetupDatabase();

@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// value that starts with <c>CADB</c> is an error code.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestExistsBody : BaseTest
 {
     private const string Invalid = CamusDBErrorCodes.InvalidInput;

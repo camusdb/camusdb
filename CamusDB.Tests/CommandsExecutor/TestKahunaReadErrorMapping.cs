@@ -39,7 +39,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// budget fails the scan loudly, and the query surface translates it.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestKahunaReadErrorMapping : BaseTest
 {
     private CommandExecutor executor = null!;

@@ -224,7 +224,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_UnknownColumnInProjection_throws()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -242,7 +241,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_ValidSingleTableQuery_opensTable()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -261,7 +259,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByWithAggregate_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -277,7 +274,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByMultipleAggregates_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -293,7 +289,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByExpressionMatch_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -305,7 +300,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByNonGroupedProjection_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -321,7 +315,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByUnknownColumn_throwsUnknownColumn()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -336,7 +329,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GlobalAggregateWithoutGroupBy_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -348,7 +340,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByOrderByAggregateAlias_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -361,7 +352,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByOrderByAggregateExpression_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -374,7 +364,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByOrderByUnknownAlias_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -391,7 +380,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByOrderByGroupColumnNotInSelect_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -404,7 +392,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByOrderByUnlistedColumn_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -421,7 +408,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_MixedAggregateWithoutGroupBy_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -437,7 +423,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByHavingAggregateAlias_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -450,7 +435,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByHavingGroupKey_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -463,7 +447,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_AggregateOnlyHavingAlias_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -477,7 +460,6 @@ public class TestQueryBinder : BaseTest
     // ── Compound aggregate projection + GROUP BY validation ──────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CompoundAggregateWithGroupKey_bindsSuccessfully()
     {
         // year + SUM(year): the non-aggregate ref (year) is listed in GROUP BY — valid.
@@ -490,7 +472,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CompoundAggregateWithNonGroupedColumn_throwsInvalidInput()
     {
         // name is not in GROUP BY year — must be rejected at bind time, not at runtime.
@@ -508,7 +489,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CompoundAggregateWithoutGroupBy_throwsInvalidInput()
     {
         // year is a bare column reference inside a compound aggregate with no GROUP BY — invalid.
@@ -527,7 +507,6 @@ public class TestQueryBinder : BaseTest
     // ─────────────────────────────────────────────────────────────────────────
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_SelectDistinctWithGroupBy_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -543,7 +522,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_SelectDistinctWithAggregateProjection_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -559,7 +537,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_SelectDistinctOrderByNonProjectedColumn_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -575,7 +552,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_SelectDistinctOrderByProjectedColumn_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -587,7 +563,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_SelectDistinctStarOrderByTableColumn_bindsSuccessfully()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -599,7 +574,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_HavingWithoutGroupByOrAggregate_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -615,7 +589,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByHavingNonGroupedColumn_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -632,7 +605,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_GroupByHavingUnknownAlias_throwsInvalidInput()
     {
         (_, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -649,7 +621,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinWithAliases_bindsSuccessfully()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -671,7 +642,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinPreservesSourceOrder()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -690,7 +660,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinDuplicateAlias_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -707,7 +676,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinAmbiguousColumn_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -724,7 +692,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinUnknownAlias_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -741,7 +708,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinOnReferencesFutureTable_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -758,7 +724,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_InnerJoinUnknownTable_throws()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -774,7 +739,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CommaJoinWithAliases_bindsSuccessfully()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -792,7 +756,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CommaJoinWithoutRequiredAlias_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -809,7 +772,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CommaJoinDuplicateAlias_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -826,7 +788,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_CommaJoinAmbiguousColumn_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -843,7 +804,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_AggregateInWhere_Sum_throwsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -861,7 +821,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_AggregateInWhere_Count_throwsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -878,7 +837,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_AggregateInGroupByExpr_throwsInvalidInput()
     {
         // Aggregate in GROUP BY is rejected during query construction (synchronously) before
@@ -896,7 +854,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_AggregateInJoinOn_throwsInvalidInput()
     {
         (DatabaseDescriptor database, CatalogsManager catalogs) = await SetupUsersAndPostsTables();
@@ -913,7 +870,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_ScalarFunctionInWhere_bindsSuccessfully()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -928,7 +884,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_NestedAggregateInHaving_throwsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -945,7 +900,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_NestedAggregateInOrderBy_throwsInvalidInput()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -962,7 +916,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_LegitimateHavingAggregate_bindsSuccessfully()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -977,7 +930,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_LegitimateHavingCount_bindsSuccessfully()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -992,7 +944,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task BindAsync_LegitimatePostAggregateOrderBy_bindsSuccessfully()
     {
         (string dbname, DatabaseDescriptor database, CatalogsManager catalogs, _) = await SetupExecutorWithRobotsTable();
@@ -1007,7 +958,6 @@ public class TestQueryBinder : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ExecuteSQLQuery_UnknownColumn_throwsAtBindTime()
     {
         (string dbname, DatabaseDescriptor database, _, CommandExecutor executor) = await SetupExecutorWithRobotsTable();

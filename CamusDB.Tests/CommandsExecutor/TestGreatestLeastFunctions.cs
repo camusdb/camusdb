@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// NULL; the comparison is the one of <c>&lt;</c> and <c>&gt;</c>, with NaN above +Infinity; and a pair of
 /// types with no common type fails when the statement is bound, over an empty table too.
 /// </summary>
-[NonParallelizable]
 public sealed class TestGreatestLeastFunctions : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

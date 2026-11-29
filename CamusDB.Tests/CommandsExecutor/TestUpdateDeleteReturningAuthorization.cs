@@ -26,8 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// executor with authentication on and check both entry points and the count-only flag.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestUpdateDeleteReturningAuthorization : BaseTest
 {
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) => defaults with

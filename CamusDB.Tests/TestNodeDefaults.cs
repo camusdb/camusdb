@@ -9,6 +9,8 @@ using System;
 
 using Kahuna;
 
+using CamusDB.Core.Storage.Kv;
+
 namespace CamusDB.Tests;
 
 /// <summary>
@@ -90,4 +92,21 @@ public static class TestNodeDefaults
 
         return options;
     }
+
+    /// <summary>
+    /// The node <c>new EmbeddedKahuna()</c> builds — in memory, one data partition, the same node name —
+    /// with the settings above applied. Use it wherever a test would otherwise call that constructor.
+    ///
+    /// <para>The parameterless constructor carries the embedded defaults, so every test that booted
+    /// through it paid the ~2.5 s idle grace period the summary describes, and its node took a Raft
+    /// executor thread per processor. In the suite that was ~3.8 s a test against ~1 s for one booted
+    /// here.</para>
+    /// </summary>
+    public static EmbeddedKahuna InMemoryNode() => new(new EmbeddedKahunaOptions
+    {
+        NodeName = "camusdb-embedded",
+        Storage = "memory",
+        WalStorage = "memory",
+        InitialPartitions = 1
+    }.WithTestNodeDefaults());
 }

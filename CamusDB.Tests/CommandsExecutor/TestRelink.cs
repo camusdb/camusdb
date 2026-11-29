@@ -72,7 +72,6 @@ internal sealed class TestRelink : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkDatabase_RecoversDataUnderNewName()
     {
         (string dbName, _, CommandExecutor executor, string dbId, _) = await SetupDbWithRows(5);
@@ -97,7 +96,6 @@ internal sealed class TestRelink : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkDatabase_UnknownId_ThrowsOrphanNotFound()
     {
         CommandExecutor executor = CreateCommandExecutor();
@@ -109,7 +107,6 @@ internal sealed class TestRelink : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkDatabase_IntoTakenName_ThrowsAlreadyExists()
     {
         (string dbName, _, CommandExecutor executor, string dbId, _) = await SetupDbWithRows(1);
@@ -129,7 +126,6 @@ internal sealed class TestRelink : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkDatabase_ThenReDrop_KeepsIdStable()
     {
         (string dbName, _, CommandExecutor executor, string dbId, _) = await SetupDbWithRows(2);
@@ -153,7 +149,6 @@ internal sealed class TestRelink : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkTable_RecoversRowsUnderNewName()
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, _, string tableId) = await SetupDbWithRows(4);
@@ -174,7 +169,6 @@ internal sealed class TestRelink : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkTable_UnknownId_ThrowsOrphanNotFound()
     {
         (string dbName, _, CommandExecutor executor, _, _) = await SetupDbWithRows(1);
@@ -185,7 +179,6 @@ internal sealed class TestRelink : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task RelinkTable_IntoTakenName_ThrowsTableAlreadyExists()
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, _, string tableId) = await SetupDbWithRows(1);

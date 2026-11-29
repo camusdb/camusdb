@@ -110,7 +110,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Insert_TextLiteralsTypedLiteralsAndCasts_StoreTheCanonicalDocument()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -143,7 +142,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Update_AndDefault_WriteDocuments()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -157,7 +155,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task InvalidText_AndTooDeepDocuments_AreRefusedOnWrite()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -184,7 +181,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TypeWords_StayUsableAsNames()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -200,7 +196,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task KeyColumns_AreRefused()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -229,7 +224,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AddColumn_WithBothTypeWords_AndADefault()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -246,7 +240,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ShowColumns_AndShowCreateTable_RoundTrip()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -271,7 +264,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Casts_FromDocuments_FollowPostgreSql()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -296,7 +288,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task LargeDocuments_RoundTripUnderEveryStorageStrategy()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(
@@ -325,7 +316,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     /// The order is the PostgreSQL jsonb order, and 1.0 and 1 are one group, as they are one value.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Queries_ThatSpill_CarryDocuments_InPostgreSqlOrder()
     {
         (_, DatabaseDescriptor db, CommandExecutor executor) =
@@ -353,7 +343,6 @@ internal sealed class TestJsonbType : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task Values_SurviveCloseAndReopen()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupTable(

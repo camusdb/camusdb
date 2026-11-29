@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>ARRAY&lt;Float64&gt;</c>. A SELECT typed both from the columns. Each test here gives an answer
 /// that only the column types give.
 /// </summary>
-[NonParallelizable]
 public sealed class TestUpdateDeleteExpressionTypes : SharedNodeBaseTest
 {
     // ── ARRAY[...] ──────────────────────────────────────────────────────────

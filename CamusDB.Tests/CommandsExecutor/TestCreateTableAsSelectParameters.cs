@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// statement stores. This fixture runs in cluster mode on a shared node;
 /// <see cref="TestCreateTableAsSelectParametersStandalone"/> runs the same tests in standalone mode.
 /// </summary>
-[NonParallelizable]
 internal class TestCreateTableAsSelectParameters : SharedNodeBaseTest
 {
     private static async Task Ddl(
@@ -178,7 +177,6 @@ internal class TestCreateTableAsSelectParameters : SharedNodeBaseTest
 }
 
 /// <summary>The tests of <see cref="TestCreateTableAsSelectParameters"/> on an engine in standalone mode.</summary>
-[NonParallelizable]
 internal sealed class TestCreateTableAsSelectParametersStandalone : TestCreateTableAsSelectParameters
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// whatever the ticket's own database is, including no database at all.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowTablesFrom : BaseTest
 {
     // A letter first: a name that starts with a digit does not lex as a bare identifier.

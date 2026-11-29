@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture(KeyValueTransactionLocking.Pessimistic)]
 [TestFixture(KeyValueTransactionLocking.Optimistic)]
-[NonParallelizable]
 internal sealed class TestInListOnCompositeUniqueIndex : BaseTest
 {
     private const int EscalationThreshold = 8;

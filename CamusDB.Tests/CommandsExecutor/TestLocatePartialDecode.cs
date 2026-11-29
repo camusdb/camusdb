@@ -108,7 +108,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// "region". Write phase full-decodes each matched row before applying the change.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UpdatePlainValue_SelectiveWhere_CorrectRowsChanged()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) =
@@ -144,7 +143,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// SET expression). Write phase re-reads each matched row and applies the result.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UpdateExprValue_ReferencedColumnDecoded_CorrectResult()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) =
@@ -178,7 +176,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// column. Correct row is updated; others are unchanged.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UpdateWithFilter_SingleColumn_CorrectRowChanged()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> ids) =
@@ -219,7 +216,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// must still be updated correctly via the write phase's full decode.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UpdateNoWhere_EmptyLocateColumns_AllRowsUpdated()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) =
@@ -262,7 +258,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// candidates; write phase full-decodes for index maintenance.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task DeleteWithWhere_SelectiveColumn_CorrectRowsRemoved()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) =
@@ -294,7 +289,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// filter column; one row is removed, the rest untouched.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task DeleteWithFilter_MatchesExactRow()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> ids) =
@@ -331,7 +325,6 @@ public sealed class TestLocatePartialDecode : BaseTest
     /// doesn't corrupt state across multiple operations in the same database.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task UpdateThenDelete_BothUsePartialLocate_NoCorruption()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, _) =

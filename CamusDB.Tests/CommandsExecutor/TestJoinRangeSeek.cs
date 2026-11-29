@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// (<c>n.n + 0</c> in place of <c>n.n</c>), which runs as the plain nested loop. This fixture runs in
 /// cluster mode on a shared node; <see cref="TestJoinRangeSeekStandalone"/> runs it in standalone mode.
 /// </summary>
-[NonParallelizable]
 internal class TestJoinRangeSeek : SharedNodeBaseTest
 {
     private const int Numbers = 200;

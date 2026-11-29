@@ -25,7 +25,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// unexpected TINTEGER". It is now accepted everywhere a type is, in any case.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestIntegerTypeAlias : BaseTest
 {
     private static async Task DdlAsync(CommandExecutor executor, string dbname, string sql)

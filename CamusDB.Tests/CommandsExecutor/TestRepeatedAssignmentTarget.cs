@@ -36,7 +36,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// table back to prove that the row is unchanged.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestRepeatedAssignmentTarget : BaseTest
 {
     /// <summary>A database whose table <c>t</c> holds the one row (1, 10).</summary>

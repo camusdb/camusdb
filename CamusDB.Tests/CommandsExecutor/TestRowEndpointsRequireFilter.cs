@@ -40,8 +40,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// as a refused SQL statement does.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestRowEndpointsRequireFilter : BaseTest
 {
     private CommandExecutor executor = null!;

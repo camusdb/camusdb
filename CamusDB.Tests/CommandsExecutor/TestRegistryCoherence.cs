@@ -37,7 +37,6 @@ internal sealed class TestRegistryCoherence : BaseTest
     /// Node B warms a cache HIT for a name, node A drops it — B must revalidate the stale hit to "gone".
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Drop_OnOneNode_RevalidatesStaleHitToGone_OnAnother()
     {
         (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
@@ -71,7 +70,6 @@ internal sealed class TestRegistryCoherence : BaseTest
     /// SAME id (the id is preserved across a rename).
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task Rename_OnOneNode_MovesResolution_OnAnother()
     {
         (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
@@ -103,7 +101,6 @@ internal sealed class TestRegistryCoherence : BaseTest
     /// NEW id on node B — never the retained old id, which now points at a detached/orphaned keyspace.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task DropThenRecreateSameName_OnOneNode_OtherNodeSeesNewId()
     {
         (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
@@ -146,7 +143,6 @@ internal sealed class TestRegistryCoherence : BaseTest
     /// a dropped name, and every further one stayed wrong for the rest of the block.</para>
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task EverySuccessiveMutation_IsSeen_ByANodeThatIsAlreadyCurrent()
     {
         DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, Options, isClusterMode: true);
@@ -191,7 +187,6 @@ internal sealed class TestRegistryCoherence : BaseTest
     /// the cached mapping (the generation matched, so no needless revalidation churn).
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task StableMapping_ResolvesConsistently_WithoutFalseInvalidation()
     {
         (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();

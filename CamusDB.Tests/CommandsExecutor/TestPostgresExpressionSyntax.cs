@@ -27,7 +27,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rendered back to text and parsed again — a CHECK constraint and a view body — because that is
 /// where an operator the renderer cannot print fails, long after the statement that created it.
 /// </summary>
-[NonParallelizable]
 public sealed class TestPostgresExpressionSyntax : SharedNodeBaseTest
 {
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

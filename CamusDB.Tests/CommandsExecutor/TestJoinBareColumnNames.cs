@@ -38,7 +38,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>region</c> both have a column <c>region_id</c>, for the names that two sources have.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestJoinBareColumnNames : SharedNodeBaseTest
 {
     private const int Customers = 30;

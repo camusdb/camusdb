@@ -47,8 +47,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// on REST, <c>ABORTED</c> with the code in the trailer on gRPC.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestSelectForUpdateTransports : BaseTest
 {
     private const string Lock = "SELECT id, year FROM robots WHERE year >= 2002 ORDER BY year FOR UPDATE";

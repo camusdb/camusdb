@@ -42,7 +42,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task NewTable_HasShortBase62Id_WithNoKeySeparators()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -75,7 +74,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task TableId_IsNeverReusedAfterDropAndRecreate()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -121,7 +119,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task DropRecreate_NewTableDoesNotSeeOldRows()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -170,7 +167,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task TableId_ProducesKeysShortherThanObjectIdEquivalent()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -208,7 +204,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task TableIds_AreStrictlyMonotonicAcrossCreates()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
@@ -244,7 +239,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Branch_NewTableId_DoesNotCollideWithInheritedTableId()
     {
         // Set up a root database with a table.
@@ -294,7 +288,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Branch_ReadsAncestorRowsViaInheritedTableId()
     {
         string rootName = NewName();
@@ -343,7 +336,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task Branch_DropAndRecreate_GetsFreshIdDisjointFromAncestor()
     {
         string rootName = NewName();
@@ -400,7 +392,6 @@ internal sealed class TestShortTableId : BaseTest
     // -----------------------------------------------------------------------
 
     [Test]
-    [NonParallelizable]
     public async Task LegacyObjectIdTable_CoexistsWithShortIdTable_RowsAreIsolated()
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();

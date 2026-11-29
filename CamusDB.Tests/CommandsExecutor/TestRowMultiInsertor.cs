@@ -18,9 +18,6 @@ using CamusDB.Core.Transactions;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
-// Serial: shares one embedded Kahuna node across the fixture, so concurrent fixtures would
-// interleave transactions and database names on the same node.
-[NonParallelizable]
 internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
 {
     private async Task<(string, DatabaseDescriptor, CommandExecutor)> SetupDatabase(CamusDBOptions? options = null)
@@ -60,7 +57,6 @@ internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
 
     [Test]
     [Order(1)]
-    [NonParallelizable]
     public async Task TestBasicInsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupMultiIndexTable();
@@ -87,7 +83,6 @@ internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
 
     [Test]
     [Order(2)]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulMultiInsertWithQueryIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupMultiIndexTable();
@@ -201,7 +196,6 @@ internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ChunkedInsert_ManyRows_AllInserted()
     {
         // Force small chunks so 15 rows span multiple batches — verifies chunking produces
@@ -228,7 +222,6 @@ internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task ChunkedInsert_DuplicateUniqueKeyInLaterChunk_RollsBackAllChunks()
     {
         // With chunkSize=4 and 13 rows, chunks land at rows [0..3], [4..7], [8..11], [12].
@@ -263,7 +256,6 @@ internal sealed class TestRowMultiInsertor : SharedNodeBaseTest
 
     [Test]
     [Order(3)]
-    [NonParallelizable]
     public async Task TestSameKeyMultiInsertWithQueryIndex()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupMultiIndexTable();

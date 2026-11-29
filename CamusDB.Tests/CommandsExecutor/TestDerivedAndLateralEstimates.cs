@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// each left row, instead of a cross product with the join fallback.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestDerivedAndLateralEstimates : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);

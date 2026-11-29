@@ -49,8 +49,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <see cref="CamusDBErrorCodes.InvalidJsonText"/>, and nothing is written.
 /// </summary>
 [TestFixture]
-// Serial: boots an embedded Kahuna node per test.
-[NonParallelizable]
 internal sealed class TestJsonbTransports : BaseTest
 {
     private const string Document = "{\"n\": 12345678901234567890.50, \"s\": \"é\", \"tags\": [\"vip\", null]}";

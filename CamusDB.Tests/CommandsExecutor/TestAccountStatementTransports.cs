@@ -53,11 +53,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>The password is bound as a parameter throughout, because that is the reason a caller cannot
 /// simply route these to the DDL endpoint: the DDL route of a typical client binds nothing, so the
 /// secret would move into the statement text the server parses, logs and traces.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestAccountStatementTransports : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

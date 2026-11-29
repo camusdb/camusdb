@@ -22,7 +22,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// must index the row under NULL, as it does for an explicit NULL, rather than fail the statement.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestInsertOmittedIndexedColumn : BaseTest
 {
     [Test]

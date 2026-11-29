@@ -90,7 +90,6 @@ public class TestRowDeletorCloseDb : BaseTest
     }    
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicDelete()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();
@@ -141,7 +140,6 @@ public class TestRowDeletorCloseDb : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestMultiDeleteCriteria()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor, List<string> objectsId) = await SetupBasicTable();

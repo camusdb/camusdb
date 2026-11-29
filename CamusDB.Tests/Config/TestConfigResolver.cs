@@ -308,7 +308,7 @@ public sealed class TestConfigResolver
         ConfigDefinition config = new ConfigReader().Read("default_isolation_level: read_committed");
         CamusDBOptions resolved = ConfigResolver.Resolve(config);
 
-        EmbeddedKahuna node = new();
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
         await node.StartAsync(CancellationToken.None);
         await using (node)
         {

@@ -61,7 +61,6 @@ public sealed class TestMustRetryContract : SharedNodeBaseTest
     // (which also catches CADB0503) is tested by the ThrowsSchemaCatchingUp_WhenFenceNeverClears
     // test which verifies CADB0503 propagates after MaxFenceRetries exhaustion.
     [Test]
-    [NonParallelizable]
     public async Task ExecuteNonSqlQuery_Insert_SucceedsOnCallerRetryAfterFenceClears()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -131,7 +130,6 @@ public sealed class TestMustRetryContract : SharedNodeBaseTest
     // as CADB0503 (SchemaCatchingUp), NOT as CADB0501 (TransactionAlreadyCompleted).
     // This verifies the error code is correctly typed even at retry exhaustion.
     [Test]
-    [NonParallelizable]
     public async Task ExecuteNonSqlQuery_ThrowsSchemaCatchingUp_WhenFenceNeverClears()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();

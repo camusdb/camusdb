@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <c>SELECT id, w FROM r2</c>.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestCorrelatedExistsBody : BaseTest
 {
     private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateTables()

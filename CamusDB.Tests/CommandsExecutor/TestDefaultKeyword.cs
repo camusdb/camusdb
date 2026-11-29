@@ -26,7 +26,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// default stored NULL or failed NOT NULL, and <c>SET x = DEFAULT</c> failed with the internal error
 /// CADB0407. A <c>DEFAULT</c> now gives the same value as omitting the column.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDefaultKeyword : SharedNodeBaseTest
 {
     private static async Task Ddl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)

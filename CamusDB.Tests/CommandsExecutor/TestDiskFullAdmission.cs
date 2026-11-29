@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// serving reads and DDL. The watermark is driven above/below the real free space instead of
 /// filling a disk, so the gate is exercised through the genuine probe on the test data directory.
 /// </summary>
-[NonParallelizable]
 public sealed class TestDiskFullAdmission : BaseTest
 {
     /// <summary>A watermark no physical volume satisfies, so the gate reports low disk immediately.</summary>

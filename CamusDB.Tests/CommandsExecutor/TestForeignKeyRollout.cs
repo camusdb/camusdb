@@ -33,7 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// parent's index entry after the child row is written.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestForeignKeyRollout : SharedNodeBaseTest
 {
     private const string ChildSql = "CREATE TABLE weather (id int64 PRIMARY KEY NOT NULL, city string REFERENCES cities(name))";

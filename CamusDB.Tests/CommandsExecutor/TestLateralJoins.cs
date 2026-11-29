@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// rules of PostgreSQL. This fixture runs in cluster mode on a shared node;
 /// <see cref="TestLateralJoinsStandalone"/> runs the same tests in standalone mode.
 /// </summary>
-[NonParallelizable]
 internal class TestLateralJoins : SharedNodeBaseTest
 {
     private static async Task Ddl(CommandExecutor executor, DatabaseDescriptor database, string db, string sql)
@@ -916,7 +915,6 @@ internal class TestLateralJoins : SharedNodeBaseTest
 }
 
 /// <summary>The tests of <see cref="TestLateralJoins"/> on an engine in standalone mode.</summary>
-[NonParallelizable]
 internal sealed class TestLateralJoinsStandalone : TestLateralJoins
 {
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)

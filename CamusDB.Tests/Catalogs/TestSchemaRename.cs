@@ -210,7 +210,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_DropTable_RedeliveredRefusedOrOvertakenDropIsNoOp()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -275,7 +275,7 @@ public sealed class TestSchemaRename
         // SchemaReplicator.ApplyAsync must detect via WasSchemaDeltaApplied/WasRenamed
         // (new name present AND old name absent) and skip reapplication — this is the
         // precise regression the predicate exists to prevent.
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -328,7 +328,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_RenameColumn_RedeliveredEntryIsNoOp()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -382,7 +382,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_RenameIndex_RedeliveredEntryIsNoOp()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -838,7 +838,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_RenameTable_EvictsOldDescriptorAndRekeysSchema()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -903,7 +903,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_RenameColumn_EvictsDescriptor()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);
@@ -961,7 +961,7 @@ public sealed class TestSchemaRename
     [Test]
     public async Task ApplyAsync_RenameIndex_EvictsDescriptor()
     {
-        await using EmbeddedKahuna kahuna = new();
+        await using EmbeddedKahuna kahuna = TestNodeDefaults.InMemoryNode();
         await kahuna.StartAsync(CancellationToken.None);
 
         string db = NextSchemaLogDatabaseName(kahuna);

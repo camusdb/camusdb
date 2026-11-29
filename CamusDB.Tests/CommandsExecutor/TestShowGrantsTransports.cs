@@ -49,11 +49,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// made the begin refuse outright and naming one made the commit dereference the null descriptor.
 /// Both were reachable by any client, which is why these tests drive the transports rather than the
 /// executor.</para>
-///
-/// <para>Serial: boots an embedded Kahuna node per test.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestShowGrantsTransports : BaseTest
 {
     private ILogger<ICamusDB> Logger => logger;

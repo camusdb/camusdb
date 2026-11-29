@@ -63,7 +63,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidTypeAssigned()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -95,7 +94,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidIntegerType()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -127,7 +125,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidBoolType()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -159,7 +156,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     /*[Test]
-    [NonParallelizable]
     public async Task TestInvalidDatabase()
     {
         (string dbname, CommandExecutor executor) = await SetupBasicTable();
@@ -181,7 +177,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }*/
 
     [Test]
-    [NonParallelizable]
     public async Task TestInvalidTable()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -209,7 +204,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInsertUnknownColum()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -237,7 +231,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestInsertNotNullColumWithNull()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -265,7 +258,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestBasicInsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -292,7 +284,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestTwoInserts()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -337,7 +328,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestTwoInsertsParallel()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -386,7 +376,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulInsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -438,7 +427,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulInsertWithNulls()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -489,7 +477,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestSuccessfulTwoParallelInserts()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -621,7 +608,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestSuccessfulMultipleParallelInserts()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -677,7 +663,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulMultiInsert()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
@@ -744,7 +729,6 @@ internal sealed class TestRowInsertor : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TestCheckSuccessfulMultiInsertWithQuery()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();

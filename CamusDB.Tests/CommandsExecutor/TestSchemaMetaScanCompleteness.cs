@@ -74,7 +74,6 @@ internal sealed class TestSchemaMetaScanCompleteness : BaseTest
     /// every open would throw instead.
     /// </summary>
     [Test]
-    [NonParallelizable]
     public async Task ReopeningADatabaseWithTablesAndViewsLoadsThemAll()
     {
         (string dbname, DatabaseDescriptor database, CamusDB.Core.CommandsExecutor.CommandExecutor executor) =

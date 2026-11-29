@@ -100,7 +100,6 @@ internal sealed class TestPurgeVerification : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task PurgeTable_DeleteFailure_ReturnsFalse_KeepsOrphanRecord()
     {
         (string dbId, string tableId) = await SetupDroppedTableOrphan(5);
@@ -118,7 +117,6 @@ internal sealed class TestPurgeVerification : SharedNodeBaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task PurgeTable_Success_ReturnsTrue_DeletesOrphanRecord()
     {
         (string dbId, string tableId) = await SetupDroppedTableOrphan(5);

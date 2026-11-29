@@ -62,7 +62,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TheFindingRunsThroughTheUniqueProbe()
     {
         Fixture f = await SetupAsync();
@@ -73,7 +72,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NotInRunsThroughTheUniqueProbeAsAnAntiJoin()
     {
         Fixture f = await SetupAsync();
@@ -84,7 +82,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task InRunsThroughANonUniqueIndexProbe()
     {
         Fixture f = await SetupAsync();
@@ -97,7 +94,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task NullAwareNotInEvaluatesTheFilterInItsNullScan()
     {
         Fixture f = await SetupAsync();
@@ -126,7 +122,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     [TestCaseSource(nameof(Filters))]
     public async Task EveryFilterShapeResolvesTheInnerAlias(string filter, long[] expected)
     {
@@ -138,7 +133,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task TheTableNameQualifiesTheFilterWhenThereIsNoAlias()
     {
         Fixture f = await SetupAsync();
@@ -149,7 +143,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AParameterNextToTheQualifiedColumn()
     {
         Fixture f = await SetupAsync();
@@ -167,7 +160,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AnUnknownInnerColumnIsRefusedWithTheCodeOfTheGeneralPath()
     {
         Fixture f = await SetupAsync();
@@ -183,7 +175,6 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     public async Task AnOuterReferenceInTheFilterIsCorrelatedAndRunsForEachRow()
     {
         Fixture f = await SetupAsync();

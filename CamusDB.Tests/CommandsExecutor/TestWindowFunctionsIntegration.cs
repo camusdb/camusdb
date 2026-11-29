@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// FOR UPDATE); EXPLAIN; the statement shape; the parser, the renderer and the wire codec.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestWindowFunctionsIntegration : WindowFunctionsTestBase
 {
     [Test]

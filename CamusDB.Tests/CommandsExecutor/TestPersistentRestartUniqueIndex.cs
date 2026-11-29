@@ -33,9 +33,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// time, very plausibly across restarts). Single-node, SQLite-backed, 8 partitions, on a fixed
 /// storage path that survives the simulated restart (dispose + recreate the node).
 /// </summary>
-// Serial: boots an embedded Kahuna node per test. Running node-booting fixtures concurrently
-// multiplies live nodes and is what exhausted memory in the suite before they were serialized.
-[NonParallelizable]
 internal sealed class TestPersistentRestartUniqueIndex : BaseTest
 {
     private const string Id = "1e8921c8-58ed-483e-b4f2-c0f43cbc6c22";
@@ -69,7 +66,6 @@ internal sealed class TestPersistentRestartUniqueIndex : BaseTest
     }
 
     [Test]
-    [NonParallelizable]
     [Ignore("In-progress repro for the wcbets duplicate-PK issue. Currently blocked: after dispose+recreate " +
             "of the embedded SQLite node on the same path, OpenDatabase reports 'Table teams doesn't exist' — " +
             "the standalone embedded restart does not reload the catalog the way the CamusDb host does. " +

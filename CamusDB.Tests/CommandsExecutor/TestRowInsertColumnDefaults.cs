@@ -37,7 +37,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// defaults.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 internal sealed class TestRowInsertColumnDefaults : BaseTest
 {
     private const string DefaultsTableDdl =

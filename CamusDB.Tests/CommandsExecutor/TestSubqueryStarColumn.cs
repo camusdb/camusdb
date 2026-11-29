@@ -29,7 +29,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <para>Every expected result was measured on PostgreSQL 16.11 over the same rows.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestSubqueryStarColumn : BaseTest
 {
     private sealed record Db(string Name, DatabaseDescriptor Database, CommandExecutor Executor);
