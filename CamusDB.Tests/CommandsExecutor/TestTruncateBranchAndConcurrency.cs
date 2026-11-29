@@ -379,4 +379,37 @@ internal sealed class TestTruncateBranchAndConcurrency : SharedNodeBaseTest
 
         Assert.AreEqual(CamusDBErrorCodes.SnapshotPrecedesContentsGeneration, exception!.Code);
     }
+
+    /// <summary>
+    /// A <c>RENAME TABLE</c> runs after a <c>TRUNCATE</c> opened its table and before it entered the DDL
+    /// gate. The truncate applies by relation id, so it reports the name missing instead of emptying the
+    /// renamed table, which it did not name.
+    /// </summary>
+    [Test]
+    public async Task Truncate_OfATableRenamedAfterItWasOpened_ReportsItMissing_AndKeepsTheRenamedRows()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor, _) = await SetupRoot(3);
+
+        db.DdlGate.TestInterceptBeforeEnter = async _ =>
+        {
+            db.DdlGate.TestInterceptBeforeEnter = null;
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(
+                txnState: null!, database: dbName,
+                sql: "ALTER TABLE robots RENAME TO bots", parameters: null));
+        };
+
+        try
+        {
+            CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await executor.TruncateTable(new TruncateTableTicket(dbName, "robots")))!;
+            Assert.AreEqual(CamusDBErrorCodes.TableDoesntExist, refused.Code);
+        }
+        finally
+        {
+            db.DdlGate.TestInterceptBeforeEnter = null;
+        }
+
+        Assert.AreEqual(3, (await RunSelect(dbName, executor, "SELECT name FROM bots")).Count, "the renamed table keeps every row");
+        Assert.AreEqual(0, db.Schema.Tables["bots"].ContentsGeneration, "in its first generation");
+    }
 }

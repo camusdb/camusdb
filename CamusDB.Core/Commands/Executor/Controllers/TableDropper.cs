@@ -95,6 +95,11 @@ internal sealed class TableDropper
     /// and has already run every rule that can refuse the drop; the delta's apply runs the rules that
     /// depend on other relations once more, in log order, and may still refuse. Up to that point this
     /// method has made no change outside the transaction.
+    ///
+    /// <para>The ticket's name must still name <paramref name="table"/> when this runs. A table dropped
+    /// since the caller opened it is reported as <see cref="CamusDBErrorCodes.TableDoesntExist"/>, or
+    /// answered false for <c>IF EXISTS</c>, and a name another relation took since then is reported as
+    /// <see cref="CamusDBErrorCodes.ConcurrentSchemaChange"/>.</para>
     /// </summary>
     /// <param name="outcome">
     /// Filled as the drop goes, and read by the caller after the DDL transaction ended, also when its commit
@@ -109,6 +114,16 @@ internal sealed class TableDropper
     )
     {
         string tableId = table.Id;
+
+        // The caller opened the table by name before it took the DDL gate, and a statement that held the gate
+        // meanwhile can have dropped the table, or given its name or its id to another relation. A delta for
+        // the stale table would then change nothing, and a purge started for it would remove the rows of the
+        // renamed table or of the orphan a deferred drop kept. Checked under the gate, before any change.
+        if (ticket.IfExists && !database.Schema.Tables.ContainsKey(ticket.TableName))
+            return false;
+
+        DDL.SchemaDdlService.RequireOpenedRelationIsCurrent(database, ticket.TableName, tableId);
+        TableSchema current = database.Schema.Tables[ticket.TableName];
 
         // A table in a root database dropped without FORCE is retained as a recoverable orphan: its
         // rows, index entries, and schema-history keys are left on disk and the table id becomes
@@ -127,24 +142,40 @@ internal sealed class TableDropper
         {
             // Every index the table has, by stable id, so the purge reaches each key space even after a
             // RENAME INDEX, and also in a branch database, which has no key-space catalog of its own for
-            // a table it inherited. AllIndexes: a GIN index's key space goes with the ordered ones. Read
-            // under the DDL gate, which index DDL also takes, so no index is added meanwhile.
+            // a table it inherited. Read under the DDL gate, which index DDL also takes, so no index is
+            // added meanwhile. Both lists, because the descriptor was opened before the gate and can miss
+            // an index that a CREATE INDEX added while this statement waited, and the schema of a table
+            // written before indexes moved into it can lack one the descriptor has. A GIN index's key
+            // space goes with the ordered ones. An extra id costs one empty scan; a missing one leaks.
             List<string> indexIds = new(table.AllIndexes.Count);
             foreach (TableIndexSchema index in table.AllIndexes.Values)
                 indexIds.Add(index.KvId);
+
+            if (current.Indexes is { } schemaIndexes)
+            {
+                foreach (TableIndexSchema index in schemaIndexes)
+                {
+                    if (!indexIds.Contains(index.KvId))
+                        indexIds.Add(index.KvId);
+                }
+            }
+
+            // The storage of the live schema: a TRUNCATE while this statement waited for the gate moved the
+            // table to a new storage generation, and the retired one has its own orphan record.
+            string storageId = current.EffectiveStorageId;
 
             if (overlay is not null)
             {
                 // Inside a transaction with a private schema the purge record commits with the
                 // transaction and removes the data after the publish. Added before the delta, because
                 // the private schema accepts a drop without retention only with its purge record.
-                purge = overlay.AddDeferredPurge(DeferredPurgeKind.TableData, tableId, table.Schema.EffectiveStorageId, indexIds);
+                purge = overlay.AddDeferredPurge(DeferredPurgeKind.TableData, tableId, storageId, indexIds);
             }
             else
             {
                 // Outside a transaction the checkpoint of the delta writes the record; see the class summary.
                 // The delta also removes the sequences the table owns, so the record names their counters.
-                purgeData = new DroppedTableData(table.Schema.EffectiveStorageId, indexIds, OwnedSequenceIds(database, tableId));
+                purgeData = new DroppedTableData(storageId, indexIds, OwnedSequenceIds(database, tableId));
             }
         }
 
@@ -169,12 +200,15 @@ internal sealed class TableDropper
                     outcome.Purge = checkpointed;
             }
         }
-        catch (Exception ex) when (overlay is null && SchemaDeltaApplier.FindRelationById(database.Schema, tableId) is null)
+        catch (Exception ex) when (overlay is null
+            && ex is not CamusDBException { Code: CamusDBErrorCodes.TableDoesntExist or CamusDBErrorCodes.ConcurrentSchemaChange }
+            && SchemaDeltaApplier.FindRelationById(database.Schema, tableId) is null)
         {
-            // The delta applied on this node and the failure came after it: the wait for the other nodes'
-            // acknowledgements. The table is gone and the drop stands. The checkpoint, when it committed,
-            // marked the purges due, so the sweep starts the purge; no record is handed to the caller,
-            // because this path cannot tell whether the checkpoint committed.
+            // The table was here under the gate, so the delta applied on this node and the failure came after
+            // it: the wait for the other nodes' acknowledgements. A refusal of the delta is not caught, because
+            // nothing of this statement applied. The table is gone and the drop stands. The checkpoint, when
+            // it committed, marked the purges due, so the sweep starts the purge; no record is handed to the
+            // caller, because this path cannot tell whether the checkpoint committed.
             logger.LogWarning(ex, "DROP TABLE of '{TableName}' was applied, but a step after its schema change failed; the drop stands", ticket.TableName);
 
             outcome.SchemaDropped = true;
@@ -221,7 +255,7 @@ internal sealed class TableDropper
         // the aliasing hazard.
         try
         {
-            await catalogs.DeleteCoordinatorJobsForTableAsync(database, tableId, tx, table.Schema).ConfigureAwait(false);
+            await catalogs.DeleteCoordinatorJobsForTableAsync(database, tableId, tx, current).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

@@ -15,7 +15,10 @@ namespace CamusDB.Core.Catalogs;
 ///
 /// <para><b>Two things are protected, at two granularities.</b> The <see cref="Semaphore"/> makes
 /// "resolve the target, then propose the delta" atomic against every other DDL of the database, and
-/// keeps two proposals from being built against the same schema version. Every proposal is short:
+/// keeps two proposals from being built against the same schema version. A statement that opened its
+/// table before it entered must check under the gate that the name still names that relation
+/// (<c>SchemaDdlService.RequireOpenedRelationIsCurrent</c>), because a statement inside the gate can
+/// drop, rename or replace it meanwhile. Every proposal is short:
 /// one Raft round trip and its acks. The staged changes are not. An index build or a column fill
 /// visits every row of its table, and a validation pass reads every row; at the rate a loaded table
 /// allows, that is minutes. Holding the semaphore for that long made every DDL of the database,
@@ -69,6 +72,14 @@ public sealed class SchemaDdlGate : IDisposable
     public Task EnterAsync(string tableName, ILogger? logger = null) => EnterAsync([tableName], logger);
 
     /// <summary>
+    /// Test-only hook: awaited by <see cref="EnterAsync(IReadOnlyList{string}, ILogger?)"/> with the table
+    /// names of the statement, before it waits for the <see cref="Semaphore"/>. A DDL statement opens its
+    /// table before it enters the gate, so a test uses this point to change the schema between the two, as a
+    /// statement that holds the gate at that moment does. Null in production; a test clears it after use.
+    /// </summary>
+    internal Func<IReadOnlyList<string>, Task>? TestInterceptBeforeEnter { get; set; }
+
+    /// <summary>
     /// Takes the <see cref="Semaphore"/> for a DDL that touches every table in
     /// <paramref name="tableNames"/>, after every staged change in progress on any of them has
     /// finished. A table that does not exist, or a name that is not yet taken, cannot be held, so a
@@ -77,6 +88,9 @@ public sealed class SchemaDdlGate : IDisposable
     /// </summary>
     public async Task EnterAsync(IReadOnlyList<string> tableNames, ILogger? logger = null)
     {
+        if (TestInterceptBeforeEnter is { } beforeEnter)
+            await beforeEnter(tableNames).ConfigureAwait(false);
+
         while (true)
         {
             await Semaphore.WaitAsync().ConfigureAwait(false);

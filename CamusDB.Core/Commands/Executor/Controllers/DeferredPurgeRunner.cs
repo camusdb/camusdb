@@ -47,6 +47,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// unreachable (<see cref="EveryLiveNodeAppliedAsync"/>). Before that, a node that lags still commits into
 /// the key space, and the last empty scan would not be the last write.</para>
 ///
+/// <para>A scheduled run reads its record from disk first and runs the stored one. A record that is not
+/// stored starts nothing: it was finished by another run, or the statement never wrote it, and a purge from
+/// it would remove data that no durable record names.</para>
+///
 /// <para>A scheduled run stops when its database closes or this runner is disposed, and marks the database
 /// so that a sweep finishes the record.</para>
 /// </summary>
@@ -177,7 +181,12 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
             try
             {
                 using DatabaseUseHandle _ = database.Use();
-                done = await TryRunAsync(database, record, ends.Token).ConfigureAwait(false);
+
+                // Only a record on disk starts a purge. A record that is gone was finished by another run,
+                // and one that was never written names data that no durable record hands over, such as the
+                // rows a deferred drop kept: in both cases there is nothing to remove.
+                DeferredPurgeRecord? stored = await ReadStoredAsync(database, record.PurgeId, ends.Token).ConfigureAwait(false);
+                done = stored is null || await TryRunAsync(database, stored, ends.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -396,6 +405,19 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
     }
 
     /// <summary>Reads every purge record of <paramref name="database"/>, with a plain read of the latest committed keys.</summary>
+    /// <summary>The record stored under <paramref name="purgeId"/>, or null when there is none; a plain read of the latest committed value.</summary>
+    private static async Task<DeferredPurgeRecord?> ReadStoredAsync(DatabaseDescriptor database, string purgeId, CancellationToken ct)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await database.Kahuna.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, MetaKeys.PurgeKey(database.Id, purgeId), -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, ct).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(type);
+
+        return type == KeyValueResponseType.Get && entry?.Value is { Length: > 0 } bytes
+            ? MetaJsonSerializer.Deserialize(bytes, MetaJsonContext.Default.DeferredPurgeRecord)
+            : null;
+    }
+
     private static async Task<List<DeferredPurgeRecord>> ScanAsync(DatabaseDescriptor database, CancellationToken ct)
     {
         string prefix = MetaKeys.PurgeKeyPrefix(database.Id);

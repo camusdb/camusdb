@@ -41,7 +41,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 // Serial: boots an embedded Kahuna node per test and uses executor-wide test hooks.
 [NonParallelizable]
-internal sealed class TestImmediateTableDrop : BaseTest
+internal sealed partial class TestImmediateTableDrop : BaseTest
 {
     /// <summary>Longer than <see cref="CamusDBOptions.LargeValueThresholdBytes"/>, so the cell is stored out of line.</summary>
     private static readonly string LargeBody = new('x', 3000);

@@ -173,6 +173,12 @@ internal sealed class RelationCatalog
         await database.Schema.AcquireLockAsync().ConfigureAwait(false);
         try
         {
+            // The apply of a drop whose table is gone changes nothing, and its checkpoint writes no record, so
+            // the record returned below would name data that no durable record hands to a purge. A table with
+            // the same name and another id is refused by the validation below.
+            if (!database.Schema.Tables.ContainsKey(tableName))
+                throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{tableName}' doesn't exist");
+
             entry = SchemaChangeEntryFactory.DropTableEntry(database, tableName, tableId, tx, deferred, purge);
             SchemaDeltaApplier.ValidateSchemaDelta(database, entry);
         }

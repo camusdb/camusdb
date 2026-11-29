@@ -321,4 +321,144 @@ public sealed class TestClusterImmediateTableDrop
         Assert.AreEqual(0, await CountKeysAsync(leader.Database, indexSpace, indexSpace + "/"));
         Assert.AreEqual(0, await CountPurgeRecordsAsync(leader.Database));
     }
+
+    /// <summary>
+    /// Two followers send <c>DROP TABLE ... FORCE</c> of one table at the same time. Both statements are
+    /// forwarded to the schema leader, which runs them one after the other under its DDL gate. The first
+    /// drops the table and writes one purge record. The second opened the table before the gate, finds it
+    /// gone, and reports it, so no second record names the data.
+    /// </summary>
+    [Test]
+    public async Task TwoFollowersForceDropOneTableAtTheSameTime_TheLeaderDropsItOnce()
+    {
+        (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower, string rowSpace, string indexSpace) = await PrepareAsync();
+        await using InProcessSchemaCluster _ = cluster;
+        InProcessSchemaCluster.Node other = cluster.Nodes.First(n => n.Index != leader.Index && n.Index != follower.Index);
+
+        TaskCompletionSource firstHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releaseFirst = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondAtGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource purgeHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releasePurge = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        leader.Executor.TestInterceptBeforeTableDropDelta = async () =>
+        {
+            leader.Executor.TestInterceptBeforeTableDropDelta = null;
+            firstHeld.TrySetResult();
+            await releaseFirst.Task;
+        };
+        leader.Executor.DeferredPurgesForTests.TestInterceptBeforePurge = async () =>
+        {
+            purgeHeld.TrySetResult();
+            await releasePurge.Task;
+        };
+
+        try
+        {
+            Task first = AutocommitAsync(follower, db, "DROP TABLE base FORCE", ddl: true);
+            await firstHeld.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+            leader.Database!.DdlGate.TestInterceptBeforeEnter = _ =>
+            {
+                leader.Database.DdlGate.TestInterceptBeforeEnter = null;
+                secondAtGate.TrySetResult();
+                return Task.CompletedTask;
+            };
+            Task second = AutocommitAsync(other, db, "DROP TABLE base FORCE", ddl: true);
+            await secondAtGate.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+            releaseFirst.TrySetResult();
+            await first.WaitAsync(TimeSpan.FromSeconds(30));
+
+            CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () => await second.WaitAsync(TimeSpan.FromSeconds(30)))!;
+            Assert.AreEqual(CamusDBErrorCodes.TableDoesntExist, refused.Code, "the second drop finds the table gone");
+
+            await purgeHeld.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.AreEqual(1, await CountPurgeRecordsAsync(leader.Database), "one record names the data");
+        }
+        finally
+        {
+            leader.Executor.TestInterceptBeforeTableDropDelta = null;
+            leader.Executor.DeferredPurgesForTests.TestInterceptBeforePurge = null;
+            leader.Database!.DdlGate.TestInterceptBeforeEnter = null;
+            releaseFirst.TrySetResult();
+            releasePurge.TrySetResult();
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database.Schema.SchemaVersion);
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            await node.Executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+            Assert.IsFalse(node.Database!.Schema.Tables.ContainsKey("base"), $"node {node.Index} dropped the table");
+        }
+
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database, rowSpace, rowSpace + "/"), "no row is left");
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database, indexSpace, indexSpace + "/"), "no index entry is left");
+        Assert.AreEqual(0, await CountPurgeRecordsAsync(leader.Database), "the record is deleted after the data");
+    }
+
+    /// <summary>
+    /// The schema leader builds an index and holds the table for the backfill. A follower sends
+    /// <c>DROP TABLE ... FORCE</c>, which is forwarded to the leader and waits there for the hold, as a
+    /// statement on the leader does. The build ends, the drop then names the new index too, and the purge
+    /// removes its entries with the rest of the table.
+    /// </summary>
+    [Test]
+    public async Task AFollowersForceDropDuringTheLeadersIndexBuild_WaitsForTheBuild_AndPurgesTheNewIndex()
+    {
+        (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower, string rowSpace, string indexSpace) = await PrepareAsync();
+        await using InProcessSchemaCluster _ = cluster;
+
+        TaskCompletionSource backfillHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releaseBackfill = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource dropAtGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        CamusDB.Core.CommandsExecutor.Controllers.DDL.IndexBackfiller.TestInterceptBeforeBatchLock = async () =>
+        {
+            CamusDB.Core.CommandsExecutor.Controllers.DDL.IndexBackfiller.TestInterceptBeforeBatchLock = null;
+            backfillHeld.TrySetResult();
+            await releaseBackfill.Task;
+        };
+
+        string newIndexSpace;
+        try
+        {
+            Task createIndex = AutocommitAsync(leader, db, "CREATE INDEX id_name_idx ON base (id, name)", ddl: true);
+            await backfillHeld.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+            TableSchema table = leader.Database!.Schema.Tables["base"];
+            newIndexSpace = KvKeyBuilder.IndexSpaceOf(leader.Database.Id, table.EffectiveStorageId, table.Indexes!.First(i => i.Name == "id_name_idx").KvId);
+
+            leader.Database.DdlGate.TestInterceptBeforeEnter = _ =>
+            {
+                leader.Database.DdlGate.TestInterceptBeforeEnter = null;
+                dropAtGate.TrySetResult();
+                return Task.CompletedTask;
+            };
+            Task drop = AutocommitAsync(follower, db, "DROP TABLE base FORCE", ddl: true);
+            await dropAtGate.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+            await Task.Delay(300);
+            Assert.IsFalse(drop.IsCompleted, "the forwarded drop waits for the build that holds the table");
+
+            releaseBackfill.TrySetResult();
+            await createIndex.WaitAsync(TimeSpan.FromSeconds(30));
+            await drop.WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            CamusDB.Core.CommandsExecutor.Controllers.DDL.IndexBackfiller.TestInterceptBeforeBatchLock = null;
+            leader.Database!.DdlGate.TestInterceptBeforeEnter = null;
+            releaseBackfill.TrySetResult();
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database.Schema.SchemaVersion);
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            await node.Executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
+
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database, rowSpace, rowSpace + "/"), "no row is left");
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database, indexSpace, indexSpace + "/"), "no entry of the old index is left");
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database, newIndexSpace, newIndexSpace + "/"), "no entry of the new index is left");
+        Assert.AreEqual(0, await CountPurgeRecordsAsync(leader.Database), "the record is deleted after the data");
+    }
 }

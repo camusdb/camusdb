@@ -1933,6 +1933,24 @@ internal sealed partial class SchemaDdlService
     }
 
     /// <summary>
+    /// Refuses a statement whose table was opened by name before the DDL gate, when under the gate the name
+    /// no longer names that relation: <see cref="CamusDBErrorCodes.TableDoesntExist"/> when the name is gone,
+    /// and <see cref="CamusDBErrorCodes.ConcurrentSchemaChange"/> when another relation took it. A statement
+    /// that held the gate meanwhile can have dropped, renamed or replaced the table, and a change applied by
+    /// id would then reach a table the statement did not name, or one that is gone. Call it under the gate.
+    /// </summary>
+    internal static void RequireOpenedRelationIsCurrent(DatabaseDescriptor database, string tableName, string tableId)
+    {
+        if (!database.Schema.Tables.TryGetValue(tableName, out TableSchema? current))
+            throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{tableName}' doesn't exist");
+
+        if (!string.Equals(current.Id, tableId, StringComparison.Ordinal))
+            throw new CamusDBException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"'{tableName}' was renamed or replaced by another statement while this statement waited for it; nothing was changed");
+    }
+
+    /// <summary>
     /// Refuses a drop whose ticket names an <see cref="DropTableTicket.ExpectedTableId"/> when the
     /// opened relation, or the relation the name resolves to now, has a different id. Runs under the
     /// DDL gate: the relation was opened by name before the gate was taken, and a rename in between
@@ -2167,6 +2185,11 @@ internal sealed partial class SchemaDdlService
         bool deltaCommitted = false;
         try
         {
+            // The table was opened before the gate. The truncate applies by relation id, so without this a
+            // RENAME TABLE in between would empty the renamed table, and a DROP TABLE would leave a no-op
+            // reported as success.
+            RequireOpenedRelationIsCurrent(database, ticket.TableName, table.Id);
+
             // Under the DDL gate, so a child created by a concurrent CREATE TABLE is seen. The apply
             // checks it again in log order.
             ForeignKeyDependencyRules.RequireNotReferencedByOtherTables(database.Schema, table.Schema, "truncate");

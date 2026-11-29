@@ -1846,11 +1846,21 @@ are these:
   on disk before it moves the persisted version past them: the checkpoint of a later entry, and the full
   checkpoint after a restore. So a proposer that crashes, or whose checkpoint fails every attempt, does not
   leave the dropped table on disk to come back at the next open.
+- **The drop names the table that its name names under the DDL gate.** A DDL statement opens its table
+  by name before it enters the gate, and a statement inside the gate can drop, rename or replace that
+  table meanwhile. So under the gate the drop requires the name to name the relation it opened: a name
+  that is gone is reported as `TableDoesntExist` (or answered false for `IF EXISTS`), and a name another
+  relation took is reported as `ConcurrentSchemaChange`. The storage id and the index ids of the record
+  come from the live schema under the gate, plus the descriptor's index ids. Without this, a drop that
+  waited while the table was renamed proposed a delta that changed nothing, and its purge removed the
+  rows of the renamed table. `TRUNCATE` makes the same check, because it applies by relation id.
 - **The purge starts only from a durable record.** The statement schedules the record only when this
-  node's checkpoint of the drop committed. A checkpoint that writes a purge record also marks the
-  database's purges due, so the coordinator-job sweep finds the record when the statement failed after
-  the checkpoint, for example in the wait for the other nodes' acknowledgements. A failure after the
-  delta applied is logged, and the drop is reported, because the table is gone from the schema.
+  node's checkpoint of the drop committed, and a scheduled run reads the record from disk before it
+  removes anything: a record that is not stored starts nothing. A checkpoint that writes a purge record
+  also marks the database's purges due, so the coordinator-job sweep finds the record when the statement
+  failed after the checkpoint, for example in the wait for the other nodes' acknowledgements. A failure
+  after the delta applied is logged, and the drop is reported, because the table is gone from the schema.
+  A refusal of the delta is reported as the refusal.
 - **No commit lands behind the purge.** The apply of a `DropTable` delta stamps the write shape of the
   dropped table (§9.1), so a node acknowledges the drop only after its commits that passed their gate
   before the apply ended, and a commit planned before it is refused. A node that has not applied the drop
