@@ -102,6 +102,13 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
     /// </summary>
     internal Func<Task>? TestInterceptBeforePurge { get; set; }
 
+    /// <summary>
+    /// Test-only. Awaited after a purge removed all of its data and before it deletes its record, so a test
+    /// can stop the node at that point and check that the next run deletes the record. Null in production;
+    /// a test clears it after use.
+    /// </summary>
+    internal Func<Task>? TestInterceptBeforeRecordDelete { get; set; }
+
     /// <summary>Test-only. Waits for the scheduled runs, so a test can look at what they leave.</summary>
     internal Task WaitForScheduledRunsForTestsAsync() => Task.WhenAll(scheduled.Keys);
 
@@ -329,6 +336,9 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
                     record.PurgeId, record.Kind, ObjectOf(record), database.Name);
                 return false;
             }
+
+            if (TestInterceptBeforeRecordDelete is { } beforeRecordDelete)
+                await beforeRecordDelete().ConfigureAwait(false);
 
             return await dropper.DeleteKeyVerifiedAsync(kahuna, MetaKeys.PurgeKey(database.Id, record.PurgeId), ct).ConfigureAwait(false);
         }
