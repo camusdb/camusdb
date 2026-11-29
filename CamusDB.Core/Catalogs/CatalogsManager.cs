@@ -94,6 +94,18 @@ public sealed class CatalogsManager
         set => checkpoints.TestPersistCheckpointException = value;
     }
 
+    /// <summary>
+    /// Test hook, written through to <see cref="SchemaCheckpointWriter.TestFailCheckpointOf"/>: the entries
+    /// whose checkpoint fails every attempt. Null in production.
+    /// </summary>
+    internal Func<SchemaChangeLogEntry, bool>? TestFailCheckpointOf {
+        get => checkpoints.TestFailCheckpointOf;
+        set => checkpoints.TestFailCheckpointOf = value;
+    }
+
+    /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsThatClosedAGapForTesting"/>.</summary>
+    internal int CheckpointsThatClosedAGapForTesting => checkpoints.CheckpointsThatClosedAGapForTesting;
+
     public CatalogsManager(ILogger<ICamusDB> logger)
     {
         this.logger = logger;

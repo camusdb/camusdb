@@ -32,9 +32,10 @@ namespace CamusDB.Core.Catalogs.Meta;
 /// concurrent live apply that raced past the snapshot wins and the snapshot is discarded.</para>
 ///
 /// <para><b>What it cannot repair.</b> A checkpoint that is itself behind the committed log
-/// (persist exhaustion on the proposer) is repaired by WAL replay on restart, not here — this
-/// reconciler never reads the log. It also must not run inside the schema apply pipeline: it
-/// takes the schema lock, and the apply callback yields on that same lock.</para>
+/// (persist exhaustion on the proposer) is repaired by the next checkpoint of a later entry, which
+/// writes the whole schema, or by WAL replay on restart, not here — this reconciler never reads the
+/// log. It also must not run inside the schema apply pipeline: it takes the schema lock, and the
+/// apply callback yields on that same lock.</para>
 /// </summary>
 internal static class SchemaFreshnessReconciler
 {

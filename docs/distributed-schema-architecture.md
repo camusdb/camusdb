@@ -531,9 +531,9 @@ of truth** and the KV checkpoint is a load-time optimization — a node whose ch
 fails rebuilds from the committed log and does not diverge. If the retries are **exhausted** the
 proposer does *not* fail the DDL (the change is already committed and live cluster-wide); instead
 it marks the node's schema subsystem **degraded** and steps down its schema-partition leadership
-so a healthy peer can take over — see the persist-failure policy in §10. (Making schema-log
-replay authoritative on restart, so a degraded node provably recovers without operator action, is
-the remaining piece — see §13.)
+so a healthy peer can take over — see the persist-failure policy in §10. The next checkpoint of a
+later entry finds the persisted version behind its base version and writes the whole schema, so the
+lost change is on disk again (§10).
 
 `RestoreAsync` (log recovery) is a separate, simpler path: it applies in version order and
 logs+skips out-of-order entries; it also only mutates in-memory.
@@ -752,8 +752,9 @@ Three triggers, all funnelled through the same reconciler:
 A delayed live delivery that arrives *after* a reconcile jumped past it is absorbed by
 `ApplyAsync`'s idempotency: the structural `WasSchemaDeltaApplied` check recognizes the entry's
 effect in the reloaded schema and re-acks. The reconciler deliberately does **not** repair a
-checkpoint that is itself behind the committed log (persist exhaustion, §10). That remains the
-restart-replay path's job, because only the log knows more than the checkpoint.
+checkpoint that is itself behind the committed log (persist exhaustion, §10). The next checkpoint
+of a later entry repairs it by writing the whole schema, and a restart repairs it by replaying the
+log.
 
 ### 6.5 Replica placement — nodes outside a control partition's replica set
 
@@ -1995,10 +1996,24 @@ same table, and compare the result with a model.
     election and takes over.
   - The committed DDL still returns success to the client. The degraded node does not ack any
     *new* version it cannot persist, because it refuses to propose while degraded.
-  - **Recovery is by restart** today: a fresh `DatabaseDescriptor` opens non-degraded, and the
-    node rebuilds from the committed log. Making that restart provably reconcile a stale/failed
-    checkpoint against the committed log (replay-to-head) is the remaining durability piece —
-    see §13.
+  - **The degraded node recovers by restart**: a fresh `DatabaseDescriptor` opens non-degraded,
+    replays the committed log from the checkpoint version to the head, and writes the full
+    checkpoint (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
+  - **The next checkpoint closes the gap.** An entry checkpoint locks the version key and reads
+    it before it writes anything (`SchemaCheckpointWriter.PersistedVersionIsBehindAsync`). A
+    persisted version below the entry's base version means that the checkpoint of an earlier
+    entry is not on disk. A checkpoint of this entry alone would move the version past that entry,
+    and a node that loads the checkpoint skips the log up to the version, so it would never see
+    the lost change. The checkpoint then writes the whole in-memory schema in the same transaction
+    (`StageFullSchemaAsync`). In a cluster, the first checkpoint of the next leader repairs the KV
+    checkpoint with no restart.
+  - **The full checkpoint holds every family.** The same write runs after a log replay. It
+    writes every live table with all of its layouts in memory and its keyspace catalog, every
+    view, sequence, extension and inline function, and the pending change set. It deletes the
+    view, sequence, extension, function and change-set keys that memory does not hold, and it
+    stages the pending drops and contents retirements. A family left out is lost: an object
+    that the log created comes back absent, and a key that the log dropped comes back. A table
+    key that the drop of a published change set left on disk is not deleted yet.
 - **Out-of-order / gap on apply:** thrown (apply) or logged+skipped (restore). A gap means a
   node is missing a delta; restore replays in order.
 - **DDL transaction abort (`ExecuteDdlInTransaction`):** rolls back the KV transaction, then
@@ -2161,10 +2176,9 @@ on an older layout decode with their own version and read `age` with current vis
   OnSchemaRestoreFinishedAsync`, covered by the schema-restore replay tests). Live recovery from a
   *stale in-memory catalog* is also implemented: the freshness reconciler (§6.4) detects a
   checkpoint version ahead of memory and reloads in place, without a restart, via the open-time,
-  miss-triggered, and periodic-sweep probes. The remaining gap is the inverse case — a live node
-  whose *checkpoint* is behind the committed log after persist exhaustion re-persisting in place;
-  that recovery still rides the restart-replay path, because only the log carries what the
-  checkpoint lost.
+  miss-triggered, and periodic-sweep probes. A checkpoint that is behind the committed log after
+  persist exhaustion is repaired in place by the next checkpoint of a later entry, which writes the
+  whole schema (§10).
 - **Auto-retry on schema-version conflict.** A DML/read transaction whose pin is invalidated by a
   concurrent `ALTER` is refused with the retryable `CADB0502` (§9); the client replays it. The
   server does not yet replay it transparently against the new version.

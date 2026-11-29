@@ -25,8 +25,15 @@ namespace CamusDB.Core.Catalogs.Meta;
 ///
 /// <para><b>The checkpoint is an optimization, not the source of truth.</b> The committed schema log
 /// is authoritative; the checkpoint exists so a node can open a database without replaying the whole
-/// log. That is why a failed persist is retried and then surfaced as a typed error rather than
-/// rolling anything back — the delta is already committed and cannot be un-committed.</para>
+/// log. That is why a failed persist is retried and then left for a later checkpoint or a restart to
+/// repair, rather than rolling anything back — the delta is already committed and cannot be
+/// un-committed.</para>
+///
+/// <para><b>A checkpoint never moves the persisted version past a lost entry.</b> A node that loads the
+/// checkpoint skips the log up to its version, so the version must not pass an entry whose objects are not
+/// on disk. Each entry checkpoint locks the version key and reads it first; when it is below the entry's
+/// base version, the checkpoint writes the whole in-memory schema in the same transaction
+/// (<see cref="StageFullSchemaAsync"/>). See architecture doc §10.</para>
 ///
 /// <para><b>Nothing here may run from the apply callback.</b> These writes re-enter the schema
 /// partition, and apply runs inside that partition's commit pipeline. The proposer calls this after
@@ -51,6 +58,22 @@ internal sealed class SchemaCheckpointWriter
     /// engines, and a process-wide hook would fire in all of them at once.
     /// </summary>
     internal Exception? TestPersistCheckpointException;
+
+    /// <summary>
+    /// Test hook. When it returns true for an entry, the checkpoint of that entry throws instead of writing,
+    /// so a test can lose the checkpoint of one chosen step of a statement that proposes several entries.
+    /// It does not apply to the full checkpoint after a restore. Null in production; a test clears it after
+    /// use.
+    /// </summary>
+    internal Func<SchemaChangeLogEntry, bool>? TestFailCheckpointOf;
+
+    private int checkpointsThatClosedAGap;
+
+    /// <summary>
+    /// Test-only. How many entry checkpoints of this engine found the persisted version behind their base
+    /// version and wrote the full schema.
+    /// </summary>
+    internal int CheckpointsThatClosedAGapForTesting => Volatile.Read(ref checkpointsThatClosedAGap);
 
     public SchemaCheckpointWriter(ILogger<ICamusDB> logger)
     {
@@ -119,7 +142,8 @@ internal sealed class SchemaCheckpointWriter
                 // The step-down is deferred (fired after the in-flight DDL CommitAsync) because
                 // in single-partition clusters the schema and KV partitions are the same: stepping
                 // down before CommitAsync would invalidate the in-flight KV transaction.
-                // Restart replay will recover the checkpoint on the next open.
+                // The next checkpoint of a later entry, on this node or on the next leader, finds the
+                // persisted version behind it and writes the whole schema; a restart replays the log.
                 Log.LogSchemaCheckpointExhausted(logger, ex, attempt, database.Name, entry.ToVersion);
 
                 database.MarkSchemaSubsystemDegraded();
@@ -154,6 +178,9 @@ internal sealed class SchemaCheckpointWriter
         if (TestPersistCheckpointException is { } fault)
             throw fault;
 
+        if (TestFailCheckpointOf is { } failsOf && failsOf(entry))
+            throw new InvalidOperationException($"test: the checkpoint of {entry.Op} {entry.FromVersion}->{entry.ToVersion} fails");
+
         // Before the transaction opens, never inside it — see the method's remarks.
         await SchemaHistoryStore.PreloadContentsRetirementHistoriesAsync(database).ConfigureAwait(false);
 
@@ -168,23 +195,43 @@ internal sealed class SchemaCheckpointWriter
 
         try
         {
+            bool closesGap = await PersistedVersionIsBehindAsync(database, entry, tx).ConfigureAwait(false);
+
             if (Apply.ChangeSetDeltaApplier.IsChangeSetOp(entry.Op))
                 await StageChangeSetCheckpointAsync(database, entry, changeSetDropped, tx).ConfigureAwait(false);
             else
                 await StageEntryCheckpointAsync(database, entry, droppedTableId, droppedViewId, droppedSequenceId, tx).ConfigureAwait(false);
 
-            // In the same transaction as the live table meta above, so the relation can never be
-            // durable on its new key-space without the old one being recoverable.
-            IReadOnlyList<ContentsRetirementIntent> retirements =
-                await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
+            IReadOnlyList<ContentsRetirementIntent> retirements;
+            IReadOnlyList<DroppedTableIntent> drops;
+            bool stagedPurge;
 
-            // The drops this node applied whose checkpoint is not on disk, before this checkpoint moves the
-            // persisted version past them; see DroppedTableIntent.
-            (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
-                await DroppedTableStore.PersistAsync(database, tx, entry).ConfigureAwait(false);
+            if (closesGap)
+            {
+                // The checkpoint of an earlier entry is not on disk, and this one moves the persisted version
+                // past it. The whole schema in memory holds that entry, so it is written in this transaction.
+                logger.LogWarning(
+                    "The schema checkpoint of database {DbName} is at a version below {FromVersion}; the checkpoint of version {ToVersion} writes the full schema",
+                    database.Name, entry.FromVersion, entry.ToVersion);
+
+                (retirements, drops, stagedPurge) = await StageFullSchemaAsync(database, tx, entry.ToVersion, entry).ConfigureAwait(false);
+            }
+            else
+            {
+                // In the same transaction as the live table meta above, so the relation can never be
+                // durable on its new key-space without the old one being recoverable.
+                retirements = await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
+
+                // The drops this node applied whose checkpoint is not on disk, before this checkpoint moves the
+                // persisted version past them; see DroppedTableIntent.
+                (drops, stagedPurge) = await DroppedTableStore.PersistAsync(database, tx, entry).ConfigureAwait(false);
+            }
 
             using CancellationTokenSource cts = new(CheckpointCommitTimeout);
             await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
+
+            if (closesGap)
+                Interlocked.Increment(ref checkpointsThatClosedAGap);
 
             database.CompleteContentsRetirements(retirements);
             database.CompleteDroppedTables(drops);
@@ -198,6 +245,41 @@ internal sealed class SchemaCheckpointWriter
         {
             await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Attempt ceiling of the version key's lock, the same as the meta-key writer's.</summary>
+    private const int VersionKeyLockAttempts = 32;
+
+    /// <summary>
+    /// True when the persisted schema version is below the base version of <paramref name="entry"/>. The
+    /// checkpoint of an earlier entry is then not on disk: its proposer used up its attempts, or it is still
+    /// trying. The checkpoint of <paramref name="entry"/> alone would move the version past that entry, and a
+    /// node that loads the checkpoint skips the schema log up to the version, so it would never see the
+    /// earlier change.
+    ///
+    /// <para>The version key is locked in <paramref name="tx"/> before it is read, so no other checkpoint moves
+    /// it until this one ends. A checkpoint that writes the version key later in the same transaction takes
+    /// the same lock again. The read is a plain read of the latest committed value, as the coordinator-job fence
+    /// reads its record. An absent key reads as version 0, the version of a database that has persisted no
+    /// schema.</para>
+    /// </summary>
+    private static async Task<bool> PersistedVersionIsBehindAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry, KvTransaction tx)
+    {
+        IKahuna kahuna = database.Kahuna.Kahuna;
+        string versionKey = MetaKeys.VersionKey(database.Id);
+
+        await CatalogKeyLock.AcquireExclusiveAsync(kahuna, tx, versionKey, VersionKeyLockAttempts, "meta").ConfigureAwait(false);
+
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? stored) = await kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, versionKey, -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(type);
+
+        long persisted = type == KeyValueResponseType.Get && stored?.Value is { Length: > 0 } bytes
+            ? MetaJsonSerializer.DeserializeCompat(bytes, MetaJsonContext.Default.Int64)
+            : 0;
+
+        return persisted < entry.FromVersion;
     }
 
     /// <summary>True for a <c>DropTable</c> entry whose checkpoint writes a purge record.</summary>
@@ -515,11 +597,10 @@ internal sealed class SchemaCheckpointWriter
     };
 
     /// <summary>
-    /// Re-persists the complete in-memory schema (all live tables + current version) in a
-    /// single KV transaction. Called after log replay completes (<c>OnRestoreFinished</c>)
-    /// to bring the on-disk checkpoint up to the committed head. Respects
-    /// <see cref="TestPersistCheckpointException"/> so checkpoint fault-injection tests are not
-    /// accidentally fired here.
+    /// Re-persists the complete in-memory schema in a single KV transaction (see <see cref="StageFullSchemaAsync"/>).
+    /// Called after log replay completes (<c>OnRestoreFinished</c>) to bring the on-disk checkpoint up to the
+    /// committed head. Respects <see cref="TestPersistCheckpointException"/> so checkpoint fault-injection tests
+    /// are not accidentally fired here.
     /// </summary>
     internal async Task PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
     {
@@ -532,7 +613,6 @@ internal sealed class SchemaCheckpointWriter
             $"PersistFullSchemaCheckpointAsync called while Schema lock is held on database '{database.Name}' — no replicated write may run under a schema lock"
         );
 
-        IKahuna kahuna = database.Kahuna.Kahuna;
         long schemaVersion = database.Schema.SchemaVersion;
 
         // Before the transaction opens, never inside it — see the method's remarks.
@@ -543,115 +623,8 @@ internal sealed class SchemaCheckpointWriter
         ).ConfigureAwait(false);
         try
         {
-            byte[] versionBytes = MetaJsonSerializer.Serialize(schemaVersion, MetaJsonContext.Default.Int64);
-            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.VersionKey(database.Id), versionBytes).ConfigureAwait(false);
-
-            // Snapshot the table set: callers may invoke this without holding Schema.Semaphore
-            // (e.g. OnSchemaRestoreFinishedAsync, which must not hold the apply lock across these KV
-            // writes — see the deadlock note there), so a concurrent live apply could otherwise
-            // mutate Tables mid-iteration. A best-effort checkpoint over a point-in-time snapshot is
-            // fine; the committed schema log remains the source of truth.
-            foreach (TableSchema table in database.Schema.Tables.Values.ToArray())
-            {
-                if (string.IsNullOrWhiteSpace(table.Id))
-                    continue;
-
-                byte[] tableBytes = MetaJsonSerializer.Serialize(SchemaMetaStore.WithoutHistory(table), MetaJsonContext.Default.TableSchema);
-                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.TableKey(database.Id, table.Id), tableBytes).ConfigureAwait(false);
-
-                if (table.SchemaHistory is not null)
-                {
-                    TableSchemaHistory? current = table.SchemaHistory.FirstOrDefault(x => x.Version == table.Version);
-                    if (current is not null)
-                    {
-                        byte[] historyBytes = MetaJsonSerializer.Serialize(current, MetaJsonContext.Default.TableSchemaHistory);
-                        await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.HistoryKey(database.Id, table.Id, current.Version), historyBytes).ConfigureAwait(false);
-                    }
-                }
-            }
-
-            // Sequence records are rewritten alongside the tables. A full checkpoint replaces what a
-            // reopen reads, so a family left out here is silently dropped from disk by the very
-            // write that was meant to bring disk up to the committed head.
-            foreach (SequenceSchema sequence in database.Schema.Sequences.Values.ToArray())
-            {
-                if (string.IsNullOrWhiteSpace(sequence.Id))
-                    continue;
-
-                byte[] sequenceBytes = MetaJsonSerializer.Serialize(sequence, MetaJsonContext.Default.SequenceSchema);
-                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.SequenceKey(database.Id, sequence.Id), sequenceBytes).ConfigureAwait(false);
-            }
-
-            // Installed extensions too, for the same reason as sequences: a full checkpoint is what a
-            // reopen reads. A record on disk that memory no longer holds is deleted: a replayed drop
-            // whose proposer never checkpointed it would otherwise come back as installed on reopen,
-            // and the log, which resumes after this checkpoint's version, would never remove it again.
-            // Inline functions follow the same rule, for the same reason, in the same scan.
-            IReadOnlyDictionary<string, ExtensionDefinition> installed = database.Schema.Extensions;
-            IReadOnlyDictionary<string, InlineFunctionDefinition> functions = database.Schema.Functions;
-            List<string> staleExtensionKeys = [];
-            string extensionKeyPrefix = MetaKeys.ExtensionKeyPrefix(database.Id);
-            string functionKeyPrefix = MetaKeys.FunctionKeyPrefix(database.Id);
-
-            // The pending change set of a committing transaction is replicated state too: a reopen that
-            // loads this checkpoint must keep refusing other changes until it is published or aborted.
-            // A record of a change set that memory no longer holds pending is deleted, for the same reason
-            // a stale extension record is.
-            PendingSchemaChangeSet? pendingChangeSet = database.Schema.PendingChangeSet;
-            string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
-
-            // A plain read of the latest committed keys, outside the write transaction (no transaction
-            // id), so the scan adds nothing to what that transaction reads or locks.
-            await foreach ((string key, ReadOnlyKeyValueEntry stored) in kahuna.LocateAndScanRange(
-                HLCTimestamp.Zero, MetaKeys.MetaBucketPrefix(database.Id), null, true, null, true, 512,
-                HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None).ConfigureAwait(false))
-            {
-                if (stored.Value is not null && key.StartsWith(extensionKeyPrefix, StringComparison.Ordinal) &&
-                    !installed.ContainsKey(key[extensionKeyPrefix.Length..]))
-                    staleExtensionKeys.Add(key);
-
-                if (stored.Value is not null && key.StartsWith(functionKeyPrefix, StringComparison.Ordinal) &&
-                    !functions.ContainsKey(key[functionKeyPrefix.Length..]))
-                    staleExtensionKeys.Add(key);
-
-                if (stored.Value is not null && key.StartsWith(changeSetKeyPrefix, StringComparison.Ordinal) &&
-                    !string.Equals(pendingChangeSet?.ChangeSetId, key[changeSetKeyPrefix.Length..], StringComparison.Ordinal))
-                    staleExtensionKeys.Add(key);
-            }
-
-            if (pendingChangeSet is not null)
-                await MetaKeyWriter.WriteMetaKey(
-                    kahuna, tx, MetaKeys.ChangeSetKey(database.Id, pendingChangeSet.ChangeSetId),
-                    Replication.SchemaChangeLogEntryCodec.Encode(pendingChangeSet.PendingEntry)).ConfigureAwait(false);
-
-            foreach (string staleKey in staleExtensionKeys)
-                await MetaKeyWriter.DeleteMetaKey(kahuna, tx, staleKey).ConfigureAwait(false);
-
-            foreach (ExtensionDefinition extension in installed.Values)
-            {
-                byte[] extensionBytes = MetaJsonSerializer.Serialize(extension, MetaJsonContext.Default.ExtensionDefinition);
-                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.ExtensionKey(database.Id, extension.Name), extensionBytes).ConfigureAwait(false);
-            }
-
-            foreach (InlineFunctionDefinition function in functions.Values)
-            {
-                byte[] functionBytes = MetaJsonSerializer.Serialize(function, MetaJsonContext.Default.InlineFunctionDefinition);
-                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.FunctionKey(database.Id, function.Name), functionBytes).ConfigureAwait(false);
-            }
-
-
-            // Reconciled here, in the transaction that also rewrites the table blobs, and before any
-            // of those blobs can overwrite a pre-swap table meta. A replay that recreated the live
-            // generation without recreating the retired one's record would leave that key-space
-            // unreachable: nothing in the schema names it any more.
-            IReadOnlyList<ContentsRetirementIntent> retirements =
-                await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
-
-            // A replay applied drops whose checkpoint the proposer never wrote: their table keys are still
-            // on disk, and this checkpoint, which moves the persisted version to the head, must delete them
-            // and write their orphan or purge records in the same transaction.
-            (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
-                await DroppedTableStore.PersistAsync(database, tx, handledEntry: null).ConfigureAwait(false);
+            (IReadOnlyList<ContentsRetirementIntent> retirements, IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
+                await StageFullSchemaAsync(database, tx, schemaVersion, handledEntry: null).ConfigureAwait(false);
 
             using CancellationTokenSource cts = new(CheckpointCommitTimeout);
             await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
@@ -666,6 +639,162 @@ internal sealed class SchemaCheckpointWriter
         {
             await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Writes into <paramref name="tx"/> the whole in-memory schema, with <paramref name="schemaVersion"/> as the
+    /// version key: every live table with the column layouts held in memory and its keyspace catalog, every
+    /// view, sequence, installed extension and inline function, the pending change set, the contents
+    /// retirements and the drops this node applied whose checkpoint is not on disk. It deletes the view,
+    /// sequence, extension, function and change-set keys that memory no longer holds. Two callers: the full
+    /// checkpoint after a log replay, and an entry checkpoint that finds the persisted version behind its base
+    /// version (<see cref="PersistedVersionIsBehindAsync"/>). <paramref name="handledEntry"/> is the drop the
+    /// caller staged itself.
+    ///
+    /// <para><b>A family left out here is lost.</b> A node that loads this checkpoint skips the schema log up to
+    /// its version, so an object that the log created and this write does not hold never comes back, and a key
+    /// that the log dropped and this write does not delete comes back. Each family that an entry checkpoint
+    /// writes must be written here too.</para>
+    ///
+    /// <para><b>Every layout in memory is written, the current one and the older ones.</b> A row keeps the
+    /// layout version it was written with. A layout whose entry checkpoint was lost is in memory only, and a row
+    /// written under it cannot be decoded after a reopen without it. A history key is append-only, so writing a
+    /// layout that is already on disk writes the same value again.</para>
+    ///
+    /// <para>The table, view and sequence sets are snapshots: a caller may run without the schema lock, which
+    /// must not be held across these KV writes (see the class summary), and a concurrent apply can change the
+    /// maps. The stale keys come from a plain read of the latest committed keys, outside
+    /// <paramref name="tx"/>.</para>
+    /// </summary>
+    private static async Task<(IReadOnlyList<ContentsRetirementIntent> Retirements, IReadOnlyList<DroppedTableIntent> Drops, bool StagedPurge)> StageFullSchemaAsync(
+        DatabaseDescriptor database, KvTransaction tx, long schemaVersion, SchemaChangeLogEntry? handledEntry)
+    {
+        IKahuna kahuna = database.Kahuna.Kahuna;
+
+        byte[] versionBytes = MetaJsonSerializer.Serialize(schemaVersion, MetaJsonContext.Default.Int64);
+        await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.VersionKey(database.Id), versionBytes).ConfigureAwait(false);
+
+        foreach (TableSchema table in database.Schema.Tables.Values.ToArray())
+        {
+            if (string.IsNullOrWhiteSpace(table.Id))
+                continue;
+
+            byte[] tableBytes = MetaJsonSerializer.Serialize(SchemaMetaStore.WithoutHistory(table), MetaJsonContext.Default.TableSchema);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.TableKey(database.Id, table.Id), tableBytes).ConfigureAwait(false);
+
+            if (table.SchemaHistory is { } layouts)
+            {
+                // The first layout of each version, as the entry checkpoint picks the current one.
+                HashSet<int> written = [];
+                foreach (TableSchemaHistory layout in layouts)
+                {
+                    if (!written.Add(layout.Version))
+                        continue;
+
+                    byte[] historyBytes = MetaJsonSerializer.Serialize(layout, MetaJsonContext.Default.TableSchemaHistory);
+                    await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.HistoryKey(database.Id, table.Id, layout.Version), historyBytes).ConfigureAwait(false);
+                }
+            }
+
+            // The grow-only set of the table's index ids, as the entry checkpoint of an index change writes it.
+            await SchemaMetaStore.WriteKeyspaceCatalogAsync(kahuna, tx, database.Id, table).ConfigureAwait(false);
+        }
+
+        SequenceSchema[] sequences = database.Schema.Sequences.Values.ToArray();
+        HashSet<string> sequenceIds = new(StringComparer.Ordinal);
+
+        foreach (SequenceSchema sequence in sequences)
+        {
+            if (string.IsNullOrWhiteSpace(sequence.Id))
+                continue;
+
+            sequenceIds.Add(sequence.Id);
+
+            byte[] sequenceBytes = MetaJsonSerializer.Serialize(sequence, MetaJsonContext.Default.SequenceSchema);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.SequenceKey(database.Id, sequence.Id), sequenceBytes).ConfigureAwait(false);
+        }
+
+        ViewSchema[] views = database.Schema.Views.Values.ToArray();
+        HashSet<string> viewIds = new(StringComparer.Ordinal);
+
+        foreach (ViewSchema view in views)
+        {
+            if (string.IsNullOrWhiteSpace(view.Id))
+                continue;
+
+            viewIds.Add(view.Id);
+
+            byte[] viewBytes = MetaJsonSerializer.Serialize(view, MetaJsonContext.Default.ViewSchema);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.ViewKey(database.Id, view.Id), viewBytes).ConfigureAwait(false);
+        }
+
+        // A record on disk that memory no longer holds is deleted: a dropped object whose checkpoint was lost
+        // would otherwise come back on reopen, and the log, which resumes after this checkpoint's version, would
+        // never remove it again. The pending change set of a committing transaction is replicated state too: a
+        // reopen that loads this checkpoint must keep refusing other changes until it is published or aborted,
+        // and a record of a change set that memory no longer holds pending is deleted.
+        IReadOnlyDictionary<string, ExtensionDefinition> installed = database.Schema.Extensions;
+        IReadOnlyDictionary<string, InlineFunctionDefinition> functions = database.Schema.Functions;
+        PendingSchemaChangeSet? pendingChangeSet = database.Schema.PendingChangeSet;
+
+        string extensionKeyPrefix = MetaKeys.ExtensionKeyPrefix(database.Id);
+        string functionKeyPrefix = MetaKeys.FunctionKeyPrefix(database.Id);
+        string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
+        string viewKeyPrefix = MetaKeys.ViewKeyPrefix(database.Id);
+        string sequenceKeyPrefix = MetaKeys.SequenceKeyPrefix(database.Id);
+        List<string> staleKeys = [];
+
+        // A plain read of the latest committed keys, outside the write transaction (no transaction id), so
+        // the scan adds nothing to what that transaction reads or locks.
+        await foreach ((string key, ReadOnlyKeyValueEntry stored) in kahuna.LocateAndScanRange(
+            HLCTimestamp.Zero, MetaKeys.MetaBucketPrefix(database.Id), null, true, null, true, 512,
+            HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None).ConfigureAwait(false))
+        {
+            if (stored.Value is null)
+                continue;
+
+            if (key.StartsWith(extensionKeyPrefix, StringComparison.Ordinal) && !installed.ContainsKey(key[extensionKeyPrefix.Length..])
+                || key.StartsWith(functionKeyPrefix, StringComparison.Ordinal) && !functions.ContainsKey(key[functionKeyPrefix.Length..])
+                || key.StartsWith(changeSetKeyPrefix, StringComparison.Ordinal) && !string.Equals(pendingChangeSet?.ChangeSetId, key[changeSetKeyPrefix.Length..], StringComparison.Ordinal)
+                || key.StartsWith(viewKeyPrefix, StringComparison.Ordinal) && !viewIds.Contains(key[viewKeyPrefix.Length..])
+                || key.StartsWith(sequenceKeyPrefix, StringComparison.Ordinal) && !sequenceIds.Contains(key[sequenceKeyPrefix.Length..]))
+                staleKeys.Add(key);
+        }
+
+        if (pendingChangeSet is not null)
+            await MetaKeyWriter.WriteMetaKey(
+                kahuna, tx, MetaKeys.ChangeSetKey(database.Id, pendingChangeSet.ChangeSetId),
+                Replication.SchemaChangeLogEntryCodec.Encode(pendingChangeSet.PendingEntry)).ConfigureAwait(false);
+
+        foreach (string staleKey in staleKeys)
+            await MetaKeyWriter.DeleteMetaKey(kahuna, tx, staleKey).ConfigureAwait(false);
+
+        foreach (ExtensionDefinition extension in installed.Values)
+        {
+            byte[] extensionBytes = MetaJsonSerializer.Serialize(extension, MetaJsonContext.Default.ExtensionDefinition);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.ExtensionKey(database.Id, extension.Name), extensionBytes).ConfigureAwait(false);
+        }
+
+        foreach (InlineFunctionDefinition function in functions.Values)
+        {
+            byte[] functionBytes = MetaJsonSerializer.Serialize(function, MetaJsonContext.Default.InlineFunctionDefinition);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.FunctionKey(database.Id, function.Name), functionBytes).ConfigureAwait(false);
+        }
+
+        // Reconciled here, in the transaction that also rewrites the table blobs, and after them: a replay
+        // that recreated the live generation without recreating the retired one's record would leave that
+        // key-space unreachable, because nothing in the schema names it any more. The retirement writes the
+        // keyspace catalogs of both generations, and its write is the one that commits.
+        IReadOnlyList<ContentsRetirementIntent> retirements =
+            await ContentsRetirementStore.PersistContentsRetirementsAsync(database, tx).ConfigureAwait(false);
+
+        // Drops whose checkpoint the proposer never wrote: their table keys are still on disk, and this
+        // checkpoint, which moves the persisted version past them, deletes them and writes their orphan or
+        // purge records in the same transaction.
+        (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
+            await DroppedTableStore.PersistAsync(database, tx, handledEntry).ConfigureAwait(false);
+
+        return (retirements, drops, stagedPurge);
     }
 }
 

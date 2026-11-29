@@ -14,7 +14,6 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
-using Microsoft.Extensions.Logging;
 
 using Kahuna;
 using Kahuna.Server.KeyValues;
@@ -23,15 +22,12 @@ using Kahuna.Shared.Sequences;
 using Kommander.Time;
 
 using CamusDB.Core;
-using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Meta;
-using CamusDB.Core.CommandsValidator;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Results;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
-using CamusDB.Core.Config.Models;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 
@@ -49,9 +45,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 [NonParallelizable]
 internal sealed class TestImmediateTableDropAcrossARestart
 {
-    private static readonly ILoggerFactory LoggerFactory =
-        Microsoft.Extensions.Logging.LoggerFactory.Create(builder => builder.AddFilter("Camus", LogLevel.Warning));
-
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(60);
 
     /// <summary>Longer than <see cref="CamusDBOptions.LargeValueThresholdBytes"/>, so the cell is stored out of line.</summary>
@@ -85,47 +78,6 @@ internal sealed class TestImmediateTableDropAcrossARestart
     {
         DatabaseDropper.TestInterceptAfterPurgeBatch = null;
         try { Directory.Delete(dataPath, recursive: true); } catch { }
-    }
-
-    /// <summary>One standalone node on the data directory, its registry and its executor, closed in reverse order.</summary>
-    private sealed class Node : IAsyncDisposable
-    {
-        private readonly EmbeddedKahuna kahuna;
-        private readonly DatabaseRegistry registry;
-
-        private Node(EmbeddedKahuna kahuna, DatabaseRegistry registry, CommandExecutor executor)
-        {
-            this.kahuna = kahuna;
-            this.registry = registry;
-            Executor = executor;
-        }
-
-        public CommandExecutor Executor { get; }
-
-        public static async Task<Node> StartAsync(string dataPath, CamusDBOptions options)
-        {
-            EmbeddedKahunaOptions kahunaOptions = EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb(dataPath, new KahunaOptionsConfig(), options);
-
-            EmbeddedKahuna kahuna = new(kahunaOptions, LoggerFactory);
-            await kahuna.StartAsync(CancellationToken.None);
-            await kahuna.WaitForLeaderAsync("warmup", CancellationToken.None);
-
-            DatabaseRegistry registry = await DatabaseRegistry.OpenAsync(kahuna, options);
-
-            ILogger<ICamusDB> logger = LoggerFactory.CreateLogger<ICamusDB>();
-            CommandExecutor executor = new(
-                new CommandValidator(options), new CatalogsManager(logger), logger, options,
-                sharedNode: kahuna, registry: registry, isClusterMode: false);
-
-            return new Node(kahuna, registry, executor);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Executor.DisposeAsync();
-            await registry.DisposeAsync();
-            await kahuna.DisposeAsync();
-        }
     }
 
     /// <summary>The key spaces a table's data occupies, read while the table exists.</summary>
@@ -284,7 +236,7 @@ internal sealed class TestImmediateTableDropAcrossARestart
     {
         TableKeys keys;
 
-        await using (Node first = await Node.StartAsync(dataPath, BeforeTheRestart))
+        await using (StandaloneRocksDbNode first = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart))
         {
             keys = await SetupRobotsAsync(first.Executor);
             DatabaseDescriptor database = await first.Executor.OpenDatabase(dbname);
@@ -308,7 +260,7 @@ internal sealed class TestImmediateTableDropAcrossARestart
             await AssertDataPresentAsync(database, keys, rows: 3);
         }
 
-        await using (Node second = await Node.StartAsync(dataPath, AfterTheRestart))
+        await using (StandaloneRocksDbNode second = await StandaloneRocksDbNode.StartAsync(dataPath, AfterTheRestart))
         {
             DatabaseDescriptor database = await second.Executor.OpenDatabase(dbname);
 
@@ -319,7 +271,7 @@ internal sealed class TestImmediateTableDropAcrossARestart
             Assert.IsFalse(await MetaKeyExistsAsync(database, MetaKeys.SequenceKey(database.Id, keys.SequenceId)), "and its catalog key");
         }
 
-        await using (Node third = await Node.StartAsync(dataPath, AfterTheRestart))
+        await using (StandaloneRocksDbNode third = await StandaloneRocksDbNode.StartAsync(dataPath, AfterTheRestart))
         {
             DatabaseDescriptor database = await third.Executor.OpenDatabase(dbname);
 
@@ -360,7 +312,7 @@ internal sealed class TestImmediateTableDropAcrossARestart
     {
         TableKeys keys;
 
-        await using (Node first = await Node.StartAsync(dataPath, BeforeTheRestart))
+        await using (StandaloneRocksDbNode first = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart))
         {
             keys = await SetupRobotsAsync(first.Executor);
             DatabaseDescriptor database = await first.Executor.OpenDatabase(dbname);
@@ -410,7 +362,7 @@ internal sealed class TestImmediateTableDropAcrossARestart
                 await AssertDataPresentAsync(database, keys, rows: stop == PurgeStop.BeforeTheFirstKey ? 3 : 2);
         }
 
-        await using (Node second = await Node.StartAsync(dataPath, AfterTheRestart))
+        await using (StandaloneRocksDbNode second = await StandaloneRocksDbNode.StartAsync(dataPath, AfterTheRestart))
         {
             DatabaseDescriptor database = await second.Executor.OpenDatabase(dbname);
 
