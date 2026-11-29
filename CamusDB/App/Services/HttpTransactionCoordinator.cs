@@ -528,6 +528,12 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
     /// Rolls back a transaction whose finalize claim the kill holds, then retires its entry. Never
     /// throws: the outcome, or the error of a rollback that failed, goes to the kills that wait, and
     /// stays in the kill record for the kills that come later.
+    ///
+    /// <para>The entry is retired before any kill learns the outcome. The kills wait on a task that
+    /// resumes them on another thread, so an outcome reported first let a <c>KILL</c> return, and its
+    /// client read <c>SHOW TRANSACTIONS</c>, while the killed transaction was still listed. The record
+    /// is written before the entry leaves, so a kill or a statement that misses the entry in between
+    /// reads the same outcome from the record.</para>
     /// </summary>
     private async Task RollBackKilledAsync((long L, uint C) key, ActiveTransaction entry)
     {
@@ -541,26 +547,35 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
 
             if (logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("KILL TRANSACTION: transaction {TransactionId} is rolled back", tx.UniqueId);
-
-            entry.CompleteKill(TransactionKillOutcome.Killed);
         }
         catch (Exception exception)
         {
-            // The transaction stays fenced and leaves the list, as a reaped one does; the storage
-            // node's session expiry is the backstop for whatever the rollback did not release.
-            logger.LogWarning(exception, "KILL TRANSACTION: the rollback of transaction {TransactionId} failed", tx.UniqueId);
-
+            // Built before the log line, so a log that throws still reports the failure and not a kill
+            // that worked.
             failure = new CamusDBException(
                 CamusDBErrorCodes.TransactionKillRollbackFailed,
                 $"Transaction {tx.UniqueId} is killed, but its rollback failed: {exception.Message}. It accepts no " +
                 "further statement; the storage node releases its locks when its session there expires");
 
-            entry.FailKill(failure);
+            // The transaction stays fenced and leaves the list, as a reaped one does; the storage
+            // node's session expiry is the backstop for whatever the rollback did not release.
+            logger.LogWarning(exception, "KILL TRANSACTION: the rollback of transaction {TransactionId} failed", tx.UniqueId);
         }
         finally
         {
-            AddKillRecord(key, entry, failure);
-            TryRemoveEntry(key, out _);
+            try
+            {
+                AddKillRecord(key, entry, failure);
+                TryRemoveEntry(key, out _);
+            }
+            finally
+            {
+                // Last, and always: a kill that waits must never be left waiting.
+                if (failure is null)
+                    entry.CompleteKill(TransactionKillOutcome.Killed);
+                else
+                    entry.FailKill(failure);
+            }
         }
     }
 
