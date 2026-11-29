@@ -892,7 +892,7 @@ affected: every transport runs them with no transaction, so no access mode appli
 
 ### 9.7 Schema statements inside an explicit transaction
 
-The setting `transactional_ddl_enabled` (off by default) decides what a schema statement does inside an
+The setting `transactional_ddl_enabled` (on by default) decides what a schema statement does inside an
 explicit transaction.
 
 **Setting off.** The statement commits at once, in a transaction of its own, before it returns. A

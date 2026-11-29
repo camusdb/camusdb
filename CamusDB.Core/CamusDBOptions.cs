@@ -1085,10 +1085,12 @@ public sealed record CamusDBOptions
     /// turned off. Cluster scope: nodes that disagree give a client different transaction semantics for
     /// the same statement.</para>
     ///
-    /// <para>Off by default until the concurrency and fault gate of the feature passes.</para>
+    /// <para>On by default. With it on, autocommit DDL also takes the database's DDL lock for the length
+    /// of each statement. Turn it off for a client that expects each DDL statement in a transaction to
+    /// commit at once.</para>
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
-    public bool TransactionalDdlEnabled { get; init; } = false;
+    public bool TransactionalDdlEnabled { get; init; } = true;
 
     /// <summary>
     /// How long, in milliseconds, the change set of a committing transaction may stay pending on the schema

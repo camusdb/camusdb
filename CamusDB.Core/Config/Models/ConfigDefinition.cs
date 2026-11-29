@@ -798,9 +798,10 @@ public class ConfigDefinition
 
     /// <summary>
     /// Schema DDL inside an explicit transaction commits and rolls back with it. Maps to
-    /// <c>CamusDBOptions.TransactionalDdlEnabled</c> (yml <c>transactional_ddl_enabled</c>). Default off.
+    /// <c>CamusDBOptions.TransactionalDdlEnabled</c> (yml <c>transactional_ddl_enabled</c>). Default on, the
+    /// same as <c>CamusDBOptions.Default</c>, so a config file that does not name the key keeps it on.
     /// </summary>
-    public bool TransactionalDdlEnabled { get; set; } = false;
+    public bool TransactionalDdlEnabled { get; set; } = true;
 
     /// <summary>
     /// Milliseconds a transaction's change set may stay pending before the resolver ends it. Maps to
