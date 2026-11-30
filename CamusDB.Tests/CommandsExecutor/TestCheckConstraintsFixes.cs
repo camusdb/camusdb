@@ -217,6 +217,85 @@ public sealed class TestCheckConstraintsFixes : BaseTest
             $"NULL operand must make '{condition}' pass");
     }
 
+    // ── A column the INSERT leaves out reads as NULL inside functions, arithmetic and CASE ─────
+
+    [TestCase("refund NUMERIC CHECK (refund = round(refund, 2))")]
+    [TestCase("refund STRING CHECK (length(refund) > 0)")]
+    [TestCase("refund INT64 CHECK (refund + 1 > 0)")]
+    [TestCase("refund INT64 CHECK (CASE WHEN refund > 0 THEN refund ELSE 1 END > 0)")]
+    [TestCase("refund INT64 CHECK (abs(refund) * 2 IN (2, 4))")]
+    public async Task OmittedColumn_InsideExpression_PassesAsUnknown(string column)
+    {
+        (string dbname, _, CommandExecutor executor) = await CreateDatabase();
+        await ExecDDL(executor, dbname, $"CREATE TABLE t (id INT64 PRIMARY KEY, {column})");
+
+        Assert.DoesNotThrowAsync(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO t (id) VALUES (1)"),
+            $"an omitted column must read as NULL in '{column}'");
+
+        Assert.DoesNotThrowAsync(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO t (id) SELECT 2"),
+            $"INSERT ... SELECT that omits the column must read it as NULL in '{column}'");
+
+        Assert.AreEqual(2, (await RowsOf(executor, dbname, "SELECT id FROM t")).Count);
+    }
+
+    [TestCase("x INT64 CHECK (coalesce(x, -1) >= 0)")]
+    [TestCase("x INT64 CHECK (CASE WHEN x IS NULL THEN 0 ELSE 1 END = 1)")]
+    [TestCase("x STRING CHECK (coalesce(length(x), 0) > 0)")]
+    public async Task OmittedColumn_InsideExpression_EvaluatesAsNull(string column)
+    {
+        (string dbname, _, CommandExecutor executor) = await CreateDatabase();
+        await ExecDDL(executor, dbname, $"CREATE TABLE t (id INT64 PRIMARY KEY, {column})");
+
+        // Each condition is FALSE exactly when x is NULL, so a rejection proves the omitted column
+        // was read as NULL rather than skipped.
+        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO t (id) VALUES (1)"))!;
+        Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, ex.Code);
+
+        ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO t (id) SELECT 2"))!;
+        Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, ex.Code);
+    }
+
+    [Test]
+    public async Task OmittedColumns_WithOtherColumnsWritten_StillEnforceWrittenOnes()
+    {
+        (string dbname, _, CommandExecutor executor) = await CreateDatabase();
+        await ExecDDL(executor, dbname,
+            "CREATE TABLE ck1 (id INT64 PRIMARY KEY, " +
+            "refund NUMERIC CHECK (refund = round(refund, 2)), " +
+            "a STRING CHECK (length(a) > 0), " +
+            "b INT64 CHECK (b + 1 > 0), " +
+            "c INT64 CHECK (c >= 0))");
+
+        await ExecInsert(executor, dbname, "INSERT INTO ck1 (id) VALUES (1)");
+        await ExecInsert(executor, dbname, "INSERT INTO ck1 (id, refund, b) VALUES (4, 1.5, 1)");
+        await ExecInsert(executor, dbname, "INSERT INTO ck1 (id, refund, a) VALUES (5, 1.5, 'x')");
+        await ExecInsert(executor, dbname, "INSERT INTO ck1 (id, a, b) SELECT 9, 'x', 1");
+
+        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO ck1 (id, b) VALUES (10, -5)"))!;
+        Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, ex.Code);
+
+        ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await ExecInsert(executor, dbname, "INSERT INTO ck1 (id, refund) VALUES (11, 1.555)"))!;
+        Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, ex.Code);
+
+        Assert.AreEqual(4, (await RowsOf(executor, dbname, "SELECT id FROM ck1")).Count);
+    }
+
+    private async Task<List<QueryResultRow>> RowsOf(CommandExecutor executor, string dbname, string sql)
+    {
+        DatabaseDescriptor db = await executor.OpenDatabase(dbname);
+        KvTransaction tx = await db.Transactions.BeginAsync();
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null));
+        List<QueryResultRow> rows = await cursor.ToListAsync();
+        await db.Transactions.CommitAsync(tx);
+        return rows;
+    }
+
     // ── Multi-column UPDATE: the price side too (not only discounted_price) ────────────────────
 
     [Test]
