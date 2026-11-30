@@ -52,9 +52,10 @@ public sealed class OrphanTableRecord
     /// True for the contents a materialized-view refresh replaced. They are derived data that a
     /// <c>REFRESH</c> rebuilds, and their former name belongs to the live materialized view, so
     /// <c>SHOW ORPHAN TABLES</c> does not list them. The collector reclaims them after the retention
-    /// window like a dropped table, and <c>RELINK</c> by id still recovers them unless their id is the
-    /// one the live view uses. False on every other record, and on records written before the field
-    /// existed.
+    /// window, and <c>RELINK</c> by id still recovers them. When their storage id is the view's own id,
+    /// the record has the kind <see cref="OrphanKind.RetiredContents"/> and the suffixed id, so it does
+    /// not collide with the live view. A record that an older version wrote at the view's id cannot be
+    /// relinked. False on every other record, and on records written before the field existed.
     /// </summary>
     public bool ReplacedMaterializedViewContents { get; set; }
 
@@ -88,10 +89,11 @@ public sealed class OrphanTableRecord
     ///
     /// <para>For a dropped table, the preserved table id (short base-62 or legacy 24-hex), which a relink
     /// attaches a new name to. For <see cref="OrphanKind.RetiredContents"/>,
-    /// <see cref="RetiredContentsId"/> of the retired storage id: on a first truncate that storage id is
-    /// also the live relation's id, and a deferred drop of the relation writes its own record at that
-    /// id. A record of retired contents that an older version wrote has the storage id with no suffix,
-    /// and a deferred drop of its relation moves it to the suffixed id.</para>
+    /// <see cref="RetiredContentsId"/> of the retired storage id: on a first truncate, and on a refresh
+    /// of a materialized view that reads its own id, that storage id is also the live relation's id, and
+    /// a deferred drop of the relation writes its own record at that id. A record of retired contents
+    /// that an older version wrote has the storage id with no suffix, and a deferred drop of its
+    /// relation moves it to the suffixed id.</para>
     /// </summary>
     public string TableId { get; set; } = "";
 

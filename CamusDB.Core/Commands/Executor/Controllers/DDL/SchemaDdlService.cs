@@ -2456,9 +2456,9 @@ internal sealed partial class SchemaDdlService
 
             if (liveWithId is not null)
             {
-                // The first contents of a materialized view live under the view's own id, so the
-                // contents a refresh replaced can have the id the live view still uses. Nothing can
-                // reattach them under a second name.
+                // An older version filed the contents that a refresh replaced at the storage id, and that
+                // id can be the id the live view still uses. Nothing can reattach them under a second
+                // name. A current refresh files them as retired contents with the suffixed id.
                 if (record is { ReplacedMaterializedViewContents: true })
                     throw new CamusDBException(
                         CamusDBErrorCodes.OrphanNotFound,

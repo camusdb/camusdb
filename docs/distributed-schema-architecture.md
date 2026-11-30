@@ -872,11 +872,15 @@ To scale to databases with many tables, metadata is stored per object, not as on
                                           removed (§9.2)
 {db}/meta/orphan:{tableId}              → OrphanTableRecord — a table that a deferred DROP
                                           TABLE kept for RELINK until the orphan collector
-                                          reclaims it
+                                          reclaims it, or the contents that a REFRESH of a
+                                          materialized view replaced, under their storage id
 {db}/meta/orphan:{storageId}~retired    → OrphanTableRecord — the contents that a TRUNCATE
-                                          retired. On a first TRUNCATE the storage id is the
-                                          table id, so the suffix keeps the record apart
-                                          from the record of a later deferred drop
+                                          retired, or that a REFRESH replaced in the storage
+                                          whose id is the view's own id (a view created WITH
+                                          NO DATA, or one that a RELINK brought back). There
+                                          the storage id is the live relation's id, so the
+                                          suffix keeps the record apart from the relation
+                                          and from the record of a later deferred drop
 {db}/meta/system                        → SystemSchema — LEGACY index storage, read-only;
                                           only migrated from on load (see §7.3)
 ```

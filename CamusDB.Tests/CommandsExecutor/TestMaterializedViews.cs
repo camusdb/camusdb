@@ -1560,7 +1560,8 @@ public sealed class TestMaterializedViews : SharedNodeBaseTest
     /// <summary>
     /// Each refresh listed the contents it replaced in <c>SHOW ORPHAN TABLES</c> as a "dropped table"
     /// under the live view's name, and RELINK failed on the row whose id the view still used. Those
-    /// contents are no longer listed; a table the user dropped still is.
+    /// contents are no longer listed; a table the user dropped still is. The first contents of a view
+    /// created <c>WITH NO DATA</c> have a record with the suffixed id, apart from the live view.
     /// </summary>
     [Test]
     public async Task ShowOrphanTablesListsNoContentsARefreshReplaced()
@@ -1589,10 +1590,15 @@ public sealed class TestMaterializedViews : SharedNodeBaseTest
             "only the table the user dropped is listed");
 
         // The first contents of a view created WITH NO DATA live under the view's own id, which the
-        // view still uses, so they cannot be relinked; the refusal says why.
+        // view still uses. Their record has the suffixed id, so a relink of the view id is refused
+        // because the view is live, and the refusal names it.
+        CatalogsManager catalogs = executor.GetCatalogsManagerForTesting();
+        Assert.AreEqual(OrphanKind.RetiredContents,
+            (await catalogs.TryGetTableOrphanAsync(database, OrphanTableRecord.RetiredContentsId(lateId)))?.Kind);
+
         CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(async () =>
             await ExecDdl(database, executor, dbname, $"CREATE TABLE late_before RELINK TO '{lateId}'"));
-        Assert.AreEqual(CamusDBErrorCodes.OrphanNotFound, refused!.Code);
+        Assert.AreEqual(CamusDBErrorCodes.TableAlreadyExists, refused!.Code);
         StringAssert.Contains("late_orders", refused.Message);
     }
 }

@@ -304,9 +304,9 @@ internal static class SchemaMetaStore
     /// <para><b>Only an orphan record of a dropped relation is deleted by a drop without retention.</b> A
     /// record of that kind for the same id is stale: a <c>RELINK</c> that brought the relation back crashed
     /// before it deleted it, and the purge is about to empty the storage it names. A record of retired
-    /// contents with an old key, or a materialized view's replaced contents, can also be at that id (the
-    /// first refresh files the replaced contents under the view's own id). It still protects a generation
-    /// of rows the purge does not touch, so it stays until its own reclaim.</para>
+    /// contents with an old key, or of a materialized view's replaced contents that an older version filed
+    /// under the view's own id, can also be at that id. It still protects a generation of rows the purge
+    /// does not touch, so it stays until its own reclaim.</para>
     /// </summary>
     internal static async Task StageDroppedTableAsync(
         DatabaseDescriptor database, string tableId, KvTransaction tx,
