@@ -8,14 +8,21 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
 
+using Kahuna.Server.KeyValues;
+using Kahuna.Shared.KeyValue;
+using Kommander.Time;
+
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Apply;
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Transactions;
 using CamusDB.Tests.Cluster;
 
 using static CamusDB.Tests.Cluster.ClusterStatements;
@@ -40,7 +47,7 @@ public sealed class TestClusterLostSchemaCheckpoint
         InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
             nodeCount: 3,
             wireLeaderForwarder: true,
-            options: CamusDBOptions.Default with { CoordinatorJobSweepIntervalMs = 0 });
+            options: CamusDBOptions.Default with { CoordinatorJobSweepIntervalMs = 0, TransactionalDdlEnabled = true });
 
         string db = cluster.NextSchemaLogDatabaseName();
         await cluster.OpenDatabaseOnAllNodesAsync(db);
@@ -112,6 +119,14 @@ public sealed class TestClusterLostSchemaCheckpoint
 
     private static async Task<List<long>> IdsAsync(InProcessSchemaCluster.Node node, string db, string sql) =>
         [.. (await QueryAsync(node, db, sql)).Select(row => row["id"].LongValue)];
+
+    private static async Task<bool> MetaKeyExistsAsync(DatabaseDescriptor database, string key)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await database.Kahuna.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None);
+
+        return type == KeyValueResponseType.Get && entry?.Value is { Length: > 0 };
+    }
 
     [Test]
     public async Task ALostCreateTable_IsInTheCheckpointOfTheNextLeader_WithItsRows()
@@ -226,6 +241,50 @@ public sealed class TestClusterLostSchemaCheckpoint
 
         Assert.IsFalse(setup.Reader.Database!.Schema.Sequences.ContainsKey("sq"), "the dropped sequence does not come back");
         AssertTheGapWasClosedOnce(gapsClosed);
+    }
+
+    /// <summary>
+    /// A transaction drops a table, and the checkpoint of its publish is lost. The next leader applied the
+    /// publish live, so its first checkpoint deletes the table key and writes the orphan record of the drop.
+    /// </summary>
+    [Test]
+    public async Task ALostPublishOfADropTable_IsInTheCheckpointOfTheNextLeader_WithItsOrphanRecord()
+    {
+        Setup setup = await StartAsync();
+        await using InProcessSchemaCluster _ = setup.Cluster;
+
+        string tableId = setup.Leader.Database!.Schema.Tables["base"].Id!;
+
+        setup.Leader.Executor.Catalogs.TestFailCheckpointOf = e => e.Op == SchemaOp.PublishChangeSet;
+        try
+        {
+            KvTransaction tx = await BeginSessionAsync(setup.Leader);
+            try
+            {
+                await Ddl(setup.Leader, tx, setup.Db, "DROP TABLE base");
+                await setup.Leader.Database!.Transactions.CommitAsync(tx);
+            }
+            finally
+            {
+                await setup.Leader.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+            }
+        }
+        finally
+        {
+            setup.Leader.Executor.Catalogs.TestFailCheckpointOf = null;
+        }
+
+        Assert.IsTrue(setup.Leader.Database!.SchemaSubsystemDegraded, "every attempt of the publish checkpoint failed");
+
+        int gapsClosed = await CheckpointOnTheNextLeaderAndReopenAsync(setup, setup.Leader, setup.Next, setup.Reader);
+
+        Assert.IsFalse(setup.Reader.Database!.Schema.Tables.ContainsKey("base"), "the dropped table does not come back");
+        Assert.IsFalse(await MetaKeyExistsAsync(setup.Reader.Database, MetaKeys.TableKey(setup.Reader.Database.Id, tableId)), "its table key is deleted");
+        Assert.IsTrue(await MetaKeyExistsAsync(setup.Reader.Database, MetaKeys.OrphanKey(setup.Reader.Database.Id, tableId)), "its orphan record is on disk");
+        AssertTheGapWasClosedOnce(gapsClosed);
+
+        await AutocommitAsync(setup.Next, setup.Db, $"CREATE TABLE back RELINK TO '{tableId}'", ddl: true);
+        CollectionAssert.AreEqual(new[] { 1L, 2L, 3L }, await IdsAsync(setup.Next, setup.Db, "SELECT id FROM back ORDER BY id"), "the orphan record brings the rows back");
     }
 
     /// <summary>

@@ -24,8 +24,13 @@ namespace CamusDB.Core.Catalogs.Models;
 /// <c>TRUNCATE</c> retired (<see cref="ContentsRetirementIntent"/>).</para>
 ///
 /// <para><b>It carries what the delta carried.</b> The apply removed the table from the schema, so the
-/// checkpoint cannot read it there. Everything comes from the replicated payload, so every node writes the
-/// same record.</para>
+/// checkpoint cannot read it there. Everything comes from the replicated payload, or from the schema every
+/// node holds right before the drop, so every node writes the same record.</para>
+///
+/// <para><b>A drop inside a transaction is a delta of the publish.</b> Each <c>DropTable</c> delta of a
+/// published change set records its own intent. Its <see cref="Purge"/> is null, because the change set
+/// wrote the purge record of a drop without retention in the transaction's own KV commit. The change set
+/// drops the owned sequences in deltas of their own, so <see cref="SequenceIds"/> is empty.</para>
 /// </summary>
 internal sealed class DroppedTableIntent
 {
@@ -52,4 +57,12 @@ internal sealed class DroppedTableIntent
 
     /// <summary>The ids of the owned sequences the delta removed, whose catalog keys the checkpoint deletes.</summary>
     public IReadOnlyList<string> SequenceIds { get; init; } = [];
+
+    /// <summary>
+    /// For a deferred drop inside a transaction: the relation as the change set left it right before the drop,
+    /// without its column history. The orphan record is built from it, because the persisted table key holds
+    /// an older layout when the same change set altered the relation, and the rows the transaction wrote use
+    /// the new one. Null for a drop outside a transaction, whose orphan record reads the persisted key.
+    /// </summary>
+    public TableSchema? CapturedSchema { get; init; }
 }

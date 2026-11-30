@@ -1855,7 +1855,13 @@ are these:
   (`DroppedTableIntent`), and every checkpoint the node writes stages the drops whose table key is still
   on disk before it moves the persisted version past them: the checkpoint of a later entry, and the full
   checkpoint after a restore. So a proposer that crashes, or whose checkpoint fails every attempt, does not
-  leave the dropped table on disk to come back at the next open.
+  leave the dropped table on disk to come back at the next open. The publish of a transaction's change set
+  records one intent for each `DropTable` delta, read from a copy of the schema that the deltas before it
+  changed. That intent writes no purge record, because the transaction's KV commit wrote the record of a
+  drop without retention. A deferred drop builds its orphan record from the table as the change set left
+  it, because the persisted key holds an older layout when the same transaction altered the table. A
+  table that the change set created and dropped gets no orphan record when the publish checkpoint is lost:
+  its key was never on disk, so the intent is skipped.
 - **The drop names the table that its name names under the DDL gate.** A DDL statement opens its table
   by name before it enters the gate, and a statement inside the gate can drop, rename or replace that
   table meanwhile. So under the gate the drop requires the name to name the relation it opened: a name
@@ -2012,8 +2018,9 @@ same table, and compare the result with a model.
     view, sequence, extension and inline function, and the pending change set. It deletes the
     view, sequence, extension, function and change-set keys that memory does not hold, and it
     stages the pending drops and contents retirements. A family left out is lost: an object
-    that the log created comes back absent, and a key that the log dropped comes back. A table
-    key that the drop of a published change set left on disk is not deleted yet.
+    that the log created comes back absent, and a key that the log dropped comes back. The full
+    checkpoint deletes no table key: a dropped table's key goes only with its orphan or purge
+    record, through the pending drops.
 - **Out-of-order / gap on apply:** thrown (apply) or logged+skipped (restore). A gap means a
   node is missing a delta; restore replays in order.
 - **DDL transaction abort (`ExecuteDdlInTransaction`):** rolls back the KV transaction, then

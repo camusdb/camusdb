@@ -331,13 +331,13 @@ public sealed class SchemaReplicator
         CatalogsManager.CaptureContentsRetirementIntent(database, entry);
 
         // The same for a drop: read before the apply removes the table, recorded only if it did.
-        DroppedTableIntent? droppedTable = DroppedTableStore.CaptureCandidate(database, entry);
+        IReadOnlyList<DroppedTableIntent>? droppedTables = DroppedTableStore.CaptureCandidates(database, entry);
 
         // Resolved before the apply: the answer depends on the state the delta replaces.
         WriteShapeTargets writeShapeTargets = WriteShapeDeltaRules.Resolve(database.Schema, entry);
 
         TableSchema? appliedTableSchema = SchemaDeltaApplier.ApplyOrRefuse(database.Schema, database, entry);
-        DroppedTableStore.RecordIfDropped(database, droppedTable);
+        DroppedTableStore.RecordIfDropped(database, droppedTables);
         InvalidateAppliedTableDescriptor(database, entry, appliedTableSchema);
 
         if (entry.Op == SchemaOp.PendingChangeSet)
@@ -405,7 +405,13 @@ public sealed class SchemaReplicator
         HashSet<string> namesBefore = new(live.Tables.Keys, StringComparer.OrdinalIgnoreCase);
         long callableStampBefore = live.CallableStamp;
 
+        // The tables the change set drops, read before the publish removes them, as for a single drop. The
+        // publish checkpoint of the proposer can fail every attempt, and the next checkpoint of this node then
+        // deletes their table keys.
+        IReadOnlyList<DroppedTableIntent>? droppedTables = DroppedTableStore.CaptureCandidates(database, entry);
+
         SchemaDeltaApplier.ApplyOrRefuse(live, database, entry);
+        DroppedTableStore.RecordIfDropped(database, droppedTables);
 
         // A changed extension or function changes what a call means in any statement, as for a single
         // entry (InvalidateAppliedTableDescriptor).
@@ -713,11 +719,12 @@ public sealed class SchemaReplicator
             CatalogsManager.CaptureContentsRetirementIntent(database, entry);
 
             // A replayed drop whose checkpoint the proposer never wrote still has its table key on disk;
-            // the full checkpoint after the restore deletes it and writes the drop's record.
-            DroppedTableIntent? droppedTable = DroppedTableStore.CaptureCandidate(database, entry);
+            // the full checkpoint after the restore deletes it and writes the drop's record. A replayed
+            // publish records one intent for each table its change set drops.
+            IReadOnlyList<DroppedTableIntent>? droppedTables = DroppedTableStore.CaptureCandidates(database, entry);
 
             SchemaDeltaApplier.ApplyOrRefuse(database.Schema, database, entry);
-            DroppedTableStore.RecordIfDropped(database, droppedTable);
+            DroppedTableStore.RecordIfDropped(database, droppedTables);
 
             // A publish installs new objects for the tables it changes; descriptors built from the old
             // ones must not be served again.
