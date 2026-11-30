@@ -7,6 +7,7 @@
  */
 
 using CamusDB.Core.Config;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Auth;
 using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Controllers.DML;
@@ -244,7 +245,7 @@ internal sealed class ServerLevelStatementDispatcher
             // so a user can stop only their own statements unless they are a superuser.
             case NodeType.CancelQuery:
                 await queryActivity
-                    .CancelAsync(SqlStringLiteral.Decode(ast.leftAst!.yytext!), statementAuthorizer.ActivityViewerFor(ticket))
+                    .CancelAsync(ActivityIdOf(ticket, ast.leftAst!, "CANCEL QUERY"), statementAuthorizer.ActivityViewerFor(ticket))
                     .ConfigureAwait(false);
                 return ServerLevelOutcome.Succeeded();
 
@@ -254,7 +255,7 @@ internal sealed class ServerLevelStatementDispatcher
             case NodeType.KillTransaction:
                 await queryActivity
                     .KillTransactionAsync(
-                        SqlStringLiteral.Decode(ast.leftAst!.yytext!),
+                        ActivityIdOf(ticket, ast.leftAst!, "KILL TRANSACTION"),
                         statementAuthorizer.ActivityViewerFor(ticket),
                         new Diagnostics.TransactionKiller(
                             ticket.Principal?.UserName,
@@ -275,6 +276,32 @@ internal sealed class ServerLevelStatementDispatcher
                 return ServerLevelOutcome.NotHandled;
         }
     }
+
+    /// <summary>
+    /// The id that <c>CANCEL QUERY</c> or <c>KILL TRANSACTION</c> names: a string literal, or a
+    /// placeholder bound from the request's parameters.
+    ///
+    /// <para>A bound value must be a string. Any other type, a NULL included, is refused rather than
+    /// turned into text, because a number turned into text could never be an id and would answer as
+    /// an unknown one. A bound value is an id, never SQL: quotes in it are characters of the id, so
+    /// it can only fail to match.</para>
+    /// </summary>
+    private static string ActivityIdOf(ExecuteSQLTicket ticket, NodeAst idAst, string statement)
+    {
+        if (idAst.nodeType == NodeType.String)
+            return SqlStringLiteral.Decode(idAst.yytext!);
+
+        ColumnValue bound = SQLExecutorBaseCreator.EvalExpr(idAst, EmptyRow, ticket.Parameters);
+        if (bound.Type != ColumnType.String)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"{statement} takes its id as a string; the bound value is {bound.Type}");
+
+        return bound.StrValue ?? "";
+    }
+
+    /// <summary>The empty row <see cref="ActivityIdOf"/> evaluates a placeholder against; it reads no column.</summary>
+    private static readonly IReadOnlyDictionary<string, ColumnValue> EmptyRow = new Dictionary<string, ColumnValue>();
 
     /// <summary>
     /// Executes <c>SET CLUSTER SETTING</c> / <c>RESET CLUSTER SETTING</c> through the settings

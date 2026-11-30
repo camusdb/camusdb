@@ -207,6 +207,7 @@ internal sealed class TestSlowQueryLogLiveSettings : BaseTest
 
         DefaultHttpContext http = new();
         http.Connection.RemoteIpAddress = IPAddress.Loopback;
+        http.Request.Host = new HostString("localhost:5095");
 
         DashboardController controller = new(
             executor,

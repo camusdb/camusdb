@@ -41,6 +41,11 @@ public static class PreparedStatementBinder
     /// branch an inline execution does. Leaving them out only bought a rejected registration per
     /// statement: the driver matches on a bare <c>SHOW</c> prefix, so a gap here is a wasted round
     /// trip and a warn-level log line, not a refusal the client can act on.</para>
+    ///
+    /// <para><c>CANCEL QUERY</c> and <c>KILL TRANSACTION</c> are in as well. They take their id as a
+    /// bound parameter, and a tool that ends statements or transactions by id runs them repeatedly.
+    /// Both transports route a prepared one by its stored root node to the no-transaction branch,
+    /// as for an inline one.</para>
     /// </summary>
     public static bool IsPreparable(NodeType rootType) => rootType is
         NodeType.Select or
@@ -87,7 +92,10 @@ public static class PreparedStatementBinder
         NodeType.ShowTransactions or NodeType.ShowClusterTransactions or
         // Preparable specifically so FOR ROW (@id) can be: the value list is an ordinary expression
         // list, so its placeholders bind like any other statement's.
-        NodeType.ShowRanges;
+        NodeType.ShowRanges or
+        // An operator tool cancels and kills by id, many times over; it prepares the statement once
+        // and binds each id, and never builds SQL text around one.
+        NodeType.CancelQuery or NodeType.KillTransaction;
 
     /// <summary>
     /// Parses <paramref name="sql"/>, checks it may be prepared, and builds the entry that both
@@ -109,7 +117,7 @@ public static class PreparedStatementBinder
         if (!IsPreparable(ast.nodeType))
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
-                "Only SELECT, INSERT, UPDATE, DELETE and SHOW statements can be prepared; " +
+                "Only SELECT, INSERT, UPDATE, DELETE, SHOW, CANCEL QUERY and KILL TRANSACTION statements can be prepared; " +
                 "schema and database administration statements must be sent inline");
 
         return new PreparedStatement(database, sql, ast.nodeType, PlaceholderCollector.Collect(ast));

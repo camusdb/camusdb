@@ -88,6 +88,7 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
         DefaultHttpContext http = new();
         http.Request.IsHttps = true;
         http.Connection.RemoteIpAddress = remote ?? IPAddress.Loopback;
+        http.Request.Host = new HostString("localhost:5095");
         if (bearer is not null)
             http.Request.Headers.Authorization = $"Bearer {bearer}";
 

@@ -3,6 +3,7 @@
 @{
     ViewData["Title"] = "Dashboard";
     ViewData["AuthenticationEnabled"] = Model.AuthenticationEnabled;
+    ViewData["AppShell"] = true;
     Layout = "_DashboardLayout";
 }
 @*
@@ -12,150 +13,335 @@
     Server-rendering a node value would make the page stale from its first
     second, and would leave two code paths — one Razor, one JavaScript —
     drawing the same number, which is exactly how the two come to disagree.
+
+    Each view is one <section>. The script shows the one the hash names and
+    polls only that view's endpoints, plus the top bar's summary. A list view
+    has the same parts in the same order: header strip, summary line with
+    search, optional tabs, the table, and a drawer for the selected row. The
+    script builds the tables and drawers; the markup holds the frames and the
+    text that never changes.
 *@
 
-<header class="band">
-    <div class="shell" id="band-body">
-        <p class="eyebrow">Node</p>
-        <div class="band-head" id="band-head">
-            <h1>Reading this node…</h1>
+<div class="app" id="app">
+    <div class="side-backdrop" id="side-backdrop" hidden></div>
+
+    <aside class="side" id="side">
+        <nav class="side-nav" aria-label="Dashboard sections">
+            <a href="#/overview" data-view="overview">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5" /><rect x="11" y="3" width="6" height="6" rx="1.5" /><rect x="3" y="11" width="6" height="6" rx="1.5" /><rect x="11" y="11" width="6" height="6" rx="1.5" /></svg>
+                <span>Overview</span>
+            </a>
+            <a href="#/activity/transactions" data-view="activity">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h3.5l2-5 4 10 2-5H18" /></svg>
+                <span>Activity</span>
+            </a>
+            <a href="#/slow-queries" data-view="slow-queries">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" /><path d="M10 6v4l2.5 2.5" /></svg>
+                <span>Slow queries</span>
+            </a>
+            <a href="#/metrics" data-view="metrics">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V9M8 17V4M13 17v-6M18 17V7" /></svg>
+                <span>Metrics</span>
+            </a>
+            <a href="#/cluster" data-view="cluster">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="4.5" r="2" /><circle cx="4.5" cy="15" r="2" /><circle cx="15.5" cy="15" r="2" /><path d="M9 6.3 5.5 13.2M11 6.3l3.5 6.9M6.5 15h7" /></svg>
+                <span>Cluster</span>
+            </a>
+            <a href="#/databases" data-view="databases">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><ellipse cx="10" cy="5" rx="6" ry="2.2" /><path d="M4 5v10c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2V5M4 10c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2" /></svg>
+                <span>Databases</span>
+            </a>
+            <a href="#/backups" data-view="backups">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="4" rx="1" /><path d="M4.5 8v7.5h11V8M8 11.5h4" /></svg>
+                <span>Backups</span>
+            </a>
+            <a href="#/settings" data-view="settings">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h12" /><circle cx="7" cy="5" r="1.6" /><circle cx="13" cy="10" r="1.6" /><circle cx="8" cy="15" r="1.6" /></svg>
+                <span>Settings</span>
+            </a>
+        </nav>
+        <div class="side-foot">
+            <a href="https://camusdb.github.io/" rel="noopener">Documentation</a>
+            <span class="num" id="side-version"></span>
+            <span>Every number is node-local.</span>
         </div>
-        <div class="band-meta" id="band-meta"></div>
-        <dl class="strip" id="band-strip"></dl>
-    </div>
-</header>
+    </aside>
 
-<main>
-    <div class="shell">
-        <div class="grid" id="dashboard">
+    <main class="main" id="main">
 
-            <section class="card col-2">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Engine</p>
-                        <h2>This process, since start</h2>
+        @* ── Overview ─────────────────────────────────────────────────────── *@
+        <section class="view" id="view-overview" aria-labelledby="h-overview" hidden>
+            <header class="band" id="band-body">
+                <div class="band-inner">
+                    <p class="eyebrow" id="h-overview">Node</p>
+                    <div class="band-head" id="band-head">
+                        <h1>Reading this node…</h1>
                     </div>
-                    <span class="when" id="metrics-node"></span>
+                    <div class="band-meta" id="band-meta"></div>
+                    <dl class="strip" id="band-strip"></dl>
                 </div>
-                <div id="metrics-body"></div>
-                <p class="card-note">
-                    Counters accumulate from process start, so a restart resets every rate. All of it
-                    describes this node only.
+            </header>
+            <div class="view-body">
+                <div class="tiles">
+                    <a class="tile" href="#/activity/transactions">
+                        <span class="eyebrow">Open transactions</span>
+                        <span class="tile-value num" id="tile-transactions">—</span>
+                        <span class="tile-note" id="tile-transactions-note"></span>
+                    </a>
+                    <a class="tile" href="#/activity/statements">
+                        <span class="eyebrow">Running statements</span>
+                        <span class="tile-value num" id="tile-statements">—</span>
+                        <span class="tile-note" id="tile-statements-note"></span>
+                    </a>
+                    <a class="tile" href="#/cluster">
+                        <span class="eyebrow">Cluster</span>
+                        <span class="tile-value" id="tile-cluster">—</span>
+                        <span class="tile-note" id="tile-cluster-note"></span>
+                    </a>
+                    <section class="tile tile-wide" aria-labelledby="h-tile-slow">
+                        <div class="tile-head">
+                            <span class="eyebrow" id="h-tile-slow">Newest slow queries</span>
+                            <a href="#/slow-queries">All slow queries</a>
+                        </div>
+                        <div class="panel-body" id="tile-slow"></div>
+                    </section>
+                </div>
+                <p class="view-note">
+                    Every number is node-local. For alerting and history, use the OpenTelemetry or
+                    Prometheus export.
                 </p>
-            </section>
+            </div>
+        </section>
 
-            <section class="card">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Cluster</p>
-                        <h2>Roster</h2>
+        @* ── Activity ─────────────────────────────────────────────────────── *@
+        <section class="view" id="view-activity" aria-labelledby="h-activity" hidden>
+            <header class="view-head">
+                <h1 id="h-activity">Activity</h1>
+                <div class="view-tools">
+                    <span class="dim fetched" id="activity-fetched" hidden></span>
+                    <button class="btn-quiet" id="activity-refresh" type="button" hidden>Refresh</button>
+                    <div class="segmented" role="group" aria-label="Scope">
+                        <button type="button" id="scope-node" aria-pressed="true">This node</button>
+                        <button type="button" id="scope-cluster" aria-pressed="false">Cluster</button>
                     </div>
                 </div>
-                <p class="card-note cluster-version-note" id="cluster-version"></p>
-                <div class="panel">
-                    <div class="panel-body" id="cluster-body"></div>
+            </header>
+            <div class="view-body" id="activity-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="activity-stats"></span>
+                    <span class="captured" id="activity-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search transactions and statements</span>
+                        <input type="search" id="activity-search" placeholder="Search id, user, database, SQL" autocomplete="off" spellcheck="false" />
+                    </label>
                 </div>
-                <p class="card-note">
-                    Each node reports only the partitions it leads. Open the dashboard on every node
-                    for the whole cluster.
-                </p>
-            </section>
+                <div class="tabs" role="tablist" aria-label="Activity lists">
+                    <a role="tab" id="tab-transactions" href="#/activity/transactions" aria-controls="panel-transactions">Transactions <span class="tab-count num" id="count-transactions"></span></a>
+                    <a role="tab" id="tab-statements" href="#/activity/statements" aria-controls="panel-statements">Statements <span class="tab-count num" id="count-statements"></span></a>
+                </div>
 
-            <section class="card col-2">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Data</p>
-                        <h2>Databases</h2>
+                <div class="split" id="panel-transactions" role="tabpanel" aria-labelledby="tab-transactions">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="transactions-table" tabindex="0" aria-label="Open transactions"></div></div>
+                        <div class="view-notes" id="transactions-notes"></div>
+                        <ul class="view-note legend">
+                            <li><span class="mark mark-warn">idle with writes</span> An idle transaction that wrote holds row locks: other writers to those rows wait or fail until it ends.</li>
+                            <li><span class="mark mark-warn">DDL lock</span> The transaction ran a schema change and holds its database's DDL lock: other schema changes wait.</li>
+                        </ul>
                     </div>
+                    <aside class="drawer" id="transactions-drawer" aria-label="Transaction details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-head">
-                        <span class="pill">Registry</span>
-                        <strong>Reading this list opens no database</strong>
+
+                <div class="split" id="panel-statements" role="tabpanel" aria-labelledby="tab-statements" hidden>
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="statements-table" tabindex="0" aria-label="Running statements"></div></div>
+                        <div class="view-notes" id="statements-notes"></div>
+                        <p class="view-note">
+                            Cancel stops a read at its next row. A write or a schema change cannot be cancelled; kill its transaction instead.
+                        </p>
                     </div>
-                    <div class="panel-body" id="databases-body"></div>
+                    <aside class="drawer" id="statements-drawer" aria-label="Statement details" hidden></aside>
                 </div>
-                <p class="card-note">
-                    Select a row to read its relations. That opens a descriptor, so it happens on a
-                    selection and never on the refresh timer.
-                </p>
-            </section>
+            </div>
+        </section>
 
-            <section class="card">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Relations</p>
-                        <h2 id="tables-heading">No database selected</h2>
+        @* ── Slow queries ─────────────────────────────────────────────────── *@
+        <section class="view" id="view-slow-queries" aria-labelledby="h-slow" hidden>
+            <header class="view-head">
+                <h1 id="h-slow">Slow queries</h1>
+                <div class="view-tools"><span class="dim">Superuser only</span></div>
+            </header>
+            <div class="view-body" id="slow-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="slow-stats"></span>
+                    <span class="captured" id="slow-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search slow queries</span>
+                        <input type="search" id="slow-search" placeholder="Search SQL, user, database" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="slow-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="slow-table" tabindex="0" aria-label="Slow queries"></div></div>
+                        <div class="view-notes" id="slow-notes"></div>
+                        <p class="view-note">
+                            This node only, held in memory, and lost on restart. The list is a bounded sample:
+                            once the ring is full the oldest entry is overwritten. Run
+                            <code>SHOW SLOW QUERIES</code> for the full text and the rest of the entries.
+                        </p>
                     </div>
+                    <aside class="drawer" id="slow-drawer" aria-label="Slow query details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-body" id="tables-body"></div>
-                </div>
-            </section>
+            </div>
+        </section>
 
-            <section class="card">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Recovery</p>
-                        <h2>Backups</h2>
+        @* ── Metrics ──────────────────────────────────────────────────────── *@
+        <section class="view" id="view-metrics" aria-labelledby="h-metrics" hidden>
+            <header class="view-head">
+                <h1 id="h-metrics">Metrics</h1>
+                <div class="view-tools"><span class="dim" id="metrics-node"></span></div>
+            </header>
+            <div class="view-body" id="metrics-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="metrics-stats"></span>
+                    <span class="captured" id="metrics-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search instruments</span>
+                        <input type="search" id="metrics-search" placeholder="Search instruments" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="metrics-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="metrics-table" tabindex="0" aria-label="Instruments"></div></div>
+                        <div class="view-notes" id="metrics-notes"></div>
+                        <p class="view-note">
+                            Counters accumulate from process start, so a restart resets every rate. A rate
+                            appears one refresh after the view opens. All of it describes this node only.
+                        </p>
                     </div>
+                    <aside class="drawer" id="metrics-drawer" aria-label="Instrument details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-body" id="backups-body"></div>
-                </div>
-            </section>
+            </div>
+        </section>
 
-            <section class="card col-3">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Slow queries</p>
-                        <h2>Statements over the threshold</h2>
+        @* ── Cluster ──────────────────────────────────────────────────────── *@
+        <section class="view" id="view-cluster" aria-labelledby="h-cluster" hidden>
+            <header class="view-head">
+                <h1 id="h-cluster">Cluster</h1>
+                <div class="view-tools"><span class="dim">Superuser only</span></div>
+            </header>
+            <div class="view-body" id="cluster-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="cluster-stats"></span>
+                    <span class="captured" id="cluster-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search members</span>
+                        <input type="search" id="cluster-search" placeholder="Search endpoint or role" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="view-notes" id="cluster-stall"></div>
+                <div class="split" id="cluster-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="cluster-table" tabindex="0" aria-label="Cluster members"></div></div>
+                        <div class="view-notes" id="cluster-notes"></div>
+                        <p class="view-note">
+                            Each node reports only the partitions it leads. Open the dashboard on every node
+                            for the whole cluster.
+                        </p>
                     </div>
-                    <span class="when" id="slow-queries-node">Superuser only</span>
+                    <aside class="drawer" id="cluster-drawer" aria-label="Member details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-body" id="slow-queries-body"></div>
-                </div>
-                <p class="card-note">
-                    This node only, held in memory, and lost on restart. The list is a bounded sample:
-                    once the ring is full the oldest entry is overwritten. Run
-                    <code>SHOW SLOW QUERIES</code> for the full text and the rest of the entries.
-                </p>
-            </section>
+            </div>
+        </section>
 
-            <section class="card col-2">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Configuration</p>
-                        <h2>Settings on this node</h2>
+        @* ── Databases ────────────────────────────────────────────────────── *@
+        <section class="view" id="view-databases" aria-labelledby="h-databases" hidden>
+            <header class="view-head">
+                <h1 id="h-databases">Databases</h1>
+                <div class="view-tools"><span class="dim">Reading this list opens no database</span></div>
+            </header>
+            <div class="view-body" id="databases-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="databases-stats"></span>
+                    <span class="captured" id="databases-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search databases</span>
+                        <input type="search" id="databases-search" placeholder="Search name or id" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="databases-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="databases-table" tabindex="0" aria-label="Databases"></div></div>
+                        <div class="view-notes" id="databases-notes"></div>
+                        <p class="view-note">
+                            Select a row to read its relations. That opens the database on this node, so it
+                            happens on a selection and never on the refresh timer.
+                        </p>
                     </div>
-                    <span class="when">Superuser only</span>
+                    <aside class="drawer" id="databases-drawer" aria-label="Database details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-body" id="config-body"></div>
-                </div>
-            </section>
+            </div>
+        </section>
 
-            <section class="card col-3">
-                <div class="card-head">
-                    <div>
-                        <p class="eyebrow">Cluster settings</p>
-                        <h2>Overlay</h2>
+        @* ── Backups ──────────────────────────────────────────────────────── *@
+        <section class="view" id="view-backups" aria-labelledby="h-backups" hidden>
+            <header class="view-head">
+                <h1 id="h-backups">Backups</h1>
+            </header>
+            <div class="view-body" id="backups-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="backups-stats"></span>
+                    <span class="captured" id="backups-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search backups</span>
+                        <input type="search" id="backups-search" placeholder="Search id or kind" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="backups-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="backups-table" tabindex="0" aria-label="Backups"></div></div>
+                        <div class="view-notes" id="backups-notes"></div>
                     </div>
+                    <aside class="drawer" id="backups-drawer" aria-label="Backup details" hidden></aside>
                 </div>
-                <div class="panel">
-                    <div class="panel-body" id="overlay-body"></div>
+            </div>
+        </section>
+
+        @* ── Settings ─────────────────────────────────────────────────────── *@
+        <section class="view" id="view-settings" aria-labelledby="h-settings" hidden>
+            <header class="view-head">
+                <h1 id="h-settings">Settings</h1>
+                <div class="view-tools"><span class="dim">Superuser only</span></div>
+            </header>
+            <div class="view-body" id="settings-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="settings-stats"></span>
+                    <span class="captured" id="settings-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search settings</span>
+                        <input type="search" id="settings-search" placeholder="Search settings" autocomplete="off" spellcheck="false" />
+                    </label>
                 </div>
-            </section>
+                <div class="tabs" role="tablist" aria-label="Settings lists">
+                    <a role="tab" id="tab-variables" href="#/settings/variables" aria-controls="panel-variables">Settings <span class="tab-count num" id="count-variables"></span></a>
+                    <a role="tab" id="tab-overlay" href="#/settings/overlay" aria-controls="panel-overlay">Cluster overlay <span class="tab-count num" id="count-overlay"></span></a>
+                </div>
+                <div class="split" id="panel-variables" role="tabpanel" aria-labelledby="tab-variables">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="variables-table" tabindex="0" aria-label="Settings on this node"></div></div>
+                        <div class="view-notes" id="variables-notes"></div>
+                    </div>
+                    <aside class="drawer" id="variables-drawer" aria-label="Setting details" hidden></aside>
+                </div>
+                <div class="split" id="panel-overlay" role="tabpanel" aria-labelledby="tab-overlay" hidden>
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="overlay-table" tabindex="0" aria-label="Cluster settings overlay"></div></div>
+                        <div class="view-notes" id="overlay-notes"></div>
+                    </div>
+                    <aside class="drawer" id="overlay-drawer" aria-label="Overlay entry details" hidden></aside>
+                </div>
+            </div>
+        </section>
 
-        </div>
-    </div>
-</main>
-
-<footer>
-    <div class="shell">
-        <span>CamusDB</span>
-        <span>Every number on this page is node-local.</span>
-        <span>For alerting and history, use the OpenTelemetry or Prometheus export.</span>
-    </div>
-</footer>
+    </main>
+</div>
