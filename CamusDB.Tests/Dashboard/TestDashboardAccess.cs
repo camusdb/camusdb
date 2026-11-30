@@ -9,6 +9,8 @@ using System.Net;
 
 using NUnit.Framework;
 
+using Microsoft.AspNetCore.Http;
+
 using CamusDB.Core;
 using CamusDB.App.Services;
 
@@ -35,6 +37,9 @@ namespace CamusDB.Tests.Dashboard;
 [TestFixture]
 public class TestDashboardAccess
 {
+    /// <summary>The Host header of a browser that opened the dashboard at localhost.</summary>
+    private static readonly HostString Local = new("localhost:5095");
+
     [Test]
     public void DashboardPagesAreRecognized()
     {
@@ -140,13 +145,13 @@ public class TestDashboardAccess
     {
         CamusDBOptions options = CamusDBOptions.Default with { AuthenticationEnabled = true };
 
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Loopback));
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Parse("192.168.10.8")));
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.IPv6Loopback));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Loopback, Local));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Parse("192.168.10.8"), Local));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.IPv6Loopback, Local));
 
         // A null remote address happens for an in-process or unix-socket caller. With a credential
         // required it changes nothing.
-        Assert.IsTrue(DashboardSession.IsServedTo(options, null));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, null, Local));
     }
 
     /// <summary>
@@ -158,14 +163,47 @@ public class TestDashboardAccess
     {
         CamusDBOptions options = CamusDBOptions.Default with { AuthenticationEnabled = false };
 
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Loopback));
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.IPv6Loopback));
-        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Parse("127.0.0.2")));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Loopback, Local));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.IPv6Loopback, Local));
+        Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Parse("127.0.0.2"), Local));
 
-        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("192.168.10.8")));
-        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("10.0.4.21")));
-        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("::ffff:10.0.4.21")));
-        Assert.IsFalse(DashboardSession.IsServedTo(options, null));
+        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("192.168.10.8"), Local));
+        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("10.0.4.21"), Local));
+        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Parse("::ffff:10.0.4.21"), Local));
+        Assert.IsFalse(DashboardSession.IsServedTo(options, null, Local));
+    }
+
+    /// <summary>
+    /// With authentication off, a loopback caller is served only when it addressed the node by a
+    /// loopback name. A page on another site can point its own host name at 127.0.0.1 (DNS
+    /// rebinding); its requests then come from loopback, and the browser lets that page read the
+    /// answers, so the host name it sent is the only thing that tells it apart.
+    /// </summary>
+    [Test]
+    public void WithAuthenticationOffOnlyALoopbackHostNameIsServed()
+    {
+        CamusDBOptions options = CamusDBOptions.Default with { AuthenticationEnabled = false };
+
+        foreach (string host in new[] { "localhost", "localhost:5095", "LOCALHOST:5095", "127.0.0.1:5095", "127.0.0.2", "[::1]:5095" })
+            Assert.IsTrue(DashboardSession.IsServedTo(options, IPAddress.Loopback, new HostString(host)), host);
+
+        foreach (string host in new[] { "attacker.example", "attacker.example:5095", "localhost.attacker.example", "10.0.0.4:5095", "[2001:db8::1]:5095" })
+        {
+            Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Loopback, new HostString(host)), host);
+            Assert.AreEqual(DashboardSession.HostRefusalMessage, DashboardSession.RefusalFor(options, IPAddress.Loopback, new HostString(host)), host);
+        }
+
+        // A request with no Host header is not evidence of a local caller either.
+        Assert.IsFalse(DashboardSession.IsServedTo(options, IPAddress.Loopback, default));
+
+        // The address check comes first, so a remote caller is told about the setting, not the name.
+        Assert.AreEqual(DashboardSession.NetworkRefusalMessage,
+            DashboardSession.RefusalFor(options, IPAddress.Parse("192.168.10.8"), new HostString("attacker.example")));
+
+        // With authentication on, a rebinding page has no session cookie for this host, so the name
+        // is not checked.
+        CamusDBOptions on = options with { AuthenticationEnabled = true };
+        Assert.IsTrue(DashboardSession.IsServedTo(on, IPAddress.Loopback, new HostString("attacker.example")));
     }
 
     /// <summary>

@@ -1,43 +1,211 @@
 # Operator dashboard
 
-Open a node's HTTP port in a browser and CamusDB serves a read-only dashboard. It shows, without a
-shell, whether this node is healthy and how much load it carries. It also shows the data on
-the node and what the engine has done since it started.
+Open a node's HTTP port in a browser and CamusDB serves an operator dashboard. It shows, without a
+shell, whether this node is healthy and how much load it carries. It shows the data on the node,
+what the engine has done since it started, and the statements and transactions that run now.
 
-The dashboard is read-only. It executes no DML or DDL and opens no coordinated transaction. It also
-offers no operator action. The page does not change the node.
+The dashboard reads, with two exceptions: from the Activity view an operator can cancel a running
+query and kill an open transaction. Both run the same statements a SQL client runs, `CANCEL QUERY`
+and `KILL TRANSACTION`, and both are confirmed in the page first. Nothing else on the page changes
+the node.
 
-## What it shows
+## Layout
 
-The page is a dark identity band followed by a grid of cards. Each card has a separate refresh timer,
-and the cards fail independently. A card that cannot load shows one line of explanation, and the
-other cards continue to work.
+The page has a top bar, a sidebar of views, and the open view.
 
-| Card | Content | Refresh |
+- **Top bar.** The node's endpoint, its Raft role and its status (Ready, Not serving, Starting or
+  Replication stalled), so every view names the node it describes. On the right are the theme
+  control and, with authentication on, the signed-in user and Sign out.
+- **Sidebar.** One entry per view. The toggle at the left of the top bar collapses it to icons; the
+  browser remembers the choice. Below 900 px wide the sidebar is a panel that the same toggle opens
+  and Esc closes.
+- **The open view.** Its address is in the URL (`#/activity/transactions`, `#/metrics`, …), so Back
+  and Forward move between views and a link opens the same view.
+
+| View | Content | Refresh |
 | --- | --- | --- |
-| Node band | Endpoint, role, readiness, cluster mode, authentication state, version, uptime, data directory | 2 s |
-| Load strip | In-flight foreground requests, open explicit transactions, prepared statements and the bytes they retain, hosted partitions | 2 s |
-| Engine | A curated slice of the node's instruments: request and statement rates, commit duration, cache hit rates, Raft and storage counters | 5 s |
-| Cluster | The committed membership roster, each member's endpoint, node id and role | 10 s |
-| Databases | The registry, with each database's id and branch parent. It also shows whether the database is loaded in memory on this node | 30 s |
-| Relations | The tables and views of one database | on selection |
-| Backups | The most recent backups with kind and size | 60 s |
-| Slow queries | The newest statements over the slow-query threshold, with duration, rows read against rows returned, and the full-scan and spill flags | 15 s |
-| Configuration | The settings this node resolved, with their values, whether a change needs a restart, and whether the fleet must agree | once |
-| Overlay | The live cluster-settings entries | once |
+| Overview | The node band (endpoint, role, readiness, cluster mode, authentication, version, uptime, data directory, and the load strip), then tiles for open transactions, running statements, cluster status and the newest slow queries | 5 s (activity), 15 s (slow queries) |
+| Activity | Open transactions and running statements, with cancel and kill | 5 s on this node; on demand for the cluster |
+| Slow queries | The newest statements over the slow-query threshold | 15 s |
+| Metrics | A curated slice of the node's instruments, with rates | 5 s |
+| Cluster | The committed membership roster | 10 s |
+| Databases | The registry, and the relations of the selected database | 30 s; relations on selection |
+| Backups | The backups this node lists | 60 s |
+| Settings | The resolved settings, and the live cluster-settings overlay | once |
 
-### Reading the Memory column
+The top bar refreshes every `dashboard_refresh_seconds` (2 s by default) whatever view is open.
 
-**Loaded** means the database is currently open on this node. **Not loaded** means it is not open.
-That is an ordinary state. It covers two cases that the page cannot tell apart. In the first case,
-nobody has opened the database since the node started. In the second case, idle eviction reclaimed
-it, which is the eviction policy doing its job. Neither case is coloured as a warning.
+### Parts of a list view
 
-Selecting a row reads that database's relations. This is the one action on the page with an effect.
-Reading relations opens a descriptor, and a not-loaded database becomes loaded. For that reason, the
-read happens on a click and not on a timer. On a schedule, it would load all databases that an
-operator can see and leave them in memory while the browser tab is open. Idle eviction would then not
-reclaim any of them.
+Every view with a list has the same parts, in this order.
+
+1. **Header.** The view's title and its controls (on Activity, the This node / Cluster switch).
+2. **Summary line.** The count of rows, when they were read ("Captured 3 s ago"), and a search box.
+   When a refresh fails, the time turns amber ("Not refreshing · last reading 40 s ago") and the
+   rows stay as they were. The search filters the rows already loaded and sends no request.
+3. **Tabs**, where a view has two lists.
+4. **Table.** Select a column header to sort by it; select it again to reverse the order. Values
+   that refresh are monospaced. An empty value is a dash.
+5. **Detail drawer.** Select a row to open its details beside the table (over the view on a narrow
+   screen). The drawer has previous and next buttons, which follow the current sort and search,
+   and a close button. The row's id goes into the URL, so a reload or a shared link reopens the
+   same drawer. The drawer follows its row across refreshes. When the row is gone, the drawer says
+   it has ended and keeps the last values it showed.
+
+### Keyboard
+
+| Key | Action |
+| --- | --- |
+| ↓ or `j` | Select the next row |
+| ↑ or `k` | Select the previous row |
+| Enter | Open the selected row's drawer |
+| Esc | Close a confirm block (keep), then the drawer, then the sidebar panel |
+| `/` | Move to the search box |
+
+Each table can also be reached with Tab. The drawer is a labelled region, and its buttons have
+labels a screen reader announces.
+
+### Polling
+
+Only the open view polls, plus the top bar. Leaving a view stops its timers. A browser tab in the
+background polls nothing. A view the session may not read (a 403) shows one line and stops asking,
+and the other views keep working.
+
+## Activity
+
+The Activity view lists what this node, or the whole cluster, runs now. It reads
+`SHOW [CLUSTER] TRANSACTIONS` and `SHOW [CLUSTER] QUERIES` through the engine, so the rows, their
+privilege filter and the masking of credentials in SQL text are the statements' own. See
+[Running queries, connections and transactions](query-activity.md) for every column.
+
+### Transactions
+
+One row per open explicit transaction, idle ones included. Autocommit statements are not
+transactions you can kill; they are on the Statements tab.
+
+The table shows the id, the node (cluster scope only), the state, how long the transaction has been
+idle and open, its modified keys, whether it holds a DDL lock, the user and the database. It sorts
+by idle time, longest first: an old idle transaction that holds writes is the usual cause of blocked
+work.
+
+Two marks name the rows that hold other work up. Each is a word on the row and an amber edge, never
+color alone.
+
+- **Idle with writes.** An idle transaction that wrote holds the row locks of those writes. Other
+  writers to those rows wait or fail until it ends.
+- **DDL lock.** The transaction ran a schema change with `transactional_ddl_enabled` on and holds its
+  database's DDL lock. Other schema changes in that database wait.
+
+The drawer shows every column, the running statement (a link to its row on the Statements tab) and
+the full last statement.
+
+### Statements
+
+One row per running statement: the query id, the node (cluster scope only), the phase, the elapsed
+time, the rows returned so far, the kind, the user, the database and the SQL. It sorts by elapsed
+time, longest first. The dashboard's own refreshes are not listed.
+
+The drawer shows every column, the statement's transaction (a link to its row on the Transactions
+tab when it is an open explicit transaction) and the full SQL.
+
+With `query_activity_enabled` off the tab says the list is switched off. Open transactions are
+still listed.
+
+### This node and Cluster
+
+**This node** reads the node's own lists, makes no call to a peer, and refreshes every 5 seconds.
+
+**Cluster** asks every peer for both lists on each refresh, and each refresh takes one slot of
+`cluster_activity_max_concurrent_fan_outs`. Several open tabs on a timer could take the slots that an
+operator's own `SHOW CLUSTER …` needs, so cluster scope refreshes on demand: when you select it,
+after a cancel or a kill, and when you press Refresh. The header shows when it was fetched. If the
+node refuses a refresh because too many cluster lists run at once (`CADB0558`), the rows stay and
+are marked stale.
+
+A peer that did not answer is one row that names it and its error, at the top of the list. Its
+drawer shows the error only.
+
+### Cancel and kill
+
+The actions are in the drawer, least disruptive first.
+
+| Action | Offered on | What it does |
+| --- | --- | --- |
+| Cancel query | A statement that is a read whose parse has ended | Runs `CANCEL QUERY`. The read stops at its next row and its client gets `CADB0554`. Its transaction stays open. |
+| Kill its transaction | A statement whose transaction is an open explicit transaction | Runs `KILL TRANSACTION` on that transaction. |
+| Kill transaction | A transaction, unless a commit or rollback already owns it, or it is already being killed | Runs `KILL TRANSACTION`. The transaction is rolled back, its locks are freed, and its client's next statement fails with `CADB0565`. |
+
+A write or a schema change cannot be cancelled; the drawer says so in place of the button. To stop
+one, kill its transaction. There is no action to close a connection yet.
+
+Each action opens a confirm block at the top of the drawer. It names what ends: the user, the
+database, how long the transaction has been open and idle, the modified keys that are rolled back,
+and the DDL lock it releases. **Kill transaction** or **Cancel query** sends it; **Keep** or Esc
+closes the block and sends nothing. While the request runs, both buttons are disabled.
+
+The result is one line in the drawer, and the lists refresh at once.
+
+| Result | Meaning |
+| --- | --- |
+| Killed | The transaction was rolled back and its locks are free. |
+| `CADB0568` | Killed: it runs no further statement and cannot commit. A statement of it still runs, or the rollback is in progress; the locks are freed when it ends. |
+| `CADB0569` | Killed, but the rollback failed. The locks are freed when the transaction's session expires. |
+| `CADB0501` | It committed first, or a commit owns it now. The kill did not end it. |
+| `CADB0566` | No open transaction has this id: it has ended, or it is not yours to see. |
+| `CADB0567` | The node that owns the transaction did not answer. It may still be open; try again. |
+| Cancel requested | The read stops at its next row. |
+| `CADB0551` | No running statement has this id: it has ended, or it is not yours to see. |
+| `CADB0552` | The statement cannot be cancelled: it is a write or a schema change, or its parse has not ended. |
+| `CADB0553` | The node that runs the statement did not answer. Try again. |
+
+The node writes one log line at Information for each cancel and kill sent from the dashboard: the
+action, the id, the user, the client address and the result. The line never carries SQL text. A kill
+also writes the audit line every `KILL TRANSACTION` writes.
+
+### Who sees what
+
+The same rules as the statements. With authentication off, or as a superuser, the view lists every
+user's rows and can act on any of them, and the summary line reads "Open transactions". Any other
+user sees and acts on their own rows only, and the summary line reads "Your open transactions". A
+cancel or kill of another user's id answers as an unknown id does.
+
+### Action routes and request forgery
+
+The two actions are `POST /v1/dashboard/queries/cancel` (body `{"queryId": "…"}`) and
+`POST /v1/dashboard/transactions/kill` (body `{"transactionId": "…"}`). They are the only dashboard
+routes that change state, and they accept the session cookie, which a browser sends by itself. So
+the node refuses any request to them that another site's page could send.
+
+- The method must be `POST` (otherwise 405).
+- The body must be `application/json` (otherwise 415). An HTML form cannot send that type, and a
+  page on another site cannot send it without a CORS preflight, which the node never answers.
+- The request must come from the dashboard's own origin (otherwise 403). The `Origin` header must
+  name this node's host and port; without `Origin`, `Sec-Fetch-Site` must be `same-origin`. A request
+  with neither is refused. The host and port are compared, not the scheme, so a proxy that ends TLS
+  works when it passes the `Host` header through.
+- With authentication off, the `Host` header must be `localhost` or a loopback address (otherwise
+  403), as on every dashboard route. This stops a page that reaches the node through DNS rebinding.
+
+The rules apply to every request on these routes, with a cookie or a bearer token. A script that
+ends a transaction runs `KILL TRANSACTION` over the SQL endpoints instead.
+
+The id is bound as a parameter (`CANCEL QUERY @id`, `KILL TRANSACTION @id`) and is never part of the
+SQL text. A missing id, or one longer than 64 characters, answers 400. Any other id that names no
+statement or transaction answers `CADB0551` or `CADB0566`, as it does over SQL.
+
+## Reading the Memory column
+
+The Databases view shows whether each database is loaded on this node. **Loaded** means the database
+is open now. **Not loaded** means it is not. That is an ordinary state. It covers two cases that the
+page cannot tell apart. In the first case, nobody has opened the database since the node started.
+In the second case, idle eviction reclaimed it, which is the eviction policy doing its job. Neither
+case is coloured as a warning.
+
+Selecting a database reads its relations into the drawer. This is the one read on the page with an
+effect: reading relations opens a descriptor, and a not-loaded database becomes loaded. For that
+reason, the read happens on a selection and not on a timer. On a schedule, it would load every
+database an operator can see and keep them in memory while the browser tab is open, and idle
+eviction would reclaim none of them.
 
 ## Signing in
 
@@ -46,7 +214,7 @@ password for the same short-lived token `/login` issues, and stores it in a cook
 `__Host-camus_session`. The cookie has three attributes that limit how a browser handles it.
 
 - `HttpOnly`, which means that page scripts cannot read it.
-- `SameSite=Strict`, which means that another site cannot cause it to be sent.
+- `SameSite=Strict`, which means that a page on another site cannot cause it to be sent.
 - `Secure`, which is always set.
 
 The cookie expires when the token does.
@@ -68,6 +236,11 @@ in exactly the deployment that needed it. Setting it always also removes any nee
 context. This means that local development is unaffected. A plaintext connection to a remote address
 cannot store the cookie, and sign-in there will not work.
 
+`SameSite=Strict` does not cover every case. A page on another port of the same host name is the
+same site, and the browser sends the cookie with its requests. The read routes return nothing such a
+page can read, and the action routes refuse its requests by the rules in
+[Action routes and request forgery](#action-routes-and-request-forgery).
+
 ### Browser security headers
 
 The dashboard's pages and the error page carry a `Content-Security-Policy`, `X-Frame-Options: DENY`
@@ -76,23 +249,34 @@ on a response that no browser treats as a document. Sending one there would also
 policy written for the dashboard to be inherited by an endpoint nobody re-read.
 
 The policy allows inline script only through a per-request nonce. Two pages need one inline script
-each: the theme stamp that has to execute before the first paint, and the sign-in handler. If you
-add a script or a stylesheet to a dashboard page, serve it from `wwwroot`. The browser will block an
-inlined one.
+each: the stamp of the theme and the sidebar state, which has to run before the first paint, and the
+sign-in handler. If you add a script or a stylesheet to a dashboard page, serve it from `wwwroot`. The
+browser will block an inlined one. The page sets no `style` attribute, from markup or from script.
 
 The cookie authenticates the dashboard's pages and its `/v1/dashboard/` endpoints, and no other route.
 The other routes, such as `/execute-sql-non-query` and `/start-transaction`, require the bearer token
 in an `Authorization` header. This puts a write route out of reach of a cross-site request. A browser
 attaches a cookie by itself, but it does not attach a header by itself.
 
-**With authentication disabled** there is no principal to check any panel against. This means that the
+The backup list at `/v1/backups` is one of those other routes. With authentication on, the Backups
+view cannot read it with the dashboard's session and says so; list backups with the backup API.
+
+**With authentication disabled** there is no principal to check any view against. This means that the
 dashboard is served to loopback connections only. A browser on another machine gets 403 and a message naming
 the setting to turn on. To reach the dashboard from another machine, enable authentication.
 
-### Reading the Slow queries card
+The request must also be addressed to `localhost` or a loopback address, such as
+`http://localhost:5095/` or `http://127.0.0.1:5095/`. A page on another site, open in a browser on
+the node's machine, can point its own host name at 127.0.0.1 (DNS rebinding). Its requests then
+reach the node from loopback, and the browser lets that page read the answers: the configuration,
+the metrics, and other users' SQL text. The host name it sent is the only thing that tells it apart,
+so the pages and every dashboard endpoint answer 403 to any other host name. A name you added to
+`/etc/hosts` for 127.0.0.1 is refused for the same reason; use `localhost`.
 
-The card is empty on a node that has had no slow statements **and** on a node that is not recording
-at all. The card says which case applies. With [the slow query log](slow-query-log.md) switched off,
+## Reading the Slow queries view
+
+The view is empty on a node that has had no slow statements **and** on a node that is not recording
+at all. The view says which case applies. With [the slow query log](slow-query-log.md) switched off,
 it shows one line telling you to turn it on. An empty table would otherwise read as a healthy node.
 
 Two flags carry most of the value. **Full scan** means the plan read the complete relation and did not
@@ -100,31 +284,34 @@ seek an index. **Spilled** means a sort, grouping, distinct or join outgrew its 
 wrote to disk. Together with rows read against rows returned, they usually explain a slow statement
 from one run.
 
-Statement text is clipped to fit the cell. The full text is the tooltip, and all of it is in
-`SHOW SLOW QUERIES`. The card also says when older entries have been overwritten. This means that a
-short list is not mistaken for a complete history.
+Statement text is cut to 300 characters. The drawer shows that text in full, and `SHOW SLOW QUERIES`
+has all of it. The view also says when older entries have been overwritten. This means that a short
+list is not mistaken for a complete history.
 
-Polling this card does not disturb what it shows. `SHOW SLOW QUERIES` is not itself recorded.
+Polling this view does not disturb what it shows. `SHOW SLOW QUERIES` is not itself recorded. The
+Activity view's `SHOW QUERIES` and `SHOW TRANSACTIONS` are recorded only when they cross the
+threshold, as any statement is.
 
 ## What a non-superuser sees
 
-Four cards need a superuser. Three of them need one because the statements behind them do.
+Four views need a superuser. Three of them need one because the statements behind them do.
 
-| Card | Statement |
+| View | Statement |
 | --- | --- |
-| **Engine** | `SHOW ENGINE STATS` |
-| **Configuration** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` |
+| **Metrics** | `SHOW ENGINE STATS` |
+| **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` |
 | **Slow queries** | `SHOW SLOW QUERIES` |
 
 Those outputs describe the node's security posture, limits and workload volume. A per-database grant
 cannot scope this down. Also, the slow-query rows carry the literal SQL text of statements other
 users ran. This text can contain values from tables the reader is not granted access to. The fourth
-card, **Cluster**, names each peer endpoint. This is the same kind of topology that `SHOW ENGINE STATS`
+view, **Cluster**, names each peer endpoint. This is the same kind of topology that `SHOW ENGINE STATS`
 is gated for. Its data comes from `/v1/dashboard/cluster`, which applies the same access rule as
 `/v1/cluster/membership`.
 
-Any other authenticated user sees a complete page with those four cards replaced by one line of
-explanation. The database list is filtered to the databases that user may already reach.
+Any other authenticated user sees those four views replaced by one line of explanation. The Activity
+view lists their own transactions and statements only, and the Databases view lists the databases
+that user may already reach.
 
 ## Settings
 
@@ -138,46 +325,59 @@ dashboard_enabled: true
 dashboard_refresh_seconds: 2
 ```
 
-`dashboard_enabled: false` removes the surface entirely. The pages and the endpoints all answer 404,
-as if they did not exist.
+`dashboard_enabled: false` removes the surface entirely. The pages and the endpoints, the two action
+routes included, all answer 404, as if they did not exist.
 
-`dashboard_refresh_seconds` is read per request and handed to the page. This means that a new value
-reaches an already-open tab on its next poll. The node clamps it to between 1 and 300 seconds.
+`dashboard_refresh_seconds` sets the top bar's refresh. It is read per request and handed to the page.
+This means that a new value reaches an already-open tab on its next poll. The node clamps it to
+between 1 and 300 seconds. The views keep their own intervals, in the table under
+[Layout](#layout).
 
-Both settings appear in `SHOW VARIABLES` and on the Configuration card, like the other settings. See
+Both settings appear in `SHOW VARIABLES` and on the Settings view, like the other settings. See
 [runtime and cluster settings](runtime-cluster-settings.md) for the wider settings surface.
 
 ## Limits worth knowing
 
-**All numbers are node-local.** The load counters describe this process. The metrics come from this
-process's instruments. Readiness and the stalled-partition warning describe this node's view.
-Even the cluster roster shows only the partitions this node leads. Open the dashboard on each node
-for a picture of the fleet.
+**Almost every number is node-local.** The load counters describe this process. The metrics come
+from this process's instruments. Readiness and the stalled-partition warning describe this node's
+view. Even the cluster roster shows only the partitions this node leads. The Activity view's cluster
+scope is the one exception. Open the dashboard on each node for a picture of the fleet.
+
+**The Activity view does not show which transaction blocks which statement.** An idle transaction
+with writes is the usual cause, and the mark on its row says so, but the view cannot name the
+statements waiting on it.
+
+**Cancel stops reads only.** A running write or schema change cannot be cancelled; kill its
+transaction. A read that is blocked writing rows to a slow client stops when it reads its next row.
+
+**There is no action to close a connection.** Closing a connection does not end a transaction in
+CamusDB in any case.
 
 **Counters accumulate from process start and never reset.** The page turns them into rates by
-subtracting two readings. This means that a rate appears one refresh after the page loads. After a
-restart, the rates start again from zero.
+subtracting two readings. This means that a rate appears one refresh after the Metrics view opens.
+After a restart, the rates start again from zero.
 
-**The Engine card is empty when `engine_metrics_enabled` is false.** The card says so in place of
+**The Metrics view is empty when `engine_metrics_enabled` is false.** The view says so in place of
 an empty table. Turning it back on needs a restart.
 
-**The Slow queries card is empty when `slow_query_log_enabled` is false**, and it says so for the
+**The Slow queries view is empty when `slow_query_log_enabled` is false**, and it says so for the
 same reason. Turning it on needs a restart. The log is a bounded sample in memory, and it does
 not survive a restart. For information about sizing it, see [the slow query log](slow-query-log.md).
 
 **CamusDB's own instruments record only when diagnostics are on.** With `diagnostics.enabled` false,
 the engine's request, execute, commit and cache instruments exist but do not record. They do not
-appear on the card. The Raft and storage counters appear either way.
+appear in the view. The Raft and storage counters appear either way.
 
 **This is not a monitoring system.** It shows the present, plus one interval of change. It does not store
-history or raise alerts. It also does not aggregate data across nodes. For alerting, history and fleet-wide
-views, use the OpenTelemetry or Prometheus export instead.
+history or raise alerts. For alerting, history and fleet-wide views, use the OpenTelemetry or
+Prometheus export instead.
 
 ## Appearance
 
 The dashboard follows the palette, typography and component treatments of the documentation site.
 The two read as one product. It respects the browser's light or dark preference, and the control in
-the navigation bar overrides it for that browser.
+the top bar overrides it for that browser.
 
 The page carries no decorative animation. On a surface that refreshes at a two-second interval,
-movement would hide the one change that matters.
+movement would hide the one change that matters. The sidebar panel on a narrow screen slides in,
+and not even that with reduced motion on.
