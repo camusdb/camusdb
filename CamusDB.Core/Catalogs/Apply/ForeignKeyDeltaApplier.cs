@@ -70,21 +70,21 @@ internal static class ForeignKeyDeltaApplier
 
         if (claimedPosition >= 0)
         {
-            TableIndexSchema claimed = table.Indexes![claimedPosition];
-            List<TableIndexSchema> indexes = [.. table.Indexes];
-            indexes[claimedPosition] = new TableIndexSchema(
-                claimed.Id,
-                claimed.Name,
-                claimed.ColumnIds,
-                claimed.Type,
-                claimed.State,
-                claimed.StartOffset,
-                columnDirections: claimed.ColumnDirections,
-                includeColumnIds: claimed.IncludeColumnIds,
-                comment: claimed.Comment,
-                ownerConstraintId: foreignKey.Id,
-                keyExpressions: claimed.KeyExpressions);
-            table.Indexes = indexes;
+            string ownedIndexId = payload.ClaimedIndexId!;
+            table.ReplaceIndexes(
+                ix => string.Equals(ix.KvId, ownedIndexId, StringComparison.Ordinal),
+                claimed => new TableIndexSchema(
+                    claimed.Id,
+                    claimed.Name,
+                    claimed.ColumnIds,
+                    claimed.Type,
+                    claimed.State,
+                    claimed.StartOffset,
+                    columnDirections: claimed.ColumnDirections,
+                    includeColumnIds: claimed.IncludeColumnIds,
+                    comment: claimed.Comment,
+                    ownerConstraintId: foreignKey.Id,
+                    keyExpressions: claimed.KeyExpressions));
         }
 
         table.ForeignKeys = table.ForeignKeys is null ? [foreignKey] : [.. table.ForeignKeys, foreignKey];

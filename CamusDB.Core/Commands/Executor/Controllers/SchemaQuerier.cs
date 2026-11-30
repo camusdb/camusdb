@@ -1569,7 +1569,7 @@ internal sealed class SchemaQuerier
 
             TableIndexUsage? usage = registry.Find(database.Id, table.Value.Id ?? "");
 
-            foreach (TableIndexSchema index in TableOpener.SnapshotIndexes(live, table.Key))
+            foreach (TableIndexSchema index in live)
             {
                 if (!SchemaElementStateRules.IsReadable(index))
                     continue;

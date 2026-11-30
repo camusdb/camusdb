@@ -193,11 +193,11 @@ internal sealed class TestArrayIndexKeyColumn : BaseTest
         await Ddl(executor, database, db, "CREATE INDEX k ON t (v)");
 
         TableSchema schema = database.Schema.Tables["t"];
-        int position = schema.Indexes!.FindIndex(ix => ix.Name == "k");
-        TableIndexSchema index = schema.Indexes[position];
         string tagsId = schema.Columns!.Find(c => c.Name == "tags")!.Id!;
 
-        schema.Indexes[position] = new TableIndexSchema(index.Id, index.Name, [tagsId], index.Type, index.State, index.StartOffset);
+        schema.ReplaceIndexes(
+            ix => ix.Name == "k",
+            index => new TableIndexSchema(index.Id, index.Name, [tagsId], index.Type, index.State, index.StartOffset));
         await executor.Catalogs.PersistFullSchemaCheckpointAsync(database);
 
         await executor.CloseDatabase(new CloseDatabaseTicket(db));
