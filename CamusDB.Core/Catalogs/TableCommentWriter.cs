@@ -151,14 +151,19 @@ internal static class TableCommentWriter
 
             case CommentTarget.Column:
                 {
-                    int idx = tableSchema.Columns?.FindIndex(
+                    List<TableColumnSchema>? published = tableSchema.Columns;
+
+                    int idx = published?.FindIndex(
                         c => string.Equals(c.Name, elementName, StringComparison.OrdinalIgnoreCase)) ?? -1;
 
                     if (idx < 0)
                         break;
 
-                    TableColumnSchema old = tableSchema.Columns![idx];
-                    tableSchema.Columns[idx] = new TableColumnSchema(
+                    // Statements iterate the column list without the schema lock, so the comment goes
+                    // into a new list.
+                    List<TableColumnSchema> columns = [.. published!];
+                    TableColumnSchema old = published![idx];
+                    columns[idx] = new TableColumnSchema(
                         id: old.Id,
                         name: old.Name,
                         type: old.Type,
@@ -175,6 +180,8 @@ internal static class TableCommentWriter
                         defaultSequenceId: old.DefaultSequenceId,
                         identityAlways: old.IdentityAlways
                     );
+
+                    tableSchema.Columns = columns;
                     break;
                 }
 

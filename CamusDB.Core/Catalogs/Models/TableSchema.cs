@@ -169,7 +169,11 @@ public sealed class TableSchema : IWriteShapeSource
     internal void StampWriteShapeChange(long epoch) => Volatile.Write(ref writeShapeChangedAt, epoch);
 
     /// <summary>
-    /// The list of columns that make up the table
+    /// The list of columns that make up the table.
+    ///
+    /// <para>Statements iterate this list without the schema lock, and a layout in
+    /// <see cref="SchemaHistory"/> can hold the same list. A schema change never edits a published list:
+    /// it publishes a new one, with <see cref="PublishLayout"/> when the version moves too.</para>
     /// </summary>
     public List<TableColumnSchema>? Columns
     {
@@ -455,10 +459,12 @@ public sealed class TableSchema : IWriteShapeSource
                         break;
                 }
 
-                // A rename relabels the layouts already in the list under the schema semaphore,
-                // not under this one, so one that ran while this layout was loading missed it. Every
-                // DDL replaces Columns rather than editing it, so a changed reference is the sign
-                // that the names may have moved again; relabeling is idempotent.
+                // A rename relabels the layouts in the list under the schema lock, not under this
+                // semaphore, so a rename that ran while this layout was loading can miss it. Every DDL
+                // publishes a new Columns list, so a changed reference shows that the names may have
+                // moved; relabeling is idempotent. A rename publishes its columns, then appends its
+                // layout to the list by compare-and-swap, then relabels the list again. So either this
+                // check sees the new columns or the rename sees this layout.
                 while (!ReferenceEquals(labeledWith, Columns))
                 {
                     labeledWith = Columns;

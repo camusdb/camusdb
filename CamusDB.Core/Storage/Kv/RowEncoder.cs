@@ -71,8 +71,9 @@ public static class RowEncoder
     ///
     /// <para>
     /// Invalidation: two DDL paths mutate a <see cref="TableSchema"/> instance in ways a
-    /// version-keyed entry alone would not survive — column rename rewrites the <b>history</b>
-    /// snapshots in place (so an old stored version's decoded names change retroactively), and a
+    /// version-keyed entry alone would not survive — a column rename gives every <b>history</b>
+    /// layout a new column list with the new name (so an old stored version's decoded names change
+    /// retroactively), and a
     /// materialized-view refresh swaps the whole column set while reusing version numbers. Both bump
     /// <see cref="TableSchema.Version"/> or <see cref="TableSchema.ContentsGeneration"/>, so the
     /// cache holder records the (version, generation) pair it was built under and

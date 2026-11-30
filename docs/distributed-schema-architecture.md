@@ -2194,10 +2194,14 @@ on an older layout decode with their own version and read `age` with current vis
 
 - ~~**Renames.**~~ **Implemented.** `RENAME TABLE`, `RENAME COLUMN`, and
   `RENAME INDEX` are metadata-only operations: the immutable `Id` is preserved so no rows
-  or index entries move, and `TableSchema.Columns`/`Indexes` are updated in place. Column
+  or index entries move, and the new name goes into `TableSchema.Columns`/`Indexes`. Column
   renames propagate retroactively to all `SchemaHistory` snapshots (the rename is a label
   change; positional/ID-keyed encoding means every row decodes correctly under the new name
-  regardless of schema version). All three syntaxes are exposed exclusively through SQL via
+  regardless of schema version). A column rename publishes a new column list for the table and
+  for each snapshot, and never edits a list that a statement can hold: statements iterate these
+  lists without the schema lock. The snapshots in memory take the new name before the new
+  version is published, so a decode plan built for the new version from one of them has the new
+  name. All three syntaxes are exposed exclusively through SQL via
   the `/execute-sql-ddl` route; no typed REST endpoints are added. Forwarding and cluster
   convergence use the existing `ExecuteDdlInTransaction` + replication path.
 - ~~**Ack transport / per-instance tracker.**~~ **Implemented.** `SchemaAckTracker` is now

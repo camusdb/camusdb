@@ -419,17 +419,22 @@ internal static class TableDeltaApplier
 
             case CommentTarget.Column:
                 {
-                    if (tableSchema.Columns is null)
+                    List<TableColumnSchema>? published = tableSchema.Columns;
+
+                    if (published is null)
                         break;
 
-                    int idx = tableSchema.Columns.FindIndex(
+                    int idx = published.FindIndex(
                         c => string.Equals(c.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
 
                     if (idx < 0)
                         break;
 
-                    TableColumnSchema old = tableSchema.Columns[idx];
-                    tableSchema.Columns[idx] = new TableColumnSchema(
+                    // Statements iterate the column list without the schema lock, so the comment goes
+                    // into a new list.
+                    List<TableColumnSchema> columns = [.. published];
+                    TableColumnSchema old = published[idx];
+                    columns[idx] = new TableColumnSchema(
                         id: old.Id,
                         name: old.Name,
                         type: old.Type,
@@ -446,6 +451,8 @@ internal static class TableDeltaApplier
                         defaultSequenceId: old.DefaultSequenceId,
                         identityAlways: old.IdentityAlways
                     );
+
+                    tableSchema.Columns = columns;
                     break;
                 }
 

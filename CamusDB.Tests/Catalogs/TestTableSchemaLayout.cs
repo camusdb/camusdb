@@ -56,6 +56,14 @@ public sealed class TestTableSchemaLayout
     private static SchemaAlterColumnPayload Column(string name)
         => new() { TableName = Table, Column = new() { Name = name, Type = ColumnType.Integer64 } };
 
+    private static SchemaRenamePayload Rename(string from, string to)
+        => new() { TableName = Table, Kind = SchemaRenameKind.Column, ElementName = from, NewName = to };
+
+    private static SchemaSetCommentPayload ColumnComment(string column, string comment)
+        => new() { TableName = Table, Target = CommentTarget.Column, ElementName = column, Comment = comment };
+
+    private static List<string> Names(List<TableColumnSchema> columns) => columns.ConvertAll(column => column.Name);
+
     [Test]
     public void AnAddedColumnMovesTheVersionAndTheColumnsTogether()
     {
@@ -262,5 +270,139 @@ public sealed class TestTableSchemaLayout
 
         Assert.That(await table.GetSchemaHistoryAsync(default, 0), Is.SameAs(loaded));
         Assert.That(loads, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    /// A rename gives the current layout and every past layout a new column list. The lists that a
+    /// statement took before the rename keep the old name, and a lookup after the rename finds the new
+    /// name in every layout.
+    /// </summary>
+    [Test]
+    public void AListTakenBeforeARenameKeepsTheOldName()
+    {
+        Schema schema = SchemaWithTable();
+        TableSchema table = schema.Tables[Table];
+
+        ColumnDeltaApplier.ApplyAlterColumn(schema, Column("age"), SchemaOp.AddColumn);
+
+        List<TableColumnSchema> current = table.Columns!;
+        List<TableColumnSchema> past = table.GetSchemaHistory(0).Columns!;
+
+        ColumnDeltaApplier.ApplyRenameColumn(schema, Rename("name", "label"));
+
+        Assert.That(Names(current), Is.EqualTo(new[] { "id", "name", "age" }));
+        Assert.That(Names(past), Is.EqualTo(new[] { "id", "name" }));
+
+        Assert.That(table.Version, Is.EqualTo(2));
+        Assert.That(Names(table.Columns!), Is.EqualTo(new[] { "id", "label", "age" }));
+        Assert.That(Names(table.GetSchemaHistory(1).Columns!), Is.EqualTo(new[] { "id", "label", "age" }));
+        Assert.That(Names(table.GetSchemaHistory(0).Columns!), Is.EqualTo(new[] { "id", "label" }));
+        Assert.That(table.GetSchemaHistory(0).Columns![1].Id, Is.EqualTo("name-col"));
+    }
+
+    /// <summary>
+    /// A column comment does not move the layout version. It publishes a new column list, so the list a
+    /// statement took before the comment keeps the old comment.
+    /// </summary>
+    [Test]
+    public void AListTakenBeforeAColumnCommentKeepsTheOldComment()
+    {
+        Schema schema = SchemaWithTable();
+        TableSchema table = schema.Tables[Table];
+        List<TableColumnSchema> held = table.Columns!;
+
+        TableDeltaApplier.ApplySetComment(schema, ColumnComment("name", "robot name"));
+
+        Assert.That(held[1].Comment, Is.Null);
+        Assert.That(table.Version, Is.EqualTo(0));
+        Assert.That(table.Columns, Is.Not.SameAs(held));
+        Assert.That(table.Columns![1].Comment, Is.EqualTo("robot name"));
+        Assert.That(table.GetSchemaHistory(0).Columns![1].Comment, Is.EqualTo("robot name"));
+    }
+
+    /// <summary>
+    /// One thread renames a column back and forth and changes the comment of another column. Readers
+    /// iterate, without a lock, the columns of the current layout or of the layout before it. Iterating a
+    /// list must never throw, and a list must keep the names and comments it had when the reader took it.
+    /// </summary>
+    [Test]
+    public async Task ReadersKeepTheColumnsTheyTookWhileColumnsAreRenamed()
+    {
+        Schema schema = SchemaWithTable();
+        TableSchema table = schema.Tables[Table];
+
+        const int renames = 3_000;
+        long changed = 0;
+        long currentReads = 0;
+        long pastReads = 0;
+        using CancellationTokenSource stop = new();
+
+        Task[] readers = new Task[4];
+        for (int r = 0; r < readers.Length; r++)
+        {
+            bool readsPastLayout = (r & 1) == 1;
+
+            readers[r] = Task.Run(() =>
+            {
+                long done = 0;
+                string[] names = new string[BaseColumns];
+                string?[] comments = new string?[BaseColumns];
+
+                while (!stop.IsCancellationRequested)
+                {
+                    (int version, List<TableColumnSchema>? columns) = table.ReadLayout();
+
+                    if (readsPastLayout)
+                    {
+                        if (version == 0)
+                            continue;
+
+                        columns = table.GetSchemaHistory(version - 1).Columns;
+                    }
+
+                    int i = 0;
+                    foreach (TableColumnSchema column in columns!)
+                    {
+                        names[i] = column.Name;
+                        comments[i] = column.Comment;
+                        i++;
+                    }
+
+                    for (int pass = 0; pass < 8; pass++)
+                    {
+                        i = 0;
+                        foreach (TableColumnSchema column in columns)
+                        {
+                            if (!string.Equals(column.Name, names[i], StringComparison.Ordinal) ||
+                                !string.Equals(column.Comment, comments[i], StringComparison.Ordinal))
+                                Interlocked.Increment(ref changed);
+                            i++;
+                        }
+                    }
+
+                    done++;
+                }
+
+                Interlocked.Add(ref readsPastLayout ? ref pastReads : ref currentReads, done);
+            });
+        }
+
+        for (int i = 0; i < renames; i++)
+        {
+            ColumnDeltaApplier.ApplyRenameColumn(schema, (i & 1) == 0 ? Rename("name", "label") : Rename("label", "name"));
+            TableDeltaApplier.ApplySetComment(schema, ColumnComment("id", $"comment {i}"));
+        }
+
+        await stop.CancelAsync();
+
+        // A reader that saw "Collection was modified" fails the test here.
+        await Task.WhenAll(readers);
+
+        Assert.That(table.Version, Is.EqualTo(renames));
+        Assert.That(Names(table.Columns!), Is.EqualTo(new[] { "id", "name" }));
+        Assert.That(Names(table.GetSchemaHistory(0).Columns!), Is.EqualTo(new[] { "id", "name" }));
+        Assert.That(Interlocked.Read(ref currentReads), Is.GreaterThan(0));
+        Assert.That(Interlocked.Read(ref pastReads), Is.GreaterThan(0));
+        Assert.That(Interlocked.Read(ref changed), Is.EqualTo(0), "a column list changed while a reader held it");
     }
 }

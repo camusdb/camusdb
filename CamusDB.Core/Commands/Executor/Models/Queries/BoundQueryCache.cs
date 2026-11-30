@@ -35,7 +35,7 @@ namespace CamusDB.Core.CommandsExecutor.Models.Queries;
 /// schema stamp (<see cref="Catalogs.Models.TableSchema.Version"/> plus
 /// <see cref="Catalogs.Models.TableSchema.ContentsGeneration"/>) and the database's installed-extension
 /// stamp must be unchanged. A rename
-/// rewrites schema history in place and a materialized-view refresh swaps columns while reusing
+/// gives every schema-history layout the new name and a materialized-view refresh swaps columns while reusing
 /// version numbers — each bumps one of the two stamp fields, which is the same pair the row decode
 /// plan cache relies on. On any mismatch the consumer rebinds and replaces the slot wholesale;
 /// over-invalidation is the simple safe choice because DDL is rare.</para>

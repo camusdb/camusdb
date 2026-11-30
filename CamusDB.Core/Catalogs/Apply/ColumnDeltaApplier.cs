@@ -63,9 +63,19 @@ internal static class ColumnDeltaApplier
     }
 
     /// <summary>
-    /// Replaces a column record in the table's column list, preserving the immutable <c>Id</c>.
-    /// Bumps <c>TableSchema.Version</c> and records a history entry so pins re-validate and
+    /// Publishes a new column list in which the column has the new name and the same immutable
+    /// <c>Id</c>. Bumps <c>TableSchema.Version</c> and records a history entry so pins re-validate and
     /// the row decoder picks up the new name on next access.
+    ///
+    /// <para>Rows are decoded by position and keyed by the names of their layout, so every past layout
+    /// takes the new name too. Each one gets a new column list (<see cref="TableSchemaHistory.TakeName"/>):
+    /// statements iterate these lists without the schema lock, and the list of the layout before the
+    /// rename is the list that <see cref="TableSchema.Columns"/> returned until now.</para>
+    ///
+    /// <para>The past layouts take the new name before the new version is published. A decode plan is
+    /// cached for as long as the version it was built under is current (<see cref="Storage.Kv.RowEncoder"/>),
+    /// so a plan built for the new version from a past layout with the old name would keep that name
+    /// until the version changes again.</para>
     /// </summary>
     internal static TableSchema ApplyRenameColumn(Schema schema, SchemaRenamePayload payload)
     {
@@ -92,48 +102,17 @@ internal static class ColumnDeltaApplier
                 $"Cannot rename column '{payload.ElementName}': it has an in-flight schema change (state: {current.State}). Wait for it to reach Public before renaming.");
 
         List<TableColumnSchema> columns = [.. tableSchema.Columns];
-        columns[idx] = new TableColumnSchema(
-            id: current.Id,
-            name: payload.NewName,
-            type: current.Type,
-            notNull: current.NotNull,
-            defaultValue: current.DefaultValue,
-            state: current.State,
-            maxLength: current.MaxLength,
-            integerBits: current.IntegerBits,
-            arrayElementType: current.ArrayElementType,
-            defaultFunction: current.DefaultFunction,
-            notNullConstraintName: current.NotNullConstraintName,
-            comment: current.Comment,
-            storage: current.Storage,
-            defaultSequenceId: current.DefaultSequenceId,
-            identityAlways: current.IdentityAlways
-        );
+        columns[idx] = current.WithName(payload.NewName);
+
+        TakeNameInPastLayouts(tableSchema, current.Id, payload.NewName);
 
         tableSchema.PublishLayout(tableSchema.Version + 1, columns);
+        tableSchema.AppendSchemaHistory(new() { Version = tableSchema.Version, Columns = columns });
 
-        // Rename is purely a label change: positional encoding means every historical snapshot
-        // must also reflect the new name so rows written under any previous version decode correctly.
-        foreach (TableSchemaHistory history in tableSchema.SchemaHistory ?? [])
-        {
-            if (history.Columns is null) continue;
-            int hIdx = history.Columns.FindIndex(c => c.Id == current.Id);
-            if (hIdx < 0) continue;
-            TableColumnSchema hCol = history.Columns[hIdx];
-            history.Columns[hIdx] = new TableColumnSchema(
-                id: hCol.Id, name: payload.NewName, type: hCol.Type,
-                notNull: hCol.NotNull, defaultValue: hCol.DefaultValue, state: hCol.State,
-                maxLength: hCol.MaxLength, arrayElementType: hCol.ArrayElementType,
-                integerBits: hCol.IntegerBits,
-                defaultFunction: hCol.DefaultFunction,
-                notNullConstraintName: hCol.NotNullConstraintName,
-                comment: hCol.Comment,
-                storage: hCol.Storage,
-                defaultSequenceId: hCol.DefaultSequenceId,
-                identityAlways: hCol.IdentityAlways);
-        }
-
-        tableSchema.AppendSchemaHistory(new() { Version = tableSchema.Version, Columns = tableSchema.Columns });
+        // A lazy load can add a past layout with the old name while this rename runs. The append is a
+        // compare-and-swap on the history list, so either this pass sees that layout or the load sees
+        // the new columns and relabels the layout itself (TableSchema.GetSchemaHistoryAsync).
+        TakeNameInPastLayouts(tableSchema, current.Id, payload.NewName);
 
         // Storage parameters that name a column store the NAME, not the immutable column id, so a
         // rename would otherwise leave ttl_expiration_expression pointing at a column that no longer
@@ -151,6 +130,18 @@ internal static class ColumnDeltaApplier
         }
 
         return tableSchema;
+    }
+
+    /// <summary>Gives the column the new name in each layout of the history list that is published now.</summary>
+    private static void TakeNameInPastLayouts(TableSchema tableSchema, string columnId, string name)
+    {
+        List<TableSchemaHistory>? layouts = tableSchema.SchemaHistory;
+
+        if (layouts is null)
+            return;
+
+        foreach (TableSchemaHistory layout in layouts)
+            layout.TakeName(columnId, name);
     }
 
     /// <summary>Returns a copy of <paramref name="current"/> with <paramref name="newColumn"/> appended.</summary>
