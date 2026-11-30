@@ -42,9 +42,6 @@ namespace CamusDB.Tests.Cluster;
 /// whether or not the split it claims to exercise happened.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots in-process clusters, which contend for ports and skew each other's Raft election
-// timing when run alongside another cluster fixture.
-[NonParallelizable]
 public sealed class TestKeyRangeSplitSafety
 {
     // Two partitions: the reserved range-map meta partition (0) plus a data partition to seed onto.

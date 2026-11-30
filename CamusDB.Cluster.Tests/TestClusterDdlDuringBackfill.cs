@@ -31,9 +31,6 @@ namespace CamusDB.Tests.Cluster;
 /// the build and then runs, and the index comes out complete.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterDdlDuringBackfill
 {
     /// <summary>Three backfill batches of 500, so the checkpoint seam fires between batches.</summary>

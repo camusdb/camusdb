@@ -32,8 +32,6 @@ namespace CamusDB.Tests.Cluster;
 /// parameter, and the advice turns to <c>clear</c>.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestRoutingAdviceKeyRangeCluster
 {
     private const int Partitions = 3;

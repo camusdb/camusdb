@@ -35,8 +35,6 @@ namespace CamusDB.Tests.Cluster;
 /// thresholds are irrelevant to the test.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterGatherScan
 {
     private const int Partitions = 2;

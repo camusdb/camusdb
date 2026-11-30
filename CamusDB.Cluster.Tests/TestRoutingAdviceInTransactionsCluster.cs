@@ -42,7 +42,6 @@ namespace CamusDB.Tests.Cluster;
 /// transaction started on that node.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestRoutingAdviceInTransactionsCluster
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

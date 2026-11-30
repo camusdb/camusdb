@@ -28,7 +28,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// follower-issued statement reaches the schema leader through the DDL forwarder.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestClusterCommentOn
 {
     private static async Task<string> CreateRobotsTableAsync(InProcessSchemaCluster cluster)

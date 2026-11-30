@@ -35,7 +35,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// in the purged key space that nothing removed.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestClusterDropIndex
 {
     private const int RowCount = 20;

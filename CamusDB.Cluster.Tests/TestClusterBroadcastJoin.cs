@@ -36,8 +36,6 @@ namespace CamusDB.Tests.Cluster;
 /// and probe spans fall back to local scans.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterBroadcastJoin
 {
     private const int Partitions = 2;

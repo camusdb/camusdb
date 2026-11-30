@@ -28,8 +28,6 @@ namespace CamusDB.Tests.Cluster;
 /// <c>CREATE FUNCTION</c> still runs a function that exists.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterInlineFunctions
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

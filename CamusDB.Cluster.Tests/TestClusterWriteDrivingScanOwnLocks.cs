@@ -32,8 +32,6 @@ namespace CamusDB.Tests.Cluster;
 /// not write them.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterWriteDrivingScanOwnLocks
 {
     private const int Rows = 1_500;

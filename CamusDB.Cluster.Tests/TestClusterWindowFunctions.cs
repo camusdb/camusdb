@@ -34,8 +34,6 @@ namespace CamusDB.Tests.Cluster;
 /// plain window and for a window over an aggregate with GROUP BY.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterWindowFunctions
 {
     private const int Partitions = 2;

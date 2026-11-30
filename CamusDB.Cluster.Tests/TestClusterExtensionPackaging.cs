@@ -28,8 +28,6 @@ namespace CamusDB.Tests.Cluster;
 /// the proposer refuses an install or an update while a live node does not load the target build.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterExtensionPackaging
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

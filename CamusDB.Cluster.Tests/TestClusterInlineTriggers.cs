@@ -28,8 +28,6 @@ namespace CamusDB.Tests.Cluster;
 /// <c>DROP TRIGGER</c> reaches every node.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterInlineTriggers
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

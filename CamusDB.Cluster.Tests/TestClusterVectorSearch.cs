@@ -33,8 +33,6 @@ namespace CamusDB.Tests.Cluster;
 /// in turn so a coordinator that only ranks its own spans is caught.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterVectorSearch
 {
     private const int Partitions = 2;

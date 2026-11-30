@@ -33,9 +33,6 @@ namespace CamusDB.Tests.Cluster;
 /// hold exactly one entry per row, at the row's current value.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterIndexBuildUnderOptimisticWrites
 {
     private const int Rows = 600;

@@ -63,7 +63,40 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
 
     private int committed;
 
+    // What each schema statement or transaction of the run ended with, in order. A failed check at the end
+    // prints it, so the failure shows which statement the model and the schema disagree about.
+    private readonly ConcurrentQueue<string> journal = new();
+
+    private readonly Stopwatch clock = Stopwatch.StartNew();
+
     // ── statements ────────────────────────────────────────────────────────────
+
+    private void Note(StressNode node, string[] statements, string result)
+    {
+        if (statements.All(sql => sql.StartsWith("INSERT", StringComparison.Ordinal) || sql.StartsWith("UPDATE", StringComparison.Ordinal)))
+            return;
+
+        journal.Enqueue($"{clock.ElapsedMilliseconds,7} ms  node {IndexOf(node)}  {string.Join("; ", statements)}  => {result}");
+    }
+
+    private int IndexOf(StressNode node)
+    {
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (ReferenceEquals(nodes[i], node))
+                return i;
+        }
+
+        return -1;
+    }
+
+    /// <summary>Prints the journal to the test's output.</summary>
+    private void PrintJournal()
+    {
+        TestContext.Out.WriteLine($"seed {seed}: what each schema statement and transaction ended with:");
+        foreach (string entry in journal)
+            TestContext.Out.WriteLine(entry);
+    }
 
     private static bool IsRetryable(CamusDBException ex) =>
         ex.Code is CamusDBErrorCodes.TransactionConflict or CamusDBErrorCodes.TransactionMustRetry;
@@ -116,17 +149,20 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
         catch (CamusDBException ex) when (IsRetryable(ex))
         {
             CountRefusal("statement", ex);
+            Note(node, statements, $"statement refused {ex.Code}: {ex.Message}");
             await RollbackAsync(transactions, tx);
             return Outcome.NotCommitted;
         }
-        catch
+        catch (Exception ex)
         {
+            Note(node, statements, $"statement threw {ex.GetType().Name}: {ex.Message}");
             await RollbackAsync(transactions, tx);
             throw;
         }
 
         if (!commit)
         {
+            Note(node, statements, "rolled back on purpose");
             await RollbackAsync(transactions, tx);
             return Outcome.NotCommitted;
         }
@@ -137,17 +173,25 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
             {
                 await transactions.CommitAsync(tx);
                 Interlocked.Increment(ref committed);
+                Note(node, statements, "committed");
                 return Outcome.Committed;
             }
             catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.TransactionFinalizeUnresolved)
             {
                 CountRefusal("unresolved commit", ex);
+                Note(node, statements, "commit unresolved, retried");
                 await Task.Delay(50);
             }
             catch (CamusDBException ex) when (IsRetryable(ex))
             {
                 CountRefusal("commit", ex);
+                Note(node, statements, $"commit refused {ex.Code}: {ex.Message}");
                 return Outcome.NotCommitted;
+            }
+            catch (Exception ex)
+            {
+                Note(node, statements, $"commit threw {ex.GetType().Name}: {ex.Message}");
+                throw;
             }
         }
     }
@@ -167,12 +211,19 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
             await StatementAsync(node, tx, sql);
             await node.Database.Transactions.CommitAsync(tx);
             Interlocked.Increment(ref committed);
+            Note(node, [sql], "autocommit committed");
             return Outcome.Committed;
         }
         catch (CamusDBException ex) when (IsRetryable(ex))
         {
             CountRefusal("autocommit", ex);
+            Note(node, [sql], $"autocommit refused {ex.Code}: {ex.Message}");
             return Outcome.NotCommitted;
+        }
+        catch (Exception ex)
+        {
+            Note(node, [sql], $"autocommit threw {ex.GetType().Name}: {ex.Message}");
+            throw;
         }
         finally
         {
@@ -333,6 +384,19 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
     /// <summary>Compares the models with the schema and the rows of every node.</summary>
     private async Task AssertModelsAsync(IReadOnlyCollection<Model> models)
     {
+        try
+        {
+            await CompareModelsAsync(models);
+        }
+        catch (AssertionException)
+        {
+            PrintJournal();
+            throw;
+        }
+    }
+
+    private async Task CompareModelsAsync(IReadOnlyCollection<Model> models)
+    {
         string[] columns = [.. models.SelectMany(m => m.Columns).Concat(["id", "owner"]).OrderBy(n => n, StringComparer.Ordinal)];
         string[] indexes = [.. models.SelectMany(m => m.Indexes).OrderBy(n => n, StringComparer.Ordinal)];
         string[] checks = [.. models.SelectMany(m => m.Checks).OrderBy(n => n, StringComparer.Ordinal)];
@@ -382,6 +446,9 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
         }
         while (unsettled is not null && timer.Elapsed < TimeSpan.FromSeconds(30));
 
+        if (unsettled is not null)
+            PrintJournal();
+
         Assert.IsNull(unsettled, $"seed {seed}: {unsettled}");
     }
 
@@ -409,16 +476,20 @@ internal sealed class TransactionalDdlStress(string db, IReadOnlyList<StressNode
         })
         {
             int count = 0;
+            string? first = null;
             await foreach ((string key, ReadOnlyKeyValueEntry entry) in database.Kahuna.Kahuna.LocateAndScanRange(
                 HLCTimestamp.Zero, MetaKeys.MetaBucketPrefix(database.Id), null, true, null, true, 1000,
                 HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None))
             {
                 if (entry.Value is not null && key.StartsWith(prefix, StringComparison.Ordinal))
+                {
                     count++;
+                    first ??= key;
+                }
             }
 
             if (count > 0)
-                return $"{count} key(s) are left under '{prefix}'";
+                return $"{count} key(s) are left under '{prefix}', the first {first}";
         }
 
         return null;

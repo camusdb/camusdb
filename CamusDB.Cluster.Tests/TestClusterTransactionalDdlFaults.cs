@@ -38,7 +38,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// bounded time, and it leaves no record, no lock and no fenced table behind.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestClusterTransactionalDdlFaults
 {
     /// <summary>The longest time a change set may take to end after a fault.</summary>

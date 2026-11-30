@@ -52,9 +52,6 @@ namespace CamusDB.Tests.Cluster;
 /// reserved meta partition 0.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing, which shows up as spurious leadership churn.
-[NonParallelizable]
 public sealed class TestKeyRangeShardingCluster
 {
     private const int Partitions = 2;

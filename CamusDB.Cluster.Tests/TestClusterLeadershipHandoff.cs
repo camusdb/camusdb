@@ -24,8 +24,6 @@ namespace CamusDB.Tests.Cluster;
 /// data partition it leads to a peer, so none of them waits out an election once the node is gone.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterLeadershipHandoff
 {
     private const int Partitions = 3;

@@ -30,9 +30,6 @@ namespace CamusDB.Tests.Cluster;
 /// statement is forwarded and the follower only waits until it can see the result.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterTruncate
 {
     private static async Task SeedRobotsAsync(InProcessSchemaCluster cluster, string db, int rows)

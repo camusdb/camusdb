@@ -21,7 +21,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// <see cref="TransactionalDdlStress"/>. The workers of a scenario run on every node.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestClusterTransactionalDdlConcurrency
 {
     private static async Task RunAsync(int seed, Func<InProcessSchemaCluster, string, TransactionalDdlStress, Task> scenario)
