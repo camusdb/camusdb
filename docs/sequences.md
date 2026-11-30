@@ -482,9 +482,17 @@ timeout.**
 
 ## Lifecycle notes
 
+**Dropping a sequence** removes its counter. The counters are stored outside the database's
+keyspaces, and only the catalog names them. So the drop writes a durable record of the counter in
+the same transaction that deletes the sequence's catalog record, and the counter is deleted from
+that record before the statement returns. If the node stops or the delete fails, the record stays,
+and a background sweep deletes the counter later. Inside an explicit transaction, the counter is
+deleted after the commit, and a rollback keeps it. The same applies to the sequence of a dropped
+identity column.
+
 **Dropping a database** removes its sequences' counters. A prefix purge cannot reach the counters,
-because they are stored outside the database's keyspaces. The dropper reads the catalog to learn
-which counters the database owns before it deletes that catalog.
+because they are stored outside the database's keyspaces. The dropper reads the catalog and the
+pending counter records to learn which counters the database owns before it deletes that catalog.
 
 **Branching a database** ([database branching](database-branching.md)) gives the branch separate
 counters, each seeded at the source's reserved ceiling. Seeding from the ceiling is correct. The

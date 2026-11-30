@@ -908,8 +908,7 @@ internal sealed class DdlStatementDispatcher
                     DropSequenceTicket dropSequenceTicket = SqlExecutor.CreateDropSequenceTicket(ticket, ast);
                     context.Validator.Validate(dropSequenceTicket);
 
-                    bool droppedSequence = await sequenceDdl.DropAsync(
-                        database, dropSequenceTicket, ticket.CancellationToken).ConfigureAwait(false);
+                    bool droppedSequence = await sequenceDdl.DropAsync(database, dropSequenceTicket).ConfigureAwait(false);
 
                     return new ExecuteDDLSQLResult(database, droppedSequence);
                 }

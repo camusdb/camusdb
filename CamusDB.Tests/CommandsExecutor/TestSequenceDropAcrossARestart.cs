@@ -34,15 +34,16 @@ using CamusDB.Core.Transactions;
 namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
-/// A transaction drops a sequence and its node stops right after the publish, before the work after the
-/// publish runs. The Kahuna counter of the sequence is outside the transaction, so it must be named by a
-/// record that the transaction's commit wrote. After a real restart on the same RocksDB data directory, the
-/// sweep of the new node finds that record and deletes the counter.
+/// A statement drops a sequence, and its node stops before the counter of the sequence is deleted. Kahuna
+/// keeps the counter outside the database's key spaces, so a durable record must name it: the record that
+/// a transaction's commit writes, or the record that the checkpoint of a drop outside a transaction writes.
+/// After a real restart on the same RocksDB data directory, the sweep of the new node finds that record and
+/// deletes the counter.
 /// </summary>
 // Serial: boots embedded Kahuna nodes on a data directory.
 [TestFixture]
 [NonParallelizable]
-internal sealed class TestChangeSetSequenceDropAcrossARestart
+internal sealed class TestSequenceDropAcrossARestart
 {
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(60);
 
@@ -63,7 +64,7 @@ internal sealed class TestChangeSetSequenceDropAcrossARestart
     [SetUp]
     public void SetUp()
     {
-        dataPath = Path.Combine(Path.GetTempPath(), "camusdb-changeset-seqdrop-" + Guid.NewGuid().ToString("n"));
+        dataPath = Path.Combine(Path.GetTempPath(), "camusdb-seqdrop-" + Guid.NewGuid().ToString("n"));
         Directory.CreateDirectory(dataPath);
         dbname = "csseq" + Guid.NewGuid().ToString("n");
     }
@@ -170,6 +171,33 @@ internal sealed class TestChangeSetSequenceDropAcrossARestart
     private static async Task<int> CounterRecordsAsync(DatabaseDescriptor database, string sequenceId) =>
         (await PurgeRecordsAsync(database)).FindAll(record =>
             record.Kind == DeferredPurgeKind.SequenceCounter && string.Equals(record.SequenceId, sequenceId, StringComparison.Ordinal)).Count;
+
+    private static async Task<bool> MetaKeyExistsAsync(DatabaseDescriptor database, string key)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await database.Kahuna.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None);
+
+        return type == KeyValueResponseType.Get && entry?.Value is { Length: > 0 };
+    }
+
+    /// <summary>
+    /// Starts a new node on the data directory and waits until its sweep deleted the counter of
+    /// <paramref name="sequenceId"/> and every purge record. It first waits until the schema of the node
+    /// reaches <paramref name="head"/>, the version after the drop: when the checkpoint of the drop was lost,
+    /// the node loads the older checkpoint and replays the drop after the open.
+    /// </summary>
+    private async Task RestartAndWaitForTheSweepAsync(string sequenceName, string sequenceId, long head)
+    {
+        await using StandaloneRocksDbNode second = await StandaloneRocksDbNode.StartAsync(dataPath, AfterTheRestart);
+        DatabaseDescriptor database = await second.Executor.OpenDatabase(dbname);
+
+        await WaitUntilAsync(() => Task.FromResult(database.Schema.SchemaVersion >= head), "the restarted node reaches the version of the drop");
+        Assert.IsFalse(database.Schema.Sequences.ContainsKey(sequenceName), "the sequence stays dropped");
+
+        await WaitUntilAsync(
+            async () => !await CounterExistsAsync(database, sequenceId) && (await PurgeRecordsAsync(database)).Count == 0,
+            "the sweep of the new node deletes the counter and every record");
+    }
 
     private static async Task WaitUntilAsync(Func<Task<bool>> condition, string what)
     {
@@ -281,5 +309,156 @@ internal sealed class TestChangeSetSequenceDropAcrossARestart
 
         await NonQuery(second.Executor, "INSERT INTO robots (id, name) VALUES (5, 'e')");
         Assert.Greater(await SerialOfAsync(second.Executor, 5), await SerialOfAsync(second.Executor, 3), "the column draws past the values it issued before");
+    }
+
+    /// <summary>
+    /// A drop outside a transaction whose run of the record does not happen, as on a node that stopped
+    /// after the checkpoint of the drop and before the counter delete. The checkpoint wrote one record that
+    /// names the counter, and the sweep of the node after the restart deletes the counter.
+    /// </summary>
+    [TestCase("DROP SEQUENCE s", "s", Description = "a sequence that no table owns")]
+    [TestCase("ALTER TABLE robots DROP COLUMN n", "robots_n_seq", Description = "a dropped identity column takes its sequence")]
+    public async Task APlainDropWhoseRunDoesNotHappen_LosesItsCounterAfterTheRestart(string statement, string sequenceName)
+    {
+        string sequenceId;
+        long head;
+
+        await using (StandaloneRocksDbNode first = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart))
+        {
+            await SetupAsync(first.Executor);
+            DatabaseDescriptor database = await first.Executor.OpenDatabase(dbname);
+            sequenceId = database.Schema.Sequences[sequenceName].Id!;
+
+            first.Executor.DeferredPurgesForTests.TestSkipRunsAfterPublish = true;
+            await Ddl(first.Executor, statement);
+            head = database.Schema.SchemaVersion;
+
+            Assert.IsFalse(database.Schema.Sequences.ContainsKey(sequenceName), "the statement dropped the sequence");
+            Assert.IsTrue(await CounterExistsAsync(database, sequenceId), "the run of the record did not happen");
+            Assert.IsFalse(await MetaKeyExistsAsync(database, MetaKeys.SequenceKey(database.Id, sequenceId)), "the checkpoint deleted the sequence key");
+
+            List<DeferredPurgeRecord> records = await PurgeRecordsAsync(database);
+            Assert.AreEqual(1, records.Count, "the checkpoint wrote one record");
+            Assert.AreEqual(DeferredPurgeRecord.DroppedSequencePurgeId(sequenceId), records[0].PurgeId);
+            Assert.AreEqual(DeferredPurgeKind.SequenceCounter, records[0].Kind);
+            Assert.AreEqual(sequenceId, records[0].SequenceId);
+            Assert.AreEqual("", records[0].ChangeSetId, "a drop outside a transaction has no change set");
+            Assert.That(records[0].DueVersion, Is.GreaterThan(0).And.LessThanOrEqualTo(database.Schema.SchemaVersion));
+        }
+
+        await RestartAndWaitForTheSweepAsync(sequenceName, sequenceId, head);
+    }
+
+    /// <summary>
+    /// A <c>DROP SEQUENCE</c> outside a transaction whose checkpoint fails every attempt, and whose run of
+    /// the record does not happen. The sequence key stays on disk and no record exists. The restarted node
+    /// replays the drop, and its full checkpoint deletes the sequence key and writes the record, so its sweep
+    /// deletes the counter.
+    /// </summary>
+    [Test]
+    public async Task APlainDropSequenceWhoseCheckpointWasLost_LosesItsCounterAfterTheRestart()
+    {
+        string sequenceId;
+        long head;
+
+        await using (StandaloneRocksDbNode first = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart))
+        {
+            await SetupAsync(first.Executor);
+            DatabaseDescriptor database = await first.Executor.OpenDatabase(dbname);
+            sequenceId = database.Schema.Sequences["s"].Id!;
+
+            first.Executor.DeferredPurgesForTests.TestSkipRunsAfterPublish = true;
+            first.Executor.Catalogs.TestFailCheckpointOf = entry => entry.Op == SchemaOp.DropSequence;
+            try
+            {
+                await Ddl(first.Executor, "DROP SEQUENCE s");
+            }
+            finally
+            {
+                first.Executor.Catalogs.TestFailCheckpointOf = null;
+            }
+
+            head = database.Schema.SchemaVersion;
+
+            Assert.IsFalse(database.Schema.Sequences.ContainsKey("s"), "the drop applied");
+            Assert.IsTrue(database.SchemaSubsystemDegraded, "every attempt of the checkpoint failed");
+            Assert.AreEqual(database.Schema.SchemaVersion - 1, await SchemaLoader.TryReadPersistedVersionAsync(database), "the persisted version is before the drop");
+            Assert.IsTrue(await MetaKeyExistsAsync(database, MetaKeys.SequenceKey(database.Id, sequenceId)), "the sequence key is still on disk");
+            Assert.AreEqual(0, (await PurgeRecordsAsync(database)).Count, "no checkpoint wrote a record");
+            Assert.IsTrue(await CounterExistsAsync(database, sequenceId), "the counter exists");
+        }
+
+        await RestartAndWaitForTheSweepAsync("s", sequenceId, head);
+    }
+
+    /// <summary>
+    /// A transaction drops a sequence, and every attempt of its publish checkpoint fails, so the sequence key
+    /// stays on disk next to the record that the transaction's commit wrote. The full checkpoint deletes the
+    /// stale key and finds that record, so it writes no second record for the counter. The sweep after a
+    /// restart deletes the counter and the one record.
+    /// </summary>
+    [Test]
+    public async Task AFullCheckpointAfterALostPublish_WritesNoSecondRecordForACounterThatARecordNames()
+    {
+        string sequenceId;
+        long head;
+
+        await using (StandaloneRocksDbNode first = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart))
+        {
+            await SetupAsync(first.Executor);
+            DatabaseDescriptor database = await first.Executor.OpenDatabase(dbname);
+            sequenceId = database.Schema.Sequences["s"].Id!;
+
+            first.Executor.DeferredPurgesForTests.TestSkipRunsAfterPublish = true;
+            first.Executor.Catalogs.TestFailCheckpointOf = entry => entry.Op == SchemaOp.PublishChangeSet;
+            try
+            {
+                KvTransaction tx = await OpenTransactionWithAsync(first.Executor, "DROP SEQUENCE s");
+                await database.Transactions.CommitAsync(tx);
+            }
+            finally
+            {
+                first.Executor.Catalogs.TestFailCheckpointOf = null;
+            }
+
+            Assert.IsFalse(database.Schema.Sequences.ContainsKey("s"), "the publish dropped the sequence");
+            Assert.IsTrue(database.SchemaSubsystemDegraded, "every attempt of the publish checkpoint failed");
+            Assert.IsTrue(await MetaKeyExistsAsync(database, MetaKeys.SequenceKey(database.Id, sequenceId)), "the sequence key is still on disk");
+
+            List<DeferredPurgeRecord> before = await PurgeRecordsAsync(database);
+            Assert.AreEqual(1, before.Count, "the transaction's commit wrote one record");
+            Assert.AreNotEqual("", before[0].ChangeSetId, "the record belongs to the change set");
+
+            await first.Executor.Catalogs.PersistFullSchemaCheckpointAsync(database);
+            head = database.Schema.SchemaVersion;
+
+            Assert.IsFalse(await MetaKeyExistsAsync(database, MetaKeys.SequenceKey(database.Id, sequenceId)), "the full checkpoint deleted the stale key");
+            List<DeferredPurgeRecord> after = await PurgeRecordsAsync(database);
+            Assert.AreEqual(1, after.Count, "the full checkpoint wrote no second record");
+            Assert.AreEqual(before[0].PurgeId, after[0].PurgeId);
+            Assert.IsTrue(await CounterExistsAsync(database, sequenceId), "no run happened yet");
+        }
+
+        await RestartAndWaitForTheSweepAsync("s", sequenceId, head);
+    }
+
+    /// <summary>
+    /// A <c>DROP SEQUENCE</c> outside a transaction, with the runs on and no sweep: the statement runs the
+    /// record itself, so the counter and the record are gone when it returns.
+    /// </summary>
+    [Test]
+    public async Task APlainDropSequence_DeletesTheCounterAndTheRecordBeforeItReturns()
+    {
+        await using StandaloneRocksDbNode node = await StandaloneRocksDbNode.StartAsync(dataPath, BeforeTheRestart);
+
+        await SetupAsync(node.Executor);
+        DatabaseDescriptor database = await node.Executor.OpenDatabase(dbname);
+        string sequenceId = database.Schema.Sequences["s"].Id!;
+
+        await Ddl(node.Executor, "DROP SEQUENCE s");
+
+        Assert.IsFalse(database.Schema.Sequences.ContainsKey("s"), "the statement dropped the sequence");
+        Assert.IsFalse(await CounterExistsAsync(database, sequenceId), "the statement deleted the counter");
+        Assert.AreEqual(0, (await PurgeRecordsAsync(database)).Count, "and the record");
     }
 }

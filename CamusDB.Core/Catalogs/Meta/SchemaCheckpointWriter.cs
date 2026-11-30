@@ -238,7 +238,7 @@ internal sealed class SchemaCheckpointWriter
 
             // The purge record is durable now. The next sweep looks for it, whatever happens to the
             // statement that proposed the drop after this point.
-            if (stagedPurge || WritesDroppedTablePurge(entry))
+            if (stagedPurge || WritesDroppedTablePurge(entry) || entry.Op == SchemaOp.DropSequence && droppedSequenceId is not null)
                 database.MarkDeferredPurgesDue();
         }
         finally
@@ -290,7 +290,9 @@ internal sealed class SchemaCheckpointWriter
     /// <summary>
     /// Writes into <paramref name="tx"/> what one applied delta changed: the meta key of the object it
     /// created, altered or renamed, or the deletion of the object it dropped, plus the version key. Reads
-    /// the object from the schema after the apply, by the name it has then.
+    /// the object from the schema after the apply, by the name it has then. A drop of a table without
+    /// retention or of a sequence outside a transaction also writes the purge record of what it left. The
+    /// publish of a change set passes <paramref name="persistedTables"/>.
     /// </summary>
     private async Task StageEntryCheckpointAsync(
         DatabaseDescriptor database,
@@ -333,7 +335,18 @@ internal sealed class SchemaCheckpointWriter
                 // Null means the sequence was already gone when this entry was applied. There is no
                 // key left to delete, so only the version advances.
                 if (droppedSequenceId is not null)
+                {
                     await SchemaMetaStore.DeleteSchemaSequenceAsync(database, droppedSequenceId, tx).ConfigureAwait(false);
+
+                    // A drop outside a transaction writes the record that deletes the counter with the delete
+                    // of the sequence key, so a crash after this checkpoint cannot leave a counter that nothing
+                    // names. The commit of a change set already wrote a record for each sequence it drops, and
+                    // only the publish of a change set passes persistedTables.
+                    bool inChangeSet = persistedTables is not null;
+
+                    if (!inChangeSet)
+                        await WriteDroppedSequencePurgeAsync(database.Kahuna.Kahuna, tx, database.Id, droppedSequenceId, entry.ToVersion).ConfigureAwait(false);
+                }
             }
             else if (entry.Op is SchemaOp.CreateView or SchemaOp.ReplaceView or SchemaOp.RenameView or SchemaOp.SetViewDefinition)
             {
@@ -702,6 +715,7 @@ internal sealed class SchemaCheckpointWriter
 
         SequenceSchema[] sequences = database.Schema.Sequences.Values.ToArray();
         HashSet<string> sequenceIds = new(StringComparer.Ordinal);
+        List<string> droppedSequenceIds = [];
 
         foreach (SequenceSchema sequence in sequences)
         {
@@ -742,7 +756,9 @@ internal sealed class SchemaCheckpointWriter
         string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
         string viewKeyPrefix = MetaKeys.ViewKeyPrefix(database.Id);
         string sequenceKeyPrefix = MetaKeys.SequenceKeyPrefix(database.Id);
+        string purgeKeyPrefix = MetaKeys.PurgeKeyPrefix(database.Id);
         List<string> staleKeys = [];
+        HashSet<string> namedCounters = new(StringComparer.Ordinal);
 
         // A plain read of the latest committed keys, outside the write transaction (no transaction id), so
         // the scan adds nothing to what that transaction reads or locks.
@@ -753,11 +769,29 @@ internal sealed class SchemaCheckpointWriter
             if (stored.Value is null)
                 continue;
 
+            if (key.StartsWith(purgeKeyPrefix, StringComparison.Ordinal))
+            {
+                AddNamedCounters(namedCounters, stored.Value);
+                continue;
+            }
+
+            if (key.StartsWith(sequenceKeyPrefix, StringComparison.Ordinal))
+            {
+                string storedSequenceId = key[sequenceKeyPrefix.Length..];
+
+                if (!sequenceIds.Contains(storedSequenceId))
+                {
+                    staleKeys.Add(key);
+                    droppedSequenceIds.Add(storedSequenceId);
+                }
+
+                continue;
+            }
+
             if (key.StartsWith(extensionKeyPrefix, StringComparison.Ordinal) && !installed.ContainsKey(key[extensionKeyPrefix.Length..])
                 || key.StartsWith(functionKeyPrefix, StringComparison.Ordinal) && !functions.ContainsKey(key[functionKeyPrefix.Length..])
                 || key.StartsWith(changeSetKeyPrefix, StringComparison.Ordinal) && !string.Equals(pendingChangeSet?.ChangeSetId, key[changeSetKeyPrefix.Length..], StringComparison.Ordinal)
-                || key.StartsWith(viewKeyPrefix, StringComparison.Ordinal) && !viewIds.Contains(key[viewKeyPrefix.Length..])
-                || key.StartsWith(sequenceKeyPrefix, StringComparison.Ordinal) && !sequenceIds.Contains(key[sequenceKeyPrefix.Length..]))
+                || key.StartsWith(viewKeyPrefix, StringComparison.Ordinal) && !viewIds.Contains(key[viewKeyPrefix.Length..]))
                 staleKeys.Add(key);
         }
 
@@ -794,7 +828,71 @@ internal sealed class SchemaCheckpointWriter
         (IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
             await DroppedTableStore.PersistAsync(database, tx, handledEntry).ConfigureAwait(false);
 
-        return (retirements, drops, stagedPurge);
+        // A sequence key that memory no longer holds is a drop: one whose checkpoint was lost, or one that the
+        // caller staged itself. Once the key goes, only a purge record can name the counter. A record on disk
+        // or the record of a dropped table that this node holds may name it already: the commit of a change
+        // set, the drop of the owner table, or an earlier checkpoint. Every other counter gets its record in
+        // this transaction. A run that finds the sequence in the schema after all aligns the counter and
+        // deletes nothing.
+        foreach (DroppedTableIntent drop in drops)
+        {
+            if (drop.Purge?.SequenceIds is { } ownedSequenceIds)
+                namedCounters.UnionWith(ownedSequenceIds);
+        }
+
+        bool stagedCounterPurge = false;
+
+        foreach (string droppedSequenceId in droppedSequenceIds)
+        {
+            if (namedCounters.Contains(droppedSequenceId))
+                continue;
+
+            await WriteDroppedSequencePurgeAsync(kahuna, tx, database.Id, droppedSequenceId, schemaVersion).ConfigureAwait(false);
+            stagedCounterPurge = true;
+        }
+
+        return (retirements, drops, stagedPurge || stagedCounterPurge);
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="counters"/> the ids of the sequences whose counters the stored purge record
+    /// <paramref name="recordBytes"/> deletes: the sequence of a <see cref="DeferredPurgeKind.SequenceCounter"/>
+    /// record, and the owned sequences that a <see cref="DeferredPurgeKind.TableData"/> record lists. A record
+    /// with no list finds its sequences from their catalog keys, so it names none here. A record that does not
+    /// parse names none, so the caller writes a record of its own: a second record costs one more run, and a
+    /// counter that no record names stays on disk for good.
+    /// </summary>
+    private static void AddNamedCounters(HashSet<string> counters, byte[] recordBytes)
+    {
+        DeferredPurgeRecord record;
+        try
+        {
+            record = MetaJsonSerializer.Deserialize(recordBytes, MetaJsonContext.Default.DeferredPurgeRecord);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        if (record.Kind == DeferredPurgeKind.SequenceCounter && record.SequenceId.Length > 0)
+            counters.Add(record.SequenceId);
+        else if (record.Kind == DeferredPurgeKind.TableData && record.SequenceIds is { } owned)
+            counters.UnionWith(owned);
+    }
+
+    /// <summary>
+    /// Writes into <paramref name="tx"/> the record that deletes the Kahuna counter of a sequence dropped
+    /// outside a transaction (<see cref="DeferredPurgeRecord.ForDroppedSequence"/>). Kahuna keeps the counter
+    /// under its own reserved prefix, which no purge of the database's key spaces reaches, and only the
+    /// sequence key names it. So the record goes in the transaction that deletes that key.
+    /// </summary>
+    private static async Task WriteDroppedSequencePurgeAsync(IKahuna kahuna, KvTransaction tx, string databaseId, string sequenceId, long dueVersion)
+    {
+        DeferredPurgeRecord purge = DeferredPurgeRecord.ForDroppedSequence(sequenceId, dueVersion);
+
+        await MetaKeyWriter.WriteMetaKey(
+            kahuna, tx, MetaKeys.PurgeKey(databaseId, purge.PurgeId),
+            MetaJsonSerializer.Serialize(purge, MetaJsonContext.Default.DeferredPurgeRecord)).ConfigureAwait(false);
     }
 }
 

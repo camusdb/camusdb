@@ -11,7 +11,7 @@ namespace CamusDB.Core.Catalogs.Models;
 /// Work outside the schema that a schema change needs after it took effect: data to remove that the
 /// change made unreachable, or the counter of a sequence to bring to its new definition or to delete
 /// (<see cref="DeferredPurgeKind.SequenceCounter"/>). Stored under <c>{dbId}/meta/purge:{PurgeId}</c>.
-/// Three kinds of statement write one.
+/// Four kinds of statement write one.
 ///
 /// <para><b>A schema change in an explicit transaction</b> writes its records in the transaction's own
 /// KV commit, next to its decision key, so a record exists exactly when the transaction committed. A
@@ -34,10 +34,18 @@ namespace CamusDB.Core.Catalogs.Models;
 /// has no change set either, its <see cref="PurgeId"/> names the storage id and the table id, and it is
 /// due from <see cref="DueVersion"/> on, the version of the drop.</para>
 ///
+/// <para><b>A <c>DROP SEQUENCE</c> outside a transaction</b>, and a <c>DROP COLUMN</c> that takes the
+/// sequence of an identity column, writes its record in the schema checkpoint of its <c>DropSequence</c>
+/// delta, the KV transaction that deletes the sequence's meta key (<see cref="ForDroppedSequence"/>).
+/// Kahuna keeps the counter outside the database's key spaces, and only the meta bucket names it, so
+/// without the record a crash after the checkpoint would leave the counter on disk for good. Such a
+/// record has no change set, its <see cref="PurgeId"/> names the sequence id, and it is due from
+/// <see cref="DueVersion"/> on, the version of the drop.</para>
+///
 /// <para><b>When a run may remove the data.</b> Only after the change ended on the node that runs. For a
 /// change set: the node's schema has no pending change set with <see cref="ChangeSetId"/> and its version
-/// is past the pending entry (<see cref="BaseVersion"/> + 2 or later). For a dropped index or table: the
-/// node's schema version is <see cref="DueVersion"/> or later. A node whose schema lags waits for a later run.
+/// is past the pending entry (<see cref="BaseVersion"/> + 2 or later). For a dropped index, table or
+/// sequence: the node's schema version is <see cref="DueVersion"/> or later. A node whose schema lags waits for a later run.
 /// The removal is idempotent and the record is deleted last, so an interrupted run is finished by a
 /// later one, on any node.</para>
 /// </summary>
@@ -46,7 +54,7 @@ public sealed class DeferredPurgeRecord
     /// <summary>
     /// The key segment of the record. For a change set: the change set id, <c>~</c>, and the record's
     /// position in it. For a dropped index: see <see cref="DroppedIndexPurgeId"/>. For a dropped table: see
-    /// <see cref="DroppedTablePurgeId"/>.
+    /// <see cref="DroppedTablePurgeId"/>. For a dropped sequence: see <see cref="DroppedSequencePurgeId"/>.
     /// </summary>
     public string PurgeId { get; set; } = "";
 
@@ -66,8 +74,8 @@ public sealed class DeferredPurgeRecord
 
     /// <summary>
     /// For a record with no <see cref="ChangeSetId"/>: the schema version from which a run may remove the
-    /// data. A dropped index or table is gone from the schema at this version on every node, so a node whose
-    /// schema is older still reads or writes it and must wait. Zero for a record of a change set.
+    /// data. A dropped index, table or sequence is gone from the schema at this version on every node, so a
+    /// node whose schema is older still reads or writes it and must wait. Zero for a record of a change set.
     /// </summary>
     public long DueVersion { get; set; }
 
@@ -154,6 +162,29 @@ public sealed class DeferredPurgeRecord
         SequenceIds = [.. sequenceIds],
         DueVersion = dueVersion,
     };
+
+    /// <summary>
+    /// The purge id of the record of a sequence dropped outside a transaction: <c>sequence~{sequenceId}</c>.
+    /// The id of a change-set record starts with the change set id, which is 32 hex digits, so the word
+    /// <c>sequence</c> keeps the two apart, and it keeps the record apart from the record of a dropped index
+    /// or table. A sequence id is never used again, so a checkpoint written again for the same drop writes
+    /// the same key.
+    /// </summary>
+    public static string DroppedSequencePurgeId(string sequenceId) => $"sequence~{sequenceId}";
+
+    /// <summary>
+    /// The record that deletes the Kahuna counter of a sequence that a schema change outside a transaction
+    /// took out of the schema, due from schema version <paramref name="dueVersion"/>. Its kind is
+    /// <see cref="DeferredPurgeKind.SequenceCounter"/>: the run finds the sequence gone and deletes the
+    /// counter.
+    /// </summary>
+    public static DeferredPurgeRecord ForDroppedSequence(string sequenceId, long dueVersion) => new()
+    {
+        PurgeId = DroppedSequencePurgeId(sequenceId),
+        Kind = DeferredPurgeKind.SequenceCounter,
+        SequenceId = sequenceId,
+        DueVersion = dueVersion,
+    };
 }
 
 /// <summary>The kinds of work a <see cref="DeferredPurgeRecord"/> stands for.</summary>
@@ -171,10 +202,11 @@ public enum DeferredPurgeKind
     TableData = 1,
 
     /// <summary>
-    /// The Kahuna counter of a sequence that the change set altered or dropped. The record carries no
+    /// The Kahuna counter of a sequence that a change set altered or dropped, or that a schema change outside
+    /// a transaction dropped (<see cref="DeferredPurgeRecord.ForDroppedSequence"/>). The record carries no
     /// definition: a run brings the counter to the definition the schema holds then, so a run that a later
     /// <c>ALTER SEQUENCE</c> overtook changes nothing, and running twice has the same result. A run deletes
-    /// the counter of a sequence that is gone from the schema: one the change set dropped, or one dropped
+    /// the counter of a sequence that is gone from the schema: one the change was about, or one dropped
     /// after it.
     /// </summary>
     SequenceCounter = 2,

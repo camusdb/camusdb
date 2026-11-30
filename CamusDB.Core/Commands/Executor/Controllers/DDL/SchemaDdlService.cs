@@ -732,7 +732,7 @@ internal sealed partial class SchemaDdlService
         {
             try
             {
-                await sequenceDdl.DropByNameAsync(database, sequenceName, CancellationToken.None).ConfigureAwait(false);
+                await sequenceDdl.DropByNameAsync(database, sequenceName).ConfigureAwait(false);
             }
             catch (Exception cleanupEx)
             {
@@ -779,7 +779,8 @@ internal sealed partial class SchemaDdlService
     ///
     /// <para>The column goes first, the counter after, for the same reason a dropped table's does:
     /// removing the counter while the column can still be written would fail an insert in that
-    /// window, while the other order leaves at worst an unreachable counter.</para>
+    /// window. The counter goes from a durable record that the drop of the sequence writes, so a
+    /// crash between the two does not leave it.</para>
     ///
     /// <para><b>A drop checks the table under the gate.</b> <paramref name="table"/> was opened before
     /// the gate, and a statement inside the gate can change the table meanwhile. The drop applies by
@@ -1194,7 +1195,7 @@ internal sealed partial class SchemaDdlService
                 return;
         }
 
-        await sequenceDdl.DropByNameAsync(database, name, CancellationToken.None).ConfigureAwait(false);
+        await sequenceDdl.DropByNameAsync(database, name).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -2129,9 +2130,10 @@ internal sealed partial class SchemaDdlService
     /// </summary>
     /// <remarks>
     /// Best effort by design: the owner is already gone, so failing the statement now would report
-    /// an error for work that succeeded. A counter left behind is unreachable — nothing in the
-    /// catalog names its id any more — and the whole-database purge sweeps it, so the cost of a
-    /// failure here is bounded storage rather than incorrect behavior.
+    /// an error for work that succeeded. Only the delta of a drop can fail here, because each counter
+    /// goes from a durable purge record (see <see cref="SequenceDdlService.DropByNameAsync"/>). A
+    /// sequence whose delta failed stays in the catalog with no owner: <c>SHOW SEQUENCES</c> lists it,
+    /// <c>DROP SEQUENCE</c> removes it, and <c>DROP DATABASE</c> removes it with its counter.
     /// </remarks>
     internal async Task DropOwnedSequencesAsync(DatabaseDescriptor database, IReadOnlyList<string> sequenceNames)
     {
@@ -2139,14 +2141,14 @@ internal sealed partial class SchemaDdlService
         {
             try
             {
-                await sequenceDdl.DropByNameAsync(database, sequenceName, CancellationToken.None).ConfigureAwait(false);
+                await sequenceDdl.DropByNameAsync(database, sequenceName).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 context.Logger.LogWarning(
                     ex,
                     "The owner of sequence '{Sequence}' in database {DatabaseName} was dropped, but the sequence " +
-                    "could not be removed; it is unreachable and will be swept with the database",
+                    "could not be removed; it stays in the catalog with no owner until a DROP SEQUENCE removes it",
                     sequenceName,
                     database.Name);
             }

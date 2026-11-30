@@ -867,6 +867,9 @@ To scale to databases with many tables, metadata is stored per object, not as on
                                         → DeferredPurgeRecord — the data of a table that a
                                           DROP TABLE without retention outside a transaction
                                           removed (§9.2)
+{db}/meta/purge:sequence~{sequenceId}   → DeferredPurgeRecord — the Kahuna counter of a
+                                          sequence that a drop outside a transaction
+                                          removed (§9.2)
 {db}/meta/system                        → SystemSchema — LEGACY index storage, read-only;
                                           only migrated from on load (see §7.3)
 ```
@@ -1905,6 +1908,25 @@ run that a later `ALTER SEQUENCE` overtook changes nothing. A run deletes the co
 gone from the schema: a `DROP SEQUENCE`, a `DROP TABLE` without retention that took its owned sequences,
 or a `DROP COLUMN` of an identity column. The committing node runs it before `COMMIT` returns, and the
 sweep finishes one that is left.
+
+A `DROP SEQUENCE` outside a transaction, and a `DROP COLUMN` that takes the sequence of an identity
+column, write a `SequenceCounter` record with no change set. Its purge id is `sequence~{sequenceId}`, and
+it is due from the version of the `DropSequence` delta. Kahuna keeps the counter under its own reserved
+prefix, which no purge of the database's key spaces reaches, and only the meta bucket names it. So the
+rules of the drop are these:
+
+- **The record commits with the sequence key's delete.** The checkpoint of the delta writes the record
+  and deletes `{db}/meta/sequence:{id}` in one KV transaction. The full checkpoint writes the same record
+  for each sequence key that it deletes because memory no longer holds the sequence, so a lost checkpoint
+  of the drop does not leave the counter either. It skips a counter that a record already names: a purge
+  record on disk, such as the record of a change set, or the `TableData` record of a dropped table that
+  the node holds.
+- **The statement runs the record before it returns.** The run deletes the counter, then the record. A
+  run that fails leaves the record for the sweep, and the statement still succeeds, because the drop took
+  effect.
+
+A plain `DROP TABLE` does not write this record: its `DropTable` delta removes the owned sequences, and
+its `TableData` record names their counters.
 
 The removal is idempotent and the record is deleted last, so runs on two nodes at once, or an interrupted
 run, are safe. In a branch database the purge reaches only the branch's own entries.

@@ -27,11 +27,13 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// record naming a counter that does not exist, and the first <c>nextval</c> creates it from the
 /// record's start value (<see cref="SequenceAllocator.ReserveAsync"/>). The other order would
 /// leave a counter nothing names — unreachable and never reclaimed.</description></item>
-/// <item><description><b>Drop: record first, counter second.</b> A crash in between leaves a
-/// counter whose id is gone from the catalog, so nothing can ever name it again. That is a leak
-/// rather than a hazard, and the whole-database purge sweeps it when the database goes.
-/// Deleting the counter first would let a live record hand out values from a counter that was
-/// about to be recreated at zero.</description></item>
+/// <item><description><b>Drop: record first, counter second.</b> Deleting the counter first would
+/// let a live record hand out values from a counter that was about to be recreated at zero. The
+/// counter lives under Kahuna's reserved prefix, which no purge of the database's key spaces
+/// reaches, and only the meta bucket names it. So the checkpoint that deletes the record writes a
+/// durable purge record for the counter in the same KV transaction
+/// (<see cref="DeferredPurgeRecord.ForDroppedSequence"/>), and the counter goes from that purge
+/// record. A crash in between leaves the purge record, and the sweep deletes the counter.</description></item>
 /// <item><description><b>Restart: counter first, record second.</b> The counter move is the part
 /// that can fail slowly or be refused; doing it first means a failure leaves the recorded
 /// parameters describing what the counter actually is.</description></item>
@@ -153,8 +155,7 @@ internal sealed class SequenceDdlService
     /// Drops a sequence. Returns false only when <c>IF EXISTS</c> was written and the sequence is
     /// absent.
     /// </summary>
-    internal async Task<bool> DropAsync(
-        DatabaseDescriptor database, DropSequenceTicket ticket, CancellationToken cancellationToken)
+    internal async Task<bool> DropAsync(DatabaseDescriptor database, DropSequenceTicket ticket)
     {
         if (!database.Schema.Sequences.TryGetValue(ticket.SequenceName, out SequenceSchema? sequence))
         {
@@ -167,7 +168,7 @@ internal sealed class SequenceDdlService
 
         RequireDroppable(database, sequence);
 
-        await DropByNameAsync(database, ticket.SequenceName, cancellationToken).ConfigureAwait(false);
+        await DropByNameAsync(database, ticket.SequenceName).ConfigureAwait(false);
         return true;
     }
 
@@ -176,8 +177,7 @@ internal sealed class SequenceDdlService
     /// that decided the sequence may go — a user's <c>DROP SEQUENCE</c> after
     /// <see cref="RequireDroppable"/>, or a <c>DROP TABLE</c> taking its owned sequences with it.
     /// </summary>
-    internal async Task DropByNameAsync(
-        DatabaseDescriptor database, string sequenceName, CancellationToken cancellationToken)
+    internal async Task DropByNameAsync(DatabaseDescriptor database, string sequenceName)
     {
         string sequenceId = await catalogs.DropSequenceAsync(database, sequenceName).ConfigureAwait(false);
 
@@ -194,7 +194,14 @@ internal sealed class SequenceDdlService
             return;
         }
 
-        await allocator.DeleteAsync(database.Kahuna.Kahuna, database.Id, sequenceId, cancellationToken).ConfigureAwait(false);
+        // Outside a transaction the checkpoint of the delta wrote a durable record for the counter with the
+        // delete of the sequence key (DeferredPurgeRecord.ForDroppedSequence). The run deletes the counter and
+        // then the record. A run that fails leaves the record for the sweep, and the statement still succeeds,
+        // because the drop took effect. For the same reason the run takes no cancellation token. The record
+        // built here has the same id as the stored one; its due version is the current one, which is at or
+        // past the version of the drop.
+        await deferredWork.RunNowAsync(
+            database, DeferredPurgeRecord.ForDroppedSequence(sequenceId, database.SharedSchema.SchemaVersion)).ConfigureAwait(false);
     }
 
     /// <summary>Renames a sequence. Metadata-only: the counter is named after the id, which does not change.</summary>
