@@ -69,13 +69,14 @@ internal static class ContentsRetirementStore
 
         foreach (ContentsRetirementIntent intent in pending)
         {
+            // The id has a suffix: on a first truncate the retired storage id is also the live
+            // relation's id, and a deferred drop of that relation writes its own record at that id.
+            string recordId = OrphanTableRecord.RetiredContentsId(intent.RetiredStorageId);
+
             byte[] orphanBytes = MetaJsonSerializer.Serialize(new OrphanTableRecord
             {
                 Kind = OrphanKind.RetiredContents,
-                // The record is addressed by the key-space it protects. Storage ids are globally
-                // allocated, so this cannot collide with another relation's record even though on a
-                // first truncate it is also the still-live source relation's id.
-                TableId = intent.RetiredStorageId,
+                TableId = recordId,
                 SourceTableId = intent.SourceTableId,
                 RetiredStorageId = intent.RetiredStorageId,
                 FormerName = intent.SourceTableName,
@@ -83,7 +84,7 @@ internal static class ContentsRetirementStore
                 Schema = intent.RetiredSchema,
             }, MetaJsonContext.Default.OrphanTableRecord);
 
-            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, intent.RetiredStorageId), orphanBytes).ConfigureAwait(false);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, recordId), orphanBytes).ConfigureAwait(false);
 
             // Freeze what the retired generation owns. Recomputing it at reclaim time from the live
             // schema would miss every index dropped before the truncate, leaking those entries.
@@ -182,22 +183,13 @@ internal static class ContentsRetirementStore
             // Equal means the stored schema already names the new key-space: this entry is a replay.
             if (!string.Equals(retiredStorageId, view.EffectiveStorageId, StringComparison.Ordinal))
             {
-                // The orphan record stands for the retired key-space, so it must present itself as a
-                // relation whose id *is* that key-space — that is what relink and the collector act on.
-                previous.Id = retiredStorageId;
-                previous.StorageId = null;
+                OrphanTableRecord record = string.Equals(retiredStorageId, view.Id, StringComparison.Ordinal)
+                    ? ReplacedContentsOfTheViewId(view, previous, retiredStorageId, entry.Ts)
+                    : ReplacedContents(view, previous, retiredStorageId, entry.Ts);
 
-                byte[] orphanBytes = MetaJsonSerializer.Serialize(new OrphanTableRecord
-                {
-                    TableId = retiredStorageId,
-                    // Not listed by SHOW ORPHAN TABLES; see the field.
-                    ReplacedMaterializedViewContents = true,
-                    FormerName = view.Name ?? "",
-                    DroppedAt = entry.Ts,
-                    Schema = previous,
-                }, MetaJsonContext.Default.OrphanTableRecord);
-
-                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, retiredStorageId), orphanBytes).ConfigureAwait(false);
+                await MetaKeyWriter.WriteMetaKey(
+                    kahuna, tx, MetaKeys.OrphanKey(database.Id, record.TableId),
+                    MetaJsonSerializer.Serialize(record, MetaJsonContext.Default.OrphanTableRecord)).ConfigureAwait(false);
             }
         }
 
@@ -205,6 +197,52 @@ internal static class ContentsRetirementStore
         // would load a relation that no statement can reach and that owns the view's live key-space.
         await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.TableKey(database.Id, stagingTableId)).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The record of replaced contents whose storage id is not the view's id: the storage of an earlier
+    /// refresh, named by the id of the staging relation that built it. The record presents itself as a
+    /// relation whose id is that storage id, because a relink and the collector act on that id.
+    /// </summary>
+    private static OrphanTableRecord ReplacedContents(TableSchema view, TableSchema previous, string retiredStorageId, HLCTimestamp replacedAt)
+    {
+        previous.Id = retiredStorageId;
+        previous.StorageId = null;
+
+        return new OrphanTableRecord
+        {
+            TableId = retiredStorageId,
+            // Not listed by SHOW ORPHAN TABLES; see the field.
+            ReplacedMaterializedViewContents = true,
+            FormerName = view.Name ?? "",
+            DroppedAt = replacedAt,
+            Schema = previous,
+        };
+    }
+
+    /// <summary>
+    /// The record of replaced contents whose storage id is the view's own id. A view created
+    /// <c>WITH NO DATA</c> starts on that storage, and so does a view that a relink of replaced contents
+    /// brought back. The record has the shape of the contents a <c>TRUNCATE</c> retires.
+    /// </summary>
+    /// <remarks>
+    /// A record at the view's id would collide with the live view: the collector reads a live meta key at
+    /// a record's id as a finished relink and deletes the record with no purge, and a deferred drop of the
+    /// view writes its own record at that id. The suffixed id keeps the record apart. The collector purges
+    /// only the storage generation (<see cref="CommandsExecutor.Controllers.DatabaseDropper.PurgeRetiredContentsAsync"/>),
+    /// and a relink publishes the contents under a new id that reads this storage.
+    /// </remarks>
+    private static OrphanTableRecord ReplacedContentsOfTheViewId(TableSchema view, TableSchema previous, string retiredStorageId, HLCTimestamp replacedAt) =>
+        new()
+        {
+            Kind = OrphanKind.RetiredContents,
+            TableId = OrphanTableRecord.RetiredContentsId(retiredStorageId),
+            SourceTableId = view.Id!,
+            RetiredStorageId = retiredStorageId,
+            ReplacedMaterializedViewContents = true,
+            FormerName = view.Name ?? "",
+            DroppedAt = replacedAt,
+            Schema = previous,
+        };
 
     /// <summary>
     /// Records, in memory, the contents generation a TruncateTable delta is about to detach — so the

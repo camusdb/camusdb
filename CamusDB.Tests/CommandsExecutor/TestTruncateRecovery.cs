@@ -166,7 +166,7 @@ internal sealed class TestTruncateRecovery : SharedNodeBaseTest
 
         await executor.ExecuteDDLSQL(new ExecuteSQLTicket(
             txnState: null!, database: dbName,
-            sql: $"CREATE TABLE robots_before RELINK TO '{tableId}'", parameters: null));
+            sql: $"CREATE TABLE robots_before RELINK TO '{OrphanTableRecord.RetiredContentsId(tableId)}'", parameters: null));
 
         List<QueryResultRow> recovered = await RunSelect(dbName, executor, "SELECT name FROM robots_before");
         Assert.AreEqual(5, recovered.Count, "every retired row must come back");
@@ -193,13 +193,20 @@ internal sealed class TestTruncateRecovery : SharedNodeBaseTest
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor, string tableId) = await SetupRobots(3);
 
-        await executor.TruncateTable(new TruncateTableTicket(dbName, "robots"));
-        await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_before", tableId));
+        string recordId = OrphanTableRecord.RetiredContentsId(tableId);
 
-        // The record is gone, and the id the caller named is the source relation's own id — which is
-        // still live under its original name. Refusing names that, rather than inventing a second
-        // relation on a key-space the recovery already took.
+        await executor.TruncateTable(new TruncateTableTicket(dbName, "robots"));
+        await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_before", recordId));
+
+        // The record is gone, so a second relink by its id finds nothing to recover.
         CamusDBException? exception = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_again", recordId)));
+
+        Assert.AreEqual(CamusDBErrorCodes.OrphanNotFound, exception!.Code);
+
+        // The table id names the source relation, which is still live under its original name. Refusing
+        // it keeps a relink from inventing a second relation on a key-space the recovery already took.
+        exception = Assert.ThrowsAsync<CamusDBException>(async () =>
             await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_again", tableId)));
 
         Assert.AreEqual(CamusDBErrorCodes.TableAlreadyExists, exception!.Code);
@@ -216,13 +223,13 @@ internal sealed class TestTruncateRecovery : SharedNodeBaseTest
             await SetupRobots(4, options);
 
         await executor.TruncateTable(new TruncateTableTicket(dbName, "robots"));
-        await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_before", tableId));
+        await executor.RelinkTable(new RelinkTableTicket(dbName, "robots_before", OrphanTableRecord.RetiredContentsId(tableId)));
 
         // Put the record back, exactly as a recovery that crashed before deleting it would leave it.
         OrphanTableRecord stale = new()
         {
             Kind = OrphanKind.RetiredContents,
-            TableId = tableId,
+            TableId = OrphanTableRecord.RetiredContentsId(tableId),
             SourceTableId = tableId,
             RetiredStorageId = tableId,
             RelinkTargetId = db.Schema.Tables["robots_before"].Id,

@@ -668,6 +668,9 @@ public sealed class CatalogsManager
     public async Task DeleteTableOrphanAsync(DatabaseDescriptor database, string tableId, KvTransaction tx)
         => await OrphanTableStore.DeleteTableOrphanAsync(database, tableId, tx).ConfigureAwait(false);
 
+    internal async Task DeleteRetiredContentsRecordAsync(DatabaseDescriptor database, OrphanTableRecord record, KvTransaction tx)
+        => await OrphanTableStore.DeleteRetiredContentsRecordAsync(database, record, tx).ConfigureAwait(false);
+
     public async Task<OrphanTableRecord?> TryGetTableOrphanAsync(DatabaseDescriptor database, string tableId)
         => await OrphanTableStore.TryGetTableOrphanAsync(database, tableId).ConfigureAwait(false);
 

@@ -8,6 +8,10 @@ name: Release
 #   2. Publish a GitHub release with tag v<Version> (gh release create v0.17.2 --notes-file ...).
 #   3. This workflow builds one archive per platform, smoke-tests each archive on a runner of its own
 #      platform, attaches the archives and the formula to the release, and pushes the formula to the tap.
+#   4. When the Docker image of the release is on Docker Hub, set CamusDbImage in
+#      camusdb-testcontainers (src/CamusDB.Testcontainers/CamusDbBuilder.cs) to camusdb/camusdb:<Version>.
+#      Update README.md there and docs/testcontainers.md in camusdb.github.io, then publish the
+#      packages. A test there checks that the default image reports the version of its tag.
 #
 # The tap push needs the repository secret HOMEBREW_TAP_TOKEN: a fine-grained token with
 # "Contents: read and write" on camusdb/homebrew-tap only. Without it, the workflow still attaches

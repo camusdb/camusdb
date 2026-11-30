@@ -153,7 +153,7 @@ internal sealed class TestTruncateBranchAndConcurrency : SharedNodeBaseTest
         // Recovery inside the branch reconstructs the pre-truncate merged view: its own overlay row
         // plus the rows it inherits, because the recovered relation reads the retired storage id in
         // every level of the lineage.
-        await executor.RelinkTable(new RelinkTableTicket(branchName, "robots_before", tableId));
+        await executor.RelinkTable(new RelinkTableTicket(branchName, "robots_before", OrphanTableRecord.RetiredContentsId(tableId)));
 
         List<QueryResultRow> recovered = await RunSelect(branchName, executor, "SELECT name FROM robots_before");
         Assert.AreEqual(4, recovered.Count, "recovery must restore the branch's merged pre-truncate view");

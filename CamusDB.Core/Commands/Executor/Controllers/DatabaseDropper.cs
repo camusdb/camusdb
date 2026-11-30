@@ -754,6 +754,7 @@ internal sealed class DatabaseDropper
     /// <param name="deleteOrphanRecord">
     /// False for the purge of a drop without retention, which has no orphan record of its own: a record under
     /// the relation's id can belong to contents a <c>TRUNCATE</c> retired, which this purge does not remove.
+    /// Only an older version wrote such a record there; a current one has the <c>~retired</c> suffix.
     /// </param>
     /// <remarks>
     /// Only keys of the purged storage generation and of the relation's identity are deleted. The key-space
@@ -868,11 +869,14 @@ internal sealed class DatabaseDropper
     /// live table from the catalog.</para>
     ///
     /// <para>The record is deleted last and only when everything else is verified gone, so an
-    /// interrupted purge is finished by a later sweep rather than losing track of what is left.</para>
+    /// interrupted purge is finished by a later sweep rather than losing track of what is left. It is
+    /// addressed by its own id (<see cref="OrphanTableRecord.TableId"/>), and deleted through
+    /// <see cref="DeleteRetiredContentsRecordAsync"/>.</para>
     /// </remarks>
     internal async Task<bool> PurgeRetiredContentsAsync(
-        IKahuna kahuna, string dbId, string retiredStorageId, CancellationToken ct = default)
+        IKahuna kahuna, string dbId, OrphanTableRecord record, CancellationToken ct = default)
     {
+        string retiredStorageId = record.RetiredStorageId;
         string catalogKey = $"{dbId}/meta/keyspace:{retiredStorageId}";
 
         List<string> indexIds = [];
@@ -911,7 +915,38 @@ internal sealed class DatabaseDropper
         if (!complete)
             return false;
 
-        return await DeleteExactVerifiedAsync(kahuna, $"{dbId}/meta/orphan:{retiredStorageId}", ct).ConfigureAwait(false);
+        return await DeleteRetiredContentsRecordAsync(kahuna, dbId, record, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deletes a record of retired contents when its key still holds those contents
+    /// (<see cref="OrphanTableRecord.IsSameRetiredContents"/>). True when the record is gone, or when
+    /// another record holds the key: a deferred drop of the source relation moved a record with an old key
+    /// and wrote the dropped table's record there, which this delete must not remove. The moved record
+    /// names the same storage, and a later sweep finishes it.
+    /// </summary>
+    /// <remarks>
+    /// The read and the delete are two calls with no lock, so a drop that commits between them is not
+    /// seen. The check covers the long window, the purge itself; the drop also locks the key before it
+    /// reads it, and only a record that an older version wrote can be at a table's id.
+    /// </remarks>
+    internal async Task<bool> DeleteRetiredContentsRecordAsync(IKahuna kahuna, string dbId, OrphanTableRecord record, CancellationToken ct)
+    {
+        string recordKey = MetaKeys.OrphanKey(dbId, record.TableId);
+
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, recordKey, -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, ct).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(type);
+
+        if (type != KeyValueResponseType.Get || entry?.Value is not { Length: > 0 } bytes)
+            return true;
+
+        OrphanTableRecord current = MetaJsonSerializer.Deserialize(bytes, MetaJsonContext.Default.OrphanTableRecord);
+        if (!OrphanTableRecord.IsSameRetiredContents(current, record))
+            return true;
+
+        return await DeleteExactVerifiedAsync(kahuna, recordKey, ct).ConfigureAwait(false);
     }
 
     // Test-only: counts the number of delete batches the purge has issued, so a test with a low

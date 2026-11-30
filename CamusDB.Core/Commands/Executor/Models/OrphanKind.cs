@@ -22,7 +22,9 @@ public enum OrphanKind
 
     /// <summary>
     /// One physical contents generation that a <b>still-live</b> relation stopped reading — what a
-    /// <c>TRUNCATE</c> leaves behind.
+    /// <c>TRUNCATE</c> leaves behind. A <c>REFRESH</c> of a materialized view whose storage id is the
+    /// view's own id files the contents it replaced as this kind too, with
+    /// <see cref="OrphanTableRecord.ReplacedMaterializedViewContents"/> set.
     ///
     /// <para>The relation itself is untouched: same id, same name, same schema, and on a first
     /// truncate the retired key-space is named by that very id. Nothing about the live relation can

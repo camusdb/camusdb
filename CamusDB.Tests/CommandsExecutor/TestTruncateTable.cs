@@ -205,6 +205,8 @@ internal sealed class TestTruncateTable : SharedNodeBaseTest
         OrphanTableRecord retired = orphans[0];
         Assert.AreEqual(OrphanKind.RetiredContents, retired.Kind);
         Assert.AreEqual(tableId, retired.RetiredStorageId, "the first truncate retires the relation's own key-space");
+        Assert.AreEqual(OrphanTableRecord.RetiredContentsId(tableId), retired.TableId,
+            "the record has its own id, so a deferred drop of the relation cannot write over it");
         Assert.AreEqual(tableId, retired.SourceTableId);
         Assert.AreEqual("robots", retired.FormerName);
         Assert.IsNull(retired.RelinkTargetId);
