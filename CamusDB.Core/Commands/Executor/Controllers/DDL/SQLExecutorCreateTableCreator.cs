@@ -60,18 +60,6 @@ internal sealed class SQLExecutorCreateTableCreator : SQLExecutorBaseCreator
         ForeignKeyInfo[] foreignKeys = ForeignKeyAstReader.ReadCreateTable(
             ast.rightAst, tableName, ticket.DatabaseName, columnInfos.Select(c => c.Name).ToList(), takenNames);
 
-        // Reject array columns in any PK or index — arrays are not indexable.
-        Dictionary<string, ColumnType> colTypeByName = columnInfos.ToDictionary(c => c.Name, c => c.Type, StringComparer.Ordinal);
-        foreach (ConstraintInfo constraint in constraintInfos)
-        {
-            foreach (ColumnIndexInfo col in constraint.Columns)
-            {
-                if (colTypeByName.TryGetValue(col.Name, out ColumnType colType) && colType == ColumnType.Array)
-                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
-                        $"Column '{col.Name}' has type Array which cannot be used in an index or primary key");
-            }
-        }
-
         return new(
             databaseName: ticket.DatabaseName,
             tableName: tableName,

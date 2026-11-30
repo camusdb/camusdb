@@ -91,6 +91,9 @@ internal sealed class CreateTableValidator : ValidatorBase
 
                 if (!inverted && declared.Type == ColumnType.Jsonb)
                     throw KeyEncoder.JsonbKeyColumn(keyColumn.Name);
+
+                if (!inverted && declared.Type == ColumnType.Array)
+                    throw KeyEncoder.ArrayKeyColumn(keyColumn.Name);
             }
         }
 

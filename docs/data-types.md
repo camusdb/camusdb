@@ -441,8 +441,11 @@ CREATE TABLE t (id oid, tags array(int64), labels array(string), PRIMARY KEY (id
 The current version (v1) has some limitations.
 
 - **Element type must be scalar.** Nested arrays (`array(array(...))`) are rejected.
-- **Arrays are not indexable.** An `array` column cannot appear in a `PRIMARY KEY` or any index — doing
-  so is rejected at `CREATE TABLE` time.
+- **Arrays are not indexable.** An `array` column cannot be a key column of a `PRIMARY KEY`, a unique
+  constraint or an index. `CREATE TABLE`, `CREATE [UNIQUE] INDEX` and `ALTER TABLE ... ADD INDEX`,
+  `ADD UNIQUE INDEX` or `ADD PRIMARY KEY` refuse it with `CADB0400`, on an empty table and on a table
+  with rows. An `array` column can be an `INCLUDE` column of an index (see
+  [Covering indexes](covering-indexes.md)).
 - **Nested arrays are rejected**, in a literal as well as a declaration — `ColumnValue` models exactly
   one element type.
 - Elements may be `NULL` regardless of the declared element type.

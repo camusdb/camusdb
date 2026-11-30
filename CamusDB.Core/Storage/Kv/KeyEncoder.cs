@@ -70,7 +70,9 @@ namespace CamusDB.Core.Storage.Kv;
 ///
 /// Array and Jsonb are not indexable — encoding throws <see cref="CamusDBException"/>
 /// <c>InvalidInput</c> if such a value is passed. A jsonb document has no ordered key form; a GIN index
-/// encodes its path-and-value entries instead.
+/// encodes its path-and-value entries instead. A NULL of either type encodes as the NULL marker, so
+/// the DDL refuses a key column of either type by its declared type (<see cref="ArrayKeyColumn"/>,
+/// <see cref="JsonbKeyColumn"/>) and does not wait for a value to fail here.
 ///
 /// Note: <see cref="ColumnValue.CompareTo"/> has a quirk where null.CompareTo(null) returns 1 rather
 /// than 0; this codec treats two NULLs as equal (the intended semantics). Property tests therefore
@@ -90,6 +92,16 @@ public static class KeyEncoder
         new(CamusDBErrorCodes.InvalidInput,
             $"Column '{columnName}' has type jsonb, which cannot be a key of a primary key, a unique constraint " +
             "or an ordered index; use CREATE INDEX ... USING GIN for containment and key lookups");
+
+    /// <summary>
+    /// An array has no key encoding, so it cannot be a key column of a primary key, a unique constraint
+    /// or an index. The create-table validator and the add-index path refuse it before anything is
+    /// stored. An index that accepts it fails at the first write of a non-NULL array, because a NULL
+    /// array encodes and a non-NULL one does not.
+    /// </summary>
+    internal static CamusDBException ArrayKeyColumn(string columnName) =>
+        new(CamusDBErrorCodes.InvalidInput,
+            $"Column '{columnName}' has type Array which cannot be used in an index or primary key");
 
     // Field terminator = U+0000 U+0001. It uses the lowest code units so a terminated (shorter)
     // field sorts before a field that continues with more content ("ab" before "abc"). String/Id

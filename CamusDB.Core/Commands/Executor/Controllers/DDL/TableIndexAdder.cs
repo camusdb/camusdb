@@ -193,10 +193,16 @@ internal sealed class TableIndexAdder
     }
 
     /// <summary>
-    /// Checks the key column types against the index kind before anything is staged: an ordered index
-    /// refuses a jsonb column (no ordered key form; <see cref="KeyEncoder"/> would refuse it during
-    /// the backfill too, but by then the index is half-built), and a GIN index takes exactly one jsonb
-    /// column. Runs on every add path.
+    /// Checks the key column types against the index kind before anything is staged. An ordered or
+    /// unique index and a primary key refuse a jsonb column and an array column, because
+    /// <see cref="KeyEncoder"/> has no key form for either. A GIN index takes exactly one jsonb column.
+    /// Runs on every add path: single-node, cluster, and inside a transaction.
+    /// <para>
+    /// The check reads the declared column type, never the stored values. The backfill cannot be the
+    /// check: for a jsonb value it fails with the index half-built, and a NULL array encodes, so an
+    /// empty or all-NULL column passes the backfill. Every later write of a non-NULL array to that column
+    /// then fails, and so does a read that seeks the index.
+    /// </para>
     /// </summary>
     internal static void RejectUnorderedKeyColumns(TableDescriptor table, AlterIndexTicket ticket)
     {
@@ -214,6 +220,9 @@ internal sealed class TableIndexAdder
 
             if (!inverted && column.Type == ColumnType.Jsonb)
                 throw KeyEncoder.JsonbKeyColumn(column.Name);
+
+            if (!inverted && column.Type == ColumnType.Array)
+                throw KeyEncoder.ArrayKeyColumn(column.Name);
         }
     }
 

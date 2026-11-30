@@ -220,11 +220,20 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
 
     private const string NotATable = "is a view and this statement cannot target one";
 
+    private const string Arrays = "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, tags ARRAY(STRING))";
+
+    private const string ArrayKey = "Column 'tags' has type Array which cannot be used in an index or primary key";
+
     // CREATE TABLE
     [TestCase(T, "CREATE TABLE t (id INT64 PRIMARY KEY)", CamusDBErrorCodes.TableAlreadyExists, "Table 't' already exists")]
     [TestCase(T, "CREATE TABLE T (id INT64 PRIMARY KEY)", CamusDBErrorCodes.TableAlreadyExists, "already exists")]
     [TestCase(Viewed, "CREATE TABLE w (id INT64 PRIMARY KEY)", CamusDBErrorCodes.ViewAlreadyExists, "Relation 'w' already exists")]
     [TestCase("", "CREATE TABLE t (id INT64)", CamusDBErrorCodes.InvalidInput, "A primary key column is mandatory")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, id INT64)", CamusDBErrorCodes.DuplicateColumn, "Duplicate column name: id")]
+    [TestCase("", "CREATE TABLE IF NOT EXISTS t (id INT64 PRIMARY KEY, v INT64, v STRING)", CamusDBErrorCodes.DuplicateColumn, "Duplicate column name: v")]
+    [TestCase("", "CREATE TABLE t (tags ARRAY(INT64) PRIMARY KEY)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING), KEY k (tags))", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING), UNIQUE KEY k (TAGS))", CamusDBErrorCodes.InvalidInput, "Column 'TAGS' has type Array")]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, p INT64 REFERENCES missing (id))", CamusDBErrorCodes.TableDoesntExist, "references table 'missing', which does not exist")]
     [TestCase(Viewed, "CREATE TABLE c (id INT64 PRIMARY KEY, p INT64 REFERENCES w (id))", CamusDBErrorCodes.InvalidForeignKeyDefinition, "it is a view")]
     [TestCase(T, "CREATE TABLE c (id INT64 PRIMARY KEY, p INT64 REFERENCES t (v))", CamusDBErrorCodes.InvalidForeignKeyDefinition, "there is no unique index or primary key on 't'")]
@@ -292,6 +301,13 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
     [TestCase(Indexed, "CREATE UNIQUE INDEX K ON t (id)", CamusDBErrorCodes.InvalidInput, "Index 'K' already exists")]
     [TestCase(T + "; INSERT INTO t (id, v) VALUES (1, 1), (2, 1)", "CREATE UNIQUE INDEX k ON t (v)", CamusDBErrorCodes.DuplicateUniqueKeyValue, "t.k")]
     [TestCase(T, "CREATE INDEX k ON t USING GIN (v)", CamusDBErrorCodes.InvalidInput, "A GIN index needs a jsonb column")]
+    [TestCase(Arrays, "CREATE INDEX k ON t (tags)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays, "CREATE UNIQUE INDEX k ON t (tags)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays, "CREATE INDEX k ON t (v, TAGS)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays, "ALTER TABLE t ADD INDEX k (tags)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays, "ALTER TABLE t ADD UNIQUE INDEX k (tags)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays + "; INSERT INTO t (id, tags) VALUES (1, ARRAY['x'])", "CREATE INDEX k ON t (tags)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
+    [TestCase(Arrays, "CREATE INDEX k ON t USING GIN (tags)", CamusDBErrorCodes.InvalidInput, "A GIN index needs a jsonb column")]
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (missing)", CamusDBErrorCodes.InvalidInput, "INCLUDE column 'missing' does not exist")]
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (name, name)", CamusDBErrorCodes.InvalidInput, "Duplicate INCLUDE column 'name'")]
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (v)", CamusDBErrorCodes.InvalidInput, "already indexed as a key column")]
