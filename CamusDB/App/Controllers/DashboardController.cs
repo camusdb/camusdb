@@ -23,12 +23,20 @@ using CamusDB.App.Services;
 namespace CamusDB.App.Controllers;
 
 /// <summary>
-/// Read-only data behind the browser operator dashboard: node identity and load, a curated slice of
-/// the engine's own metrics, the database registry, one database's relations, and the configuration.
+/// The data behind the browser operator dashboard: node identity and load, a curated slice of the
+/// engine's own metrics, the database registry, one database's relations, the configuration, and the
+/// running statements and open transactions. Two action routes cancel a query or kill a transaction.
 ///
-/// <para><b>Nothing here mutates anything.</b> No endpoint writes, opens a transaction, or takes a
-/// lock. That is not a stylistic preference: the page polls on a timer, and every open browser tab
-/// multiplies whatever one poll costs.</para>
+/// <para><b>The read routes change nothing.</b> No read endpoint writes, opens a transaction, or
+/// takes a lock. The page polls them on a timer, and every open browser tab multiplies whatever one
+/// poll costs.</para>
+///
+/// <para><b>The action routes are guarded against forged requests.</b> They accept the session
+/// cookie, which a browser sends by itself, so each request must pass
+/// <see cref="DashboardSession.RefuseForgedAction"/>. The authentication middleware applies it before
+/// it reads any credential; the actions apply it again, so a route the middleware's path match missed
+/// is still refused. Each action runs its statement through the executor and changes nothing
+/// itself.</para>
 ///
 /// <para><b>The routes deliberately do not start with <c>/execute</c>.</b>
 /// <see cref="ForegroundRequestGaugeMiddleware"/> counts any path with that prefix as foreground
@@ -179,6 +187,7 @@ public sealed class DashboardController : CommandsController
 
                 ClusterMode = kahuna.IsClusterMode,
                 AuthenticationEnabled = options.AuthenticationEnabled,
+                SignedInAs = principal?.UserName,
                 DataDirectory = options.DataDirectory ?? "",
                 Version = ResolveVersion(),
                 UptimeSeconds = (long)(DateTime.UtcNow - ProcessStartUtc).TotalSeconds,
@@ -563,7 +572,478 @@ public sealed class DashboardController : CommandsController
         }
     }
 
+    /// <summary>
+    /// The open explicit transactions and the running statements, of this node
+    /// (<c>scope=node</c>) or of every member (<c>scope=cluster</c>).
+    ///
+    /// <para>It runs <c>SHOW [CLUSTER] TRANSACTIONS</c> and then <c>SHOW [CLUSTER] QUERIES</c>
+    /// through the executor, one after the other. The statements filter the rows to the caller, mask
+    /// credential literals, and give a peer that did not answer one error row; this endpoint repeats
+    /// none of that. Each list is filled on its own, so a refusal of one statement leaves the other
+    /// list intact.</para>
+    ///
+    /// <para><b>Cost.</b> Node scope reads two in-memory registries and makes no peer call. Cluster
+    /// scope makes one request per peer for each statement and takes a slot of
+    /// <c>cluster_activity_max_concurrent_fan_outs</c> while it runs; the page therefore asks for it
+    /// on demand only. A <c>CADB0558</c> refusal marks the list stale instead of failing it.</para>
+    ///
+    /// <para><b>The poll hides itself.</b> <c>SHOW QUERIES</c> lists the statement that runs it. The
+    /// row of this request's own <c>SHOW QUERIES</c> (same node, same connection, same text) is
+    /// dropped, so a page left open does not show its own poll as activity.</para>
+    ///
+    /// <para>Rows are sorted on the server before the cap, so the cap drops the least interesting
+    /// ones: transactions by idle time and then age, statements by elapsed time, peer error rows
+    /// first.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/activity")]
+    public async Task<IActionResult> GetActivity([FromQuery] string? scope = null)
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            bool cluster;
+            if (string.IsNullOrEmpty(scope) || string.Equals(scope, "node", StringComparison.Ordinal))
+                cluster = false;
+            else if (string.Equals(scope, "cluster", StringComparison.Ordinal))
+                cluster = true;
+            else
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "scope must be 'node' or 'cluster'");
+
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            DashboardActivityResponse response = new()
+            {
+                Scope = cluster ? "cluster" : "node",
+                Node = ResolveLocalEndpoint(),
+                Rows = options.AuthenticationEnabled && principal?.IsSuperuser != true ? "own" : "all",
+                StatementsListed = options.QueryActivityEnabled,
+                CapturedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+
+            List<DashboardTransactionRow> transactions = [];
+            try
+            {
+                await foreach (QueryResultRow row in RunServerStatementAsync(
+                    cluster ? ShowClusterTransactionsSql : ShowTransactionsSql, principal).ConfigureAwait(false))
+                    transactions.Add(ReadTransactionRow(row));
+            }
+            catch (CamusDBException e)
+            {
+                transactions.Clear();
+                RecordListFailure(response.Transactions, e);
+            }
+
+            string pollSql = cluster ? ShowClusterQueriesSql : ShowQueriesSql;
+            string? ownConnection = Core.Diagnostics.StatementOrigin.Current?.Connection?.Id;
+
+            List<DashboardStatementRow> statements = [];
+            try
+            {
+                await foreach (QueryResultRow row in RunServerStatementAsync(pollSql, principal).ConfigureAwait(false))
+                {
+                    DashboardStatementRow statement = ReadStatementRow(row);
+                    if (IsOwnPoll(statement, pollSql, response.Node, ownConnection))
+                        continue;
+
+                    statements.Add(statement);
+                }
+            }
+            catch (CamusDBException e)
+            {
+                statements.Clear();
+                RecordListFailure(response.Statements, e);
+            }
+
+            LinkStatementsToTransactions(statements, transactions);
+
+            // Peer error rows first, so the cap never drops the row that says a node did not answer.
+            transactions.Sort(static (a, b) =>
+            {
+                int byError = (b.Error is not null).CompareTo(a.Error is not null);
+                if (byError != 0)
+                    return byError;
+
+                int byIdle = (b.IdleMs ?? 0).CompareTo(a.IdleMs ?? 0);
+                return byIdle != 0 ? byIdle : (b.AgeMs ?? 0).CompareTo(a.AgeMs ?? 0);
+            });
+
+            statements.Sort(static (a, b) =>
+            {
+                int byError = (b.Error is not null).CompareTo(a.Error is not null);
+                return byError != 0 ? byError : (b.ElapsedMs ?? 0).CompareTo(a.ElapsedMs ?? 0);
+            });
+
+            CapInto(response.Transactions, transactions);
+            CapInto(response.Statements, statements);
+
+            return new JsonResult(response);
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    /// <summary>
+    /// Runs <c>CANCEL QUERY @id</c> with the query id in the body bound as <c>@id</c>.
+    ///
+    /// <para>The id is a bound parameter and never part of the SQL text, so it needs no check of its
+    /// own beyond a length cap: an id of any other shape is an id that matches no statement, and the
+    /// statement answers it as it answers any unknown id. The statement decides everything else:
+    /// whether the caller may see the statement, which node owns it, and whether it is a read that a
+    /// cancel can stop.</para>
+    /// </summary>
+    [HttpPost]
+    [Route(DashboardSession.CancelQueryRoute)]
+    public async Task<IActionResult> CancelQuery()
+    {
+        IActionResult? refusal = RefuseIfUnavailable() ?? RefuseIfForged();
+        if (refusal is not null)
+            return refusal;
+
+        string? queryId = null;
+        Principal? principal = null;
+
+        try
+        {
+            DashboardCancelQueryRequest? request = await ReadActionBodyAsync<DashboardCancelQueryRequest>().ConfigureAwait(false);
+            queryId = request?.QueryId;
+
+            RequireActivityId(queryId, "queryId");
+
+            principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+                txnState: null!,
+                database: "",
+                sql: CancelQuerySql,
+                parameters: BindActivityId(queryId!),
+                principal: principal)).ConfigureAwait(false);
+
+            LogAction("cancel query", queryId, principal, "cancelled");
+            return new JsonResult(new DashboardActionResponse { Outcome = "cancelled" });
+        }
+        catch (CamusDBException e)
+        {
+            LogAction("cancel query", queryId, principal, e.Code);
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    /// <summary>
+    /// Runs <c>KILL TRANSACTION @id</c> with the transaction id in the body bound as <c>@id</c>.
+    ///
+    /// <para>The id is bound for the reason <see cref="CancelQuery"/> gives. The statement records the
+    /// caller's user, client address and node on the killed transaction, so its client's error names
+    /// who ended it, as for a kill sent over SQL.</para>
+    /// </summary>
+    [HttpPost]
+    [Route(DashboardSession.KillTransactionRoute)]
+    public async Task<IActionResult> KillTransaction()
+    {
+        IActionResult? refusal = RefuseIfUnavailable() ?? RefuseIfForged();
+        if (refusal is not null)
+            return refusal;
+
+        string? transactionId = null;
+        Principal? principal = null;
+
+        try
+        {
+            DashboardKillTransactionRequest? request = await ReadActionBodyAsync<DashboardKillTransactionRequest>().ConfigureAwait(false);
+            transactionId = request?.TransactionId;
+
+            RequireActivityId(transactionId, "transactionId");
+
+            principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+                txnState: null!,
+                database: "",
+                sql: KillTransactionSql,
+                parameters: BindActivityId(transactionId!),
+                principal: principal)).ConfigureAwait(false);
+
+            LogAction("kill transaction", transactionId, principal, "killed");
+            return new JsonResult(new DashboardActionResponse { Outcome = "killed" });
+        }
+        catch (CamusDBException e)
+        {
+            LogAction("kill transaction", transactionId, principal, e.Code);
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────
+
+    private const string ShowTransactionsSql = "SHOW TRANSACTIONS";
+    private const string ShowClusterTransactionsSql = "SHOW CLUSTER TRANSACTIONS";
+    private const string ShowQueriesSql = "SHOW QUERIES";
+    private const string ShowClusterQueriesSql = "SHOW CLUSTER QUERIES";
+
+    /// <summary>
+    /// Ceiling on each activity list. A busy node can run thousands of statements at once, and a
+    /// table polled every few seconds is not where an operator reads them; <c>SHOW QUERIES</c> is.
+    /// What the cap drops is counted in <c>omitted</c>.
+    /// </summary>
+    private const int MaxActivityRows = 200;
+
+    /// <summary>Characters of statement text per activity row, as for the slow-query panel.</summary>
+    private const int MaxActivitySqlLength = 300;
+
+    /// <summary>Largest action body read. A body holds one id; anything larger is not a dashboard request.</summary>
+    private const int MaxActionBodyBytes = 4096;
+
+    private static DashboardTransactionRow ReadTransactionRow(QueryResultRow row)
+    {
+        string? lastSql = NullableText(row, "last_sql");
+        bool truncated = lastSql is not null && lastSql.Length > MaxActivitySqlLength;
+
+        return new DashboardTransactionRow
+        {
+            TransactionId = Text(row, "transaction_id"),
+            Node = Text(row, "node"),
+            Database = NullableText(row, "database_name"),
+            User = NullableText(row, "user_name"),
+            ClientAddress = NullableText(row, "client_address"),
+            Transport = NullableText(row, "transport"),
+            Isolation = NullableText(row, "isolation"),
+            Locking = NullableText(row, "locking"),
+            Mode = NullableText(row, "mode"),
+            StartedAt = NullableText(row, "started_at"),
+            AgeMs = Number(row, "age_ms"),
+            IdleMs = Number(row, "idle_ms"),
+            State = NullableText(row, "state"),
+            QueryId = NullableText(row, "query_id"),
+            LastSql = truncated ? lastSql![..MaxActivitySqlLength] : lastSql,
+            LastSqlTruncated = truncated,
+            ModifiedKeys = Integer(row, "modified_keys"),
+            HoldsDdlLock = Flag(row, "holds_ddl_lock"),
+            Error = NullableText(row, "error"),
+        };
+    }
+
+    private static DashboardStatementRow ReadStatementRow(QueryResultRow row)
+    {
+        string? sql = NullableText(row, "sql");
+        bool truncated = sql is not null && sql.Length > MaxActivitySqlLength;
+
+        return new DashboardStatementRow
+        {
+            QueryId = Text(row, "query_id"),
+            Node = Text(row, "node"),
+            ConnectionId = NullableText(row, "connection_id"),
+            ClientAddress = NullableText(row, "client_address"),
+            Transport = NullableText(row, "transport"),
+            User = NullableText(row, "user_name"),
+            Database = NullableText(row, "database_name"),
+            TransactionId = NullableText(row, "transaction_id"),
+            Isolation = NullableText(row, "isolation"),
+            Kind = NullableText(row, "kind"),
+            Phase = NullableText(row, "phase"),
+            StartedAt = NullableText(row, "started_at"),
+            ElapsedMs = Number(row, "elapsed_ms"),
+            RowsReturned = Integer(row, "rows_returned"),
+            Cancellable = Flag(row, "cancellable"),
+            CancelRequested = Flag(row, "cancel_requested"),
+            Sql = truncated ? sql![..MaxActivitySqlLength] : sql,
+            SqlTruncated = truncated,
+            Error = NullableText(row, "error"),
+        };
+    }
+
+    /// <summary>
+    /// True for the row of the <c>SHOW QUERIES</c> this request runs. It is the only statement on
+    /// this node with exactly that text, on this request's connection, while the list is built. A
+    /// second dashboard tab that shares the connection is a dashboard poll too, so dropping its row
+    /// as well hides nothing an operator needs.
+    /// </summary>
+    private static bool IsOwnPoll(DashboardStatementRow row, string pollSql, string localNode, string? ownConnection) =>
+        row.Error is null &&
+        string.Equals(row.Node, localNode, StringComparison.Ordinal) &&
+        string.Equals(row.Sql, pollSql, StringComparison.Ordinal) &&
+        string.Equals(row.ConnectionId, ownConnection, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Sets <see cref="DashboardStatementRow.KillTransactionId"/> on each statement whose transaction
+    /// is in <paramref name="transactions"/>. A statement reports its transaction as the client handle
+    /// <c>{L}.{C}</c>, and the transaction id ends with <c>-t{L}.{C}</c>, on the same node.
+    /// </summary>
+    private static void LinkStatementsToTransactions(List<DashboardStatementRow> statements, List<DashboardTransactionRow> transactions)
+    {
+        if (statements.Count == 0 || transactions.Count == 0)
+            return;
+
+        Dictionary<(string Node, string Handle), string> byHandle = new(transactions.Count);
+        foreach (DashboardTransactionRow transaction in transactions)
+        {
+            int marker = transaction.TransactionId.IndexOf("-t", StringComparison.Ordinal);
+            if (transaction.Error is null && marker > 0)
+                byHandle[(transaction.Node, transaction.TransactionId[(marker + 2)..])] = transaction.TransactionId;
+        }
+
+        foreach (DashboardStatementRow statement in statements)
+        {
+            if (statement.TransactionId is { } handle &&
+                byHandle.TryGetValue((statement.Node, handle), out string? id))
+                statement.KillTransactionId = id;
+        }
+    }
+
+    private void RecordListFailure<TRow>(DashboardActivityList<TRow> list, CamusDBException e)
+    {
+        // Too many cluster lists at once is a moment of load, not a fault of this list.
+        if (e.Code == CamusDBErrorCodes.ConcurrencyLimitExceeded)
+        {
+            list.Stale = true;
+            return;
+        }
+
+        LogCommandFailure(e);
+        list.Failure = new DashboardFailureResponse { Code = e.Code, Message = e.Message };
+    }
+
+    private static void CapInto<TRow>(DashboardActivityList<TRow> list, List<TRow> rows)
+    {
+        if (rows.Count > MaxActivityRows)
+        {
+            list.Omitted = rows.Count - MaxActivityRows;
+            rows.RemoveRange(MaxActivityRows, rows.Count - MaxActivityRows);
+        }
+
+        list.Rows = rows;
+    }
+
+    /// <summary>
+    /// The same check the authentication middleware runs before it reads a credential. Repeated here
+    /// so an action is refused even when the request reached it by a path the middleware's match did
+    /// not cover.
+    /// </summary>
+    private IActionResult? RefuseIfForged()
+    {
+        DashboardSession.ActionRefusal? refusal = DashboardSession.RefuseForgedAction(Request, options.AuthenticationEnabled);
+        if (refusal is not { } refused)
+            return null;
+
+        return new JsonResult(new DashboardFailureResponse
+        {
+            Code = refused.StatusCode == StatusCodes.Status403Forbidden
+                ? CamusDBErrorCodes.InsufficientPrivilege
+                : CamusDBErrorCodes.InvalidInput,
+            Message = refused.Message,
+        })
+        {
+            StatusCode = refused.StatusCode,
+        };
+    }
+
+    /// <summary>
+    /// Reads a small JSON action body. A body over <see cref="MaxActionBodyBytes"/>, or one that is not
+    /// JSON, answers <see cref="CamusDBErrorCodes.InvalidInput"/>.
+    /// </summary>
+    private async Task<T?> ReadActionBodyAsync<T>() where T : class
+    {
+        if (Request.ContentLength > MaxActionBodyBytes)
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "The request body is too large");
+
+        byte[] buffer = new byte[MaxActionBodyBytes + 1];
+        int length = 0;
+        int read;
+        while (length < buffer.Length &&
+               (read = await Request.Body.ReadAsync(buffer.AsMemory(length), HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+            length += read;
+
+        if (length > MaxActionBodyBytes)
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "The request body is too large");
+
+        if (length == 0)
+            return null;
+
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), jsonOptions);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "The request body is not valid JSON");
+        }
+    }
+
+    private const string CancelQuerySql = "CANCEL QUERY @id";
+    private const string KillTransactionSql = "KILL TRANSACTION @id";
+
+    /// <summary>
+    /// Longest id an action accepts. A query id is about 30 characters and a transaction id about 45;
+    /// anything longer is no id the node minted, and the cap keeps a body of junk out of the statement
+    /// and the log.
+    /// </summary>
+    private const int MaxActivityIdLength = 64;
+
+    /// <summary>Refuses a missing, empty or over-long id with <see cref="CamusDBErrorCodes.InvalidInput"/>.</summary>
+    private static void RequireActivityId(string? id, string field)
+    {
+        if (string.IsNullOrEmpty(id))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"{field} is required");
+
+        if (id.Length > MaxActivityIdLength)
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"{field} is longer than any id");
+    }
+
+    /// <summary>The parameters that bind <paramref name="id"/> to <c>@id</c> as a string.</summary>
+    private static Dictionary<string, ColumnValue> BindActivityId(string id) =>
+        new(1, StringComparer.Ordinal) { ["@id"] = new ColumnValue(ColumnType.String, id) };
+
+    /// <summary>
+    /// The id as it goes into the action's log line. It is text the caller chose, so control
+    /// characters become <c>?</c> and a line can never be split, and an over-long one is cut to the
+    /// cap.
+    /// </summary>
+    private static string LoggableId(string? id)
+    {
+        if (string.IsNullOrEmpty(id))
+            return "";
+
+        ReadOnlySpan<char> text = id.AsSpan(0, Math.Min(id.Length, MaxActivityIdLength));
+        return string.Create(text.Length, text.ToString(), static (span, source) =>
+        {
+            for (int i = 0; i < span.Length; i++)
+                span[i] = char.IsControl(source[i]) ? '?' : source[i];
+        });
+    }
+
+    /// <summary>
+    /// One line per cancel or kill sent from the dashboard: what, which id, who, from where, and the
+    /// outcome (<c>cancelled</c>, <c>killed</c>, or the refusal's code). Never the target's SQL text.
+    /// The id passes through <see cref="LoggableId"/>, because it is text the caller chose.
+    /// </summary>
+    private void LogAction(string action, string? targetId, Principal? principal, string outcome)
+    {
+        if (!logger.IsEnabled(LogLevel.Information))
+            return;
+
+        string user =principal?.UserName ?? (options.AuthenticationEnabled ? "(unknown)" : "(authentication off)");
+        string client = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
+
+        logger.LogInformation(
+            "Dashboard {Action} '{TargetId}' by {User} from {ClientAddress}: {Outcome}",
+            action, LoggableId(targetId), user, client, outcome);
+    }
 
     /// <summary>
     /// Runs a server-level SHOW statement in-process, with no database context and no transaction.
@@ -626,8 +1106,10 @@ public sealed class DashboardController : CommandsController
     /// switched off answers <b>404</b>, exactly as its page does: the surface does not exist on this
     /// node, and a "forbidden" would advertise something an operator chose to remove. A credential
     /// over plaintext is refused by the usual transport rule. And with authentication disabled there
-    /// is no principal to gate on at all, so the surface is restricted to loopback — the same rule
-    /// the backup admin surface applies, for the same reason.</para>
+    /// is no principal to gate on at all, so the surface answers only a loopback caller that
+    /// addressed it as localhost or a loopback address; <see cref="DashboardSession.RefusalFor(CamusDBOptions, HttpContext)"/>
+    /// holds the rule and why the host name matters. The authentication middleware applies the same
+    /// rule to every dashboard route first.</para>
     ///
     /// <para>It returns a result rather than throwing because "switched off" is not an error the
     /// engine classifies, and routing it through <see cref="CamusDBException"/> would map it to the
@@ -647,10 +1129,9 @@ public sealed class DashboardController : CommandsController
             return Failure(e);
         }
 
-        if (!DashboardSession.IsServedTo(options, HttpContext.Connection.RemoteIpAddress))
-            return Failure(new CamusDBException(
-                CamusDBErrorCodes.InsufficientPrivilege,
-                DashboardSession.NetworkRefusalMessage));
+        string? notServed = DashboardSession.RefusalFor(options, HttpContext);
+        if (notServed is not null)
+            return Failure(new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, notServed));
 
         return null;
     }

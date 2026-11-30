@@ -33,6 +33,8 @@ using CamusDB.Core.CommandsValidator;
 using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
+using CamusDB.App.Controllers;
+using CamusDB.App.Models;
 using CamusDB.App.Services;
 
 namespace CamusDB.Tests.CommandsExecutor;
@@ -286,5 +288,100 @@ internal sealed class TestQueryActivityCluster
         Assert.That(rows.Any(r => r.Row["query_id"].StrValue == heldId), Is.True, "node 2 still answered");
 
         await cursor.DisposeAsync();
+    }
+
+    // ─── The dashboard's Activity view on the cluster ─────────────────────────
+
+    /// <summary>The dashboard controller of node <paramref name="index"/>, with a request as its own page sends it.</summary>
+    private DashboardController DashboardOf(int index, HttpTransactionCoordinator coordinator, object? body = null)
+    {
+        Microsoft.AspNetCore.Http.DefaultHttpContext http = new();
+        http.Connection.RemoteIpAddress = System.Net.IPAddress.Loopback;
+        http.Request.Host = new Microsoft.AspNetCore.Http.HostString("localhost:8081");
+
+        if (body is not null)
+        {
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(body));
+            http.Request.Method = "POST";
+            http.Request.ContentType = "application/json";
+            http.Request.Headers.Origin = "http://localhost:8081";
+            http.Request.Body = new System.IO.MemoryStream(bytes);
+            http.Request.ContentLength = bytes.Length;
+        }
+
+        CamusDBOptions options = CamusDBOptions.Default;
+        return new DashboardController(executors[index], coordinator, Logger, options, nodes[index],
+            new ForegroundRequestGauge(), new PreparedStatementRegistry(options))
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = http },
+        };
+    }
+
+    private static T Payload<T>(Microsoft.AspNetCore.Mvc.IActionResult result) where T : class =>
+        (T)((Microsoft.AspNetCore.Mvc.JsonResult)result).Value!;
+
+    /// <summary>
+    /// Cluster scope on node 2 lists a transaction node 1 holds, labelled with node 1, and the kill sent
+    /// from node 2's dashboard ends it on node 1. Node scope on node 2 does not list it.
+    /// </summary>
+    [Test]
+    public async Task Dashboard_ClusterScopeListsAPeersTransaction_AndKillsIt()
+    {
+        (HttpTransactionCoordinator coordinator, KvTransaction tx) = await BeginOnNode1Async();
+        HttpTransactionCoordinator node2Coordinator = new(executors[1]);
+        string node1 = nodes[0].Raft.GetLocalEndpoint();
+
+        DashboardActivityResponse local = Payload<DashboardActivityResponse>(await DashboardOf(1, node2Coordinator).GetActivity("node"));
+        Assert.That(local.Transactions.Rows, Is.Empty, "node 2 holds no transaction");
+
+        DashboardActivityResponse cluster = Payload<DashboardActivityResponse>(await DashboardOf(1, node2Coordinator).GetActivity("cluster"));
+        Assert.That(cluster.Scope, Is.EqualTo("cluster"));
+        DashboardTransactionRow remote = cluster.Transactions.Rows.Single();
+        Assert.That(remote.Node, Is.EqualTo(node1));
+        Assert.That(remote.State, Is.EqualTo("idle"));
+        Assert.That(remote.Error, Is.Null);
+
+        Microsoft.AspNetCore.Mvc.IActionResult killed =
+            await DashboardOf(1, node2Coordinator, new { transactionId = remote.TransactionId }).KillTransaction();
+        Assert.That(Payload<DashboardActionResponse>(killed).Outcome, Is.EqualTo("killed"));
+        Assert.That(tx.Status, Is.EqualTo(KvTransactionStatus.RolledBack));
+        Assert.That(coordinator.ActiveCount, Is.EqualTo(0));
+    }
+
+    /// <summary>
+    /// A stopped peer is one error row naming it, in both lists, and the rest of the cluster still
+    /// answers. A kill of a transaction on that peer says the owner did not answer.
+    /// </summary>
+    [Test]
+    public async Task Dashboard_ClusterScopeShowsAStoppedPeerAsOneErrorRow()
+    {
+        (HttpTransactionCoordinator coordinator, KvTransaction tx) = await BeginOnNode1Async();
+        HttpTransactionCoordinator node2Coordinator = new(executors[1]);
+        string node1 = nodes[0].Raft.GetLocalEndpoint();
+        string node3 = nodes[2].Raft.GetLocalEndpoint();
+
+        string id = Payload<DashboardActivityResponse>(await DashboardOf(1, node2Coordinator).GetActivity("cluster"))
+            .Transactions.Rows.Single().TransactionId;
+
+        members.Unregister(node3);
+
+        DashboardActivityResponse cluster = Payload<DashboardActivityResponse>(await DashboardOf(1, node2Coordinator).GetActivity("cluster"));
+
+        DashboardTransactionRow transactionError = cluster.Transactions.Rows.Single(r => r.Error is not null);
+        Assert.That(transactionError.Node, Is.EqualTo(node3));
+        Assert.That(transactionError.TransactionId, Is.Empty);
+        Assert.That(cluster.Transactions.Rows.Single(r => r.Error is null).Node, Is.EqualTo(node1), "node 1 still answered");
+        Assert.That(cluster.Transactions.Rows[0].Error, Is.Not.Null, "error rows sort first, so the cap never drops them");
+
+        DashboardStatementRow statementError = cluster.Statements.Rows.Single(r => r.Error is not null);
+        Assert.That(statementError.Node, Is.EqualTo(node3));
+
+        members.Unregister(node1);
+        Microsoft.AspNetCore.Mvc.JsonResult unreachable = (Microsoft.AspNetCore.Mvc.JsonResult)
+            await DashboardOf(1, node2Coordinator, new { transactionId = id }).KillTransaction();
+        Assert.That(((DashboardFailureResponse)unreachable.Value!).Code, Is.EqualTo(CamusDBErrorCodes.TransactionOwnerUnreachable));
+
+        Assert.That(tx.Status, Is.EqualTo(KvTransactionStatus.Active));
+        await coordinator.RollbackByIdAsync(tx.ClientId.L, (uint)tx.ClientId.C);
     }
 }

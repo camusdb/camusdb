@@ -1476,11 +1476,12 @@ flush_stmt : TIDENTIFIER TPRIVILEGES
            }
            ;
 
-/* CANCEL QUERY '<id>'. "cancel" and "query" stay plain identifiers and are validated in the action,
-   as FLUSH does above, so neither word is reserved. It shares the TIDENTIFIER TIDENTIFIER prefix with
-   FLUSH SESSIONS; the trailing string is what tells the two apart, and one token of lookahead settles
-   that as a shift rather than a reduce, so the two cannot conflict. */
-cancel_stmt : TIDENTIFIER TIDENTIFIER string
+/* CANCEL QUERY '<id>' or CANCEL QUERY @param. "cancel" and "query" stay plain identifiers and are
+   validated in the action, as FLUSH does above, so neither word is reserved. It shares the
+   TIDENTIFIER TIDENTIFIER prefix with FLUSH SESSIONS and CALL; the token after the two identifiers (a
+   string or a placeholder here, end of input for FLUSH SESSIONS, an opening parenthesis for CALL) is
+   what tells them apart, and one token of lookahead settles that as a shift, so they cannot conflict. */
+cancel_stmt : TIDENTIFIER TIDENTIFIER activity_id
             {
               if (!string.Equals($1.s, "cancel", System.StringComparison.OrdinalIgnoreCase) ||
                   !string.Equals($2.s, "query", System.StringComparison.OrdinalIgnoreCase))
@@ -1491,10 +1492,11 @@ cancel_stmt : TIDENTIFIER TIDENTIFIER string
             }
             ;
 
-/* KILL TRANSACTION '<id>'. "kill" stays a plain identifier and is validated in the action; TRANSACTION
-   is already a reserved token (START TRANSACTION, SET TRANSACTION). No other statement starts with an
-   identifier followed by TRANSACTION, so the shape cannot conflict with FLUSH or CANCEL QUERY. */
-kill_stmt : TIDENTIFIER TTRANSACTION string
+/* KILL TRANSACTION '<id>' or KILL TRANSACTION @param. "kill" stays a plain identifier and is validated
+   in the action; TRANSACTION is already a reserved token (START TRANSACTION, SET TRANSACTION). No other
+   statement starts with an identifier followed by TRANSACTION, so the shape cannot conflict with FLUSH
+   or CANCEL QUERY. */
+kill_stmt : TIDENTIFIER TTRANSACTION activity_id
           {
             if (!string.Equals($1.s, "kill", System.StringComparison.OrdinalIgnoreCase))
                 throw new CamusDB.Core.CamusDBException(
@@ -1503,6 +1505,13 @@ kill_stmt : TIDENTIFIER TTRANSACTION string
             $$.n = new(NodeType.KillTransaction, $3.n, null, null, null, null, null, null, null);
           }
           ;
+
+/* The id of CANCEL QUERY and KILL TRANSACTION: a string literal, or a placeholder bound from the
+   request's parameters. A caller that holds the id as a value binds it, and never builds SQL text
+   around it. The statement resolves the placeholder and refuses a value that is not a string. */
+activity_id : string { $$.n = $1.n; }
+            | placeholder { $$.n = $1.n; }
+            ;
 
 /* CREATE TRIGGER <name> ON <table> {BEFORE|AFTER} <event>[, <event>...] EXTERNAL NAME '<Type>', the
    same with LANGUAGE csharp AS $$ body $$ for a body of inline C#, and

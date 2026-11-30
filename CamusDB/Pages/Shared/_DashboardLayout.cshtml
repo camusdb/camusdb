@@ -7,10 +7,15 @@
     identity — its navbar and card fight the documentation site's — and CSS grid
     covers the whole layout, so the dashboard drops both dependencies rather
     than fighting them.
+
+    The dashboard page sets AppShell: the top bar then carries the sidebar
+    toggle and empty slots for the node's identity, which the page's script
+    fills from /v1/dashboard/summary. The sign-in page has neither.
 *@
 @{
     bool authenticationEnabled = (ViewData["AuthenticationEnabled"] as bool?) ?? false;
     bool showNav = (ViewData["ShowNav"] as bool?) ?? true;
+    bool appShell = (ViewData["AppShell"] as bool?) ?? false;
 
     // The Content-Security-Policy allows inline script only with this per-request nonce.
     // Read into a local first: nested quotes inside a Razor attribute do not parse.
@@ -25,38 +30,59 @@
     <link rel="icon" href="~/favicon.ico" />
     <link rel="stylesheet" href="~/css/camus-dashboard.css" asp-append-version="true" />
     <script nonce="@cspNonce">
-        // Stamp the theme before the first paint. Doing this from dashboard.js
-        // would be too late: the page would render in the wrong theme and then
-        // visibly swap. The try/catch matters because a private window can
-        // throw on storage access, and a page that cannot read a preference
-        // must still render.
+        // Stamp the theme and the sidebar state before the first paint. Doing
+        // this from dashboard.js would be too late: the page would render in
+        // the wrong theme, or with the sidebar open, and then visibly swap. The
+        // try/catch matters because a private window can throw on storage
+        // access, and a page that cannot read a preference must still render.
         (function () {
             try {
                 var saved = localStorage.getItem('camus-theme');
                 if (saved === 'dark' || saved === 'light') {
                     document.documentElement.setAttribute('data-theme', saved);
                 }
-            } catch (e) { /* fall through to the operating-system preference */ }
+                if (localStorage.getItem('camus-side') === 'collapsed') {
+                    document.documentElement.setAttribute('data-side', 'collapsed');
+                }
+            } catch (e) { /* fall through to the defaults */ }
         }());
     </script>
 </head>
 <body>
     @if (showNav)
     {
-        <nav class="nav">
-            <div class="shell">
-                <span class="brand">
+        <nav class="nav" aria-label="Top">
+            <div class="nav-bar">
+                @if (appShell)
+                {
+                    <button class="btn-icon" id="side-toggle" type="button" aria-controls="side" aria-expanded="true" aria-label="Collapse the sidebar">
+                        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14" /></svg>
+                    </button>
+                }
+                <a class="brand" href="/">
                     <img src="~/img/camusdb-logo-mark.png" alt="" />
                     <b>CamusDB</b>
-                </span>
-                <span class="nav-links">
-                    <a href="/" aria-current="page">Dashboard</a>
-                    <a href="https://camusdb.github.io/" rel="noopener">Docs</a>
-                </span>
+                </a>
+                @if (appShell)
+                {
+                    <span class="nav-sep" aria-hidden="true">/</span>
+                    <span class="nav-node" id="top-node" aria-live="polite">
+                        <span class="nav-endpoint num" id="top-endpoint">reading this node…</span>
+                        <span id="top-role"></span>
+                        <span id="top-status"></span>
+                    </span>
+                }
+                else
+                {
+                    <span class="nav-links">
+                        <a href="https://camusdb.github.io/" rel="noopener">Docs</a>
+                    </span>
+                }
                 <span class="nav-right">
                     <button class="btn-quiet" id="theme-toggle" type="button" aria-live="polite">Dark theme</button>
                     @if (authenticationEnabled)
                     {
+                        <span class="nav-user" id="top-user"></span>
                         <button class="btn-quiet" id="sign-out" type="button">Sign out</button>
                     }
                 </span>

@@ -46,10 +46,12 @@ public class TestDashboardEndpoints : BaseTest
         CamusDBOptions options,
         IPAddress? remote = null,
         ForegroundRequestGauge? gauge = null,
-        HttpTransactionCoordinator? coordinator = null)
+        HttpTransactionCoordinator? coordinator = null,
+        HostString? host = null)
     {
         DefaultHttpContext http = new();
         http.Connection.RemoteIpAddress = remote ?? IPAddress.Loopback;
+        http.Request.Host = host ?? new HostString("localhost:5095");
 
         DashboardController controller = new(
             executor,
@@ -450,5 +452,41 @@ public class TestDashboardEndpoints : BaseTest
         // The same engine serves loopback.
         DashboardController local = CreateController(executor, anonymous, IPAddress.Loopback);
         Assert.AreEqual("ok", Payload<DashboardSummaryResponse>(await local.GetSummary()).Status);
+    }
+
+    /// <summary>
+    /// With authentication off, a loopback request addressed to another host name is refused on every
+    /// endpoint: it is what a DNS-rebinding page in a browser on this machine sends, and the browser
+    /// would let that page read the answer.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task RebindingHostIsRefusedWhenAuthenticationIsOff()
+    {
+        CamusDBOptions anonymous = Options with { AuthenticationEnabled = false };
+        (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase(anonymous);
+
+        DashboardController rebound = CreateController(executor, anonymous, IPAddress.Loopback, host: new HostString("attacker.example:5095"));
+
+        foreach ((string name, IActionResult result) in new (string, IActionResult)[]
+        {
+            ("summary", await rebound.GetSummary()),
+            ("metrics", await rebound.GetMetrics()),
+            ("databases", await rebound.GetDatabases()),
+            ("tables", await rebound.GetTables(dbname)),
+            ("config", await rebound.GetConfig()),
+            ("slow queries", await rebound.GetSlowQueries()),
+            ("cluster", await rebound.GetCluster()),
+            ("activity", await rebound.GetActivity(null)),
+        })
+        {
+            JsonResult refused = (JsonResult)result;
+            Assert.AreEqual(StatusCodes.Status403Forbidden, refused.StatusCode, name);
+            Assert.AreEqual(DashboardSession.HostRefusalMessage, ((DashboardFailureResponse)refused.Value!).Message, name);
+        }
+
+        // The same engine answers the dashboard's own address.
+        DashboardController local = CreateController(executor, anonymous, IPAddress.Loopback, host: new HostString("127.0.0.1:5095"));
+        Assert.AreEqual("ok", Payload<DashboardConfigResponse>(await local.GetConfig()).Status);
     }
 }
