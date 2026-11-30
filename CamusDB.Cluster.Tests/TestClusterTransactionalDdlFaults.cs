@@ -978,6 +978,67 @@ public sealed class TestClusterTransactionalDdlFaults
     }
 
     /// <summary>
+    /// The change set of another transaction is pending between two steps of a <c>DROP INDEX</c> outside a
+    /// transaction, as it can be when the DDL lock is lost. The next step waits for that change set, and the
+    /// statement then finishes the drop. Refused, the step told the client to retry a drop whose recorded job
+    /// the next resume finished anyway, so the client saw the index gone after a statement that "did nothing".
+    /// </summary>
+    [Test]
+    public async Task IndexDropMeetsAPendingChangeSet_WaitsForItsEnd()
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        Scenario scenario = await PrepareAsync(cluster);
+        DatabaseDescriptor leader = scenario.Leader.Database!;
+        TableSchema table = leader.Schema.Tables["base"];
+        TableIndexSchema index = table.Indexes!.Single(ix => ix.Name == "base_name");
+
+        TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task commit = Task.CompletedTask;
+        int announced = 0;
+
+        SchemaChangeCoordinator coordinator = new(scenario.Leader.Executor.Catalogs)
+        {
+            // After the first step, Public → WriteOnly, the gate is released, and a transaction on another
+            // node announces its change set and stays there.
+            OnStepCompleted = async (state, _) =>
+            {
+                if (state != SchemaElementState.WriteOnly || Interlocked.Exchange(ref announced, 1) != 0)
+                    return;
+
+                KvTransaction tx = await BeginSessionAsync(scenario.Follower);
+                await Ddl(scenario.Follower, tx, scenario.Db, "CREATE TABLE meanwhile (id int64 PRIMARY KEY)");
+
+                CommitterOf(tx).TestAtStep = step => step == ChangeSetStep.Announced ? released.Task : Task.CompletedTask;
+                commit = scenario.Follower.Database!.Transactions.CommitAsync(tx);
+
+                await EventuallyAsync(() => Task.FromResult(leader.Schema.PendingChangeSet is not null), () => "the change set is not announced");
+            },
+        };
+
+        SchemaChangeJob job = new(scenario.Db, "base", table.Id!, index.Name, SchemaElementState.Absent, SchemaElementKind.Index);
+        Task drop = Task.Run(() => coordinator.RunIndexDropAsync(leader, job, index.KvId, table.EffectiveStorageId));
+
+        await EventuallyAsync(() => Task.FromResult(leader.Schema.PendingChangeSet is not null || drop.IsCompleted), () => "the change set is not announced");
+        await Task.Delay(300);
+        bool endedEarly = drop.IsCompleted;
+        released.SetResult();
+
+        // The change set ends by its commit, or by the resolver when the driver was too slow.
+        try { await commit.WaitAsync(StatementLimit); }
+        catch (CamusDBException ex) when (IsRetryable(ex)) { }
+
+        await drop.WaitAsync(StatementLimit);
+
+        Assert.IsFalse(endedEarly, "the drop must wait for the pending change set");
+        Assert.AreEqual(1, announced, "the change set must have been announced between two steps of the drop");
+
+        await EventuallyAsync(
+            async () => scenario.Cluster.LiveNodes.All(n => n.Database!.Schema.Tables["base"].Indexes?.Exists(ix => ix.Name == "base_name") != true)
+                && await CountKeysAsync(leader, MetaKeys.MetaBucketPrefix(leader.Id), MetaKeys.CoordinatorKeyPrefix(leader.Id)) == 0,
+            () => "the index must be gone on every node with no job record left");
+    }
+
+    /// <summary>
     /// A build that failed could not drop its index, so the record of the job targets its removal. The resume
     /// drops the index, and does not finish the build.
     /// </summary>

@@ -676,7 +676,7 @@ public sealed class SchemaChangeCoordinator
     /// </summary>
     private static async Task ProposeStepAsync(DatabaseDescriptor database, SchemaDdlGateHold gate, Func<Task> propose)
     {
-        long deadline = Environment.TickCount64 + database.Options.TransactionalDdlResolveAfterMs + PendingChangeSetWaitMarginMs;
+        long deadline = PendingChangeSetDeadline(database);
 
         while (true)
         {
@@ -687,23 +687,44 @@ public sealed class SchemaChangeCoordinator
                 await propose().ConfigureAwait(false);
                 return;
             }
-            catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.TransactionMustRetry
-                                               && Environment.TickCount64 < deadline
-                                               && (database.Schema.PendingChangeSet is not null || database.Schema.SchemaVersion != version))
+            catch (CamusDBException ex) when (IsRefusedForPendingChangeSet(database, ex, version, deadline))
             {
-                // A change set that ended between the refusal and this read shows as a moved version.
             }
 
-            gate.Release();
-            try
-            {
-                while (database.Schema.PendingChangeSet is not null && Environment.TickCount64 < deadline)
-                    await Task.Delay(PendingChangeSetPoll).ConfigureAwait(false);
-            }
-            finally
-            {
-                await gate.AcquireAsync().ConfigureAwait(false);
-            }
+            await WaitForPendingChangeSetAsync(database, gate, deadline).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The end of the wait of one step for pending change sets (<see cref="ProposeStepAsync"/>).</summary>
+    private static long PendingChangeSetDeadline(DatabaseDescriptor database) =>
+        Environment.TickCount64 + database.Options.TransactionalDdlResolveAfterMs + PendingChangeSetWaitMarginMs;
+
+    /// <summary>
+    /// Whether <paramref name="failure"/> of a step proposed at schema version <paramref name="versionBefore"/>
+    /// is the schema log's refusal while the change set of a committing transaction was pending, with time left
+    /// before <paramref name="deadline"/>. A change set that ended between the refusal and this read shows as a
+    /// moved version.
+    /// </summary>
+    private static bool IsRefusedForPendingChangeSet(DatabaseDescriptor database, CamusDBException failure, long versionBefore, long deadline) =>
+        failure.Code == CamusDBErrorCodes.TransactionMustRetry
+        && Environment.TickCount64 < deadline
+        && (database.Schema.PendingChangeSet is not null || database.Schema.SchemaVersion != versionBefore);
+
+    /// <summary>
+    /// Waits, with <paramref name="gate"/> released, until no change set is pending or <paramref name="deadline"/>
+    /// passed, and returns with the gate held.
+    /// </summary>
+    private static async Task WaitForPendingChangeSetAsync(DatabaseDescriptor database, SchemaDdlGateHold gate, long deadline)
+    {
+        gate.Release();
+        try
+        {
+            while (database.Schema.PendingChangeSet is not null && Environment.TickCount64 < deadline)
+                await Task.Delay(PendingChangeSetPoll).ConfigureAwait(false);
+        }
+        finally
+        {
+            await gate.AcquireAsync().ConfigureAwait(false);
         }
     }
 
@@ -1575,6 +1596,8 @@ public sealed class SchemaChangeCoordinator
     /// first step does not hide it, and a later index of the same name is never touched. Each step reads the
     /// index and proposes its delta under the gate, and the gate is released between steps unless
     /// <paramref name="tableHeldByCaller"/>; the table is held for the whole drop unless the caller holds it.
+    /// A step that the schema log refuses while a committing transaction's change set is pending waits for
+    /// that change set, as a step of a staged add does (<see cref="ProposeStepAsync"/>), and is taken again.
     /// It returns with the gate held; after a failure the gate can be in either state, and the caller
     /// restores it. Safe to run again at every point.
     /// </summary>
@@ -1593,6 +1616,8 @@ public sealed class SchemaChangeCoordinator
             ? null
             : database.DdlGate.HoldTable(job.TableId, job.TableName, DescribeElement(job));
 
+        long pendingDeadline = PendingChangeSetDeadline(database);
+
         while (true)
         {
             await gate.AcquireAsync().ConfigureAwait(false);
@@ -1606,24 +1631,40 @@ public sealed class SchemaChangeCoordinator
             if (index is null)
                 break;
 
-            if (index.State == SchemaElementState.Absent)
-            {
-                // An entry kept in the list with no state to step down from: a plain drop removes it.
-                await catalogs.ReplicateDropIndexAsync(database, tableName, index.Name).ConfigureAwait(false);
-            }
-            else if (index.State == SchemaElementState.Public)
-            {
-                await StartIndexDropAsync(database, job, table, index, term).ConfigureAwait(false);
-                StepsProposed++;
-            }
-            else
-            {
-                SchemaElementState next = NextDropState(index.State);
+            long version = database.Schema.SchemaVersion;
 
-                await catalogs.ReplicateElementStateAsync(database, tableName, index.Name, next, SchemaElementKind.Index).ConfigureAwait(false);
+            try
+            {
+                if (index.State == SchemaElementState.Absent)
+                {
+                    // An entry kept in the list with no state to step down from: a plain drop removes it.
+                    await catalogs.ReplicateDropIndexAsync(database, tableName, index.Name).ConfigureAwait(false);
+                }
+                else if (index.State == SchemaElementState.Public)
+                {
+                    await StartIndexDropAsync(database, job, table, index, term).ConfigureAwait(false);
+                    StepsProposed++;
+                }
+                else
+                {
+                    SchemaElementState next = NextDropState(index.State);
 
-                StepsProposed++;
+                    await catalogs.ReplicateElementStateAsync(database, tableName, index.Name, next, SchemaElementKind.Index).ConfigureAwait(false);
+
+                    StepsProposed++;
+                }
             }
+            catch (CamusDBException ex) when (IsRefusedForPendingChangeSet(database, ex, version, pendingDeadline))
+            {
+                // The schema log refused the step because a committing transaction's change set is not
+                // published yet, as in ProposeStepAsync. The job is recorded, so a resume would finish the drop
+                // that a refusal here reported as not done: wait for the publish, and step again from the state
+                // the index is in then, found by id, as a rename in the change set leaves it.
+                await WaitForPendingChangeSetAsync(database, gate, pendingDeadline).ConfigureAwait(false);
+                continue;
+            }
+
+            pendingDeadline = PendingChangeSetDeadline(database);
 
             // Between two proposals the drop needs only its table: DDL on the other tables of the database
             // runs meanwhile, and DDL on this table waits for the hold. A caller that holds the table holds
