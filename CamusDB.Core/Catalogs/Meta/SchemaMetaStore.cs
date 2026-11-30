@@ -295,13 +295,18 @@ internal static class SchemaMetaStore
     /// without retention writes its <paramref name="purge"/> record and deletes the catalog keys of the
     /// owned sequences the delta removed.
     ///
+    /// <para><b>A deferred drop keeps a record of retired contents at the relation's id.</b> Such a record
+    /// is at <c>orphan:{tableId}</c> only when an older version wrote it: it used the retired storage id as
+    /// its id, and on a first <c>TRUNCATE</c> that is the relation's own id. The drop moves it to its
+    /// suffixed id (<see cref="OrphanTableStore.MoveRetiredContentsRecordAsync"/>) before it writes its own
+    /// record there.</para>
+    ///
     /// <para><b>Only an orphan record of a dropped relation is deleted by a drop without retention.</b> A
     /// record of that kind for the same id is stale: a <c>RELINK</c> that brought the relation back crashed
     /// before it deleted it, and the purge is about to empty the storage it names. A record of retired
-    /// contents (<see cref="OrphanKind.RetiredContents"/>, or a materialized view's replaced contents) is
-    /// filed under its storage id, which on the first <c>TRUNCATE</c> or refresh is the relation's own id.
-    /// It still protects a generation of rows the purge does not touch, so it stays until its own
-    /// reclaim.</para>
+    /// contents with an old key, or a materialized view's replaced contents, can also be at that id (the
+    /// first refresh files the replaced contents under the view's own id). It still protects a generation
+    /// of rows the purge does not touch, so it stays until its own reclaim.</para>
     /// </summary>
     internal static async Task StageDroppedTableAsync(
         DatabaseDescriptor database, string tableId, KvTransaction tx,
@@ -312,6 +317,8 @@ internal static class SchemaMetaStore
 
         if (deferred && capturedSchema is not null)
         {
+            await OrphanTableStore.MoveRetiredContentsRecordAsync(kahuna, tx, database.Id, tableId).ConfigureAwait(false);
+
             byte[] capturedOrphanBytes = MetaJsonSerializer.Serialize(new OrphanTableRecord
             {
                 TableId = tableId,
@@ -333,6 +340,8 @@ internal static class SchemaMetaStore
 
             if (getType == KeyValueResponseType.Get && tableEntry?.Value is { Length: > 0 })
             {
+                await OrphanTableStore.MoveRetiredContentsRecordAsync(kahuna, tx, database.Id, tableId).ConfigureAwait(false);
+
                 TableSchema captured = MetaJsonSerializer.Deserialize(tableEntry.Value, MetaJsonContext.Default.TableSchema);
                 byte[] orphanBytes = MetaJsonSerializer.Serialize(new OrphanTableRecord
                 {

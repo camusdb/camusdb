@@ -18,7 +18,8 @@ namespace CamusDB.Core.CommandsExecutor.Models;
 /// retention window elapses.
 ///
 /// <para>Stored under <c>{dbId}/meta/orphan:{TableId}</c>, written inside the same DDL transaction that
-/// detaches the table from the live schema, so the detach and the orphan record commit atomically.</para>
+/// detaches the table from the live schema, so the detach and the orphan record commit atomically. The
+/// record of retired contents has a <see cref="TableId"/> with a suffix; see that field.</para>
 ///
 /// <para><b>Self-contained on purpose:</b> the record carries the full <see cref="Schema"/> (columns,
 /// indexes, check constraints, version) because the normal drop path deletes the per-table meta key
@@ -81,8 +82,37 @@ public sealed class OrphanTableRecord
     /// </summary>
     public string? RelinkTargetId { get; set; }
 
-    /// <summary>Preserved table id (short base-62 or legacy 24-hex). Never reused; relink re-attaches a new name to it.</summary>
+    /// <summary>
+    /// The record's id: the suffix of its key, the id <c>SHOW ORPHAN TABLES</c> lists, and the id
+    /// <c>RELINK TO</c> takes. Every reader addresses the record through this field.
+    ///
+    /// <para>For a dropped table, the preserved table id (short base-62 or legacy 24-hex), which a relink
+    /// attaches a new name to. For <see cref="OrphanKind.RetiredContents"/>,
+    /// <see cref="RetiredContentsId"/> of the retired storage id: on a first truncate that storage id is
+    /// also the live relation's id, and a deferred drop of the relation writes its own record at that
+    /// id. A record of retired contents that an older version wrote has the storage id with no suffix,
+    /// and a deferred drop of its relation moves it to the suffixed id.</para>
+    /// </summary>
     public string TableId { get; set; } = "";
+
+    /// <summary>The suffix that separates the id of a retired-contents record from a table id.</summary>
+    public const string RetiredContentsSuffix = "~retired";
+
+    /// <summary>
+    /// The id of the record of retired contents held in <paramref name="storageId"/>. A storage id is a
+    /// table id, which never holds <c>'~'</c>, so this id cannot be the id of a dropped table's record.
+    /// </summary>
+    public static string RetiredContentsId(string storageId) => storageId + RetiredContentsSuffix;
+
+    /// <summary>
+    /// True when <paramref name="current"/> is a record of the same retired contents as
+    /// <paramref name="expected"/>. A caller that read a record and then acts on its key checks this
+    /// first: a deferred drop of the source relation can move a record with an old key and write the
+    /// dropped table's record at that key in between.
+    /// </summary>
+    public static bool IsSameRetiredContents(OrphanTableRecord? current, OrphanTableRecord expected) =>
+        current is { Kind: OrphanKind.RetiredContents }
+        && string.Equals(current.RetiredStorageId, expected.RetiredStorageId, StringComparison.Ordinal);
 
     /// <summary>Name the table had at drop time, surfaced by <c>SHOW ORPHAN TABLES</c> for identification.</summary>
     public string FormerName { get; set; } = "";

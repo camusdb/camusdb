@@ -118,6 +118,9 @@ can be retained.
 | `dropped table` | A table that was dropped. | No — the name was freed. |
 | `retired contents` | One set of contents a **still-live** table stopped reading after a [`TRUNCATE`](truncate-table.md). | **Yes** — that table exists and is empty. |
 
+The `id` of retired contents is the id of the key-space they occupy followed by `~retired`, for example
+`A0~retired`. A table id never holds `~`, so this id cannot be the id of a dropped table.
+
 Recovering `retired contents` publishes the retained rows as a **separate new table** with a fresh
 relation id; the table named in `former_name` is not affected. For more information, see
 [`TRUNCATE TABLE` → Recovering the previous contents](truncate-table.md#recovering-the-previous-contents).

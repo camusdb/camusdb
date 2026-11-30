@@ -69,13 +69,14 @@ internal static class ContentsRetirementStore
 
         foreach (ContentsRetirementIntent intent in pending)
         {
+            // The id has a suffix: on a first truncate the retired storage id is also the live
+            // relation's id, and a deferred drop of that relation writes its own record at that id.
+            string recordId = OrphanTableRecord.RetiredContentsId(intent.RetiredStorageId);
+
             byte[] orphanBytes = MetaJsonSerializer.Serialize(new OrphanTableRecord
             {
                 Kind = OrphanKind.RetiredContents,
-                // The record is addressed by the key-space it protects. Storage ids are globally
-                // allocated, so this cannot collide with another relation's record even though on a
-                // first truncate it is also the still-live source relation's id.
-                TableId = intent.RetiredStorageId,
+                TableId = recordId,
                 SourceTableId = intent.SourceTableId,
                 RetiredStorageId = intent.RetiredStorageId,
                 FormerName = intent.SourceTableName,
@@ -83,7 +84,7 @@ internal static class ContentsRetirementStore
                 Schema = intent.RetiredSchema,
             }, MetaJsonContext.Default.OrphanTableRecord);
 
-            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, intent.RetiredStorageId), orphanBytes).ConfigureAwait(false);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.OrphanKey(database.Id, recordId), orphanBytes).ConfigureAwait(false);
 
             // Freeze what the retired generation owns. Recomputing it at reclaim time from the live
             // schema would miss every index dropped before the truncate, leaking those entries.

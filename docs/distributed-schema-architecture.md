@@ -870,6 +870,13 @@ To scale to databases with many tables, metadata is stored per object, not as on
 {db}/meta/purge:sequence~{sequenceId}   → DeferredPurgeRecord — the Kahuna counter of a
                                           sequence that a drop outside a transaction
                                           removed (§9.2)
+{db}/meta/orphan:{tableId}              → OrphanTableRecord — a table that a deferred DROP
+                                          TABLE kept for RELINK until the orphan collector
+                                          reclaims it
+{db}/meta/orphan:{storageId}~retired    → OrphanTableRecord — the contents that a TRUNCATE
+                                          retired. On a first TRUNCATE the storage id is the
+                                          table id, so the suffix keeps the record apart
+                                          from the record of a later deferred drop
 {db}/meta/system                        → SystemSchema — LEGACY index storage, read-only;
                                           only migrated from on load (see §7.3)
 ```
@@ -1887,10 +1894,12 @@ are these:
   still commits into the table. So a run removes the data of a record only after every live node
   acknowledged its version, and leaves the record for a later sweep otherwise.
 - **The purge removes one storage generation.** It deletes the key spaces, the key-space catalog and the
-  rewrite cursor of the record's storage id, and the statistics and the meta key of the relation. An
-  orphan record or a key-space catalog filed under the relation id is left when the storage id differs:
-  after a first `TRUNCATE` it belongs to the retired generation, or, after a `RELINK` of that generation,
-  to another relation. The orphan collector reclaims a retired generation as usual.
+  rewrite cursor of the record's storage id, and the statistics and the meta key of the relation. A
+  key-space catalog filed under the relation id is left when the storage id differs: after a first
+  `TRUNCATE` it belongs to the retired generation, or, after a `RELINK` of that generation, to another
+  relation. The orphan record of the retired generation has its own id (`{storageId}~retired`), and the
+  orphan collector reclaims that generation as usual. A record of retired contents that an older version
+  wrote at the relation id is also left.
 - **`DROP DATABASE` reads the pending records.** In a branch database a dropped inherited table has no
   key-space catalog of its own, so the purge record is the only thing that names its branch-local rows.
   The database purge collects the key spaces and counters that pending records name, and deletes the meta
