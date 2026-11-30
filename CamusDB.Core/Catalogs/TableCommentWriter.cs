@@ -187,26 +187,21 @@ internal static class TableCommentWriter
 
             case CommentTarget.Index:
                 {
-                    int idx = tableSchema.Indexes?.FindIndex(
-                        i => string.Equals(i.Name, elementName, StringComparison.OrdinalIgnoreCase)) ?? -1;
-
-                    if (idx < 0)
-                        break;
-
-                    TableIndexSchema old = tableSchema.Indexes![idx];
-                    tableSchema.Indexes[idx] = new TableIndexSchema(
-                        id: old.Id,
-                        name: old.Name,
-                        columnIds: old.ColumnIds,
-                        type: old.Type,
-                        state: old.State,
-                        startOffset: old.StartOffset,
-                        columnDirections: old.ColumnDirections,
-                        includeColumnIds: old.IncludeColumnIds,
-                        comment: comment,
-                        ownerConstraintId: old.OwnerConstraintId,
-                        keyExpressions: old.KeyExpressions
-                    );
+                    tableSchema.ReplaceIndexes(
+                        i => string.Equals(i.Name, elementName, StringComparison.OrdinalIgnoreCase),
+                        old => new TableIndexSchema(
+                            id: old.Id,
+                            name: old.Name,
+                            columnIds: old.ColumnIds,
+                            type: old.Type,
+                            state: old.State,
+                            startOffset: old.StartOffset,
+                            columnDirections: old.ColumnDirections,
+                            includeColumnIds: old.IncludeColumnIds,
+                            comment: comment,
+                            ownerConstraintId: old.OwnerConstraintId,
+                            keyExpressions: old.KeyExpressions
+                        ));
                     break;
                 }
         }

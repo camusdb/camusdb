@@ -187,8 +187,125 @@ public sealed class TableSchema : IWriteShapeSource
     /// time. Null for tables that have not yet been migrated from the legacy
     /// <c>SystemSchema.Indexes</c> storage; <c>LoadMetaAsync</c> populates this in-memory
     /// on load and persists it on the next DDL write.
+    ///
+    /// <para>Statements, descriptor builds and checkpoint writes read this list without the schema
+    /// lock, and other table schemas may share it. A schema change never edits a published list: it
+    /// publishes a new one through <see cref="ChangeIndexes"/> or one of the helpers built on it. A
+    /// reader that took the list keeps a list that no longer changes.</para>
     /// </summary>
-    public List<TableIndexSchema>? Indexes { get; set; }
+    public List<TableIndexSchema>? Indexes
+    {
+        get => Volatile.Read(ref indexes);
+        set => Volatile.Write(ref indexes, value);
+    }
+
+    private List<TableIndexSchema>? indexes;
+
+    /// <summary>
+    /// Publishes the index list that <paramref name="change"/> builds from the current one.
+    /// <paramref name="change"/> must return a new list, or the list it was given to leave the
+    /// list as it is. It must not edit the list it was given.
+    ///
+    /// <para>The schema apply calls this under the schema lock, and the index build of a table
+    /// created in the same transaction calls it under the system-schema semaphore. Publishing by
+    /// compare-and-swap keeps a change from either path when they meet: the one that loses calls
+    /// <paramref name="change"/> again on the newer list, so <paramref name="change"/> must have no
+    /// side effects.</para>
+    /// </summary>
+    internal void ChangeIndexes(Func<List<TableIndexSchema>?, List<TableIndexSchema>?> change)
+    {
+        while (true)
+        {
+            List<TableIndexSchema>? seen = Volatile.Read(ref indexes);
+            List<TableIndexSchema>? next = change(seen);
+
+            if (ReferenceEquals(next, seen))
+                return;
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref indexes, next, seen), seen))
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Publishes a copy of the index list with <paramref name="index"/> at its end, after it drops
+    /// the entries <paramref name="replaces"/> matches.
+    /// </summary>
+    internal void AddIndex(TableIndexSchema index, Predicate<TableIndexSchema>? replaces = null)
+    {
+        ChangeIndexes(seen =>
+        {
+            List<TableIndexSchema> next = new((seen?.Count ?? 0) + 1);
+
+            if (seen is not null)
+            {
+                foreach (TableIndexSchema existing in seen)
+                {
+                    if (replaces is null || !replaces(existing))
+                        next.Add(existing);
+                }
+            }
+
+            next.Add(index);
+            return next;
+        });
+    }
+
+    /// <summary>
+    /// Publishes a copy of the index list without the entries <paramref name="match"/> matches.
+    /// Leaves the list as it is when no entry matches.
+    /// </summary>
+    internal void RemoveIndexes(Predicate<TableIndexSchema> match)
+    {
+        ChangeIndexes(seen =>
+        {
+            if (seen is null || !seen.Exists(match))
+                return seen;
+
+            List<TableIndexSchema> next = new(seen.Count);
+            foreach (TableIndexSchema existing in seen)
+            {
+                if (!match(existing))
+                    next.Add(existing);
+            }
+
+            return next;
+        });
+    }
+
+    /// <summary>
+    /// Publishes a copy of the index list in which every entry <paramref name="match"/> matches is
+    /// replaced by what <paramref name="replace"/> returns for it. Leaves the list as it is when no
+    /// entry matches. Returns whether an entry matched.
+    /// </summary>
+    internal bool ReplaceIndexes(Predicate<TableIndexSchema> match, Func<TableIndexSchema, TableIndexSchema> replace)
+    {
+        bool matched = false;
+
+        ChangeIndexes(seen =>
+        {
+            matched = false;
+
+            if (seen is null)
+                return seen;
+
+            List<TableIndexSchema>? next = null;
+
+            for (int i = 0; i < seen.Count; i++)
+            {
+                if (!match(seen[i]))
+                    continue;
+
+                next ??= [.. seen];
+                next[i] = replace(seen[i]);
+                matched = true;
+            }
+
+            return next ?? seen;
+        });
+
+        return matched;
+    }
 
     /// <summary>
     /// CHECK constraints defined on this table (both column-level — desugared to table-level

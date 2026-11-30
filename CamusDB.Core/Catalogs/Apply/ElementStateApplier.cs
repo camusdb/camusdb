@@ -130,20 +130,21 @@ internal static class ElementStateApplier
     /// </summary>
     internal static TableSchema ApplyIndexElementState(TableSchema tableSchema, SchemaElementStatePayload payload)
     {
-        if (tableSchema.Indexes is null || tableSchema.Indexes.Count == 0)
+        List<TableIndexSchema>? indexes = tableSchema.Indexes;
+
+        if (indexes is null || indexes.Count == 0)
             throw new CamusDBException(
                 CamusDBErrorCodes.SystemSpaceCorrupt,
                 $"Table '{tableSchema.Name}' has no indexes — cannot apply state transition for '{payload.ElementName}'"
             );
 
-        int indexIdx = tableSchema.Indexes.FindIndex(ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
-        if (indexIdx < 0)
+        TableIndexSchema? current = indexes.Find(ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
+        if (current is null)
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
                 $"Unknown index '{payload.ElementName}' on table '{tableSchema.Name}'"
             );
 
-        TableIndexSchema current = tableSchema.Indexes[indexIdx];
         ValidateElementStateTransition(current.State, payload.State, payload.ElementName);
 
         if (current.State == payload.State)
@@ -151,23 +152,25 @@ internal static class ElementStateApplier
 
         if (payload.State == SchemaElementState.Absent)
         {
-            tableSchema.Indexes.RemoveAt(indexIdx);
+            tableSchema.RemoveIndexes(ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
         }
         else
         {
-            tableSchema.Indexes[indexIdx] = new TableIndexSchema(
-                current.Id!,
-                current.Name,
-                current.ColumnIds,
-                current.Type,
-                payload.State,
-                current.StartOffset,
-                columnDirections: current.ColumnDirections,
-                includeColumnIds: current.IncludeColumnIds,
-                comment: current.Comment,
-                ownerConstraintId: current.OwnerConstraintId,
-                keyExpressions: current.KeyExpressions
-            );
+            tableSchema.ReplaceIndexes(
+                ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase),
+                old => new TableIndexSchema(
+                    old.Id!,
+                    old.Name,
+                    old.ColumnIds,
+                    old.Type,
+                    payload.State,
+                    old.StartOffset,
+                    columnDirections: old.ColumnDirections,
+                    includeColumnIds: old.IncludeColumnIds,
+                    comment: old.Comment,
+                    ownerConstraintId: old.OwnerConstraintId,
+                    keyExpressions: old.KeyExpressions
+                ));
         }
 
         // TableSchema.Version is intentionally NOT bumped: indexes are not part of the
@@ -247,16 +250,9 @@ internal static class ElementStateApplier
 
     private static void ReleaseOwnedIndexes(TableSchema tableSchema, string constraintId)
     {
-        if (tableSchema.Indexes is null)
-            return;
-
-        for (int i = 0; i < tableSchema.Indexes.Count; i++)
-        {
-            TableIndexSchema index = tableSchema.Indexes[i];
-            if (!string.Equals(index.OwnerConstraintId, constraintId, StringComparison.Ordinal))
-                continue;
-
-            tableSchema.Indexes[i] = new TableIndexSchema(
+        tableSchema.ReplaceIndexes(
+            index => string.Equals(index.OwnerConstraintId, constraintId, StringComparison.Ordinal),
+            index => new TableIndexSchema(
                 index.Id,
                 index.Name,
                 index.ColumnIds,
@@ -268,8 +264,7 @@ internal static class ElementStateApplier
                 comment: index.Comment,
                 ownerConstraintId: null,
                 keyExpressions: index.KeyExpressions
-            );
-        }
+            ));
     }
 
     internal static void ValidateElementStateTransition(

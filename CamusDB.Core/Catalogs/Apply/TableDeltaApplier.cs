@@ -458,29 +458,21 @@ internal static class TableDeltaApplier
 
             case CommentTarget.Index:
                 {
-                    if (tableSchema.Indexes is null)
-                        break;
-
-                    int idx = tableSchema.Indexes.FindIndex(
-                        ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
-
-                    if (idx < 0)
-                        break;
-
-                    TableIndexSchema old = tableSchema.Indexes[idx];
-                    tableSchema.Indexes[idx] = new TableIndexSchema(
-                        id: old.Id,
-                        name: old.Name,
-                        columnIds: old.ColumnIds,
-                        type: old.Type,
-                        state: old.State,
-                        startOffset: old.StartOffset,
-                        columnDirections: old.ColumnDirections,
-                        includeColumnIds: old.IncludeColumnIds,
-                        comment: payload.Comment,
-                        ownerConstraintId: old.OwnerConstraintId,
-                        keyExpressions: old.KeyExpressions
-                    );
+                    tableSchema.ReplaceIndexes(
+                        ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase),
+                        old => new TableIndexSchema(
+                            id: old.Id,
+                            name: old.Name,
+                            columnIds: old.ColumnIds,
+                            type: old.Type,
+                            state: old.State,
+                            startOffset: old.StartOffset,
+                            columnDirections: old.ColumnDirections,
+                            includeColumnIds: old.IncludeColumnIds,
+                            comment: payload.Comment,
+                            ownerConstraintId: old.OwnerConstraintId,
+                            keyExpressions: old.KeyExpressions
+                        ));
                     break;
                 }
 

@@ -49,9 +49,7 @@ internal static class IndexDeltaApplier
 
         RequireReadColumnsExist(tableSchema, payload.Index, payload.TableName);
 
-        tableSchema.Indexes ??= [];
-        tableSchema.Indexes.RemoveAll(ix => string.Equals(ix.Name, payload.IndexName, StringComparison.OrdinalIgnoreCase));
-        tableSchema.Indexes.Add(payload.Index);
+        tableSchema.AddIndex(payload.Index, ix => string.Equals(ix.Name, payload.IndexName, StringComparison.OrdinalIgnoreCase));
         return tableSchema;
     }
 
@@ -98,7 +96,7 @@ internal static class IndexDeltaApplier
         if (!schema.Tables.TryGetValue(payload.TableName, out TableSchema? tableSchema))
             return null;
 
-        tableSchema.Indexes?.RemoveAll(ix => string.Equals(ix.Name, payload.IndexName, StringComparison.OrdinalIgnoreCase));
+        tableSchema.RemoveIndexes(ix => string.Equals(ix.Name, payload.IndexName, StringComparison.OrdinalIgnoreCase));
         return tableSchema;
     }
 
@@ -115,35 +113,39 @@ internal static class IndexDeltaApplier
         if (string.IsNullOrEmpty(payload.ElementName))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Index name is required for RenameIndex");
 
-        if (tableSchema.Indexes is null || tableSchema.Indexes.Count == 0)
+        List<TableIndexSchema>? indexes = tableSchema.Indexes;
+
+        if (indexes is null || indexes.Count == 0)
             throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Table '{payload.TableName}' has no indexes");
 
-        int idx = tableSchema.Indexes.FindIndex(ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
+        int idx = indexes.FindIndex(ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase));
         if (idx < 0)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Index '{payload.ElementName}' does not exist on table '{payload.TableName}'");
 
-        if (tableSchema.Indexes.Any(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)))
+        if (indexes.Any(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Index '{payload.NewName}' already exists on table '{payload.TableName}'");
 
-        TableIndexSchema current = tableSchema.Indexes[idx];
+        TableIndexSchema current = indexes[idx];
 
         if (current.State != SchemaElementState.Public && current.State != SchemaElementState.Absent)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
                 $"Cannot rename index '{payload.ElementName}': it has an in-flight schema change (state: {current.State}). Wait for it to reach Public before renaming.");
 
-        tableSchema.Indexes[idx] = new TableIndexSchema(
-            id: current.Id,
-            name: payload.NewName,
-            columnIds: current.ColumnIds,
-            type: current.Type,
-            state: current.State,
-            startOffset: current.StartOffset,
-            columnDirections: current.ColumnDirections,
-            includeColumnIds: current.IncludeColumnIds,
-            comment: current.Comment,
-            ownerConstraintId: current.OwnerConstraintId,
-            keyExpressions: current.KeyExpressions
-        );
+        tableSchema.ReplaceIndexes(
+            ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase),
+            old => new TableIndexSchema(
+                id: old.Id,
+                name: payload.NewName,
+                columnIds: old.ColumnIds,
+                type: old.Type,
+                state: old.State,
+                startOffset: old.StartOffset,
+                columnDirections: old.ColumnDirections,
+                includeColumnIds: old.IncludeColumnIds,
+                comment: old.Comment,
+                ownerConstraintId: old.OwnerConstraintId,
+                keyExpressions: old.KeyExpressions
+            ));
 
         // TableSchema.Version is intentionally NOT bumped: indexes are not part of row encoding.
         return tableSchema;

@@ -929,8 +929,8 @@ AddIndex(DeleteOnly)  → ack gate → SetElementState(WriteOnly) → ack gate
 
 - `ReplicateAddIndexInStateAsync` emits the initial `AddIndex` delta with `State = DeleteOnly`
   (not a single jump to `Public`). Subsequent steps are `ReplicateElementStateAsync(…, Index)`
-  → `ApplyIndexElementState`, which updates `TableSchema.Indexes[i].State` in place and **does
-  not** bump `TableSchema.Version` (indexes aren't part of row layout). `SchemaReplicator` evicts
+  → `ApplyIndexElementState`, which publishes a new `TableSchema.Indexes` list with the entry's
+  new state and **does not** bump `TableSchema.Version` (indexes aren't part of row layout). `SchemaReplicator` evicts
   each node's cached `TableDescriptor` on `SetElementState(Index)` so DML rebuilds with the new
   state.
 - **Backfill** (`CommandExecutor.BackfillIndexEntriesAsync`, which runs `IndexBackfiller`) fires
@@ -2201,7 +2201,9 @@ on an older layout decode with their own version and read `age` with current vis
   for each snapshot, and never edits a list that a statement can hold: statements iterate these
   lists without the schema lock. The snapshots in memory take the new name before the new
   version is published, so a decode plan built for the new version from one of them has the new
-  name. All three syntaxes are exposed exclusively through SQL via
+  name. Every change of `TableSchema.Indexes` (add, drop, rename, state step, comment, foreign-key
+  ownership) likewise publishes a new list by compare-and-swap and never edits a published one.
+  All three syntaxes are exposed exclusively through SQL via
   the `/execute-sql-ddl` route; no typed REST endpoints are added. Forwarding and cluster
   convergence use the existing `ExecuteDdlInTransaction` + replication path.
 - ~~**Ack transport / per-instance tracker.**~~ **Implemented.** `SchemaAckTracker` is now

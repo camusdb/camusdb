@@ -352,8 +352,7 @@ internal sealed class TableIndexAdder
         {
             await database.SystemSchemaSemaphore.WaitAsync().ConfigureAwait(false);
 
-            table.Schema.Indexes ??= [];
-            table.Schema.Indexes.Add(schemaEntry);
+            table.Schema.AddIndex(schemaEntry);
         }
         finally
         {
@@ -438,31 +437,21 @@ internal sealed class TableIndexAdder
         {
             await database.SystemSchemaSemaphore.WaitAsync().ConfigureAwait(false);
 
-            if (table.Schema.Indexes is not null)
-            {
-                for (int i = 0; i < table.Schema.Indexes.Count; i++)
-                {
-                    if (table.Schema.Indexes[i].Id != indexId)
-                        continue;
-
-                    TableIndexSchema old = table.Schema.Indexes[i];
-                    table.Schema.Indexes[i] = new TableIndexSchema(
-                        old.Id!,
-                        old.Name,
-                        old.ColumnIds,
-                        old.Type,
-                        SchemaElementState.Public,
-                        startOffset: "",
-                        columnDirections: old.ColumnDirections,
-                        includeColumnIds: old.IncludeColumnIds,
-                        comment: old.Comment,
-                        ownerConstraintId: old.OwnerConstraintId,
-                        keyExpressions: old.KeyExpressions
-                    );
-                    break;
-                }
-            }
-
+            table.Schema.ReplaceIndexes(
+                ix => ix.Id == indexId,
+                old => new TableIndexSchema(
+                    old.Id!,
+                    old.Name,
+                    old.ColumnIds,
+                    old.Type,
+                    SchemaElementState.Public,
+                    startOffset: "",
+                    columnDirections: old.ColumnDirections,
+                    includeColumnIds: old.IncludeColumnIds,
+                    comment: old.Comment,
+                    ownerConstraintId: old.OwnerConstraintId,
+                    keyExpressions: old.KeyExpressions
+                ));
         }
         finally
         {
