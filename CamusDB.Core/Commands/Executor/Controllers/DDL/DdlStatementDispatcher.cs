@@ -367,7 +367,15 @@ internal sealed class DdlStatementDispatcher
             // A schema statement that changed nothing (CREATE TABLE IF NOT EXISTS on a table that exists)
             // leaves no private schema behind; see DiscardIfEmptyAsync.
             if (tx is not null)
+            {
                 await TransactionSchemaOverlay.DiscardIfEmptyAsync(tx).ConfigureAwait(false);
+
+                // Outside a client's transaction the statement committed its work in DDL transactions of
+                // its own, so the wrapper the transport commits next carries none of it. Marked so that
+                // commit cannot report a completed change as failed; see StatementCommittedApart.
+                if (tx is { IsSessionOwned: false, SchemaChanges: null })
+                    tx.MarkStatementCommittedApart();
+            }
 
             return result;
         }

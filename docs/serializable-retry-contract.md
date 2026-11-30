@@ -228,6 +228,12 @@ access order).
 The `TransactionLifetimeExceeded` error (CADB0505) means the transaction was open for longer than
 `MaxSerializableTransactionLifetimeMs` (default 1 hour). Shorten long-running serializable transactions so they complete within the deadline.
 
+An autocommit schema statement (`DROP TABLE`, `CREATE INDEX`, `ALTER TABLE`, ...) does not get this
+error, however long it runs. The statement commits its work in DDL transactions of its own, so the
+transaction the server wraps around it holds no lock and no write, and the server releases it
+instead of committing it. A statement that also writes rows through that transaction, such as
+`CREATE TABLE ... AS SELECT`, is still bounded by the lifetime.
+
 A wait that is not a conflict has a separate budget. A key whose value is replicating, or
 whose previous writer has committed but not yet settled, answers the store's `WaitingForReplication`.
 This answer is distinct from a lock refusal. No transaction has the key locked, and there is no deadlock

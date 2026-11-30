@@ -350,6 +350,31 @@ public sealed class KvTransaction
     public void MarkSessionOwned() => IsSessionOwned = true;
 
     /// <summary>
+    /// True when the last statement of this transaction was a schema statement that committed its work
+    /// in DDL transactions of its own, and no statement has started since. Only the server-side
+    /// transaction a transport wraps around one autocommit statement is marked
+    /// (<see cref="MarkStatementCommittedApart"/>); a session-owned transaction never is.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="KvTransactionsManager.CommitAsync"/> releases a marked transaction that holds no lock
+    /// and no write instead of committing it, and skips the lifetime check. The statement's outcome is
+    /// already decided, so a wrapper that ran past
+    /// <see cref="CamusDBOptions.MaxSerializableTransactionLifetimeMs"/>, or whose Kahuna session was
+    /// reclaimed meanwhile, must not turn a completed DROP TABLE into an error that a client or a
+    /// retry loop would replay. <see cref="MarkStatementExecuted"/> clears the mark, so a transaction
+    /// reused for another statement commits as usual.
+    /// </remarks>
+    public bool StatementCommittedApart => Volatile.Read(ref statementCommittedApart);
+
+    private bool statementCommittedApart;
+
+    /// <summary>
+    /// Marks this transaction as the wrapper of an autocommit schema statement whose work committed in
+    /// transactions of its own. See <see cref="StatementCommittedApart"/>.
+    /// </summary>
+    internal void MarkStatementCommittedApart() => Volatile.Write(ref statementCommittedApart, true);
+
+    /// <summary>
     /// The schema changes this transaction's DDL statements made, or null. Set by the first DDL
     /// statement of a session-owned transaction when transactional DDL is on, and never replaced; the
     /// commit and the rollback call its hooks. See <see cref="ITransactionSchemaChanges"/>.
@@ -1320,6 +1345,9 @@ public sealed class KvTransaction
         // No lock needed: a bool write is atomic on all .NET-supported architectures, and the
         // flag only transitions false→true (never back), so a torn read is harmless.
         statementExecuted = true;
+
+        // The work of a new statement belongs to this transaction, so its commit is a real one again.
+        Volatile.Write(ref statementCommittedApart, false);
 
         // A new statement starts: the statement snapshot of an earlier SELECT no longer applies. A
         // SELECT opens its own after this call.

@@ -920,6 +920,27 @@ public sealed class KvTransactionsManager : IDisposable
             return mintLocalT?.Invoke(null) ?? tx.TransactionId;
         }
 
+        // The wrapper of an autocommit schema statement that committed its work in DDL transactions of its
+        // own. Holding no lock and no write, it has nothing to commit and no lock whose expiry the lifetime
+        // check guards, so it is released like the read-only case above. Committing it instead could fail
+        // on the lifetime check or on a Kahuna session reclaimed during a long statement, and report a
+        // change that already took effect as failed, which a retry loop then replays.
+        if (tx is { Status: KvTransactionStatus.Active, StatementCommittedApart: true, SchemaChanges: null, HoldsNoLocksOrWrites: true })
+        {
+            tx.Status = KvTransactionStatus.Committed;
+            Untrack(tx);
+            try
+            {
+                using (Diagnostics.QueryStageProfile.MeasureKahuna(Diagnostics.KahunaCallKind.Rollback))
+                    await kahuna.LocateAndRollbackTransaction(tx.Handle, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort: the empty session expires server-side on its own.
+            }
+            return mintLocalT?.Invoke(null) ?? tx.TransactionId;
+        }
+
         // Pre-finalize checks run only on the first attempt (Active). A resumed commit (Finalizing,
         // retrying its handle after a non-terminal MustRetry) has already passed them and must not be
         // diverted — least of all into the lifetime-expiry rollback below, which would abort a commit
