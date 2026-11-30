@@ -40,8 +40,9 @@ public class SignInModel : PageModel
 
         // The same rule the endpoints apply. Serving the page to the network while every panel
         // answers 403 would look like a broken dashboard rather than a closed one.
-        if (!DashboardSession.IsServedTo(options, HttpContext.Connection.RemoteIpAddress))
-            return StatusCode(StatusCodes.Status403Forbidden, DashboardSession.NetworkRefusalMessage);
+        string? notServed = DashboardSession.RefusalFor(options, HttpContext);
+        if (notServed is not null)
+            return StatusCode(StatusCodes.Status403Forbidden, notServed);
 
         if (!options.AuthenticationEnabled)
             return Redirect(DashboardSession.DashboardPage);

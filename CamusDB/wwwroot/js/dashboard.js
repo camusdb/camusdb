@@ -5,22 +5,29 @@
  * file that was distributed with this source code.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * The dashboard's poll loop. Plain JavaScript, no framework, no bundler.
+ * The dashboard: a hash router over eight views, each with its own poll loop.
+ * Plain JavaScript, no framework, no bundler.
  *
- * Five rules shape everything below:
+ * Rules that shape everything below:
  *
- *   1. Each panel owns its own timer and its own failure. One panel that cannot
- *      load must never blank the page or stop its neighbours.
+ *   1. Only the open view polls, plus the top bar's node summary. Leaving a
+ *      view stops its timers. Every open tab multiplies what one poll costs.
  *   2. A hidden tab polls nothing. A dashboard left open on a second monitor
  *      overnight must not keep asking a production node for numbers nobody is
  *      reading.
- *   3. Rates are computed here, not on the server. The engine's counters
- *      accumulate from process start and never reset, and the server holds no
- *      previous sample, so only the browser can subtract two readings.
- *   4. A 403 stops that panel's timer. A privilege does not change between
- *      polls, so retrying is pure waste.
- *   5. Nothing is stored but the theme. The session lives in an HttpOnly cookie
- *      that script cannot read, which is the point of putting it there.
+ *   3. Each view owns its failure. One view that cannot load never blanks the
+ *      page or stops the top bar. A failed poll keeps the last rows and marks
+ *      them stale; a 403 replaces the view with one line and stops asking,
+ *      because a privilege does not change between polls.
+ *   4. Rates are computed here, not on the server. The engine's counters
+ *      accumulate from process start and the server holds no previous sample,
+ *      so only the browser can subtract two readings.
+ *   5. Cancel and kill are the only writes. They are same-origin JSON POSTs,
+ *      confirmed in the drawer first, and the lists refresh at once after.
+ *   6. Nothing is stored but the theme and the sidebar state. The session lives
+ *      in an HttpOnly cookie that script cannot read.
+ *   7. Text from the node is set with textContent, never innerHTML: statement
+ *      text is whatever a client sent.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
@@ -28,21 +35,24 @@
   'use strict';
 
   var MAX_BACKOFF_MS = 30000;
+  var ACTIVITY_INTERVAL_MS = 5000;
+
+  // ── Preferences ──────────────────────────────────────────────────────────
+  // A private window can throw on storage access. A preference that does not
+  // persist is a far smaller problem than a dashboard that fails to load.
+
+  function readPref(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  function writePref(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) { /* ignore */ }
+  }
 
   // ── Theme ────────────────────────────────────────────────────────────────
   // Stamps data-theme on the root element, the same mechanism the documentation
   // site uses. The initial stamp happens in an inline script in the layout so
   // the page never paints the wrong theme first; this only wires the toggle.
-
-  function storedTheme() {
-    try { return localStorage.getItem('camus-theme'); } catch (e) { return null; }
-  }
-
-  function saveTheme(value) {
-    // A private window can throw on write. A theme that does not persist is a
-    // far smaller problem than a dashboard that fails to load.
-    try { localStorage.setItem('camus-theme', value); } catch (e) { /* ignore */ }
-  }
 
   function currentTheme() {
     var stamped = document.documentElement.getAttribute('data-theme');
@@ -62,108 +72,154 @@
     button.addEventListener('click', function () {
       var next = currentTheme() === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      saveTheme(next);
+      writePref('camus-theme', next);
       label();
     });
   }
 
   // ── Fetch ────────────────────────────────────────────────────────────────
 
+  function isDashboardUrl(url) { return url.indexOf('/v1/dashboard/') === 0; }
+
+  function readResponse(url, response) {
+    // A 401 from a dashboard route means the session expired or was revoked,
+    // and nothing on the page works until a new one exists. A 401 from any
+    // other route (the backup list) means that route does not accept the
+    // dashboard's cookie, which signing in again would not change.
+    if (response.status === 401 && isDashboardUrl(url)) {
+      window.location.href = '/SignIn';
+      return Promise.reject({ handled: true });
+    }
+
+    return response.json()
+      .catch(function () { return {}; })
+      .then(function (body) {
+        if (!response.ok) {
+          return Promise.reject({
+            status: response.status,
+            code: body.code,
+            message: body.message || ('Request failed with status ' + response.status),
+          });
+        }
+        return body;
+      });
+  }
+
   function getJson(url) {
     return fetch(url, {
       credentials: 'same-origin',
       headers: { 'Accept': 'application/json' },
-    }).then(function (response) {
-      if (response.status === 401) {
-        // The session expired or was revoked. Nothing on the page will work
-        // again until a new one exists.
-        window.location.href = '/SignIn';
-        return Promise.reject({ handled: true });
-      }
-      return response.json()
-        .catch(function () { return {}; })
-        .then(function (body) {
-          if (!response.ok) {
-            return Promise.reject({
-              status: response.status,
-              code: body.code,
-              message: body.message || ('Request failed with status ' + response.status),
-            });
-          }
-          return body;
-        });
-    });
+    }).then(function (response) { return readResponse(url, response); });
   }
-
-  // ── Panels ───────────────────────────────────────────────────────────────
 
   /**
-   * One self-refreshing panel.
-   *
-   * `render` receives the payload. If it throws, the panel degrades exactly as
-   * a network failure does, so a malformed payload cannot take the page down.
+   * The action routes take a same-origin JSON POST and nothing else. The
+   * browser adds Origin and Sec-Fetch-Site by itself; the JSON content type is
+   * what makes a cross-site copy of this request need a CORS preflight, which
+   * the node never answers.
    */
-  function Panel(options) {
-    this.url = options.url;
-    this.intervalMs = options.intervalMs;
-    this.render = options.render;
-    this.element = options.element;
-    this.timer = null;
-    this.backoffMs = 0;
-    this.stopped = false;
-    this.lastGoodAt = null;
+  function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(function (response) { return readResponse(url, response); });
   }
 
-  Panel.prototype.degrade = function (title, detail) {
-    if (!this.element) return;
-    var age = '';
-    if (this.lastGoodAt !== null) {
-      var seconds = Math.round((Date.now() - this.lastGoodAt) / 1000);
-      age = ' Last reading ' + seconds + 's ago.';
-    }
-    this.element.innerHTML = '';
-    this.element.appendChild(box(title, detail + age));
+  // ── Pollers ──────────────────────────────────────────────────────────────
+
+  var pollers = [];
+
+  /**
+   * One endpoint on a timer, running only while its view is open.
+   *
+   * `intervalMs` 0 loads once per page and never again: configuration does not
+   * change under a running node. A response that arrives after the poller was
+   * stopped or restarted is dropped, so a slow answer from a view the operator
+   * already left never repaints it.
+   */
+  function Poller(options) {
+    this.url = options.url;
+    this.intervalMs = options.intervalMs;
+    this.onData = options.onData;
+    this.onFail = options.onFail;
+    this.timer = null;
+    this.backoffMs = 0;
+    this.active = false;
+    this.stopped = false;
+    this.loaded = false;
+    this.generation = 0;
+    this.inFlight = false;
+    pollers.push(this);
+  }
+
+  Poller.prototype.start = function () {
+    if (this.active) return;
+    this.active = true;
+    if (this.stopped || (this.intervalMs === 0 && this.loaded)) return;
+    this.poll();
   };
 
-  Panel.prototype.poll = function () {
-    var panel = this;
-    if (panel.stopped) return;
+  Poller.prototype.stop = function () {
+    this.active = false;
+    this.generation++;
+    this.inFlight = false;
+    clearTimeout(this.timer);
+    this.timer = null;
+  };
 
-    getJson(panel.url).then(function (body) {
-      panel.backoffMs = 0;
-      panel.lastGoodAt = Date.now();
+  /** Polls now, as after a cancel or kill, without waiting for the timer. */
+  Poller.prototype.refresh = function () {
+    if (!this.active || this.stopped) return;
+    clearTimeout(this.timer);
+    this.generation++;
+    this.inFlight = false;
+    this.poll();
+  };
+
+  Poller.prototype.poll = function () {
+    var self = this;
+    if (!self.active || self.stopped || self.inFlight) return;
+
+    var generation = self.generation;
+    var url = typeof self.url === 'function' ? self.url() : self.url;
+    self.inFlight = true;
+
+    getJson(url).then(function (body) {
+      if (generation !== self.generation) return;
+      self.inFlight = false;
+      self.backoffMs = 0;
+      self.loaded = true;
       try {
-        panel.render(body);
+        self.onData(body);
       } catch (e) {
-        panel.degrade('This panel could not be drawn', 'The node answered, but the answer did not fit the page.');
+        self.onFail({ message: 'The node answered, but the answer did not fit the page.' });
+        if (window.console) window.console.error(e);
       }
-      panel.schedule(panel.intervalMs);
+      if (self.intervalMs > 0) self.schedule(self.intervalMs);
     }).catch(function (failure) {
+      if (generation !== self.generation) return;
+      self.inFlight = false;
       if (failure && failure.handled) return;
 
-      if (failure && failure.status === 403) {
-        // A privilege does not change between polls. Stop asking.
-        panel.stopped = true;
-        panel.degrade('You do not have access to this', failure.message || 'This panel needs a superuser.');
-        return;
-      }
+      // A privilege does not change between polls, and a route that refuses
+      // this session's credential will refuse it again. Stop asking.
+      if (failure && (failure.status === 403 || failure.status === 401)) self.stopped = true;
 
-      panel.degrade('This panel is not refreshing', (failure && failure.message) || 'The node did not answer.');
-      panel.backoffMs = panel.backoffMs ? Math.min(panel.backoffMs * 2, MAX_BACKOFF_MS) : panel.intervalMs;
-      panel.schedule(panel.backoffMs);
+      self.onFail(failure || { message: 'The node did not answer.' });
+      if (self.stopped || self.intervalMs === 0) return;
+
+      self.backoffMs = self.backoffMs ? Math.min(self.backoffMs * 2, MAX_BACKOFF_MS) : self.intervalMs;
+      self.schedule(self.backoffMs);
     });
   };
 
-  Panel.prototype.schedule = function (delayMs) {
-    if (this.stopped) return;
+  Poller.prototype.schedule = function (delayMs) {
     clearTimeout(this.timer);
-    if (document.hidden) return;      // resumed by the visibility handler
+    if (!this.active || this.stopped || document.hidden) return;   // resumed by the visibility handler
     this.timer = setTimeout(this.poll.bind(this), delayMs);
   };
-
-  Panel.prototype.start = function () { this.poll(); };
-
-  Panel.prototype.pause = function () { clearTimeout(this.timer); this.timer = null; };
 
   // ── Rate tracking ────────────────────────────────────────────────────────
 
@@ -202,7 +258,7 @@
     wrap.appendChild(element('span', 'dot dot-warn'));
     var body = element('span');
     body.appendChild(element('strong', null, title));
-    body.appendChild(document.createTextNode(detail));
+    if (detail) body.appendChild(document.createTextNode(detail));
     wrap.appendChild(body);
     return wrap;
   }
@@ -216,6 +272,8 @@
     return wrap;
   }
 
+  function mark(text) { return element('span', 'mark mark-warn', text); }
+
   function bytes(value) {
     if (value === null || value === undefined) return '—';
     var units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -225,7 +283,7 @@
     return (index === 0 ? size : size.toFixed(1)) + ' ' + units[index];
   }
 
-  function duration(totalSeconds) {
+  function uptime(totalSeconds) {
     var days = Math.floor(totalSeconds / 86400);
     var hours = Math.floor((totalSeconds % 86400) / 3600);
     var minutes = Math.floor((totalSeconds % 3600) / 60);
@@ -241,131 +299,867 @@
     });
   }
 
-  function fillTable(container, headers, rows, buildRow) {
-    container.innerHTML = '';
+  /** A duration a reader can compare at a glance: ms below a second, then s, min, h. */
+  function span(ms) {
+    if (ms === null || ms === undefined) return '—';
+    if (ms < 1000) return Math.round(ms) + ' ms';
+    var s = ms / 1000;
+    if (s < 10) return s.toFixed(1) + ' s';
+    if (s < 60) return Math.round(s) + ' s';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + ' min ' + Math.floor(s % 60) + ' s';
+    return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+  }
 
-    if (rows.length === 0) {
-      container.appendChild(box('Nothing to show', 'The node reported no rows.'));
+  /** Wall-clock time from an ISO-8601 UTC stamp, in the reader's zone. */
+  function clockOf(isoUtc) {
+    if (!isoUtc) return '—';
+    var when = new Date(isoUtc);
+    return isNaN(when.getTime()) ? isoUtc : when.toLocaleTimeString();
+  }
+
+  function dateTimeOf(isoUtc) {
+    if (!isoUtc) return '—';
+    var when = new Date(isoUtc);
+    return isNaN(when.getTime()) ? isoUtc : when.toLocaleString();
+  }
+
+  function orDash(value) { return value === null || value === undefined || value === '' ? '—' : String(value); }
+
+  function yesNo(value) { return value ? 'yes' : 'no'; }
+
+  /**
+   * The part of an activity id that tells rows apart. The first ten characters
+   * name the node and process and are the same on every row of one node; the
+   * Node column carries that. The full id is the cell's title.
+   */
+  function shortId(id, prefix) {
+    if (!id) return '—';
+    var dash = id.indexOf('-');
+    var tail = dash >= 0 ? id.slice(dash + 1) : id;
+    if (tail.length > 12) tail = tail.charAt(0) + '…' + tail.slice(-8);
+    return (prefix || '') + tail;
+  }
+
+  function sqlBlock(text, truncated) {
+    var pre = element('pre', 'sql-block', text || '');
+    if (truncated) pre.appendChild(element('span', 'dim', ' … (cut)'));
+    return pre;
+  }
+
+  /** A bordered key / value list. Values are text, or a node for a state, mark or link. */
+  function kv(pairs) {
+    var list = element('dl', 'kv');
+    pairs.forEach(function (pair) {
+      if (!pair) return;
+      var row = element('div');
+      row.appendChild(element('dt', null, pair[0]));
+      var value = element('dd');
+      if (pair[1] && pair[1].nodeType) value.appendChild(pair[1]);
+      else value.textContent = orDash(pair[1]);
+      row.appendChild(value);
+      list.appendChild(row);
+    });
+    return list;
+  }
+
+  function linkButton(text, onClick) {
+    var button = element('button', 'link-btn', text);
+    button.type = 'button';
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  function td(className, text, title) {
+    var cell = element('td', className, text);
+    if (title) cell.title = title;
+    return cell;
+  }
+
+  // ── Captured / stale marker ──────────────────────────────────────────────
+  // Every list says when its rows were read. A failed poll keeps the rows and
+  // turns this marker amber, so stale numbers never pass for live ones.
+
+  function setCaptured(target, at, stale) {
+    if (!target) return;
+    if (at) target.dataset.at = String(at);
+    target.dataset.stale = stale ? '1' : '';
+    paintCaptured(target);
+  }
+
+  function paintCaptured(target) {
+    var at = Number(target.dataset.at || 0);
+    var stale = target.dataset.stale === '1';
+    target.classList.toggle('stale', stale);
+    if (!at) {
+      target.textContent = stale ? 'Not refreshing' : '';
+      return;
+    }
+    var seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+    var age = seconds < 2 ? 'just now' : seconds + ' s ago';
+    target.textContent = stale ? 'Not refreshing · last reading ' + age : 'Captured ' + age;
+  }
+
+  setInterval(function () {
+    if (document.hidden) return;
+    var marks = document.querySelectorAll('.view:not([hidden]) [data-at]');
+    for (var i = 0; i < marks.length; i++) paintCaptured(marks[i]);
+  }, 1000);
+
+  // ── Refusal of a whole view ──────────────────────────────────────────────
+
+  /** Replaces a view's body with one line, for a 403 or a refused credential. */
+  function refuseView(body, title, detail) {
+    if (!body) return;
+    var line = body.querySelector(':scope > .view-refusal');
+    if (!line) {
+      line = element('div', 'view-refusal');
+      body.insertBefore(line, body.firstChild);
+    }
+    line.innerHTML = '';
+    line.appendChild(box(title, detail ? ' ' + detail : ''));
+    body.classList.add('refused');
+  }
+
+  // ── List view: table, search, sort, selection, drawer ────────────────────
+
+  function compareValues(a, b) {
+    var aNull = a === null || a === undefined || a === '';
+    var bNull = b === null || b === undefined || b === '';
+    if (aNull || bNull) return aNull === bNull ? 0 : (aNull ? -1 : 1);
+    if (typeof a === 'number' && typeof b === 'number') return a - b;
+    if (typeof a === 'boolean') return (a ? 1 : 0) - (b ? 1 : 0);
+    return String(a).localeCompare(String(b));
+  }
+
+  /**
+   * One sortable, searchable table with a detail drawer for the selected row.
+   *
+   * The drawer follows its row id across polls. When the id is gone it says
+   * the row has ended and drops its actions, but keeps the last values it
+   * showed, and the outcome line of an action stays visible.
+   *
+   * Actions are confirmed in the drawer, never in a modal: the confirm block
+   * states what ends and what is rolled back, with a danger button and Keep.
+   * Esc keeps. While the request runs, both buttons are disabled.
+   */
+  function ListView(options) {
+    this.noun = options.noun;
+    this.host = options.table;
+    this.split = options.table.closest('.split');
+    this.drawerEl = options.drawer;
+    this.columns = options.columns;
+    this.rowId = options.rowId;
+    this.searchText = options.searchText;
+    this.sortKey = options.sort ? options.sort.key : null;
+    this.sortDir = options.sort ? options.sort.dir : 'asc';
+    this.isErrorRow = options.isErrorRow || function () { return false; };
+    this.errorText = options.errorText || function () { return ''; };
+    this.rowClass = options.rowClass || null;
+    this.titleOf = options.titleOf || null;
+    this.renderBody = options.renderBody;
+    this.bodyKey = options.bodyKey || function (row) { return JSON.stringify(row); };
+    this.actions = options.actions || null;
+    this.onRoute = options.onRoute || null;
+    this.emptyTitle = options.emptyTitle;
+    this.emptyText = options.emptyText;
+
+    this.rows = [];
+    this.visible = [];
+    this.query = '';
+    this.hasData = false;
+    this.message = null;
+    this.selectedId = null;
+    this.open = false;
+    this.lastRow = null;
+    this.capturedAt = null;
+    this.stale = false;
+    this.action = null;
+
+    this.bodySig = null;
+    this.actionSig = null;
+    this.noticeSig = null;
+
+    this.buildDrawer();
+  }
+
+  ListView.prototype.column = function (key) {
+    for (var i = 0; i < this.columns.length; i++) if (this.columns[i].key === key) return this.columns[i];
+    return null;
+  };
+
+  ListView.prototype.shownColumns = function () {
+    return this.columns.filter(function (column) { return !column.visible || column.visible(); });
+  };
+
+  ListView.prototype.find = function (id) {
+    for (var i = 0; i < this.rows.length; i++) if (this.rowId(this.rows[i]) === id) return this.rows[i];
+    return null;
+  };
+
+  /** New rows from a poll. `stale` keeps them but marks them as an old reading. */
+  ListView.prototype.setRows = function (rows, capturedAt) {
+    this.rows = rows || [];
+    this.hasData = true;
+    this.message = null;
+    this.capturedAt = capturedAt || Date.now();
+    this.stale = false;
+    this.render();
+  };
+
+  ListView.prototype.markStale = function () {
+    this.stale = true;
+    this.paintDrawerHead();
+  };
+
+  /** Replaces the table with one message box, e.g. a disabled collector. */
+  ListView.prototype.setMessage = function (node) {
+    this.message = node;
+    this.hasData = true;
+    this.rows = [];
+    this.render();
+  };
+
+  ListView.prototype.setQuery = function (query) {
+    this.query = query || '';
+    this.render();
+  };
+
+  ListView.prototype.render = function () {
+    var self = this;
+    var query = this.query.trim().toLowerCase();
+    var filtered = query
+      ? this.rows.filter(function (row) { return self.searchText(row).toLowerCase().indexOf(query) >= 0; })
+      : this.rows.slice();
+
+    var column = this.sortKey ? this.column(this.sortKey) : null;
+    if (column) {
+      var direction = this.sortDir === 'desc' ? -1 : 1;
+      // Stable: rows that compare equal keep the server's order.
+      filtered = filtered
+        .map(function (row, index) { return { row: row, index: index }; })
+        .sort(function (a, b) {
+          var errorFirst = (self.isErrorRow(b.row) ? 1 : 0) - (self.isErrorRow(a.row) ? 1 : 0);
+          if (errorFirst !== 0) return errorFirst;
+          var compared = compareValues(column.value(a.row), column.value(b.row));
+          return compared !== 0 ? compared * direction : a.index - b.index;
+        })
+        .map(function (entry) { return entry.row; });
+    }
+    this.visible = filtered;
+
+    this.host.innerHTML = '';
+
+    if (this.message) {
+      this.host.appendChild(this.message);
+    } else if (!this.hasData) {
+      this.host.appendChild(element('p', 'loading', 'Reading…'));
+    } else if (this.rows.length === 0) {
+      this.host.appendChild(box(this.emptyTitle, this.emptyText ? ' ' + this.emptyText : ''));
+    } else if (filtered.length === 0) {
+      this.host.appendChild(box('No row matches the search', ' Clear the search to see all ' + this.rows.length + '.'));
+    } else {
+      this.host.appendChild(this.buildTable(filtered));
+    }
+
+    this.paintDrawer();
+  };
+
+  ListView.prototype.buildTable = function (rows) {
+    var self = this;
+    var columns = this.shownColumns();
+    var table = element('table', 'list');
+    var head = element('thead');
+    var headRow = element('tr');
+
+    columns.forEach(function (column) {
+      var th = element('th', column.align === 'right' ? 'r' : null);
+      th.scope = 'col';
+      var sorted = self.sortKey === column.key;
+      th.setAttribute('aria-sort', sorted ? (self.sortDir === 'desc' ? 'descending' : 'ascending') : 'none');
+
+      var button = element('button', 'sort-btn', column.label);
+      button.type = 'button';
+      button.appendChild(element('span', 'sort-arrow', sorted ? (self.sortDir === 'desc' ? '▾' : '▴') : ''));
+      button.addEventListener('click', function () {
+        if (self.sortKey === column.key) {
+          self.sortDir = self.sortDir === 'desc' ? 'asc' : 'desc';
+        } else {
+          self.sortKey = column.key;
+          self.sortDir = column.firstDir || 'asc';
+        }
+        self.render();
+      });
+      th.appendChild(button);
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+
+    var body = element('tbody');
+    rows.forEach(function (row) {
+      var id = self.rowId(row);
+      var tr = element('tr', 'selectable');
+      tr.dataset.id = id;
+      tr.setAttribute('aria-selected', id === self.selectedId ? 'true' : 'false');
+      if (id === self.selectedId) tr.classList.add('selected');
+
+      if (self.isErrorRow(row)) {
+        tr.classList.add('error-row');
+        var cell = element('td');
+        cell.colSpan = columns.length;
+        cell.appendChild(stateSpan('bad', self.errorText(row)));
+        tr.appendChild(cell);
+      } else {
+        if (self.rowClass) {
+          var extra = self.rowClass(row);
+          if (extra) tr.classList.add(extra);
+        }
+        columns.forEach(function (column) { tr.appendChild(column.cell(row)); });
+      }
+
+      tr.addEventListener('click', function () { self.select(id, true); });
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    return table;
+  };
+
+  ListView.prototype.paintSelection = function (reveal) {
+    var rows = this.host.querySelectorAll('tbody tr');
+    for (var i = 0; i < rows.length; i++) {
+      var selected = rows[i].dataset.id === this.selectedId;
+      rows[i].classList.toggle('selected', selected);
+      rows[i].setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected && reveal) this.reveal(rows[i]);
+    }
+  };
+
+  /**
+   * Scrolls the table frame vertically so a row moved to by the keyboard is in
+   * view below the sticky header. Never sideways: a narrowed table would lose
+   * its first columns, and scrollIntoView scrolls both ways.
+   */
+  ListView.prototype.reveal = function (row) {
+    var frame = this.host.getBoundingClientRect();
+    var box = row.getBoundingClientRect();
+    var head = this.host.querySelector('thead');
+    var top = frame.top + (head ? head.offsetHeight : 0);
+    if (box.top < top) this.host.scrollTop -= top - box.top;
+    else if (box.bottom > frame.bottom) this.host.scrollTop += box.bottom - frame.bottom;
+  };
+
+  /** Selects a row; `open` also opens the drawer. The hash follows unless `fromRoute`. */
+  ListView.prototype.select = function (id, open, fromRoute, reveal) {
+    if (id !== this.selectedId) {
+      this.action = null;
+      this.lastRow = null;
+    }
+    this.selectedId = id;
+    if (open) this.open = true;
+    this.paintSelection(reveal);
+    this.paintDrawer();
+    if (!fromRoute && this.onRoute) this.onRoute(this.open ? id : null);
+  };
+
+  ListView.prototype.move = function (delta) {
+    if (this.visible.length === 0) return;
+    var index = -1;
+    for (var i = 0; i < this.visible.length; i++) {
+      if (this.rowId(this.visible[i]) === this.selectedId) { index = i; break; }
+    }
+    var next = index < 0 ? (delta > 0 ? 0 : this.visible.length - 1) : Math.min(this.visible.length - 1, Math.max(0, index + delta));
+    this.select(this.rowId(this.visible[next]), this.open, false, true);
+  };
+
+  ListView.prototype.openSelected = function () {
+    if (this.selectedId === null && this.visible.length > 0) this.selectedId = this.rowId(this.visible[0]);
+    if (this.selectedId !== null) this.select(this.selectedId, true);
+  };
+
+  ListView.prototype.closeDrawer = function (fromRoute) {
+    if (!this.open) return;
+    this.open = false;
+    this.action = null;
+    this.paintDrawer();
+    if (!fromRoute && this.onRoute) this.onRoute(null);
+    this.host.focus({ preventScroll: true });
+  };
+
+  /** The route named a row (or none): open its drawer, or close. */
+  ListView.prototype.applyRouteId = function (id) {
+    if (id) this.select(id, true, true);
+    else if (this.open) this.closeDrawer(true);
+  };
+
+  ListView.prototype.buildDrawer = function () {
+    var self = this;
+    var drawer = this.drawerEl;
+    drawer.innerHTML = '';
+
+    var head = element('div', 'drawer-head');
+    this.prevButton = element('button', 'btn-icon', '↑');
+    this.prevButton.type = 'button';
+    this.prevButton.setAttribute('aria-label', 'Previous ' + this.noun);
+    this.prevButton.addEventListener('click', function () { self.move(-1); });
+    this.nextButton = element('button', 'btn-icon', '↓');
+    this.nextButton.type = 'button';
+    this.nextButton.setAttribute('aria-label', 'Next ' + this.noun);
+    this.nextButton.addEventListener('click', function () { self.move(1); });
+    this.positionEl = element('span', 'drawer-pos dim');
+    var close = element('button', 'btn-icon drawer-close', '✕');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Close details');
+    close.addEventListener('click', function () { self.closeDrawer(); });
+    head.appendChild(this.prevButton);
+    head.appendChild(this.nextButton);
+    head.appendChild(this.positionEl);
+    head.appendChild(close);
+
+    var title = element('div', 'drawer-title');
+    var titleText = element('div', 'drawer-title-text');
+    this.titleEl = element('h2', 'key');
+    this.capturedEl = element('span', 'captured');
+    titleText.appendChild(this.titleEl);
+    titleText.appendChild(this.capturedEl);
+    this.actionsEl = element('div', 'drawer-actions');
+    title.appendChild(titleText);
+    title.appendChild(this.actionsEl);
+
+    this.noticeEl = element('div', 'drawer-notice');
+    this.noticeEl.setAttribute('aria-live', 'polite');
+    this.bodyEl = element('div', 'drawer-body');
+
+    drawer.appendChild(head);
+    drawer.appendChild(title);
+    drawer.appendChild(this.noticeEl);
+    drawer.appendChild(this.bodyEl);
+  };
+
+  ListView.prototype.current = function () {
+    var row = this.find(this.selectedId);
+    var ended = this.hasData && !this.message && !row;
+    if (row) this.lastRow = row;
+    return { row: row || this.lastRow, ended: ended };
+  };
+
+  ListView.prototype.paintDrawerHead = function () {
+    if (!this.open) return;
+    setCaptured(this.capturedEl, this.capturedAt, this.stale);
+  };
+
+  ListView.prototype.paintDrawer = function () {
+    var showing = this.open && this.selectedId !== null;
+    this.drawerEl.hidden = !showing;
+    if (this.split) this.split.classList.toggle('has-drawer', showing);
+    if (!showing) {
+      this.bodySig = this.actionSig = this.noticeSig = null;
       return;
     }
 
-    var table = element('table');
-    var thead = element('thead');
-    var headRow = element('tr');
-    headers.forEach(function (header) {
-      var cell = element('th', header.align === 'right' ? 'r' : null, header.label);
-      headRow.appendChild(cell);
-    });
-    thead.appendChild(headRow);
-    table.appendChild(thead);
+    var state = this.current();
+    var row = state.row;
 
-    var tbody = element('tbody');
-    rows.forEach(function (row, index) { tbody.appendChild(buildRow(row, index)); });
-    table.appendChild(tbody);
-    container.appendChild(table);
+    this.titleEl.textContent = row && this.titleOf ? this.titleOf(row) : this.selectedId;
+    this.titleEl.title = this.selectedId;
+    this.paintDrawerHead();
+
+    var index = -1;
+    for (var i = 0; i < this.visible.length; i++) {
+      if (this.rowId(this.visible[i]) === this.selectedId) { index = i; break; }
+    }
+    this.positionEl.textContent = index >= 0 ? (index + 1) + ' of ' + this.visible.length : '';
+    this.prevButton.disabled = this.visible.length === 0 || index === 0;
+    this.nextButton.disabled = this.visible.length === 0 || index === this.visible.length - 1;
+
+    var bodySig = (row ? this.bodyKey(row) : '') + '|' + state.ended + '|' + this.hasData;
+    if (bodySig !== this.bodySig) {
+      this.bodySig = bodySig;
+      this.bodyEl.innerHTML = '';
+      this.drawerEl.classList.toggle('ended', state.ended);
+      if (row) this.renderBody(row, this.bodyEl);
+      else if (!this.hasData) this.bodyEl.appendChild(element('p', 'loading', 'Reading…'));
+    }
+
+    this.paintActions(row, state.ended);
+    this.paintNotice(state.ended);
+  };
+
+  ListView.prototype.actionDefs = function (row, ended) {
+    if (!row || ended || !this.actions || this.isErrorRow(row)) return [];
+    return this.actions(row) || [];
+  };
+
+  ListView.prototype.paintActions = function (row, ended) {
+    var self = this;
+    // A confirm or a request in progress owns the buttons until it ends.
+    if (this.action && (this.action.confirming || this.action.busy)) return;
+
+    var defs = this.actionDefs(row, ended);
+    var sig = this.selectedId + '|' + defs.map(function (def) {
+      return def.key + ':' + def.available + ':' + (def.reason || '');
+    }).join('|');
+    if (sig === this.actionSig) return;
+    this.actionSig = sig;
+
+    this.actionsEl.innerHTML = '';
+    defs.forEach(function (def) {
+      if (def.available) {
+        var button = element('button', 'btn-danger', def.label);
+        button.type = 'button';
+        button.dataset.key = def.key;
+        button.addEventListener('click', function () { self.beginConfirm(def.key); });
+        self.actionsEl.appendChild(button);
+      } else if (def.reason) {
+        self.actionsEl.appendChild(element('span', 'action-reason dim', def.reason));
+      }
+    });
+  };
+
+  ListView.prototype.beginConfirm = function (key) {
+    this.action = { key: key, confirming: true, busy: false, outcome: null };
+    this.noticeSig = null;
+    // The confirm block holds the only live action button until it closes.
+    var buttons = this.actionsEl.querySelectorAll('button');
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+    this.paintDrawer();
+    var keep = this.noticeEl.querySelector('.confirm-keep');
+    if (keep) keep.focus();
+  };
+
+  /** Esc, or the Keep button: the confirm closes and nothing is sent. */
+  ListView.prototype.keep = function () {
+    if (!this.action || !this.action.confirming || this.action.busy) return;
+    var key = this.action.key;
+    this.action = null;
+    this.actionSig = null;
+    this.noticeSig = null;
+    this.paintDrawer();
+    var button = this.actionsEl.querySelector('[data-key="' + key + '"]');
+    if (button) button.focus();
+  };
+
+  ListView.prototype.confirmAction = function () {
+    var self = this;
+    var state = this.current();
+    var defs = this.actionDefs(state.row, state.ended);
+    var def = null;
+    for (var i = 0; i < defs.length; i++) if (defs[i].key === this.action.key) def = defs[i];
+    if (!def || !def.available) {
+      this.action = { key: this.action.key, confirming: false, busy: false,
+        outcome: { tone: 'warn', text: 'This ' + this.noun + ' changed before the request was sent. Nothing was sent.' } };
+      this.actionSig = this.noticeSig = null;
+      this.paintDrawer();
+      return;
+    }
+
+    var selected = this.selectedId;
+    this.action.busy = true;
+    this.noticeSig = null;
+    this.paintNotice(state.ended);
+
+    def.run(state.row).then(function (outcome) {
+      if (self.selectedId !== selected) return;
+      self.action = { key: def.key, confirming: false, busy: false, outcome: outcome };
+      self.actionSig = self.noticeSig = null;
+      self.paintDrawer();
+      var actions = self.actionsEl.querySelector('button');
+      if (actions) actions.focus();
+      else self.drawerEl.querySelector('.drawer-close').focus();
+    });
+  };
+
+  ListView.prototype.paintNotice = function (ended) {
+    var self = this;
+    var action = this.action;
+    var sig = (action ? [action.key, action.confirming, action.busy, action.outcome ? action.outcome.text : ''].join('|') : '') + '|' + ended;
+    if (sig === this.noticeSig) return;
+    this.noticeSig = sig;
+
+    this.noticeEl.innerHTML = '';
+
+    if (action && action.confirming) {
+      var state = this.current();
+      var defs = this.actionDefs(state.row, state.ended);
+      var def = null;
+      for (var i = 0; i < defs.length; i++) if (defs[i].key === action.key) def = defs[i];
+
+      var block = element('div', 'confirm');
+      block.setAttribute('role', 'group');
+      block.setAttribute('aria-label', 'Confirm');
+      if (def) {
+        block.appendChild(element('strong', null, def.confirm.title));
+        def.confirm.lines.forEach(function (line) { block.appendChild(element('p', null, line)); });
+      } else {
+        block.appendChild(element('strong', null, 'This ' + this.noun + ' has ended. Nothing will be sent.'));
+      }
+
+      var buttons = element('div', 'confirm-buttons');
+      if (def) {
+        var go = element('button', 'btn-danger btn-danger-solid confirm-go', action.busy ? 'Sending…' : def.confirm.button);
+        go.type = 'button';
+        go.disabled = action.busy;
+        go.addEventListener('click', function () { self.confirmAction(); });
+        buttons.appendChild(go);
+      }
+      var keep = element('button', 'btn-quiet confirm-keep', 'Keep');
+      keep.type = 'button';
+      keep.disabled = action.busy;
+      keep.addEventListener('click', function () { self.keep(); });
+      buttons.appendChild(keep);
+      block.appendChild(buttons);
+      this.noticeEl.appendChild(block);
+    } else if (action && action.outcome) {
+      var line = element('div', 'outcome outcome-' + action.outcome.tone);
+      line.appendChild(element('span', 'dot dot-' + (action.outcome.tone === 'ok' ? 'ok' : action.outcome.tone === 'bad' ? 'bad' : 'warn')));
+      line.appendChild(element('span', null, action.outcome.text));
+      this.noticeEl.appendChild(line);
+    }
+
+    if (ended) {
+      this.noticeEl.appendChild(element('p', 'ended-line', 'This ' + this.noun + ' is no longer listed: it has ended. The values below are the last ones read.'));
+    }
+  };
+
+  // ── Router ───────────────────────────────────────────────────────────────
+
+  var VIEW_NAMES = ['overview', 'activity', 'slow-queries', 'metrics', 'cluster', 'databases', 'backups', 'settings'];
+  var TABS = { activity: ['transactions', 'statements'], settings: ['variables', 'overlay'] };
+
+  function parseHash() {
+    var raw = (window.location.hash || '').replace(/^#\/?/, '');
+    var parts = raw.split('/').map(function (part) {
+      try { return decodeURIComponent(part); } catch (e) { return part; }
+    });
+
+    var view = parts[0];
+    if (VIEW_NAMES.indexOf(view) < 0) return { view: 'overview', tab: null, id: null, unknown: raw !== '' && raw !== 'overview' };
+
+    var tabs = TABS[view];
+    if (tabs) {
+      var named = tabs.indexOf(parts[1]) >= 0;
+      return { view: view, tab: named ? parts[1] : tabs[0], id: named && parts[2] ? parts.slice(2).join('/') : null };
+    }
+    return { view: view, tab: null, id: parts[1] ? parts.slice(1).join('/') : null };
   }
 
-  // ── Wiring ───────────────────────────────────────────────────────────────
+  function hashFor(route) {
+    var hash = '#/' + route.view;
+    if (route.tab) hash += '/' + route.tab;
+    if (route.id) hash += '/' + encodeURIComponent(route.id);
+    return hash;
+  }
 
-  document.addEventListener('DOMContentLoaded', function () {
-    wireTheme();
+  var views = {};
+  var currentRoute = null;
 
-    var root = document.getElementById('dashboard');
-    if (!root) return;                                   // the sign-in page
+  /**
+   * The drawer's row lives in the hash, so a reload or a shared link reopens
+   * it. Selecting a row replaces the history entry instead of adding one: Back
+   * goes to the previous view, not through every row the arrow keys visited.
+   */
+  function replaceRouteId(view, tab, id) {
+    if (!currentRoute || currentRoute.view !== view) return;
+    currentRoute = { view: view, tab: tab, id: id };
+    window.history.replaceState(null, '', hashFor(currentRoute));
+  }
 
-    var panels = [];
-    var rates = new RateTracker();
+  function route() {
+    var next = parseHash();
+    if (next.unknown) {
+      window.history.replaceState(null, '', '#/overview');
+    }
 
-    // Summary: identity and load. Its refresh interval comes from the node, so
-    // an operator can slow a busy one down without shipping a new page.
-    var summaryPanel = new Panel({
-      url: '/v1/dashboard/summary',
-      intervalMs: 2000,
-      element: document.getElementById('band-body'),
-      render: function (body) {
-        summaryPanel.intervalMs = (body.refreshSeconds || 2) * 1000;
-        renderSummary(body);
-      },
+    var previous = currentRoute;
+    var viewChanged = !previous || previous.view !== next.view;
+    currentRoute = next;
+
+    if (viewChanged) {
+      if (previous && views[previous.view]) {
+        views[previous.view].section.hidden = true;
+        views[previous.view].deactivate();
+      }
+
+      var target = views[next.view];
+      target.section.hidden = false;
+
+      var links = document.querySelectorAll('.side-nav a');
+      for (var i = 0; i < links.length; i++) {
+        if (links[i].dataset.view === next.view) links[i].setAttribute('aria-current', 'page');
+        else links[i].removeAttribute('aria-current');
+      }
+
+      target.activate();
+      document.title = target.title + ' · CamusDB';
+
+      // Move focus to the new view's heading on navigation, not on first load.
+      if (previous) {
+        var heading = target.section.querySelector('h1');
+        if (heading) {
+          heading.tabIndex = -1;
+          heading.focus({ preventScroll: true });
+        }
+        window.scrollTo(0, 0);
+      }
+    }
+
+    views[next.view].applyRoute(next);
+    closeSideIfOverlay();
+  }
+
+  function activeView() { return currentRoute ? views[currentRoute.view] : null; }
+
+  // ── Sidebar ──────────────────────────────────────────────────────────────
+
+  var narrow = window.matchMedia('(max-width: 900px)');
+
+  function sideToggle() { return document.getElementById('side-toggle'); }
+
+  function paintSideToggle() {
+    var button = sideToggle();
+    if (!button) return;
+    var expanded = narrow.matches
+      ? document.getElementById('app').classList.contains('side-open')
+      : document.documentElement.getAttribute('data-side') !== 'collapsed';
+    button.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    button.setAttribute('aria-label', narrow.matches
+      ? (expanded ? 'Close the sidebar' : 'Open the sidebar')
+      : (expanded ? 'Collapse the sidebar' : 'Expand the sidebar'));
+  }
+
+  function closeSideIfOverlay() {
+    var app = document.getElementById('app');
+    if (!app || !app.classList.contains('side-open')) return false;
+    app.classList.remove('side-open');
+    document.getElementById('side-backdrop').hidden = true;
+    paintSideToggle();
+    return true;
+  }
+
+  function wireSidebar() {
+    var button = sideToggle();
+    if (!button) return;
+
+    button.addEventListener('click', function () {
+      if (narrow.matches) {
+        var app = document.getElementById('app');
+        var open = !app.classList.contains('side-open');
+        app.classList.toggle('side-open', open);
+        document.getElementById('side-backdrop').hidden = !open;
+        if (open) {
+          var first = document.querySelector('.side-nav a[aria-current]') || document.querySelector('.side-nav a');
+          if (first) first.focus();
+        }
+      } else {
+        var collapsed = document.documentElement.getAttribute('data-side') === 'collapsed';
+        if (collapsed) document.documentElement.removeAttribute('data-side');
+        else document.documentElement.setAttribute('data-side', 'collapsed');
+        writePref('camus-side', collapsed ? 'expanded' : 'collapsed');
+      }
+      paintSideToggle();
     });
-    panels.push(summaryPanel);
 
-    var metricsPanel = new Panel({
-      url: '/v1/dashboard/metrics',
-      intervalMs: 5000,
-      element: document.getElementById('metrics-body'),
-      render: function (body) { renderMetrics(body, rates); },
+    document.getElementById('side-backdrop').addEventListener('click', closeSideIfOverlay);
+
+    var onChange = function () { closeSideIfOverlay(); paintSideToggle(); };
+    if (narrow.addEventListener) narrow.addEventListener('change', onChange);
+    else if (narrow.addListener) narrow.addListener(onChange);
+    paintSideToggle();
+  }
+
+  // ── Keyboard ─────────────────────────────────────────────────────────────
+
+  function wireKeyboard() {
+    document.addEventListener('keydown', function (event) {
+      var target = event.target;
+      var typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' || target.isContentEditable);
+      var view = activeView();
+      var list = view && view.list ? view.list() : null;
+
+      if (event.key === 'Escape') {
+        if (closeSideIfOverlay()) { event.preventDefault(); return; }
+        if (list && list.action && list.action.confirming) {
+          list.keep();
+          event.preventDefault();
+          return;
+        }
+        if (typing && target.value) return;            // the browser clears the search box
+        if (list && list.open) {
+          list.closeDrawer();
+          event.preventDefault();
+        }
+        return;
+      }
+
+      if (typing || event.altKey || event.ctrlKey || event.metaKey) return;
+
+      if (event.key === '/') {
+        var search = view && view.search;
+        if (search) {
+          search.focus();
+          search.select();
+          event.preventDefault();
+        }
+        return;
+      }
+
+      if (!list) return;
+      if (list.action && list.action.confirming) return;
+
+      if (event.key === 'ArrowDown' || event.key === 'j') {
+        list.move(1);
+        event.preventDefault();
+      } else if (event.key === 'ArrowUp' || event.key === 'k') {
+        list.move(-1);
+        event.preventDefault();
+      } else if (event.key === 'Enter') {
+        // Enter on a button, link or tab keeps its own meaning; anywhere else it opens the drawer.
+        if (!(target.closest && target.closest('a, button, input, select, textarea, [role="tab"]'))) {
+          list.openSelected();
+          event.preventDefault();
+        }
+      }
     });
-    panels.push(metricsPanel);
+  }
 
-    var clusterPanel = new Panel({
-      url: '/v1/dashboard/cluster',
-      intervalMs: 10000,
-      element: document.getElementById('cluster-body'),
-      render: renderCluster,
-    });
-    panels.push(clusterPanel);
+  // ── Shared state ─────────────────────────────────────────────────────────
 
-    var databasesPanel = new Panel({
-      url: '/v1/dashboard/databases',
-      intervalMs: 30000,
-      element: document.getElementById('databases-body'),
-      render: renderDatabases,
-    });
-    panels.push(databasesPanel);
+  var summary = null;                    // the last /v1/dashboard/summary payload
 
-    var backupsPanel = new Panel({
-      url: '/v1/backups',
-      intervalMs: 60000,
-      element: document.getElementById('backups-body'),
-      render: renderBackups,
-    });
-    panels.push(backupsPanel);
+  // ── Top bar and node band ────────────────────────────────────────────────
 
-    var slowQueriesPanel = new Panel({
-      url: '/v1/dashboard/slow-queries',
-      intervalMs: 15000,
-      element: document.getElementById('slow-queries-body'),
-      render: renderSlowQueries,
-    });
-    panels.push(slowQueriesPanel);
+  function statusOf(body) {
+    if (body.commitStalled) return stateSpan('bad', 'Replication stalled');
+    if (body.ready) return stateSpan('ok', 'Ready');
+    if (body.initialized) return stateSpan('warn', 'Not serving');
+    return stateSpan('warn', 'Starting');
+  }
 
-    // Configuration does not change under a running node, so it loads once.
-    var configPanel = new Panel({
-      url: '/v1/dashboard/config',
-      intervalMs: 0,
-      element: document.getElementById('config-body'),
-      render: function (body) { renderConfig(body); configPanel.stopped = true; },
-    });
-    panels.push(configPanel);
+  function renderTopBar(body) {
+    document.getElementById('top-endpoint').textContent = body.localEndpoint || 'this node';
 
-    panels.forEach(function (panel) { panel.start(); });
+    var role = document.getElementById('top-role');
+    role.innerHTML = '';
+    if (body.localRole) role.appendChild(element('span', 'pill', body.localRole));
 
-    // A background tab polls nothing at all.
-    document.addEventListener('visibilitychange', function () {
-      panels.forEach(function (panel) {
-        if (document.hidden) panel.pause();
-        else if (!panel.stopped) panel.poll();
-      });
-    });
+    var status = document.getElementById('top-status');
+    status.innerHTML = '';
+    status.appendChild(statusOf(body));
 
-    wireSignOut();
-  });
+    var user = document.getElementById('top-user');
+    if (user) user.textContent = body.signedInAs || '';
 
-  // ── Panel renderers ──────────────────────────────────────────────────────
+    var version = document.getElementById('side-version');
+    if (version) version.textContent = body.version ? 'Version ' + body.version : '';
+  }
 
-  function renderSummary(body) {
+  function renderBand(body) {
     var head = document.getElementById('band-head');
     head.innerHTML = '';
-
-    var title = element('h1', null, body.localEndpoint || 'this node');
-    head.appendChild(title);
-
+    head.appendChild(element('h1', null, body.localEndpoint || 'this node'));
     if (body.localRole) head.appendChild(element('span', 'pill', body.localRole));
-
-    if (body.commitStalled) head.appendChild(stateSpan('bad', 'Replication stalled'));
-    else if (body.ready) head.appendChild(stateSpan('ok', 'Ready'));
-    else if (body.initialized) head.appendChild(stateSpan('warn', 'Not serving'));
-    else head.appendChild(stateSpan('warn', 'Starting'));
+    head.appendChild(statusOf(body));
 
     var meta = document.getElementById('band-meta');
     meta.innerHTML = '';
@@ -373,13 +1167,13 @@
       ['Cluster mode', body.clusterMode ? 'on' : 'off'],
       ['Authentication', body.authenticationEnabled ? 'on' : 'off'],
       ['Version', body.version || 'unknown'],
-      ['Uptime', duration(body.uptimeSeconds || 0)],
+      ['Uptime', uptime(body.uptimeSeconds || 0)],
       ['Data directory', body.dataDirectory || 'unset'],
     ].forEach(function (pair) {
-      var span = element('span');
-      span.appendChild(document.createTextNode(pair[0] + ' '));
-      span.appendChild(element('b', null, pair[1]));
-      meta.appendChild(span);
+      var item = element('span');
+      item.appendChild(document.createTextNode(pair[0] + ' '));
+      item.appendChild(element('b', null, pair[1]));
+      meta.appendChild(item);
     });
 
     var strip = document.getElementById('band-strip');
@@ -398,313 +1192,1171 @@
     });
   }
 
-  function renderMetrics(body, rates) {
-    var container = document.getElementById('metrics-body');
-    container.innerHTML = '';
+  function renderClusterTile(body) {
+    var value = document.getElementById('tile-cluster');
+    var note = document.getElementById('tile-cluster-note');
+    value.innerHTML = '';
+    value.appendChild(statusOf(body));
+    note.textContent = body.clusterMode
+      ? (body.localRole || 'Member') + ' · ' + number(body.hostedPartitions) + ' hosted partitions'
+      : 'Single node';
+  }
 
-    document.getElementById('metrics-node').textContent =
-      body.node ? 'Node ' + body.node : 'This node';
+  function summaryFailed(failure) {
+    var status = document.getElementById('top-status');
+    status.innerHTML = '';
+    status.appendChild(stateSpan('warn', 'Not answering'));
+    status.title = (failure && failure.message) || 'The node did not answer.';
+  }
 
-    if (!body.metricsEnabled) {
-      container.appendChild(box(
-        'Engine metrics are switched off',
-        ' Set engine_metrics_enabled to true and restart the node to collect them.'));
-      return;
-    }
+  // ── Overview ─────────────────────────────────────────────────────────────
 
-    if (!body.rows || body.rows.length === 0) {
-      container.appendChild(box(
-        'No instrument has recorded yet',
-        ' Numbers appear once the node handles its first work.'));
-      return;
-    }
+  function createOverview() {
+    var section = document.getElementById('view-overview');
 
-    body.rows.forEach(function (row) {
-      var key = row.metric + '|' + row.tags;
-      var line = element('div', 'metric');
+    var activity = new Poller({
+      url: '/v1/dashboard/activity?scope=node',
+      intervalMs: ACTIVITY_INTERVAL_MS,
+      onData: function (body) {
+        var transactions = (body.transactions.rows || []).filter(function (row) { return !row.error; });
+        var statements = (body.statements.rows || []).filter(function (row) { return !row.error; });
 
-      var name = element('span', 'name');
-      name.appendChild(document.createTextNode(prettyMetric(row.metric)));
-      name.appendChild(element('small', null, row.metric + (row.tags ? ' · ' + row.tags : '')));
-      line.appendChild(name);
+        document.getElementById('tile-transactions').textContent =
+          number(transactions.length + (body.transactions.omitted || 0));
+        var withWrites = transactions.filter(function (row) { return row.state === 'idle' && row.modifiedKeys > 0; }).length;
+        document.getElementById('tile-transactions-note').textContent =
+          body.transactions.failure ? body.transactions.failure.message
+            : withWrites > 0 ? withWrites + ' idle with writes' : 'None idle with writes';
 
-      var value = element('span', 'val');
-      if (row.kind === 'counter') {
-        var perSecond = rates.rate(key, row.total !== null ? row.total : row.count, body.monotonicMs);
-        if (perSecond === null) {
-          value.appendChild(document.createTextNode(number(row.total)));
-          value.appendChild(element('u', null, ' total'));
-        } else {
-          value.appendChild(document.createTextNode(number(perSecond, perSecond < 10 ? 2 : 0)));
-          value.appendChild(element('u', null, ' /s'));
-        }
-      } else if (row.kind === 'histogram') {
-        var mean = row.count > 0 && row.total !== null ? row.total / row.count : null;
-        value.appendChild(document.createTextNode(number(mean, 2)));
-        value.appendChild(element('u', null, ' avg'));
-      } else {
-        value.appendChild(document.createTextNode(number(row.last)));
-      }
-      line.appendChild(value);
-
-      container.appendChild(line);
+        document.getElementById('tile-statements').textContent =
+          body.statementsListed ? number(statements.length + (body.statements.omitted || 0)) : '—';
+        var longest = statements.reduce(function (max, row) { return Math.max(max, row.elapsedMs || 0); }, 0);
+        document.getElementById('tile-statements-note').textContent =
+          !body.statementsListed ? 'The statement list is switched off'
+            : body.statements.failure ? body.statements.failure.message
+              : statements.length > 0 ? 'Longest ' + span(longest) : 'Nothing running';
+      },
+      onFail: function (failure) {
+        document.getElementById('tile-transactions-note').textContent = failure.message || 'Not refreshing';
+        document.getElementById('tile-statements-note').textContent = failure.message || 'Not refreshing';
+      },
     });
 
-    if (body.omitted > 0) {
-      // A truncated panel must never read as a complete one.
-      container.appendChild(box(
-        'Some instruments are not shown',
-        ' ' + body.omitted + ' more matched but exceeded the row cap. Run SHOW ENGINE STATS for the rest.'));
-    }
+    var slow = new Poller({
+      url: '/v1/dashboard/slow-queries',
+      intervalMs: 15000,
+      onData: function (body) {
+        var host = document.getElementById('tile-slow');
+        host.innerHTML = '';
+        if (!body.logEnabled) {
+          host.appendChild(box('The slow query log is switched off', ' Set slow_query_log_enabled to true and restart the node.'));
+          return;
+        }
+        var rows = (body.rows || []).slice(0, 5);
+        if (rows.length === 0) {
+          host.appendChild(box('Nothing slow recorded', ' No statement has crossed ' + number(body.thresholdMs) + ' ms on this node.'));
+          return;
+        }
+        var table = element('table', 'list compact');
+        var tbody = element('tbody');
+        rows.forEach(function (entry) {
+          var tr = element('tr', 'selectable');
+          tr.appendChild(td('dim', clockOf(entry.startedAt)));
+          tr.appendChild(td('r num', span(entry.durationMs)));
+          tr.appendChild(td('key sql', entry.sql + (entry.truncated ? ' …' : ''), entry.sql));
+          tr.addEventListener('click', function () { window.location.hash = '#/slow-queries/' + entry.seq; });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        host.appendChild(table);
+      },
+      onFail: function (failure) {
+        var host = document.getElementById('tile-slow');
+        host.innerHTML = '';
+        host.appendChild(failure.status === 403
+          ? box('Superuser only', ' The slow query log carries other users\' SQL text.')
+          : box('Not refreshing', ' ' + (failure.message || 'The node did not answer.')));
+      },
+    });
+
+    return {
+      section: section,
+      title: 'Overview',
+      search: null,
+      activate: function () { activity.start(); slow.start(); },
+      deactivate: function () { activity.stop(); slow.stop(); },
+      applyRoute: function () { },
+      list: function () { return null; },
+    };
   }
+
+  // ── Activity ─────────────────────────────────────────────────────────────
+
+  /** One plain line per outcome code of a cancel or a kill. */
+  var OUTCOMES = {
+    CADB0566: { tone: 'warn', text: 'No open transaction has this id: it has ended, or it is not yours to see.' },
+    CADB0568: { tone: 'warn', text: 'Killed: it runs no further statement and cannot commit. Its rollback is still running and frees the locks when it ends.' },
+    CADB0569: { tone: 'bad', text: 'Killed, but its rollback failed. Its locks are freed when its session expires.' },
+    CADB0501: { tone: 'warn', text: 'It committed first, or a commit owns it now: the kill did not end it.' },
+    CADB0567: { tone: 'bad', text: 'The node that owns this transaction did not answer. It may still be open; try again.' },
+    CADB0551: { tone: 'warn', text: 'No running statement has this id: it has ended, or it is not yours to see.' },
+    CADB0552: { tone: 'warn', text: 'This statement cannot be cancelled: it is a write or a schema change, or its parse has not ended.' },
+    CADB0553: { tone: 'bad', text: 'The node that runs this statement did not answer. Try again.' },
+  };
+
+  function outcomeOfFailure(failure) {
+    if (failure && failure.handled) return { tone: 'warn', text: 'Your session ended. Sign in again.' };
+    if (failure && OUTCOMES[failure.code]) return OUTCOMES[failure.code];
+    return { tone: 'bad', text: (failure && failure.message) || 'The node did not answer.' };
+  }
+
+  function createActivity() {
+    var section = document.getElementById('view-activity');
+    var body = document.getElementById('activity-body');
+    var search = document.getElementById('activity-search');
+    var scope = 'node';
+    var tab = 'transactions';
+    var data = null;
+    var clusterBusy = false;
+    var clusterFetchedAt = null;
+
+    function inCluster() { return scope === 'cluster'; }
+
+    function route(id) { replaceRouteId('activity', tab, id); }
+
+    function goTo(targetTab, id) { window.location.hash = hashFor({ view: 'activity', tab: targetTab, id: id }); }
+
+    function transactionRowFor(id) {
+      return data ? (data.transactions.rows || []).filter(function (row) { return row.transactionId === id; })[0] || null : null;
+    }
+
+    function killTransaction(id) {
+      return postJson('/v1/dashboard/transactions/kill', { transactionId: id }).then(function () {
+        refresh();
+        return { tone: 'ok', text: 'Killed. The transaction was rolled back and its locks are free. Its client\'s next statement fails with CADB0565.' };
+      }, function (failure) {
+        refresh();
+        return outcomeOfFailure(failure);
+      });
+    }
+
+    function killConfirm(row) {
+      var lines = [
+        'Owner ' + (row.user || 'not recorded (authentication off)') + ' on database ' + orDash(row.database) +
+          (row.node ? ', node ' + row.node : '') + '.',
+        'Open ' + span(row.ageMs) + ', idle ' + span(row.idleMs) + '. Its ' + number(row.modifiedKeys) +
+          ' modified keys are rolled back' + (row.holdsDdlLock ? ', and the DDL lock it holds is released.' : '.'),
+        'Its client\'s next statement fails with CADB0565.',
+      ];
+      return { title: 'Kill transaction ' + shortId(row.transactionId) + '?', lines: lines, button: 'Kill transaction' };
+    }
+
+    function stateWord(row) {
+      var kind = row.state === 'running' ? 'ok' : row.state === 'idle' ? 'idle' : 'warn';
+      return stateSpan(kind, row.state || '—');
+    }
+
+    function idleWithWrites(row) { return row.state === 'idle' && row.modifiedKeys > 0; }
+
+    var transactions = new ListView({
+      noun: 'transaction',
+      table: document.getElementById('transactions-table'),
+      drawer: document.getElementById('transactions-drawer'),
+      rowId: function (row) { return row.error ? 'error:' + row.node : row.transactionId; },
+      isErrorRow: function (row) { return !!row.error; },
+      errorText: function (row) { return row.node + ' did not answer: ' + row.error; },
+      titleOf: function (row) { return row.error ? row.node : 'Transaction ' + shortId(row.transactionId); },
+      searchText: function (row) {
+        return [row.transactionId, row.node, row.user, row.database, row.state, row.clientAddress, row.lastSql, row.error].join(' ');
+      },
+      sort: { key: 'idle', dir: 'desc' },
+      rowClass: function (row) { return row.holdsDdlLock || idleWithWrites(row) ? 'row-flag' : null; },
+      emptyTitle: 'No open transaction',
+      emptyText: 'Explicit transactions appear here while they are open. Autocommit statements are on the Statements tab.',
+      columns: [
+        { key: 'id', label: 'Transaction', value: function (r) { return r.transactionId; },
+          cell: function (r) { return td('key', shortId(r.transactionId), r.transactionId); } },
+        { key: 'node', label: 'Node', visible: inCluster, value: function (r) { return r.node; },
+          cell: function (r) { return td('key dim', r.node); } },
+        { key: 'state', label: 'State', value: function (r) { return r.state; },
+          cell: function (r) {
+            var cell = element('td');
+            cell.appendChild(stateWord(r));
+            if (idleWithWrites(r)) cell.appendChild(mark('idle with writes'));
+            return cell;
+          } },
+        { key: 'idle', label: 'Idle', align: 'right', firstDir: 'desc', value: function (r) { return r.idleMs; },
+          cell: function (r) { return td('r num', span(r.idleMs)); } },
+        { key: 'age', label: 'Age', align: 'right', firstDir: 'desc', value: function (r) { return r.ageMs; },
+          cell: function (r) { return td('r num', span(r.ageMs)); } },
+        { key: 'keys', label: 'Modified keys', align: 'right', firstDir: 'desc', value: function (r) { return r.modifiedKeys; },
+          cell: function (r) { return td('r num', number(r.modifiedKeys)); } },
+        { key: 'ddl', label: 'DDL lock', firstDir: 'desc', value: function (r) { return r.holdsDdlLock; },
+          cell: function (r) {
+            var cell = element('td');
+            if (r.holdsDdlLock) cell.appendChild(mark('DDL lock'));
+            else cell.textContent = '—';
+            return cell;
+          } },
+        { key: 'user', label: 'User', value: function (r) { return r.user; },
+          cell: function (r) { return td('dim', orDash(r.user)); } },
+        { key: 'database', label: 'Database', value: function (r) { return r.database; },
+          cell: function (r) { return td('key', orDash(r.database)); } },
+      ],
+      renderBody: function (row, host) {
+        if (row.error) {
+          host.appendChild(kv([['Node', row.node]]));
+          host.appendChild(box('This node did not answer', ' ' + row.error));
+          return;
+        }
+        host.appendChild(kv([
+          ['Transaction id', row.transactionId],
+          ['State', stateWord(row)],
+          ['Node', row.node],
+          ['Database', row.database],
+          ['User', row.user],
+          ['Client address', row.clientAddress],
+          ['Transport', row.transport],
+          ['Isolation', row.isolation],
+          ['Locking', row.locking],
+          ['Mode', row.mode],
+          ['Started', dateTimeOf(row.startedAt)],
+          ['Age', span(row.ageMs)],
+          ['Idle', span(row.idleMs)],
+          ['Modified keys', number(row.modifiedKeys)],
+          ['Holds DDL lock', yesNo(row.holdsDdlLock)],
+          ['Running statement', row.queryId
+            ? linkButton(shortId(row.queryId, '#'), function () { goTo('statements', row.queryId); })
+            : '—'],
+        ]));
+        host.appendChild(element('h3', 'drawer-sub', 'Last statement'));
+        host.appendChild(row.lastSql ? sqlBlock(row.lastSql, row.lastSqlTruncated) : element('p', 'dim', 'No statement yet.'));
+      },
+      actions: function (row) {
+        if (row.state === 'finalizing') return [{ key: 'kill', available: false, reason: 'A commit or rollback owns it; a kill cannot end it.' }];
+        if (row.state === 'killing') return [{ key: 'kill', available: false, reason: 'Being killed; its rollback is running.' }];
+        return [{
+          key: 'kill', label: 'Kill transaction', available: true,
+          confirm: killConfirm(row),
+          run: function (target) { return killTransaction(target.transactionId); },
+        }];
+      },
+      onRoute: route,
+    });
+
+    var statements = new ListView({
+      noun: 'statement',
+      table: document.getElementById('statements-table'),
+      drawer: document.getElementById('statements-drawer'),
+      rowId: function (row) { return row.error ? 'error:' + row.node : row.queryId; },
+      isErrorRow: function (row) { return !!row.error; },
+      errorText: function (row) { return row.node + ' did not answer: ' + row.error; },
+      titleOf: function (row) { return row.error ? row.node : 'Statement ' + shortId(row.queryId, '#'); },
+      searchText: function (row) {
+        return [row.queryId, row.node, row.user, row.database, row.kind, row.phase, row.clientAddress, row.sql, row.error].join(' ');
+      },
+      sort: { key: 'elapsed', dir: 'desc' },
+      emptyTitle: 'Nothing running',
+      emptyText: 'Statements appear here while they run. The dashboard\'s own polls are not listed.',
+      columns: [
+        { key: 'id', label: 'Query', value: function (r) { return r.queryId; },
+          cell: function (r) { return td('key', shortId(r.queryId, '#'), r.queryId); } },
+        { key: 'node', label: 'Node', visible: inCluster, value: function (r) { return r.node; },
+          cell: function (r) { return td('key dim', r.node); } },
+        { key: 'phase', label: 'Phase', value: function (r) { return r.phase; },
+          cell: function (r) {
+            var cell = element('td');
+            cell.appendChild(stateSpan(r.cancelRequested ? 'warn' : r.phase === 'executing' ? 'ok' : 'idle',
+              r.cancelRequested ? 'cancelling' : orDash(r.phase)));
+            return cell;
+          } },
+        { key: 'elapsed', label: 'Elapsed', align: 'right', firstDir: 'desc', value: function (r) { return r.elapsedMs; },
+          cell: function (r) { return td('r num', span(r.elapsedMs)); } },
+        { key: 'rows', label: 'Rows', align: 'right', firstDir: 'desc', value: function (r) { return r.rowsReturned; },
+          cell: function (r) { return td('r num', number(r.rowsReturned)); } },
+        { key: 'kind', label: 'Kind', value: function (r) { return r.kind; },
+          cell: function (r) { return td('dim', orDash(r.kind)); } },
+        { key: 'user', label: 'User', value: function (r) { return r.user; },
+          cell: function (r) { return td('dim', orDash(r.user)); } },
+        { key: 'database', label: 'Database', value: function (r) { return r.database; },
+          cell: function (r) { return td('key', orDash(r.database)); } },
+        { key: 'sql', label: 'SQL', value: function (r) { return r.sql; },
+          cell: function (r) { return td('key sql', r.sql || '', r.sql); } },
+      ],
+      renderBody: function (row, host) {
+        if (row.error) {
+          host.appendChild(kv([['Node', row.node]]));
+          host.appendChild(box('This node did not answer', ' ' + row.error));
+          return;
+        }
+        var transaction;
+        if (row.killTransactionId) {
+          transaction = linkButton(shortId(row.killTransactionId), function () { goTo('transactions', row.killTransactionId); });
+        } else if (row.transactionId) {
+          transaction = 'Handle ' + row.transactionId + ' (not an open explicit transaction)';
+        } else {
+          transaction = 'None';
+        }
+        host.appendChild(kv([
+          ['Query id', row.queryId],
+          ['Phase', row.phase],
+          ['Node', row.node],
+          ['Kind', row.kind],
+          ['Elapsed', span(row.elapsedMs)],
+          ['Rows returned', number(row.rowsReturned)],
+          ['User', row.user],
+          ['Database', row.database],
+          ['Client address', row.clientAddress],
+          ['Transport', row.transport],
+          ['Connection', row.connectionId],
+          ['Isolation', row.isolation],
+          ['Started', dateTimeOf(row.startedAt)],
+          ['Cancellable', yesNo(row.cancellable)],
+          ['Cancel requested', yesNo(row.cancelRequested)],
+          ['Transaction', transaction],
+        ]));
+        host.appendChild(element('h3', 'drawer-sub', 'SQL'));
+        host.appendChild(sqlBlock(row.sql, row.sqlTruncated));
+      },
+      actions: function (row) {
+        var defs = [];
+
+        if (row.cancelRequested) {
+          defs.push({ key: 'cancel', available: false, reason: 'Cancel requested: the read stops at its next row.' });
+        } else if (row.cancellable) {
+          defs.push({
+            key: 'cancel', label: 'Cancel query', available: true,
+            confirm: {
+              title: 'Cancel statement ' + shortId(row.queryId, '#') + '?',
+              lines: [
+                (row.kind || 'The statement') + ' by ' + (row.user || 'an unrecorded user') + ' on ' + orDash(row.database) +
+                  ', running ' + span(row.elapsedMs) + '.',
+                'The read stops at its next row and its client gets CADB0554. Its transaction stays open.',
+              ],
+              button: 'Cancel query',
+            },
+            run: function (target) {
+              return postJson('/v1/dashboard/queries/cancel', { queryId: target.queryId }).then(function () {
+                refresh();
+                return { tone: 'ok', text: 'Cancel requested. The read stops at its next row and its client gets CADB0554.' };
+              }, function (failure) {
+                refresh();
+                return outcomeOfFailure(failure);
+              });
+            },
+          });
+        } else {
+          defs.push({ key: 'cancel', available: false, reason: 'Cannot be cancelled: a write or a schema change, or its parse has not ended.' });
+        }
+
+        if (row.killTransactionId) {
+          var owner = transactionRowFor(row.killTransactionId);
+          if (owner && (owner.state === 'finalizing' || owner.state === 'killing')) {
+            defs.push({ key: 'kill', available: false, reason: 'Its transaction is ' + owner.state + '.' });
+          } else {
+            defs.push({
+              key: 'kill', label: 'Kill its transaction', available: true,
+              confirm: owner ? killConfirm(owner) : {
+                title: 'Kill transaction ' + shortId(row.killTransactionId) + '?',
+                lines: ['Its writes are rolled back and its client\'s next statement fails with CADB0565.'],
+                button: 'Kill transaction',
+              },
+              run: function (target) { return killTransaction(target.killTransactionId); },
+            });
+          }
+        }
+
+        return defs;
+      },
+      onRoute: route,
+    });
+
+    function list() { return tab === 'statements' ? statements : transactions; }
+
+    function renderNotes(host, half, extra) {
+      host.innerHTML = '';
+      if (half.failure) host.appendChild(box('This list could not be read', ' ' + half.failure.message));
+      if (half.omitted > 0) {
+        host.appendChild(box(number(half.omitted) + ' more not shown',
+          ' The list shows the ' + number(half.rows.length) + ' most interesting rows. Run SHOW ' + (inCluster() ? 'CLUSTER ' : '') + extra + ' for all of them.'));
+      }
+    }
+
+    function renderStats() {
+      var stats = document.getElementById('activity-stats');
+      stats.innerHTML = '';
+      if (!data) return;
+
+      var openCount = (data.transactions.rows || []).filter(function (r) { return !r.error; }).length + (data.transactions.omitted || 0);
+      var runningCount = (data.statements.rows || []).filter(function (r) { return !r.error; }).length + (data.statements.omitted || 0);
+      var errors = (data.transactions.rows || []).filter(function (r) { return r.error; }).length;
+
+      stats.appendChild(element('span', 'dot ' + (errors > 0 ? 'dot-warn' : 'dot-ok')));
+      var first = element('span', 'stat');
+      first.appendChild(document.createTextNode((data.rows === 'own' ? 'Your open transactions: ' : 'Open transactions: ')));
+      first.appendChild(element('b', 'num', number(openCount)));
+      stats.appendChild(first);
+      var second = element('span', 'stat');
+      second.appendChild(document.createTextNode((data.rows === 'own' ? 'Your running statements: ' : 'Running statements: ')));
+      second.appendChild(element('b', 'num', data.statementsListed ? number(runningCount) : '—'));
+      stats.appendChild(second);
+      if (errors > 0) stats.appendChild(element('span', 'stat warn-text', errors + (errors === 1 ? ' node' : ' nodes') + ' did not answer'));
+
+      document.getElementById('count-transactions').textContent = number(openCount);
+      document.getElementById('count-statements').textContent = data.statementsListed ? number(runningCount) : '—';
+    }
+
+    function render(response) {
+      var keepTransactions = response.transactions.stale && data;
+      var keepStatements = response.statements.stale && data;
+      var now = Date.now();
+
+      if (keepTransactions) {
+        response.transactions.rows = data.transactions.rows;
+        transactions.markStale();
+      } else {
+        transactions.setRows(response.transactions.failure ? [] : response.transactions.rows, now);
+      }
+
+      if (!response.statementsListed) {
+        statements.setMessage(box('The statement list is switched off',
+          ' Set query_activity_enabled to true to list running statements. Open transactions are still listed.'));
+      } else if (keepStatements) {
+        response.statements.rows = data.statements.rows;
+        statements.markStale();
+      } else {
+        statements.setRows(response.statements.failure ? [] : response.statements.rows, now);
+      }
+
+      data = response;
+      renderStats();
+      renderNotes(document.getElementById('transactions-notes'), response.transactions, 'TRANSACTIONS');
+      renderNotes(document.getElementById('statements-notes'), response.statements, 'QUERIES');
+
+      var stale = response.transactions.stale || response.statements.stale;
+      setCaptured(document.getElementById('activity-captured'), now, stale);
+      if (stale) {
+        document.getElementById('transactions-notes').appendChild(box('Too many cluster lists ran at once',
+          ' The node refused this refresh (CADB0558) to keep slots free for other operators. The rows above are the last reading.'));
+      }
+    }
+
+    function failed(failure) {
+      if (failure.status === 403 || failure.status === 401) {
+        refuseView(body, 'You do not have access to this', failure.message);
+        return;
+      }
+      setCaptured(document.getElementById('activity-captured'), null, true);
+      transactions.markStale();
+      statements.markStale();
+      if (!data) {
+        transactions.setMessage(box('This view is not refreshing', ' ' + (failure.message || 'The node did not answer.')));
+      }
+    }
+
+    var nodePoller = new Poller({
+      url: '/v1/dashboard/activity?scope=node',
+      intervalMs: ACTIVITY_INTERVAL_MS,
+      onData: render,
+      onFail: failed,
+    });
+
+    /**
+     * Cluster scope asks every peer twice per refresh and takes a slot of the
+     * node's cluster fan-out limit, so it is fetched on demand: when the scope is
+     * picked, after an action, and when Refresh is pressed. Never on a timer.
+     */
+    function fetchCluster() {
+      if (clusterBusy) return;
+      clusterBusy = true;
+      var refreshButton = document.getElementById('activity-refresh');
+      refreshButton.disabled = true;
+      refreshButton.textContent = 'Refreshing…';
+
+      getJson('/v1/dashboard/activity?scope=cluster').then(function (response) {
+        clusterBusy = false;
+        if (scope !== 'cluster') return;
+        clusterFetchedAt = Date.now();
+        render(response);
+        paintScope();
+      }).catch(function (failure) {
+        clusterBusy = false;
+        if (scope !== 'cluster' || (failure && failure.handled)) return;
+        failed(failure || {});
+        paintScope();
+      });
+    }
+
+    function refresh() {
+      if (scope === 'node') nodePoller.refresh();
+      else fetchCluster();
+    }
+
+    function paintScope() {
+      document.getElementById('scope-node').setAttribute('aria-pressed', scope === 'node' ? 'true' : 'false');
+      document.getElementById('scope-cluster').setAttribute('aria-pressed', scope === 'cluster' ? 'true' : 'false');
+      var refreshButton = document.getElementById('activity-refresh');
+      var fetched = document.getElementById('activity-fetched');
+      refreshButton.hidden = scope !== 'cluster';
+      fetched.hidden = scope !== 'cluster' || !clusterFetchedAt;
+      refreshButton.disabled = clusterBusy;
+      refreshButton.textContent = clusterBusy ? 'Refreshing…' : 'Refresh';
+      if (clusterFetchedAt) fetched.textContent = 'Fetched ' + new Date(clusterFetchedAt).toLocaleTimeString();
+    }
+
+    function setScope(next) {
+      if (next === scope) return;
+      scope = next;
+      data = null;
+      transactions.hasData = statements.hasData = false;
+      transactions.rows = statements.rows = [];
+      transactions.render();
+      statements.render();
+      if (scope === 'node') {
+        nodePoller.start();
+      } else {
+        nodePoller.stop();
+        fetchCluster();
+      }
+      paintScope();
+    }
+
+    document.getElementById('scope-node').addEventListener('click', function () { setScope('node'); });
+    document.getElementById('scope-cluster').addEventListener('click', function () { setScope('cluster'); });
+    document.getElementById('activity-refresh').addEventListener('click', fetchCluster);
+    search.addEventListener('input', function () {
+      transactions.setQuery(search.value);
+      statements.setQuery(search.value);
+    });
+
+    function showTab(next) {
+      tab = next;
+      var onTransactions = tab === 'transactions';
+      document.getElementById('panel-transactions').hidden = !onTransactions;
+      document.getElementById('panel-statements').hidden = onTransactions;
+      document.getElementById('tab-transactions').setAttribute('aria-selected', onTransactions ? 'true' : 'false');
+      document.getElementById('tab-statements').setAttribute('aria-selected', onTransactions ? 'false' : 'true');
+    }
+
+    transactions.render();
+    statements.render();
+    paintScope();
+
+    return {
+      section: section,
+      title: 'Activity',
+      search: search,
+      activate: function () {
+        if (scope === 'node') nodePoller.start();
+        else if (!clusterFetchedAt) fetchCluster();
+      },
+      deactivate: function () { nodePoller.stop(); },
+      applyRoute: function (next) {
+        showTab(next.tab);
+        list().applyRouteId(next.id);
+      },
+      list: list,
+    };
+  }
+
+  // ── A single-list view ───────────────────────────────────────────────────
+
+  /**
+   * A view with one table: its poller, its search box, its captured marker,
+   * and a refusal line for a 403. `render(body, list)` fills the list.
+   */
+  function createListView(config) {
+    var section = document.getElementById('view-' + config.name);
+    var body = section.querySelector('.view-body');
+    var search = document.getElementById(config.prefix + '-search');
+    var captured = document.getElementById(config.prefix + '-captured');
+    var list = new ListView(Object.assign({
+      table: document.getElementById(config.prefix + '-table'),
+      drawer: document.getElementById(config.prefix + '-drawer'),
+      onRoute: function (id) { replaceRouteId(config.name, null, id); },
+    }, config.list));
+
+    var poller = new Poller({
+      url: config.url,
+      intervalMs: config.intervalMs,
+      onData: function (response) {
+        config.render(response, list);
+        setCaptured(captured, Date.now(), false);
+      },
+      onFail: function (failure) {
+        if (failure.status === 403 || failure.status === 401) {
+          refuseView(body, config.refusalTitle || 'You do not have access to this',
+            failure.status === 401 && config.unauthorizedText ? config.unauthorizedText : failure.message);
+          return;
+        }
+        if (config.stateCodes && config.stateCodes[failure.code]) {
+          poller.stopped = true;
+          list.setMessage(box(config.stateCodes[failure.code], ' ' + failure.message));
+          setStats(config.prefix, []);
+          setCaptured(captured, Date.now(), false);
+          return;
+        }
+        setCaptured(captured, null, true);
+        list.markStale();
+        if (!list.hasData) list.setMessage(box('This view is not refreshing', ' ' + (failure.message || 'The node did not answer.')));
+      },
+    });
+
+    search.addEventListener('input', function () { list.setQuery(search.value); });
+    list.render();
+
+    return {
+      section: section,
+      title: config.title,
+      search: search,
+      activate: function () { poller.start(); },
+      deactivate: function () { poller.stop(); },
+      applyRoute: function (next) { list.applyRouteId(next.id); },
+      list: function () { return list; },
+      poller: poller,
+      listView: list,
+    };
+  }
+
+  function setStats(prefix, parts) {
+    var stats = document.getElementById(prefix + '-stats');
+    stats.innerHTML = '';
+    parts.forEach(function (part, index) {
+      if (index === 0) stats.appendChild(element('span', 'dot dot-ok'));
+      var item = element('span', 'stat');
+      item.appendChild(document.createTextNode(part[0] + (part[1] !== undefined ? ': ' : '')));
+      if (part[1] !== undefined) item.appendChild(element('b', 'num', part[1]));
+      stats.appendChild(item);
+    });
+  }
+
+  function setNotes(prefix, boxes) {
+    var host = document.getElementById(prefix + '-notes');
+    host.innerHTML = '';
+    boxes.forEach(function (node) { if (node) host.appendChild(node); });
+  }
+
+  // ── Slow queries ─────────────────────────────────────────────────────────
+
+  function createSlowQueries() {
+    return createListView({
+      name: 'slow-queries', prefix: 'slow', title: 'Slow queries',
+      url: '/v1/dashboard/slow-queries', intervalMs: 15000,
+      refusalTitle: 'Superuser only',
+      list: {
+        noun: 'slow query',
+        rowId: function (row) { return String(row.seq); },
+        titleOf: function (row) { return 'Slow query #' + row.seq; },
+        searchText: function (row) { return [row.sql, row.user, row.database, row.kind, row.outcome, row.errorCode].join(' '); },
+        sort: { key: 'when', dir: 'desc' },
+        emptyTitle: 'Nothing slow recorded',
+        emptyText: 'No statement has crossed the threshold on this node since it started.',
+        columns: [
+          { key: 'when', label: 'When', firstDir: 'desc', value: function (r) { return r.seq; },
+            cell: function (r) { return td('dim', clockOf(r.startedAt)); } },
+          { key: 'took', label: 'Took', align: 'right', firstDir: 'desc', value: function (r) { return r.durationMs; },
+            cell: function (r) { return td('r num', span(r.durationMs)); } },
+          { key: 'kind', label: 'Kind', value: function (r) { return r.kind; }, cell: function (r) { return td('dim', r.kind); } },
+          { key: 'database', label: 'Database', value: function (r) { return r.database; }, cell: function (r) { return td('key', orDash(r.database)); } },
+          { key: 'user', label: 'User', value: function (r) { return r.user; }, cell: function (r) { return td('dim', orDash(r.user)); } },
+          { key: 'out', label: 'Rows out', align: 'right', firstDir: 'desc', value: function (r) { return r.rowsReturned; },
+            cell: function (r) { return td('r num', number(r.rowsReturned)); } },
+          { key: 'read', label: 'Rows read', align: 'right', firstDir: 'desc', value: function (r) { return r.rowsRead; },
+            cell: function (r) { return td('r num', number(r.rowsRead)); } },
+          { key: 'why', label: 'Why', value: function (r) { return (r.fullScan ? 2 : 0) + (r.spilled ? 1 : 0); },
+            cell: function (r) {
+              // The two flags turn "this was slow" into "this was slow because".
+              var cell = element('td');
+              if (r.fullScan) cell.appendChild(element('span', 'pill', 'Full scan'));
+              if (r.spilled) cell.appendChild(element('span', 'pill', 'Spilled'));
+              if (!r.fullScan && !r.spilled) cell.textContent = '—';
+              return cell;
+            } },
+          { key: 'outcome', label: 'Outcome', value: function (r) { return r.outcome; },
+            cell: function (r) { var cell = element('td'); cell.appendChild(slowOutcome(r)); return cell; } },
+          { key: 'sql', label: 'Statement', value: function (r) { return r.sql; },
+            cell: function (r) { return td('key sql', r.sql + (r.truncated ? ' …' : ''), r.sql); } },
+        ],
+        renderBody: function (row, host) {
+          host.appendChild(kv([
+            ['Started', dateTimeOf(row.startedAt)],
+            ['Took', span(row.durationMs)],
+            ['Kind', row.kind],
+            ['Database', row.database],
+            ['User', row.user],
+            ['Rows returned', number(row.rowsReturned)],
+            ['Rows read', number(row.rowsRead)],
+            ['Full scan', yesNo(row.fullScan)],
+            ['Spilled', yesNo(row.spilled)],
+            ['Outcome', slowOutcome(row)],
+            ['Sequence', String(row.seq)],
+          ]));
+          host.appendChild(element('h3', 'drawer-sub', 'Statement'));
+          host.appendChild(sqlBlock(row.sql, row.truncated));
+          if (row.truncated) host.appendChild(element('p', 'dim', 'Cut to fit the page. SHOW SLOW QUERIES has the full text.'));
+        },
+      },
+      render: function (body, list) {
+        if (!body.logEnabled) {
+          list.setMessage(box('The slow query log is switched off',
+            ' Set slow_query_log_enabled to true and restart the node to collect statements.'));
+          setStats('slow', [['Not recording']]);
+          setNotes('slow', []);
+          return;
+        }
+        list.setRows(body.rows || []);
+        setStats('slow', [
+          ['Slow statements', number((body.rows || []).length + (body.omitted || 0))],
+          ['Threshold', number(body.thresholdMs) + ' ms'],
+          ['Node ' + (body.node || 'this node')],
+        ]);
+        setNotes('slow', [
+          body.newestSequence > body.capacity ? box('Older entries have been overwritten',
+            ' ' + number(body.newestSequence) + ' statements have been recorded and the log holds ' +
+            number(body.capacity) + '. Raise slow_query_log_max_entries or the threshold to keep more.') : null,
+          body.omitted > 0 ? box(number(body.omitted) + ' more not shown', ' Run SHOW SLOW QUERIES for the rest.') : null,
+        ]);
+      },
+    });
+  }
+
+  function slowOutcome(entry) {
+    if (entry.outcome === 'failed') return stateSpan('bad', entry.errorCode || 'failed');
+    if (entry.outcome === 'abandoned') return stateSpan('warn', 'abandoned');
+    return stateSpan('ok', 'completed');
+  }
+
+  // ── Metrics ──────────────────────────────────────────────────────────────
 
   function prettyMetric(name) {
     var last = name.split('.').slice(1).join(' ').replace(/[._]/g, ' ');
     return last.charAt(0).toUpperCase() + last.slice(1);
   }
 
-  function renderCluster(body) {
-    var container = document.getElementById('cluster-body');
-    var version = document.getElementById('cluster-version');
-    if (version) version.textContent = 'Membership version ' + (body.membershipVersion || 0);
+  function createMetrics() {
+    var rates = new RateTracker();
 
-    fillTable(
-      container,
-      [{ label: 'Endpoint' }, { label: 'Node', align: 'right' }, { label: 'Role' }],
-      body.members || [],
-      function (member) {
-        var row = element('tr');
-        row.appendChild(element('td', 'key', member.endpoint));
-        row.appendChild(element('td', 'r num', member.nodeId));
-        var roleCell = element('td');
-        roleCell.appendChild(stateSpan(member.role === 'Leaving' || member.role === 'NotMember' ? 'warn' : 'ok', member.role));
-        row.appendChild(roleCell);
-        return row;
-      });
+    return createListView({
+      name: 'metrics', prefix: 'metrics', title: 'Metrics',
+      url: '/v1/dashboard/metrics', intervalMs: 5000,
+      refusalTitle: 'Superuser only',
+      list: {
+        noun: 'instrument',
+        rowId: function (row) { return row.metric + '|' + row.tags; },
+        titleOf: function (row) { return prettyMetric(row.metric); },
+        searchText: function (row) { return [row.metric, row.tags, row.source, row.kind].join(' '); },
+        sort: null,
+        emptyTitle: 'No instrument has recorded yet',
+        emptyText: 'Numbers appear once the node handles its first work.',
+        columns: [
+          { key: 'name', label: 'Instrument', value: function (r) { return r.metric; },
+            cell: function (r) {
+              var cell = element('td', 'metric-name');
+              cell.appendChild(document.createTextNode(prettyMetric(r.metric)));
+              cell.appendChild(element('small', null, r.metric + (r.tags ? ' · ' + r.tags : '')));
+              return cell;
+            } },
+          { key: 'source', label: 'Source', value: function (r) { return r.source; }, cell: function (r) { return td('dim', r.source); } },
+          { key: 'kind', label: 'Kind', value: function (r) { return r.kind; }, cell: function (r) { return td('dim', r.kind); } },
+          { key: 'value', label: 'Value', align: 'right', firstDir: 'desc', value: function (r) { return r.display; },
+            cell: function (r) {
+              var cell = element('td', 'r num metric-value', r.display === null ? '—' : number(r.display, r.digits));
+              cell.appendChild(element('u', null, ' ' + r.unit));
+              return cell;
+            } },
+        ],
+        renderBody: function (row, host) {
+          host.appendChild(kv([
+            ['Metric', row.metric],
+            ['Source', row.source],
+            ['Tags', row.tags],
+            ['Kind', row.kind],
+            ['Count', number(row.count)],
+            ['Total', number(row.total, 2)],
+            ['Min', number(row.min, 2)],
+            ['Max', number(row.max, 2)],
+            ['Last', number(row.last, 2)],
+            ['Shown', row.display === null ? '—' : number(row.display, row.digits) + ' ' + row.unit],
+          ]));
+        },
+      },
+      render: function (body, list) {
+        document.getElementById('metrics-node').textContent = body.node ? 'Node ' + body.node : 'This node';
+        if (!body.metricsEnabled) {
+          list.setMessage(box('Engine metrics are switched off',
+            ' Set engine_metrics_enabled to true and restart the node to collect them.'));
+          setStats('metrics', [['Not collecting']]);
+          setNotes('metrics', []);
+          return;
+        }
+
+        var rows = (body.rows || []).map(function (row) {
+          var shown = Object.assign({}, row);
+          if (row.kind === 'counter') {
+            var perSecond = rates.rate(row.metric + '|' + row.tags, row.total !== null ? row.total : row.count, body.monotonicMs);
+            shown.display = perSecond === null ? row.total : perSecond;
+            shown.unit = perSecond === null ? 'total' : '/s';
+            shown.digits = perSecond !== null && perSecond < 10 ? 2 : 0;
+          } else if (row.kind === 'histogram') {
+            shown.display = row.count > 0 && row.total !== null ? row.total / row.count : null;
+            shown.unit = 'avg';
+            shown.digits = 2;
+          } else {
+            shown.display = row.last;
+            shown.unit = '';
+            shown.digits = 0;
+          }
+          return shown;
+        });
+
+        list.setRows(rows);
+        setStats('metrics', [['Instruments', number(rows.length)]]);
+        setNotes('metrics', [
+          body.omitted > 0 ? box(number(body.omitted) + ' more not shown', ' Run SHOW ENGINE STATS for the rest.') : null,
+        ]);
+      },
+    });
   }
 
-  function renderDatabases(body) {
-    var container = document.getElementById('databases-body');
+  // ── Cluster ──────────────────────────────────────────────────────────────
 
-    fillTable(
-      container,
-      [{ label: 'Name' }, { label: 'Id' }, { label: 'Branched from' }, { label: 'Memory' }],
-      body.databases || [],
-      function (database) {
-        var row = element('tr', 'selectable');
-        row.appendChild(element('td', 'key', database.name));
-        row.appendChild(element('td', 'key dim', database.id));
-        row.appendChild(element('td', database.branchedFrom ? 'key dim' : 'dim', database.branchedFrom || '—'));
-        // "Not loaded", never "Evicted": a database that has not been opened since the
-        // node started was never in memory, so nothing evicted it. And neither state is
-        // a warning — leaving an idle database on disk is what idle eviction is for.
-        var memory = element('td');
-        memory.appendChild(database.resident
-          ? stateSpan('info', 'Loaded')
-          : stateSpan('idle', 'Not loaded'));
-        row.appendChild(memory);
+  function createCluster() {
+    var view = createListView({
+      name: 'cluster', prefix: 'cluster', title: 'Cluster',
+      url: '/v1/dashboard/cluster', intervalMs: 10000,
+      refusalTitle: 'Superuser only',
+      list: {
+        noun: 'member',
+        rowId: function (row) { return row.endpoint; },
+        titleOf: function (row) { return row.endpoint; },
+        searchText: function (row) { return [row.endpoint, row.role, row.nodeId].join(' '); },
+        sort: { key: 'endpoint', dir: 'asc' },
+        emptyTitle: 'No member listed',
+        emptyText: 'A single node that has not formed a cluster has no roster.',
+        columns: [
+          { key: 'endpoint', label: 'Endpoint', value: function (r) { return r.endpoint; }, cell: function (r) { return td('key', r.endpoint); } },
+          { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
+          { key: 'role', label: 'Role', value: function (r) { return r.role; },
+            cell: function (r) { var cell = element('td'); cell.appendChild(memberRole(r)); return cell; } },
+          { key: 'joined', label: 'Joined at version', align: 'right', value: function (r) { return r.joinedVersion; },
+            cell: function (r) { return td('r num', orDash(r.joinedVersion)); } },
+        ],
+        renderBody: function (row, host) {
+          host.appendChild(kv([
+            ['Endpoint', row.endpoint],
+            ['Node id', String(row.nodeId)],
+            ['Role', memberRole(row)],
+            ['Joined at membership version', orDash(row.joinedVersion)],
+            ['This node', summary && summary.localEndpoint === row.endpoint ? 'yes' : 'no'],
+          ]));
+        },
+      },
+      render: function (body, list) {
+        list.setRows(body.members || []);
+        setStats('cluster', [
+          ['Members', number((body.members || []).length)],
+          ['Membership version', number(body.membershipVersion || 0)],
+          ['This node is ' + (body.localRole || 'not a member')],
+        ]);
+      },
+    });
 
-        // On click only. This opens a descriptor, and doing that on a timer
-        // would keep every listed database resident for as long as the tab is
-        // open, defeating idle eviction.
-        row.addEventListener('click', function () { selectDatabase(database.name, row); });
-        return row;
-      });
+    view.renderStall = function (body) {
+      setNotes('cluster', []);
+      var host = document.getElementById('cluster-stall');
+      host.innerHTML = '';
+      if (body.commitStalled) {
+        host.appendChild(box('Replication is stalled on a partition this node leads',
+          ' The partition still commits through its healthy quorum, but a follower is not catching up. ' +
+          'Check the backfill and snapshot status of the partitions this node leads.'));
+      }
+    };
+
+    return view;
   }
 
-  function selectDatabase(name, row) {
-    var previous = document.querySelector('#databases-body tr.selected');
-    if (previous) previous.classList.remove('selected');
-    row.classList.add('selected');
-
-    var container = document.getElementById('tables-body');
-    var heading = document.getElementById('tables-heading');
-    heading.textContent = 'Relations in ' + name;
-    container.innerHTML = '';
-    container.appendChild(box('Loading', ' Reading the relations of ' + name + '.'));
-
-    getJson('/v1/dashboard/databases/' + encodeURIComponent(name) + '/tables')
-      .then(function (body) {
-        fillTable(
-          container,
-          [{ label: 'Relation' }, { label: 'Kind' }],
-          body.tables || [],
-          function (table) {
-            var line = element('tr');
-            line.appendChild(element('td', 'key', table.name));
-            var kind = element('td');
-            kind.appendChild(element('span', 'pill', table.kind));
-            line.appendChild(kind);
-            return line;
-          });
-      })
-      .catch(function (failure) {
-        if (failure && failure.handled) return;
-        container.innerHTML = '';
-        container.appendChild(box('These relations could not be read',
-          ' ' + ((failure && failure.message) || 'The node did not answer.')));
-      });
+  function memberRole(member) {
+    var warn = member.role === 'Leaving' || member.role === 'NotMember';
+    return stateSpan(warn ? 'warn' : 'ok', member.role);
   }
 
-  function renderBackups(body) {
-    var container = document.getElementById('backups-body');
+  // ── Databases ────────────────────────────────────────────────────────────
 
-    fillTable(
-      container,
-      [{ label: 'Taken' }, { label: 'Kind' }, { label: 'Size', align: 'right' }],
-      body.backups || [],
-      function (backup) {
-        var row = element('tr');
-        row.appendChild(element('td', 'num', (backup.createdAt || '').replace('T', ' ').slice(0, 16)));
-        var kind = element('td');
-        kind.appendChild(element('span', 'pill', backup.kind || backup.type || 'backup'));
-        row.appendChild(kind);
-        row.appendChild(element('td', 'r num', bytes(backup.sizeBytes)));
-        return row;
+  function createDatabases() {
+    var relations = { name: null, state: 'idle', rows: [], message: '' };
+    var view;
+
+    /**
+     * On selection only, never on the timer: this opens a descriptor, and doing
+     * it on a schedule would keep every listed database resident for as long as
+     * the tab is open, defeating idle eviction.
+     */
+    function loadRelations(name) {
+      relations = { name: name, state: 'loading', rows: [], message: '' };
+      getJson('/v1/dashboard/databases/' + encodeURIComponent(name) + '/tables').then(function (body) {
+        if (relations.name !== name) return;
+        relations = { name: name, state: 'ok', rows: body.tables || [], message: '' };
+        view.listView.paintDrawer();
+      }).catch(function (failure) {
+        if (relations.name !== name || (failure && failure.handled)) return;
+        relations = { name: name, state: 'failed', rows: [], message: (failure && failure.message) || 'The node did not answer.' };
+        view.listView.paintDrawer();
       });
+    }
+
+    view = createListView({
+      name: 'databases', prefix: 'databases', title: 'Databases',
+      url: '/v1/dashboard/databases', intervalMs: 30000,
+      list: {
+        noun: 'database',
+        rowId: function (row) { return row.name; },
+        titleOf: function (row) { return row.name; },
+        searchText: function (row) { return [row.name, row.id, row.branchedFrom].join(' '); },
+        sort: { key: 'name', dir: 'asc' },
+        emptyTitle: 'No database',
+        emptyText: 'No database exists that you may see.',
+        bodyKey: function (row) { return JSON.stringify(row) + '|' + relations.name + '|' + relations.state; },
+        columns: [
+          { key: 'name', label: 'Name', value: function (r) { return r.name; }, cell: function (r) { return td('key', r.name); } },
+          { key: 'id', label: 'Id', value: function (r) { return r.id; }, cell: function (r) { return td('key dim', r.id); } },
+          { key: 'parent', label: 'Branched from', value: function (r) { return r.branchedFrom; },
+            cell: function (r) { return td(r.branchedFrom ? 'key dim' : 'dim', orDash(r.branchedFrom)); } },
+          { key: 'memory', label: 'Memory', value: function (r) { return r.resident; },
+            cell: function (r) { var cell = element('td'); cell.appendChild(memoryState(r)); return cell; } },
+        ],
+        renderBody: function (row, host) {
+          if (relations.name !== row.name) loadRelations(row.name);
+
+          host.appendChild(kv([
+            ['Name', row.name],
+            ['Id', row.id],
+            ['Branched from', row.branchedFrom],
+            ['Memory', memoryState(row)],
+          ]));
+          host.appendChild(element('h3', 'drawer-sub', 'Relations'));
+
+          if (relations.state === 'loading') {
+            host.appendChild(element('p', 'loading', 'Reading the relations of ' + row.name + '…'));
+          } else if (relations.state === 'failed') {
+            host.appendChild(box('These relations could not be read', ' ' + relations.message));
+          } else if (relations.rows.length === 0) {
+            host.appendChild(element('p', 'dim', 'No table or view.'));
+          } else {
+            var table = element('table', 'list compact');
+            var tbody = element('tbody');
+            relations.rows.forEach(function (relation) {
+              var tr = element('tr');
+              tr.appendChild(td('key', relation.name));
+              var kind = element('td', 'r');
+              kind.appendChild(element('span', 'pill', relation.kind));
+              tr.appendChild(kind);
+              tbody.appendChild(tr);
+            });
+            table.appendChild(tbody);
+            host.appendChild(table);
+          }
+          host.appendChild(element('p', 'dim', 'Reading the relations opened this database on this node.'));
+        },
+      },
+      render: function (body, list) {
+        var rows = body.databases || [];
+        list.setRows(rows);
+        setStats('databases', [
+          ['Databases', number(rows.length)],
+          ['Loaded', number(rows.filter(function (r) { return r.resident; }).length)],
+        ]);
+      },
+    });
+
+    return view;
   }
 
   /**
-   * The newest slow statements on this node.
-   *
-   * Three things this panel must say out loud, because a reader who assumes
-   * otherwise draws the opposite conclusion from an empty table:
-   *
-   *  - the log can be switched off, and off looks exactly like "nothing slow";
-   *  - the entries are one node's, not the cluster's;
-   *  - the ring wraps, so an empty-looking history may simply have scrolled
-   *    past. `seq` above the capacity is what reveals that.
+   * "Not loaded", never "Evicted": a database that has not been opened since
+   * the node started was never in memory, so nothing evicted it. And neither
+   * state is a warning — leaving an idle database on disk is what idle eviction
+   * is for.
    */
-  function renderSlowQueries(body) {
-    var container = document.getElementById('slow-queries-body');
-    var label = document.getElementById('slow-queries-node');
+  function memoryState(database) {
+    return database.resident ? stateSpan('info', 'Loaded') : stateSpan('idle', 'Not loaded');
+  }
 
-    label.textContent = body.node ? 'Node ' + body.node : 'This node';
+  // ── Backups ──────────────────────────────────────────────────────────────
 
-    if (!body.logEnabled) {
-      container.innerHTML = '';
-      container.appendChild(box(
-        'The slow query log is switched off',
-        ' Set slow_query_log_enabled to true and restart the node to collect statements.'));
-      return;
-    }
+  function createBackups() {
+    return createListView({
+      name: 'backups', prefix: 'backups', title: 'Backups',
+      url: '/v1/backups', intervalMs: 60000,
+      refusalTitle: 'Backups are not readable here',
+      // Not configured is a state of this node, as a switched-off collector is: said once, not retried.
+      stateCodes: { CADB0700: 'Backups are not configured on this node' },
+      unauthorizedText: 'The backup API takes a bearer token and does not accept the dashboard\'s session. List backups with the backup API instead.',
+      list: {
+        noun: 'backup',
+        rowId: function (row) { return row.backupId; },
+        titleOf: function (row) { return 'Backup ' + row.backupId; },
+        searchText: function (row) { return [row.backupId, row.type, row.actualKind, row.requestedKind, row.parentBackupId].join(' '); },
+        sort: { key: 'taken', dir: 'desc' },
+        emptyTitle: 'No backup',
+        emptyText: 'No backup has been taken on this node.',
+        columns: [
+          { key: 'taken', label: 'Taken', firstDir: 'desc', value: function (r) { return r.createdAtUtc; },
+            cell: function (r) { return td('num', dateTimeOf(r.createdAtUtc)); } },
+          { key: 'type', label: 'Type', value: function (r) { return r.type; },
+            cell: function (r) { var cell = element('td'); cell.appendChild(element('span', 'pill', r.type || 'backup')); return cell; } },
+          { key: 'kind', label: 'Kind', value: function (r) { return r.actualKind || r.requestedKind; },
+            cell: function (r) { return td('dim', orDash(r.actualKind || r.requestedKind)); } },
+          { key: 'partitions', label: 'Partitions', align: 'right', value: function (r) { return r.partitionCount; },
+            cell: function (r) { return td('r num', number(r.partitionCount)); } },
+          { key: 'parent', label: 'Parent', value: function (r) { return r.parentBackupId; },
+            cell: function (r) { return td('key dim', orDash(r.parentBackupId)); } },
+          { key: 'valid', label: 'State', value: function (r) { return r.isInvalid; },
+            cell: function (r) {
+              var cell = element('td');
+              cell.appendChild(r.isInvalid ? stateSpan('bad', 'Invalid') : stateSpan('ok', 'Valid'));
+              return cell;
+            } },
+        ],
+        renderBody: function (row, host) {
+          host.appendChild(kv([
+            ['Backup id', row.backupId],
+            ['Taken', dateTimeOf(row.createdAtUtc)],
+            ['Type', row.type],
+            ['Requested kind', row.requestedKind],
+            ['Actual kind', row.actualKind],
+            ['Substitution reason', row.substitutionReason],
+            ['Parent', row.parentBackupId],
+            ['Partitions', number(row.partitionCount)],
+            ['Format version', orDash(row.formatVersion)],
+            ['Cluster snapshot node', orDash(row.clusterSnapshotNode)],
+            ['State', row.isInvalid ? stateSpan('bad', 'Invalid') : stateSpan('ok', 'Valid')],
+          ]));
+        },
+      },
+      render: function (body, list) {
+        var rows = body.backups || [];
+        list.setRows(rows);
+        setStats('backups', [['Backups', number(rows.length)]]);
+      },
+    });
+  }
 
-    fillTable(
-      container,
-      [
-        { label: 'When' },
-        { label: 'Took', align: 'right' },
-        { label: 'Kind' },
-        { label: 'Database' },
-        { label: 'User' },
-        { label: 'Rows out', align: 'right' },
-        { label: 'Rows read', align: 'right' },
-        { label: 'Why' },
-        { label: 'Outcome' },
-        { label: 'Statement' },
+  // ── Settings ─────────────────────────────────────────────────────────────
+
+  function createSettings() {
+    var section = document.getElementById('view-settings');
+    var body = document.getElementById('settings-body');
+    var search = document.getElementById('settings-search');
+    var captured = document.getElementById('settings-captured');
+    var tab = 'variables';
+
+    var variables = new ListView({
+      noun: 'setting',
+      table: document.getElementById('variables-table'),
+      drawer: document.getElementById('variables-drawer'),
+      rowId: function (row) { return row.name; },
+      titleOf: function (row) { return row.name; },
+      searchText: function (row) { return [row.name, row.value, row.source, row.scope].join(' '); },
+      sort: { key: 'name', dir: 'asc' },
+      emptyTitle: 'No setting',
+      columns: [
+        { key: 'name', label: 'Setting', value: function (r) { return r.name; }, cell: function (r) { return td('key', r.name); } },
+        { key: 'value', label: 'Value', value: function (r) { return r.value; }, cell: function (r) { return td('key', orDash(r.value)); } },
+        { key: 'changes', label: 'Changes', value: function (r) { return r.mutability; },
+          cell: function (r) { var cell = element('td'); cell.appendChild(element('span', 'pill', r.mutability === 'runtime' ? 'Live' : 'Restart')); return cell; } },
+        { key: 'scope', label: 'Agreement', value: function (r) { return r.scope; }, cell: function (r) { return td('dim', r.scope); } },
       ],
-      body.rows || [],
-      function (entry) {
-        var row = element('tr');
+      renderBody: function (row, host) {
+        host.appendChild(kv([
+          ['Setting', row.name],
+          ['Value', row.value],
+          ['Default', row.default],
+          ['Source', row.source],
+          ['Changes', row.mutability === 'runtime' ? 'Live, without a restart' : 'Needs a restart'],
+          ['Agreement', row.scope === 'cluster' ? 'The fleet must agree' : 'Per node'],
+        ]));
+      },
+      onRoute: function (id) { replaceRouteId('settings', 'variables', id); },
+    });
 
-        row.appendChild(element('td', 'dim', clockOf(entry.startedAt)));
-        row.appendChild(element('td', 'r num', millis(entry.durationMs)));
-        row.appendChild(element('td', 'dim', entry.kind));
-        row.appendChild(element('td', 'key', entry.database || '—'));
-        row.appendChild(element('td', 'dim', entry.user || '—'));
-        row.appendChild(element('td', 'r num', number(entry.rowsReturned)));
-        row.appendChild(element('td', 'r num', number(entry.rowsRead)));
+    var overlay = new ListView({
+      noun: 'overlay entry',
+      table: document.getElementById('overlay-table'),
+      drawer: document.getElementById('overlay-drawer'),
+      rowId: function (row) { return row.name; },
+      titleOf: function (row) { return row.name; },
+      searchText: function (row) { return [row.name, row.value].join(' '); },
+      sort: { key: 'name', dir: 'asc' },
+      emptyTitle: 'No overlay entry',
+      emptyText: 'No SET CLUSTER SETTING is in force.',
+      columns: [
+        { key: 'name', label: 'Setting', value: function (r) { return r.name; }, cell: function (r) { return td('key', r.name); } },
+        { key: 'value', label: 'Value', value: function (r) { return r.value; }, cell: function (r) { return td('key', orDash(r.value)); } },
+      ],
+      renderBody: function (row, host) {
+        host.appendChild(kv([['Setting', row.name], ['Value', row.value]]));
+      },
+      onRoute: function (id) { replaceRouteId('settings', 'overlay', id); },
+    });
 
-        // The two flags are the panel's whole reason for existing: they turn
-        // "this was slow" into "this was slow because".
-        var why = element('td');
-        if (entry.fullScan) why.appendChild(element('span', 'pill', 'Full scan'));
-        if (entry.spilled) why.appendChild(element('span', 'pill', 'Spilled'));
-        if (!entry.fullScan && !entry.spilled) why.appendChild(document.createTextNode('—'));
-        row.appendChild(why);
-
-        var outcome = element('td');
-        if (entry.outcome === 'failed') {
-          outcome.appendChild(stateSpan('bad', entry.errorCode || 'failed'));
-        } else if (entry.outcome === 'abandoned') {
-          outcome.appendChild(stateSpan('warn', 'abandoned'));
+    // Configuration does not change under a running node, so it loads once.
+    var poller = new Poller({
+      url: '/v1/dashboard/config',
+      intervalMs: 0,
+      onData: function (response) {
+        variables.setRows(response.variables || []);
+        if (response.overlayAvailable) {
+          overlay.setRows(response.clusterSettings || []);
         } else {
-          outcome.appendChild(stateSpan('ok', 'completed'));
+          overlay.setMessage(box('This node carries no cluster-settings overlay',
+            ' The engine was composed without the service, so there is nothing to report.'));
         }
-        row.appendChild(outcome);
+        document.getElementById('count-variables').textContent = number((response.variables || []).length);
+        document.getElementById('count-overlay').textContent = response.overlayAvailable ? number((response.clusterSettings || []).length) : '—';
+        setStats('settings', [['Settings', number((response.variables || []).length)], ['Read once when the view opens']]);
+        setCaptured(captured, Date.now(), false);
+      },
+      onFail: function (failure) {
+        if (failure.status === 403 || failure.status === 401) {
+          refuseView(body, 'Superuser only', failure.message);
+          return;
+        }
+        setCaptured(captured, null, true);
+        if (!variables.hasData) variables.setMessage(box('This view could not be read', ' ' + (failure.message || 'The node did not answer.')));
+      },
+    });
 
-        // The text is set through textContent by `element`, never innerHTML: it
-        // is whatever a client sent, and this page renders it back to an
-        // operator.
-        var statement = element('td', 'key sql', entry.sql + (entry.truncated ? ' …' : ''));
-        statement.title = entry.sql;
-        row.appendChild(statement);
+    search.addEventListener('input', function () {
+      variables.setQuery(search.value);
+      overlay.setQuery(search.value);
+    });
 
-        return row;
-      });
+    function list() { return tab === 'overlay' ? overlay : variables; }
 
-    if (body.newestSequence > body.capacity) {
-      container.appendChild(box(
-        'Older entries have been overwritten',
-        ' ' + number(body.newestSequence) + ' statements have been recorded and the log holds ' +
-        number(body.capacity) + '. Raise slow_query_log_max_entries or the threshold to keep more.'));
+    function showTab(next) {
+      tab = next;
+      var onVariables = tab === 'variables';
+      document.getElementById('panel-variables').hidden = !onVariables;
+      document.getElementById('panel-overlay').hidden = onVariables;
+      document.getElementById('tab-variables').setAttribute('aria-selected', onVariables ? 'true' : 'false');
+      document.getElementById('tab-overlay').setAttribute('aria-selected', onVariables ? 'false' : 'true');
     }
 
-    if (body.omitted > 0) {
-      container.appendChild(box(
-        'Some entries are not shown',
-        ' ' + number(body.omitted) + ' more are held. Run SHOW SLOW QUERIES for the rest.'));
-    }
-  }
+    variables.render();
+    overlay.render();
 
-  /** Wall-clock time of day from the entry's ISO-8601 UTC stamp, in the reader's zone. */
-  function clockOf(isoUtc) {
-    var when = new Date(isoUtc);
-    return isNaN(when.getTime()) ? isoUtc : when.toLocaleTimeString();
-  }
-
-  /** A duration a reader can compare at a glance: sub-second stays in ms, above that becomes seconds. */
-  function millis(value) {
-    if (value === null || value === undefined) return '—';
-    return value >= 1000 ? number(value / 1000, 2) + ' s' : number(value, 0) + ' ms';
-  }
-
-  function renderConfig(body) {
-    var container = document.getElementById('config-body');
-
-    fillTable(
-      container,
-      [{ label: 'Setting' }, { label: 'Value' }, { label: 'Changes' }, { label: 'Agreement' }],
-      body.variables || [],
-      function (variable) {
-        var row = element('tr');
-        row.appendChild(element('td', 'key', variable.name));
-        row.appendChild(element('td', 'key', variable.value === null ? '—' : variable.value));
-        var mutability = element('td');
-        mutability.appendChild(element('span', 'pill', variable.mutability === 'runtime' ? 'Live' : 'Restart'));
-        row.appendChild(mutability);
-        row.appendChild(element('td', 'dim', variable.scope));
-        return row;
-      });
-
-    var overlay = document.getElementById('overlay-body');
-    if (!body.overlayAvailable) {
-      overlay.innerHTML = '';
-      overlay.appendChild(box('This node carries no cluster-settings overlay',
-        ' The engine was composed without the service, so there is nothing to report.'));
-      return;
-    }
-
-    fillTable(
-      overlay,
-      [{ label: 'Setting' }, { label: 'Value' }],
-      body.clusterSettings || [],
-      function (setting) {
-        var row = element('tr');
-        row.appendChild(element('td', 'key', setting.name));
-        row.appendChild(element('td', 'key', setting.value === null ? '—' : setting.value));
-        return row;
-      });
+    return {
+      section: section,
+      title: 'Settings',
+      search: search,
+      activate: function () { poller.start(); },
+      deactivate: function () { poller.stop(); },
+      applyRoute: function (next) {
+        showTab(next.tab);
+        list().applyRouteId(next.id);
+      },
+      list: list,
+    };
   }
 
   // ── Sign out ─────────────────────────────────────────────────────────────
@@ -717,9 +2369,59 @@
       fetch('/v1/dashboard/logout', { method: 'POST', credentials: 'same-origin' })
         .then(function () { window.location.href = '/SignIn'; })
         // Even a failed revocation sends the operator to the sign-in page: the
-        // cookie is cleared regardless, so staying here would only show panels
+        // cookie is cleared regardless, so staying here would only show views
         // that can no longer load.
         .catch(function () { window.location.href = '/SignIn'; });
     });
   }
+
+  // ── Wiring ───────────────────────────────────────────────────────────────
+
+  document.addEventListener('DOMContentLoaded', function () {
+    wireTheme();
+    wireSignOut();
+
+    if (!document.getElementById('app')) return;        // the sign-in page
+
+    wireSidebar();
+    wireKeyboard();
+
+    views.overview = createOverview();
+    views.activity = createActivity();
+    views['slow-queries'] = createSlowQueries();
+    views.metrics = createMetrics();
+    views.cluster = createCluster();
+    views.databases = createDatabases();
+    views.backups = createBackups();
+    views.settings = createSettings();
+
+    // The top bar's node identity refreshes on its own timer whatever view is
+    // open. Its interval comes from the node, so an operator can slow a busy
+    // one down without shipping a new page.
+    var summaryPoller = new Poller({
+      url: '/v1/dashboard/summary',
+      intervalMs: 2000,
+      onData: function (body) {
+        summary = body;
+        summaryPoller.intervalMs = (body.refreshSeconds || 2) * 1000;
+        renderTopBar(body);
+        renderBand(body);
+        renderClusterTile(body);
+        views.cluster.renderStall(body);
+      },
+      onFail: summaryFailed,
+    });
+    summaryPoller.start();
+
+    window.addEventListener('hashchange', route);
+    route();
+
+    // A background tab polls nothing at all.
+    document.addEventListener('visibilitychange', function () {
+      pollers.forEach(function (poller) {
+        if (document.hidden) clearTimeout(poller.timer);
+        else if (poller.active && !poller.stopped && poller.intervalMs > 0) poller.poll();
+      });
+    });
+  });
 }());

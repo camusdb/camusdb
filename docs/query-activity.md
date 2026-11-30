@@ -17,6 +17,9 @@ SHOW CLUSTER TRANSACTIONS;             -- the same, from every node of the clust
 
 CANCEL QUERY 'b71a90e314-45';                   -- stop one running query, on any node
 KILL TRANSACTION 'b71a90e314-t1764000000000.3'; -- roll back one open transaction, on any node
+
+CANCEL QUERY @id;                               -- the same, with the id bound as a parameter
+KILL TRANSACTION @id;
 ```
 
 They are the CamusDB form of CockroachDB `SHOW CLUSTER QUERIES` / `CANCEL QUERY` and MySQL
@@ -25,6 +28,9 @@ They are the CamusDB form of CockroachDB `SHOW CLUSTER QUERIES` / `CANCEL QUERY`
 
 All eight statements are server-level. They need no database and open no transaction. You can send
 them with an empty database name.
+
+`CANCEL QUERY` and `KILL TRANSACTION` take the id as a string literal or as a bound parameter. See
+[Binding the id](#binding-the-id).
 
 To find and end a transaction that blocks other work, see
 [Find and end a blocking transaction](#find-and-end-a-blocking-transaction).
@@ -172,6 +178,25 @@ kill. A kill whose rollback failed reports `CADB0569` again instead.
 The kill waits for its rollback up to half of `cluster_activity_peer_timeout_ms`, also when no
 statement runs. A rollback that takes longer returns `CADB0568`, and the rollback continues.
 
+### Binding the id
+
+A tool that holds an id as a value binds it instead of building SQL text around it:
+
+```json
+{ "databaseName": "", "sql": "KILL TRANSACTION @id",
+  "parameters": { "@id": { "type": 3, "strValue": "b71a90e314-t1764000000000.3" } } }
+```
+
+The same works over gRPC (`SqlRequest.parameters`). Both statements can also be prepared once and run
+with a different id each time, over REST or gRPC; the prepared statement needs no database.
+
+The bound value must be a string. A number, a boolean or `NULL` answers `CADB0400`. A string that is
+not an id is only an id that matches nothing, and answers `CADB0551` or `CADB0566`. A bound value is
+never read as SQL, whatever it holds.
+
+The statement text that `SHOW QUERIES` and `last_sql` report is the text sent, `KILL TRANSACTION @id`,
+not the id.
+
 ### What a kill does to a running statement
 
 The kill ends the transaction at once: from that moment it runs no new statement and cannot commit.
@@ -226,6 +251,10 @@ transaction that wrote to the table, or ran DDL, and then stopped sending statem
    transaction still runs, or the rollback is in progress; the locks are released when it ends.
 
 4. Tell the owner of the client. Their next statement on that transaction fails with `CADB0565`.
+
+The [operator dashboard](operator-dashboard.md#activity) does the same from a browser. Its Activity
+view lists the open transactions of this node or of the cluster, marks an idle transaction that holds
+writes or the DDL lock, and kills the selected one from its detail panel after a confirm.
 
 The idle reaper ends such a transaction too, but only after `transaction_idle_timeout_ms` (5 minutes
 by default), and every statement of the transaction restarts that time.

@@ -127,14 +127,14 @@ should either raise `spill_threshold_rows` or bound the sort with a `LIMIT`. See
 
 ## On the dashboard
 
-The [operator dashboard](operator-dashboard.md) carries a **Slow queries** panel showing the newest
-entries with the same columns. The panel is refreshed at 15-second intervals. It sends
+The [operator dashboard](operator-dashboard.md) carries a **Slow queries** view showing the newest
+entries with the same columns. The view refreshes at 15-second intervals while it is open. It sends
 `SHOW SLOW QUERIES` through the engine. This means that the superuser bar described below applies to
-the panel too. A non-superuser session sees an error in the panel.
+the view too. A non-superuser session sees one line of explanation in place of the view.
 
-The panel clips statement text to 300 characters — the log's own limit is yours to set and can be
-kilobytes, which is a fine size for a SQL client and a poor one for a table cell. The full text is
-the cell's tooltip, and the complete statement is in `SHOW SLOW QUERIES`.
+The view cuts statement text to 300 characters. The log's own limit is yours to set and can be
+kilobytes, which suits a SQL client and not a table cell. The cut text is the cell's tooltip and is
+shown in full in the row's drawer, and the complete statement is in `SHOW SLOW QUERIES`.
 
 It draws at most 50 entries and says how many more are held. It also says when the ring has wrapped,
 by comparing the newest `seq` against the capacity.
@@ -144,7 +144,7 @@ by comparing the newest `seq` against the capacity.
 `SHOW SLOW QUERIES` is never recorded, however slow it is and whatever the threshold is set to.
 
 If the statement recorded itself, each read would evict an entry. Anything that polls the log,
-including the dashboard panel, would erase the history it exists to show. On a small ring, the
+including the dashboard view, would erase the history it exists to show. On a small ring, the
 history would be erased completely within a minute.
 
 Other introspection statements are not exempt. With the threshold at `0`, all statements are
@@ -187,5 +187,5 @@ Know these before you build anything on the log.
 - [Statement statistics](statement-stats.md) — `SHOW STATEMENT STATS`, running totals per statement shape, including the fast statements this log does not record.
 - [Index usage](index-usage.md) — `SHOW INDEX USAGE`, which indexes statements read and which they do not.
 - [Spill to disk](spill-to-disk.md) — what `spilled` means and how to tune it.
-- [Operator dashboard](operator-dashboard.md) — the browser panel over the same log.
+- [Operator dashboard](operator-dashboard.md) — the browser view over the same log.
 - [Configuration](configuration.md) — the full settings reference.

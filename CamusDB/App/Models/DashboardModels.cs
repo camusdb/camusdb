@@ -56,6 +56,9 @@ public sealed class DashboardSummaryResponse
 
     public bool AuthenticationEnabled { get; set; }
 
+    /// <summary>The signed-in user the top bar names, or null with authentication off.</summary>
+    public string? SignedInAs { get; set; }
+
     public string DataDirectory { get; set; } = "";
 
     public string Version { get; set; } = "";
@@ -315,4 +318,198 @@ public sealed class DashboardLoginResponse
 
     /// <summary>Where the browser should go next on success.</summary>
     public string? Redirect { get; set; }
+}
+
+/// <summary>
+/// One open explicit transaction, as the Activity view draws it. The fields are the columns of
+/// <c>SHOW [CLUSTER] TRANSACTIONS</c>, renamed to the page's JSON casing.
+///
+/// <para>A peer that did not answer is one row with only <see cref="Node"/> and <see cref="Error"/>
+/// set, as the statement returns it. The page draws that row as an error, never as an empty
+/// transaction.</para>
+/// </summary>
+public sealed class DashboardTransactionRow
+{
+    /// <summary>The id <c>KILL TRANSACTION</c> takes. Empty on a peer error row.</summary>
+    public string TransactionId { get; set; } = "";
+
+    public string Node { get; set; } = "";
+
+    public string? Database { get; set; }
+
+    /// <summary>The owner, or null when the node does not authenticate.</summary>
+    public string? User { get; set; }
+
+    public string? ClientAddress { get; set; }
+
+    public string? Transport { get; set; }
+
+    public string? Isolation { get; set; }
+
+    public string? Locking { get; set; }
+
+    public string? Mode { get; set; }
+
+    /// <summary>ISO-8601 UTC, as the statement formats it.</summary>
+    public string? StartedAt { get; set; }
+
+    public double? AgeMs { get; set; }
+
+    public double? IdleMs { get; set; }
+
+    /// <summary><c>idle</c>, <c>running</c>, <c>finalizing</c> or <c>killing</c>.</summary>
+    public string? State { get; set; }
+
+    /// <summary>The <c>SHOW QUERIES</c> id of the statement running on the transaction, or null.</summary>
+    public string? QueryId { get; set; }
+
+    /// <summary>The last statement, masked by the statement and cut to the page's length.</summary>
+    public string? LastSql { get; set; }
+
+    /// <summary>True when <see cref="LastSql"/> was cut, by the statement or by the page's limit.</summary>
+    public bool LastSqlTruncated { get; set; }
+
+    public long ModifiedKeys { get; set; }
+
+    public bool HoldsDdlLock { get; set; }
+
+    /// <summary>Null for a transaction row; the peer's failure on an error row.</summary>
+    public string? Error { get; set; }
+}
+
+/// <summary>
+/// One running statement, as the Activity view draws it. The fields are the columns of
+/// <c>SHOW [CLUSTER] QUERIES</c>, plus <see cref="KillTransactionId"/>.
+/// </summary>
+public sealed class DashboardStatementRow
+{
+    /// <summary>The id <c>CANCEL QUERY</c> takes. Empty on a peer error row.</summary>
+    public string QueryId { get; set; } = "";
+
+    public string Node { get; set; } = "";
+
+    public string? ConnectionId { get; set; }
+
+    public string? ClientAddress { get; set; }
+
+    public string? Transport { get; set; }
+
+    public string? User { get; set; }
+
+    public string? Database { get; set; }
+
+    /// <summary>The client handle <c>{L}.{C}</c> of the statement's transaction, or null.</summary>
+    public string? TransactionId { get; set; }
+
+    /// <summary>
+    /// The <c>KILL TRANSACTION</c> id of the statement's transaction, when that transaction is an open
+    /// explicit transaction in the same response. Null for an autocommit statement, whose transaction
+    /// no kill can name.
+    /// </summary>
+    public string? KillTransactionId { get; set; }
+
+    public string? Isolation { get; set; }
+
+    public string? Kind { get; set; }
+
+    /// <summary><c>planning</c> or <c>executing</c>.</summary>
+    public string? Phase { get; set; }
+
+    public string? StartedAt { get; set; }
+
+    public double? ElapsedMs { get; set; }
+
+    public long RowsReturned { get; set; }
+
+    /// <summary>True when <c>CANCEL QUERY</c> can stop the statement: a read whose parse has ended.</summary>
+    public bool Cancellable { get; set; }
+
+    public bool CancelRequested { get; set; }
+
+    public string? Sql { get; set; }
+
+    public bool SqlTruncated { get; set; }
+
+    public string? Error { get; set; }
+}
+
+/// <summary>
+/// One list of the Activity view, filled from one statement.
+///
+/// <para>Each list fails on its own. A refusal of one statement sets <see cref="Failure"/> on its
+/// list and leaves the other list intact, so an operator who can see transactions but not statements
+/// still gets the half that works.</para>
+/// </summary>
+public sealed class DashboardActivityList<TRow>
+{
+    public List<TRow> Rows { get; set; } = new();
+
+    /// <summary>Rows dropped by the row cap, so a cut list never reads as a complete one.</summary>
+    public int Omitted { get; set; }
+
+    /// <summary>
+    /// True when the cluster form was refused because too many cluster lists ran at once
+    /// (<c>CADB0558</c>). The page keeps the previous rows and marks them stale; it is not an error.
+    /// </summary>
+    public bool Stale { get; set; }
+
+    /// <summary>The statement's failure, or null.</summary>
+    public DashboardFailureResponse? Failure { get; set; }
+}
+
+/// <summary>
+/// The running statements and open transactions of this node, or of every member, in one payload.
+///
+/// <para>One payload, because the two tabs of the Activity view count each other's rows and link to
+/// each other: a transaction names the statement it runs, a statement names its transaction. Two
+/// requests would let the halves disagree by a poll interval.</para>
+/// </summary>
+public sealed class DashboardActivityResponse
+{
+    public string Status { get; set; } = "ok";
+
+    /// <summary><c>node</c> or <c>cluster</c>.</summary>
+    public string Scope { get; set; } = "node";
+
+    /// <summary>The node that answered.</summary>
+    public string Node { get; set; } = "";
+
+    /// <summary>
+    /// <c>all</c> when the caller sees every user's rows (a superuser, or any caller with
+    /// authentication off), <c>own</c> when the statements filtered the rows to the caller's own.
+    /// </summary>
+    public string Rows { get; set; } = "all";
+
+    /// <summary>False when <c>query_activity_enabled</c> is off on this node, so an empty statement list reads as "not listed".</summary>
+    public bool StatementsListed { get; set; }
+
+    public long CapturedAtUnixMs { get; set; }
+
+    public DashboardActivityList<DashboardTransactionRow> Transactions { get; set; } = new();
+
+    public DashboardActivityList<DashboardStatementRow> Statements { get; set; } = new();
+}
+
+/// <summary>Body of <c>POST /v1/dashboard/queries/cancel</c>.</summary>
+public sealed class DashboardCancelQueryRequest
+{
+    public string? QueryId { get; set; }
+}
+
+/// <summary>Body of <c>POST /v1/dashboard/transactions/kill</c>.</summary>
+public sealed class DashboardKillTransactionRequest
+{
+    public string? TransactionId { get; set; }
+}
+
+/// <summary>
+/// Answer to a cancel or a kill that the statement accepted. A refusal answers with
+/// <see cref="DashboardFailureResponse"/> and the statement's own code instead.
+/// </summary>
+public sealed class DashboardActionResponse
+{
+    public string Status { get; set; } = "ok";
+
+    /// <summary><c>cancelled</c> or <c>killed</c>.</summary>
+    public string Outcome { get; set; } = "";
 }

@@ -115,6 +115,41 @@ public sealed class AuthenticationMiddleware
             return;
         }
 
+        // Before the authentication switch and before any credential is read: the dashboard's action
+        // routes accept the session cookie, which a browser sends by itself, so a request another
+        // site's page could have sent is refused here whether or not authentication is on. With the
+        // dashboard off the routes do not exist, and the controller answers 404.
+        if (options.DashboardEnabled && DashboardSession.IsDashboardActionRoute(path))
+        {
+            DashboardSession.ActionRefusal? refusal = DashboardSession.RefuseForgedAction(context.Request, options.AuthenticationEnabled);
+            if (refusal is { } refused)
+            {
+                await WriteRefusalAsync(context, refused).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // With authentication off, every dashboard route, pages included, answers only a loopback
+        // caller that addressed it as localhost. The endpoints and pages check the same rule again;
+        // checking it here as well covers a dashboard route added later that forgets to.
+        if (options.DashboardEnabled && DashboardSession.IsDashboardRoute(path))
+        {
+            string? notServed = DashboardSession.RefusalFor(options, context);
+            if (notServed is not null)
+            {
+                if (DashboardSession.IsDashboardPage(path))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "text/plain; charset=utf-8";
+                    await context.Response.WriteAsync(notServed).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteErrorAsync(context, CamusDBErrorCodes.InsufficientPrivilege, notServed).ConfigureAwait(false);
+                return;
+            }
+        }
+
         if (!options.AuthenticationEnabled)
         {
             await next(context).ConfigureAwait(false);
@@ -203,8 +238,9 @@ public sealed class AuthenticationMiddleware
     /// <para><b>Only ever call this for a dashboard route.</b> Every other route authenticates by
     /// the <c>Authorization</c> header alone, and that is what makes cross-site request forgery
     /// impossible against them: a browser attaches a cookie by itself, but never a header. Accepting
-    /// this cookie on a write route would give that protection away. <see cref="DashboardSession"/>
-    /// holds the route list and the full reasoning.</para>
+    /// this cookie on a write route would give that protection away. The dashboard's own action routes
+    /// accept it only behind <see cref="DashboardSession.RefuseForgedAction"/>, which runs above.
+    /// <see cref="DashboardSession"/> holds the route lists and the full reasoning.</para>
     /// </summary>
     private static string? ExtractSessionCookie(HttpContext context)
     {
@@ -276,6 +312,22 @@ public sealed class AuthenticationMiddleware
             return;
 
         throw new CamusDBException(CamusDBErrorCodes.InsecureTransport, "Authentication is enabled and requires a TLS (HTTPS) connection");
+    }
+
+    /// <summary>
+    /// Answers a refused dashboard action. The status is the guard's (405, 415 or 403); the code is
+    /// the house code of a refused privilege for 403 and of invalid input otherwise, so the page's
+    /// error path reads it like any other failure.
+    /// </summary>
+    private static async Task WriteRefusalAsync(HttpContext context, DashboardSession.ActionRefusal refusal)
+    {
+        string code = refusal.StatusCode == StatusCodes.Status403Forbidden
+            ? CamusDBErrorCodes.InsufficientPrivilege
+            : CamusDBErrorCodes.InvalidInput;
+
+        context.Response.StatusCode = refusal.StatusCode;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync(JsonSerializer.Serialize(new { status = "failed", code, message = refusal.Message })).ConfigureAwait(false);
     }
 
     private static async Task WriteErrorAsync(HttpContext context, string code, string message)
