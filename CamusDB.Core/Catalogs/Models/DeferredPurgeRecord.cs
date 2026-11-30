@@ -9,7 +9,7 @@ namespace CamusDB.Core.Catalogs.Models;
 
 /// <summary>
 /// Work outside the schema that a schema change needs after it took effect: data to remove that the
-/// change made unreachable, or the counter of a sequence to bring to its new definition
+/// change made unreachable, or the counter of a sequence to bring to its new definition or to delete
 /// (<see cref="DeferredPurgeKind.SequenceCounter"/>). Stored under <c>{dbId}/meta/purge:{PurgeId}</c>.
 /// Three kinds of statement write one.
 ///
@@ -171,10 +171,11 @@ public enum DeferredPurgeKind
     TableData = 1,
 
     /// <summary>
-    /// The Kahuna counter of a sequence whose definition the change set altered. The record carries no
+    /// The Kahuna counter of a sequence that the change set altered or dropped. The record carries no
     /// definition: a run brings the counter to the definition the schema holds then, so a run that a later
-    /// <c>ALTER SEQUENCE</c> overtook changes nothing, and running twice has the same result. A sequence
-    /// that was dropped since has its counter removed.
+    /// <c>ALTER SEQUENCE</c> overtook changes nothing, and running twice has the same result. A run deletes
+    /// the counter of a sequence that is gone from the schema: one the change set dropped, or one dropped
+    /// after it.
     /// </summary>
     SequenceCounter = 2,
 }

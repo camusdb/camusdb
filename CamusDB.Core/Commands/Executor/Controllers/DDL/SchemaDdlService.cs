@@ -2029,7 +2029,8 @@ internal sealed partial class SchemaDdlService
     /// is gone. Outside a transaction a drop without retention removes the owned sequences from the
     /// schema in its own delta, and the purge record names their counters, so no crash leaves a
     /// sequence after its owner or a counter that nothing names. Inside a transaction the sequences are
-    /// dropped here, into the same change set, and their counters go after the publish.</para>
+    /// dropped here, into the same change set, and their counters go after the publish, from records that
+    /// the transaction's commit writes.</para>
     ///
     /// <para><b>A drop without retention removes its data after the statement.</b> The checkpoint of the
     /// drop's delta writes a purge record (see <see cref="TableDropper"/>), and it is scheduled here once

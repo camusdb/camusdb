@@ -542,8 +542,9 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     }
 
     /// <summary>
-    /// Records that the counter of a sequence must follow the new definition in the change set after its
-    /// publish. Durable, as <see cref="AddDeferredPurge"/> is; see <see cref="DeferredPurgeKind.SequenceCounter"/>.
+    /// Records that the counter of a sequence must follow the change set after its publish: it gets the new
+    /// definition of an altered sequence, and a dropped sequence loses it. Durable, as
+    /// <see cref="AddDeferredPurge"/> is; see <see cref="DeferredPurgeKind.SequenceCounter"/>.
     /// </summary>
     internal DeferredPurgeRecord AddDeferredSequenceCounter(string sequenceId, bool setsStartValue)
     {

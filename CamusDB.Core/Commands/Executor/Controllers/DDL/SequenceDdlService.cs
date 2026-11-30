@@ -41,8 +41,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// counter follows the transaction's outcome.</b> A create makes the counter at once, because the
 /// transaction draws from it, and a rollback removes it. A drop and an alter touch the counter after the
 /// publish: before it, every other transaction draws from the counter, and a rollback could not put it
-/// back. The alter is recorded in the transaction's own commit
-/// (<see cref="DeferredPurgeKind.SequenceCounter"/>), so a crash after the commit does not lose it.</para>
+/// back. Both are recorded in the transaction's own commit
+/// (<see cref="DeferredPurgeKind.SequenceCounter"/>), so a crash after the commit does not lose them.</para>
 ///
 /// <para><b>A restart waits about five seconds.</b> Kahuna withholds a sequence update until no
 /// stale block from the replaced incarnation can still be served. That is what makes moving a live
@@ -182,11 +182,15 @@ internal sealed class SequenceDdlService
         string sequenceId = await catalogs.DropSequenceAsync(database, sequenceName).ConfigureAwait(false);
 
         // Inside a transaction with a private schema the record leaves only with the change set's publish,
-        // and a counter deleted now could not come back after a ROLLBACK. It goes after the publish; ids are
-        // never reused, so a counter that a crash leaves behind is never read.
+        // and a counter deleted now could not come back after a ROLLBACK. The transaction's commit writes a
+        // record for the counter, and a run after the publish finds the sequence gone and deletes it. The
+        // record is durable, so the sweep deletes a counter that a crash after the publish left. A rollback
+        // writes no record and keeps the counter.
         if (Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database) is { } overlay)
         {
-            overlay.AddAfterPublish(() => allocator.DeleteAsync(overlay.Database.Kahuna.Kahuna, overlay.Database.Id, sequenceId, CancellationToken.None));
+            DeferredPurgeRecord record = overlay.AddDeferredSequenceCounter(sequenceId, setsStartValue: false);
+            DatabaseDescriptor shared = overlay.Database;
+            overlay.AddAfterPublish(() => deferredWork.RunNowAsync(shared, record));
             return;
         }
 

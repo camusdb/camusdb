@@ -1552,7 +1552,8 @@ the drop in the change set, so a table the same transaction created or altered s
 the layout its rows were written with. `DROP TABLE … FORCE`, `DROP TABLE` in a branch database and
 `DROP INDEX` keep their data until the change set is published, and a durable record removes it after
 that ("Data removal after the publish" below). The owned sequence of a dropped identity column leaves
-the catalog with the change set; only its Kahuna counter is removed after the publish.
+the catalog with the change set; only its Kahuna counter is removed after the publish, from a durable
+record of kind `SequenceCounter`.
 
 A statement that changes nothing (for example `CREATE TABLE IF NOT EXISTS` on a table that exists)
 leaves no private schema behind: the transaction's next statements read the shared schema.
@@ -1608,7 +1609,7 @@ The counter of a sequence is a Kahuna sequencer record and cannot join a transac
 | Statement | Counter |
 |---|---|
 | `CREATE SEQUENCE`, an identity column | created at the statement, because the transaction draws from it; a rollback removes it |
-| `DROP SEQUENCE`, a dropped identity column | removed after the publish; ids are never used again, so one that a crash leaves behind is never read |
+| `DROP SEQUENCE`, a dropped identity column | removed after the publish, from a durable record of kind `SequenceCounter` (below); a rollback keeps it |
 | `ALTER SEQUENCE` | changed after the publish, from a durable record of kind `SequenceCounter` (below) |
 
 Until the publish of an `ALTER SEQUENCE`, the private record and the counter differ for the transaction
@@ -1898,9 +1899,12 @@ row and index entry in that DDL transaction, under its 10-second commit timeout,
 restored the data of a table that had already left the schema, with nothing on disk that named it.
 
 A record of kind `SequenceCounter` is work of the same form: the counter of an altered sequence must get
-its new definition after the publish. It carries the id of the sequence and no definition. A run gives the
-counter the definition that the schema holds then, so a run that a later `ALTER SEQUENCE` overtook changes
-nothing. The committing node runs it before `COMMIT` returns, and the sweep finishes one that is left.
+its new definition after the publish, and the counter of a dropped sequence must go. It carries the id of
+the sequence and no definition. A run gives the counter the definition that the schema holds then, so a
+run that a later `ALTER SEQUENCE` overtook changes nothing. A run deletes the counter when the sequence is
+gone from the schema: a `DROP SEQUENCE`, a `DROP TABLE` without retention that took its owned sequences,
+or a `DROP COLUMN` of an identity column. The committing node runs it before `COMMIT` returns, and the
+sweep finishes one that is left.
 
 The removal is idempotent and the record is deleted last, so runs on two nodes at once, or an interrupted
 run, are safe. In a branch database the purge reaches only the branch's own entries.
