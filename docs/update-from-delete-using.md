@@ -100,7 +100,8 @@ A `DELETE` deletes such a row once. The result of a delete does not depend on th
 
 - A `WHERE` clause is necessary, as for a single-table `UPDATE` or `DELETE`. Write `WHERE TRUE` to
   change all the rows that the relations allow.
-- `LIMIT` is not supported in these forms (`CADB0400`).
+- `LIMIT` is not supported in these forms, or in an `UPDATE` or `DELETE` whose target has an alias
+  (`CADB0400`).
 - `RETURNING` reads the target row only. A column of another relation is refused with `CADB0400`.
   With a `FROM` or `USING` list, a bare `*` is refused too. In PostgreSQL, it also returns the
   columns of the other relations. With a target alias only, `*` returns the target's columns. For

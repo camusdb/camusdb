@@ -195,8 +195,9 @@ The clock fields have separate rules.
 decides which one. The CamusDB result type comes from the argument types only. The pattern text does not
 change it.
 
-CamusDB does not compare a `date` with a `datetime`. To compare the result of `str_to_date` with a
-`date` column, cast the result to `date`.
+A comparison of a `date` with a `datetime` reads the date as midnight UTC (see
+[Data Types](data-types.md#comparing-dates-datetimes-and-strings)). To compare the day of the result of
+`str_to_date` with a `date` column, cast the result to `date`.
 
 ```sql
 SELECT * FROM events WHERE day = CAST(str_to_date('June 17, 2024', '%M %e, %Y') AS date);

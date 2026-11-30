@@ -2234,8 +2234,9 @@ on an older layout decode with their own version and read `age` with current vis
 - **Auto-retry on schema-version conflict.** A DML/read transaction whose pin is invalidated by a
   concurrent `ALTER` is refused with the retryable `CADB0502` (§9); the client replays it. The
   server does not yet replay it transparently against the new version.
-- **Staged `DROP INDEX`.** Drops are a single delta; an online-safe
-  `Public → WriteOnly → DeleteOnly → Absent` drop is a possible future refinement.
+- ~~**Staged `DROP INDEX`.**~~ **Implemented.** A drop outside a transaction takes the index
+  `Public → WriteOnly → DeleteOnly → Absent`, one acknowledged step at a time, and purges its entries
+  in the background (§7.3).
 - **Backfill cost under load.** A staged backfill writes the entries of a batch in two round trips
   (§7.3). `BenchIndexBackfill` (`CamusDB.Cluster.Tests`, explicit) measures it in process, on three
   nodes, for 20,000 rows and twelve writers that run two-row transfers. Against two round trips per

@@ -208,13 +208,20 @@ They serialize **conflicting writes to the same key**. They are *not* taken by r
 once and names the holder. CamusDB then applies the rule the range locks use (§9.3), at every
 isolation level:
 
-- A transaction that started before the holder waits for it. It asks again with a short back-off
+- A transaction that is older than the holder waits for it. It asks again with a short back-off
   (1, 2, 4 … up to 50 ms) until the holder commits or rolls back, for at most `lock_wait_deadline_ms`
   (500 ms by default).
 - A transaction that holds no lock and has staged no write yet also waits, whatever its age. No
   transaction can be waiting for it, so its wait cannot close a cycle.
-- A transaction that started after the holder and already holds a lock or a write fails at once.
+- A transaction that is younger than the holder and already holds a lock or a write fails at once.
 - A wait that reaches the deadline fails.
+
+A transaction's age is its Kahuna transaction id. The id is minted when the deferred session opens, at
+the first read or write (`KvTransaction.EnsureSessionStartedAsync`). `BEGIN` does not open the session,
+so a transaction that ran `BEGIN` first can be the younger one. At Serializable, an `UPDATE` takes the
+shared point lock of its read before it asks for the exclusive lock. It is then a holder, so it fails at
+once against an older transaction's read lock on the row, also as the first statement of its
+transaction.
 
 Each failure is `CADB0502` (`TransactionConflict`), retryable from `BEGIN`. A wait always points from
 an older transaction to a younger one, or starts from a transaction that holds nothing. So two
@@ -249,6 +256,8 @@ Two things keep range locks from becoming a bottleneck:
   transaction tries to insert/update/delete a key that falls inside a range another transaction has
   locked, that write is held back (it retries). This is what stops a phantom row from
   appearing mid-scan — including a *brand-new* key that didn't exist when the scan started.
+  A write held back past `lock_wait_deadline_ms` fails with `CADB0504` (`TransactionMustRetry`).
+  Kahuna names no holder for this refusal, so the age rule of §9.3 does not apply to it.
 
 Range locks are acquired by every scan path in the query executor: the full-table scan, the index
 scan, the bounded index range scan and the `IN`-list scan of a single-table `SELECT`, and the same four
@@ -728,7 +737,10 @@ Conflicts are detected and resolved **promptly** — a blocked writer or a deadl
 rather than stalling on a lock timeout. Deadlocks have a **deterministic winner**: when two transactions
 contend, the older one waits and commits while the younger aborts and retries (a *wait-die* ordering), so
 two transactions can never both abort each other. The per-key locks of every pessimistic write and of
-`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). One requester is exempt from the age rule: a transaction
+`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). Current behavior has one
+exception: a write held back by another transaction's scan range lock (§6.2) has no holder to compare
+with. In a write-skew pair (both transactions scan, then each writes a row of the other's scan), both
+writers wait, and the first to reach `lock_wait_deadline_ms` fails with `CADB0504`, whatever its age. One requester is exempt from the age rule: a transaction
 that holds no lock and has staged no write yet is nobody's holder, so its wait can never close a cycle, and
 it waits out the lock-wait deadline whatever its age. That is what lets a fresh `SELECT`, or a DDL fence such
 as `TRUNCATE`, ride out a short in-flight writer instead of failing on its first lock. A staged write counts

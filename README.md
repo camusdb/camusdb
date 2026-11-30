@@ -234,7 +234,7 @@ dotnet run --project CamusDB -- \
   --raft-host=192.168.1.10 \
   --raft-port=7070 \
   --initial-cluster-partitions=3 \
-  --initial-cluster 192.168.1.10:7070 192.168.1.11:7072 192.168.1.12:7074
+  --initial-cluster 192.168.1.11:7072 192.168.1.12:7074
 ```
 
 Architecture

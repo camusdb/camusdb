@@ -87,10 +87,17 @@ at an earlier point.
   would look the same as a correct empty answer. A snapshot exactly at the cut is allowed
   and observes the new, empty contents. To read the older rows, recover them under a new table with
   `CREATE TABLE … RELINK TO` — see [`TRUNCATE TABLE`](truncate-table.md#time-travel).
+- **A branch database cannot be read before its fork.** A branch holds no rows from before its
+  fork, and it reads its source as of the fork. A snapshot earlier than the fork is refused with
+  `CADB0850` (`SnapshotPrecedesBranchFork`, HTTP 400). The rule applies to a `SELECT` and to the
+  source of an `INSERT … SELECT` or `CREATE TABLE … AS SELECT` copy. A snapshot at or after the
+  fork is allowed. To read the earlier state, run the statement in the source database.
+  `SHOW ANCESTORS FROM <branch>` lists the source and the fork timestamp. For more information,
+  see [Database branching](database-branching.md#4-reads).
 - **Retention bounds how far back you can look.** The snapshot can only resolve against revisions
   that are retained by the storage layer. A timestamp older than the retained history returns an
   empty result (there is no error for "too old"). By default, all persisted revisions are kept in
   Kahuna. This means that in practice the window is wide; tightening revision retention narrows it.
 
-All rejections surface as a `CamusDBException` with code `CADB0409` (`InvalidAsOfSystemTime`,
-HTTP 400).
+A rejection surfaces as a `CamusDBException` with code `CADB0409` (`InvalidAsOfSystemTime`,
+HTTP 400), unless the restriction names a different code.

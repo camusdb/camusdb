@@ -36,7 +36,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 
 | YAML field | CLI flag | Default |
 |------------|----------|---------|
-| `data_dir` | `--data-dir` | `~/.camusdb/data` (`$CAMUS_HOME/data` when set) |
+| `data_dir` | `--data-dir` | `$CAMUS_HOME/data` when set, else `$XDG_DATA_HOME/camusdb` or `~/.local/share/camusdb` (`%LOCALAPPDATA%\camusdb` on Windows); see `ConfigLocator.DefaultDataDirectory` |
 | `mode` | `--mode` | `standalone` |
 | `memory_profile` | `--memory-profile` | `prod` |
 | `node_name` | `--raft-nodename` | `""` (cluster: machine name) |
@@ -56,7 +56,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `unhosted_control_log_probe_interval_ms` | — | `250` |
 | `http_port` | `--http-port` | `5095` |
 | `https_port` | `--https-port` | `7141` |
-| `https_certificate` | `--https-certificate` | `""` |
+| `https_certificate` | `--https-certificate` | `""` (when set on a standalone node, the HTTP port and a plaintext gRPC port answer each request with a `307` redirect to `https_port`, also from loopback and with authentication off; gRPC clients do not follow it, so set `grpc_certificate` for gRPC) |
 | `http3_enabled` | — | `false` (`true` also serves HTTP/3 over QUIC on `https_port`; see below) |
 | `raft_certificate` | `--raft-certificate` | `""` |
 | `raft_mutual_tls_enabled` | — | `false` (authenticates peers by client certificate on the Raft port; see [Node-to-node authentication](#node-to-node-authentication)) |

@@ -286,7 +286,8 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT d.* FROM d` | `CADB0406` | Both rows |
 | `SELECT * FROM d a JOIN d b USING (id)` | `CADB0406` | Both rows, with one `id` column |
 | `SELECT * FROM d a NATURAL JOIN d b` | `CADB0406` | Both rows, with one column for each common name |
-| `SELECT * FROM d a FULL JOIN d b ON a.id = b.id` | `CADB0533`; use `LEFT JOIN` or `RIGHT JOIN` | Both rows |
+| `SELECT * FROM d FULL JOIN d AS b ON d.id = b.id` | `CADB0533`; use `LEFT JOIN` or `RIGHT JOIN` | Both rows |
+| `SELECT * FROM d a FULL JOIN d b ON a.id = b.id` | `CADB0406`: a syntax error at `FULL`, because the left table has an alias | Both rows |
 | `WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SEARCH DEPTH FIRST BY n SET ord SELECT n FROM r ORDER BY ord`, and `CYCLE` | `CADB0406` | `1`, `2`, `3` |
 | `SELECT NULL IS UNKNOWN`, and `IS NOT UNKNOWN` | `CADB0406` | `true` |
 | `SELECT 1 IS DISTINCT FROM 2`, and `IS NOT DISTINCT FROM` | `CADB0406` | `true` |

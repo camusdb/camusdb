@@ -971,9 +971,11 @@ a predicate range scan with a full scan when estimated entries reach the 40 % br
 selection (INLJ vs hash vs merge), and the unique-`IN` vs range-scan comparison. These existed before the
 flagged passes and remain on by default.
 
-> **KV cost note.** There are no index-only (covering) scans in the KV storage model. Each secondary
-> index hit pays a `RowFetchesAfterIndex` to read the primary row. This means that a non-covering index
-> scan costs `≈ 2·matchedRows`, and the cost model does not assume a "free" covering read.
+> **KV cost note.** A non-covering secondary index hit pays a `RowFetchesAfterIndex` to read the
+> primary row. This means that a non-covering index scan costs `≈ 2·matchedRows`. An index whose key and
+> `INCLUDE` columns cover the query is read index-only: the scan fetches no primary row, `EXPLAIN` shows
+> `index-only=true`, and the cost leaves out `RowFetchesAfterIndex`. See
+> [covering-indexes.md](covering-indexes.md).
 
 ## Statistics foundation
 

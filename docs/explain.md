@@ -215,8 +215,10 @@ how the join order was chosen. `EXPLAIN` shows these values only with `ANALYZE`.
 | `join-order=cost-based` | The cost-based search chose the join order. |
 | `join-order=greedy` | The cost-based search passed its step budget, and the greedy order of the enumerator was built and costed instead. The greedy order starts with the smallest table and, at each step, adds the connected table with the smallest estimated result. |
 | `join-order=heuristic` | The cost-based search did not choose the order. The cause is one of these: the search is off, the statistics are not loaded, the join has more than 30 tables, or no order avoids a cross product. |
-| `join-order=cached` | A plan-cache hit replayed an earlier join order. |
 | `join-steps-costed=<n>` | The number of join steps that the cost-based search costed. It is 0 when the search did not run. For the same query and the same statistics, the count is the same on each run. This means that you can compare it between versions, which you cannot do with a time. |
+
+`ExplainExecutor` builds its planners without the plan cache. `EXPLAIN` plans the query again, also
+when `plan_cache_enabled` is on, and it does not show a cached join order.
 
 A `broadcast-span` row has the same columns as a `gather-span` row (see the distributed section
 below). The node that owns the probe input counts each probe row that this node decoded, from a
@@ -394,7 +396,7 @@ operators — `estimated_rows` / `estimated_cost` are `NULL` — but they surfac
 
 | Node name   | When it appears | Detail |
 |-------------|-----------------|--------|
-| `plan-info` | When the plan carries a shape id (plan-cache metadata) | `shape=<id>, schema-deps=[table@version, ...]` |
+| `plan-info` | When the plan carries a shape id (plan-cache metadata) | `shape=<id>, schema-deps=[<table id>@<schema version>, ...]`; the ids are the internal table ids (`TableDescriptor.Id`) |
 | `cache`     | When the query carries a `{cache=…}` (or `@{cache=…}`) result-cache hint | `family=<name>, eligible=<true\|false>[, reason=<why>], ttl=<n>ms\|default, strict=<true\|false>` |
 
 The `cache` row shows **whether this result will be cached**, as a static plan property. It does

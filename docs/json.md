@@ -427,4 +427,4 @@ returns a part of a document.
 | SQL/JSON path (`jsonpath`, `@?`, `@@`, `jsonb_path_query`) | Supported. | Not supported. |
 | Subscripts (`doc['key']`) | Supported (PostgreSQL 14). | Not supported. |
 | `row_to_json`, `jsonb_to_record`, `jsonb_populate_record` | Supported. | Not supported. |
-| Expression index on `(doc ->> 'k')` | Supported. | Not yet supported. |
+| Expression index on `(doc ->> 'k')` | Supported. | Supported. See [expression indexes](expression-indexes.md). |

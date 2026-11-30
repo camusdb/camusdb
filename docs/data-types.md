@@ -503,8 +503,10 @@ How a value is written depends on the path. **The SQL literal form and the JSON 
 
 Numeric literals are parsed with the invariant culture (`.` is always the decimal separator,
 independent of server locale). Date/datetime strings are parsed as UTC. If a value does not include a timezone,
-it is assumed to be UTC. A `datetime` string can also be a bare date, `'2026-03-15'`, which is midnight UTC
-of that day. Unparseable date/datetime/bytes literals raise `InvalidInput`. When date or datetime
+it is assumed to be UTC. A value with an offset in the form `+hh:mm` or `+hhmm`, such as `-05:00`, is converted
+to UTC. An hour-only offset, such as `+00` (the form that pg_dump writes), raises `InvalidInput`. Fractional
+seconds (up to seven digits) are accepted only before `Z`. A `datetime` string can also be a bare date,
+`'2026-03-15'`, which is midnight UTC of that day. Unparseable date/datetime/bytes literals raise `InvalidInput`. When date or datetime
 text contains a character outside ASCII, the error names the first one, its code point and its position.
 For a character that stands for an ASCII one, such as an en dash (U+2013) in place of `-`, the error
 also names the ASCII character to type. Text copied from a word processor or a web page often has

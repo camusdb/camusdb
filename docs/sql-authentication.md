@@ -40,7 +40,11 @@ When the server starts with auth enabled, it checks its secrets and seeds the ca
 - If the catalog is empty **and no bootstrap secret is set**, the server **does not start**. It will
   not open an unauthenticated administration window.
 - Once any user exists, the bootstrap values are ignored. Your operators' accounts are not
-  overwritten.
+  overwritten. No warning is logged.
+- A user created while authentication is off counts as an existing user. If you create users before
+  the first start with authentication, the bootstrap is skipped and none of the users is a superuser.
+  To recover, restart with authentication off, drop those users, and start again with the bootstrap
+  values.
 
 There is deliberately **no default account** and no "change on first login" default. Those are the
 most-exploited database misconfigurations. Security is opt-in and seeded from a secret you supply.
@@ -94,8 +98,8 @@ Content-Type: application/json
 
 ### TLS
 
-When auth is enabled, credential-bearing requests over a **plaintext** connection are refused
-(`RequireTlsWhenAuthEnabled`, default on). Terminate TLS in front of the API. A **loopback** peer is
+When auth is enabled, requests over a **plaintext** connection are refused with `CADB0519` (HTTP 400)
+(`RequireTlsWhenAuthEnabled`, default on). This also applies to a request without a credential. Terminate TLS in front of the API. A **loopback** peer is
 exempted. This means that single-host development works before you set up certificates. gRPC should also be deployed over
 TLS.
 
@@ -265,7 +269,9 @@ REVOKE MONITOR ON *.* FROM monitoring;
 Grants follow three rules.
 
 - **Additive and idempotent** — granting a privilege the user already has is a no-op; `REVOKE`
-  subtracts.
+  subtracts from the grant at the same scope only. A `REVOKE` that matches no grant at its scope
+  succeeds and changes nothing. After `GRANT SELECT ON db.*`, `REVOKE SELECT ON db.orders` leaves
+  `SELECT` on `db.orders` in place. Check with `SHOW GRANTS FOR <user>`.
 - **Bound to immutable object ids** — a dropped-and-recreated table does **not** inherit a prior
   grant, and a renamed table retains it. Names are not used.
 - The user and the target database/table must exist. `GRANT` does not create a user.
@@ -491,8 +497,8 @@ trade-off. The table shows their defaults.
 | `ExpiredSessionRetentionMs` | 5 min | How long the session sweep retains an expired session record. A live gRPC batch stream uses the record at the moment of expiry to tell an expired session from a revoked one (§5a). Keep it well above inter-node clock skew. |
 | `PasswordHashIterations` | 600,000 | PBKDF2-HMAC-SHA256 work factor (stored per credential, so raising it does not break existing hashes). |
 | `LoginKdfMaxConcurrency` | 8 | Cap on concurrent password verifications. A login flood cannot exhaust CPU. |
-| `LoginMaxAttemptsPerMinute` | 20 | Per-account login rate limit (`429` on exceed). |
-| `RequireTlsWhenAuthEnabled` | true | Refuse plaintext credential-bearing requests (loopback exempt). Settable via `require_tls_when_auth_enabled` in `config.yml` or `--require-tls-when-auth-enabled true\|false`. |
+| `LoginMaxAttemptsPerMinute` | 20 | Login rate limit for one account from one source address (`429` on exceed). Successful logins count too. |
+| `RequireTlsWhenAuthEnabled` | true | Refuse plaintext requests, with or without a credential (loopback exempt). Settable via `require_tls_when_auth_enabled` in `config.yml` or `--require-tls-when-auth-enabled true\|false`. |
 
 ## 7. Quick start (single host)
 
@@ -548,8 +554,10 @@ access. After it, **only the superuser does**. The superuser bypasses all checks
 identities start with zero privileges. This means that an application that worked yesterday gets
 `403 Insufficient privilege` on its first statement.
 
-Do steps 4 and 5 while the old clients are running unauthenticated, or during a planned window,
-before you switch them.
+Steps 4 and 5 need the bootstrap superuser, so they come after the restart in step 2. Do them in a
+planned window, before you switch the clients. Do not create the users before the restart, while
+authentication is off: a user that exists at the first start with authentication makes the server
+skip the bootstrap, and the node then has no superuser (§1).
 
 Two properties of grants matter while you plan the migration.
 

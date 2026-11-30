@@ -48,7 +48,7 @@ package. Target `netstandard2.0` or `net10.0`; the server loads both.
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="CamusDB.Extensions.Abstractions" Version="0.16.*" />
+    <PackageReference Include="CamusDB.Extensions.Abstractions" Version="0.17.*" />
   </ItemGroup>
 </Project>
 ```
@@ -57,8 +57,9 @@ The package is **versioned with the server**: reference the version of the serve
 server includes a copy of the contract. This means that the extension's output folder does not need one.
 An extension compiled against a newer contract than the server's is not loaded (`CADB0803`). While CamusDB
 is 0.x, a newer major.minor counts as newer. A 0.x minor release may break the contract. For this reason,
-pin `0.16.*` and do not use `0.*`. From 1.0 on, a newer major counts. An extension built against the
-same or an older version loads. Maintainers publish the package with `scripts/publish-nuget.sh`,
+pin one minor version, such as `0.17.*`, and do not use `0.*`. From 1.0 on, a newer major counts. An
+extension built against the same or an older version loads. The newest contract package on NuGet is
+0.17.2, and it loads on 0.17, 0.18 and 0.19 servers. Maintainers publish the package with `scripts/publish-nuget.sh`,
 together with the server tool and at the same version. The pack step returns an error when the package
 version differs from the version of the contract assembly.
 
@@ -239,7 +240,9 @@ SELECT t FROM split_words('x y') AS s(t);   -- a column alias renames the column
   `finally` block or a `using` in an iterator method is executed. Yield each value when it is ready,
   and do not collect the output in a list first. The server checks the statement's cancellation
   between two values. A value that takes long to compute delays a cancel, and the server cannot stop
-  code that does not yield. There is no row cap.
+  code that does not yield. One read of the function makes at most `max_table_function_rows` rows
+  (default 5,000,000). The next row returns `CADB0561`; see
+  [request-resource-limits.md](request-resource-limits.md#functions-in-from).
 - **Re-reads and volatility.** A join can read a relation more than once. A function that is not
   `IsVolatile` is called again for each read. It must give the same values for the same
   arguments. The output of an `IsVolatile = true` function is kept for the statement after its first
@@ -382,7 +385,8 @@ expiry, the backfill of `ALTER TABLE … ADD COLUMN`, the rewrite of `DROP COLUM
 
 **A trigger is not a security control.** Because of the list above, a user who may run `TRUNCATE`
 or `DROP TABLE`, and an operator who restores a backup, change rows that no trigger sees. The
-logical dump does not carry triggers, and a recovered table does not have them. As a result, an
+logical dump creates the triggers after it loads the rows, so the load does not fire them, and a
+recovered table does not have them. As a result, an
 audit trigger has gaps, and a BEFORE trigger that blocks a change blocks it for `INSERT`, `UPDATE`
 and `DELETE` only. Use privileges to control who may change a table. Use a trigger to keep data
 consistent for the writes that fire it. This is the same as in PostgreSQL, where `TRUNCATE` does not
@@ -562,6 +566,10 @@ SQL of an inline trigger can do.
 - A writer can write to `audit_log` through a trigger whose owner has rights on it, even if the
   writer does not.
 - An owner who does not have those rights cannot get them from the writer, or from a superuser.
+- `current_user()` in the SQL of the body returns the owner. To record the writer in an audit row,
+  the writer's statement sets a column to `current_user()`, and the trigger copies it from `NEW`.
+- In a new branch, the owner has no grant until one is given. Until then, a write that fires the
+  trigger returns `CADB0010` for the branch.
 - When the owner is dropped, or a new user has the old name, the fire returns `CADB0846`. The rights
   of the writer are not used in this case. To fix it, a superuser drops the trigger or creates it
   again as a user who may run its SQL.
@@ -797,8 +805,9 @@ separated). See [configuration.md](configuration.md).
 - **The extension folder is as sensitive as the server binary.** Code in it is loaded into the server
   process. Only the operator account may write to it.
 - The browser playground does not support extensions.
-- The logical dump carries `CREATE EXTENSION name VERSION 'v'` for each installed extension. It does
-  not carry the extension's members or its triggers; see
+- The logical dump (`camus-dump` 0.18.0 and later) carries `CREATE EXTENSION name VERSION 'v'` for
+  each installed extension, and the `CREATE TRIGGER` statement of each trigger, after the rows. It
+  does not carry the DLL files; deploy them before you load the dump. See
   [logical-dump-and-reimport.md](logical-dump-and-reimport.md).
 
 ## SAFE and UNSAFE assemblies
@@ -1032,7 +1041,11 @@ system then does not have to stop the process.
 The limits of the compiler are `inline_function_source_limit_bytes` (64 KiB for one body),
 `inline_function_compile_timeout_ms` (10 s), `inline_function_compile_concurrency` (2 compiles at a
 time on a node) and `max_inline_functions_per_database` (256). A body may be nested at most 128
-levels deep. A compile that goes over a limit fails its statement. The node is not affected.
+levels deep. A compile that goes over a limit fails its statement. A compile that waited too long for
+a slot, or that stopped at its time limit, is tried again after 30 seconds. A compile that does not
+stop within 2 seconds after its time limit is kept as a failure on that node: each statement that
+fires the trigger or calls the function returns `CADB0845` until the trigger or function is created
+again or the node restarts.
 
 The compiler checks its time limit between its stages. For this reason, the server does not rely
 on the limit alone. The two shapes of body that make a compiler work for hours (lambdas nested
