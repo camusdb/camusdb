@@ -36,6 +36,10 @@ public sealed class TableColumnDropper
         // index key column) but with a message that hides the real dependency.
         Catalogs.Apply.ForeignKeyDependencyRules.RequireColumnNotInForeignKey(database.Schema, table.Schema, ticket.Column.Name);
 
+        // A CHECK names its columns in SQL text, so a drop would leave a condition over a missing
+        // column that passes every row and no longer replays. Refused, as for an index column.
+        Catalogs.Apply.CheckConstraintColumnRules.RequireColumnNotInCheck(table.Schema, ticket.Column.Name);
+
         foreach (KeyValuePair<string, TableIndexSchema> index in table.AllIndexes)
         {
             if (index.Value.Columns.Contains(ticket.Column.Name))
