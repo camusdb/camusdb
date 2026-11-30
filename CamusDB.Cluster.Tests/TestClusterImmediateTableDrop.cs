@@ -34,7 +34,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// schedules it, and a new schema leader finishes a record the old one did not run.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestClusterImmediateTableDrop
 {
     private const int RowCount = 20;
@@ -404,6 +403,9 @@ public sealed class TestClusterImmediateTableDrop
     /// removes its entries with the rest of the table.
     /// </summary>
     [Test]
+    // Serial: arms the static IndexBackfiller seam, which fires for an index build of any fixture running
+    // alongside.
+    [NonParallelizable]
     public async Task AFollowersForceDropDuringTheLeadersIndexBuild_WaitsForTheBuild_AndPurgesTheNewIndex()
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower, string rowSpace, string indexSpace) = await PrepareAsync();

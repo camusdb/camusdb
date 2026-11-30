@@ -34,8 +34,6 @@ namespace CamusDB.Tests.Cluster;
 /// a failure on a peer.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterExtensionFunctions
 {
     private const int RowCount = 200;

@@ -29,8 +29,6 @@ namespace CamusDB.Tests.Cluster;
 /// the schema leader's name, the same as view and sequence DDL.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterExtensionTriggers
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

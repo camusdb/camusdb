@@ -42,7 +42,6 @@ namespace CamusDB.Tests.Cluster;
 /// all distinct, so that the number of shipped rows is exact.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestClusterTopKAggregation
 {
     private const int RowCount = 3_000;

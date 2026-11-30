@@ -33,8 +33,6 @@ namespace CamusDB.Tests.Cluster;
 /// query still ships fragments.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterLeftOuterJoin
 {
     private const int Partitions = 2;

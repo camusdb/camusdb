@@ -35,9 +35,6 @@ namespace CamusDB.Tests.Cluster;
 /// one page of row locks can reach two leader nodes, and each node's group stops at its own held row.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing, which shows up as spurious leadership churn.
-[NonParallelizable]
 public sealed class TestSelectForUpdateCluster
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(

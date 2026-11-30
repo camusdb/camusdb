@@ -62,8 +62,8 @@ namespace CamusDB.Tests.Cluster;
 /// singleton, and no not-hosted error reaches a log at warning level or above.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestClusterPartialPlacement
 {
     private const int NodeCount = 5;
@@ -100,8 +100,13 @@ public sealed class TestClusterPartialPlacement
 
                 // Leader hints come from gossiped load reports; a short report cadence lets the
                 // placement view settle in a test-sized window instead of the 5 s production default.
+                // The report reaches a node only when a gossip round picks it (every 5 s, 2 of the 4
+                // peers), so a node goes without a refresh for several rounds often enough, and more
+                // often on a busy machine. The TTL outlasts six rounds: with 10 s, a hint lapsed after
+                // two missed rounds, and WaitForLeaderHintsAsync, which wants every hint at once, could
+                // wait out its 90 s.
                 node.LeaderBalancerReportInterval = leaderHints ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromHours(1);
-                node.LeaderBalancerReportTtl = leaderHints ? TimeSpan.FromSeconds(10) : TimeSpan.FromHours(2);
+                node.LeaderBalancerReportTtl = leaderHints ? TimeSpan.FromSeconds(30) : TimeSpan.FromHours(2);
             });
 
         return (cluster, logs);

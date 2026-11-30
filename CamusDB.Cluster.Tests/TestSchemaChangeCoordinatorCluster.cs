@@ -31,7 +31,8 @@ namespace CamusDB.Tests.Catalogs;
 /// advances to the next step.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestSchemaChangeCoordinatorCluster
 {
     // Pure path-computation unit tests (no cluster) live in CamusDB.Tests

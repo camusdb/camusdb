@@ -31,8 +31,6 @@ namespace CamusDB.Tests.Cluster;
 /// window but never accept a wrong partition id — routing math has no tolerance.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterPlacement
 {
     private const int Partitions = 2;

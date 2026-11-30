@@ -44,9 +44,6 @@ namespace CamusDB.Tests.Cluster;
 /// and neither the reaper nor a client could end it.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterClientDisconnect
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

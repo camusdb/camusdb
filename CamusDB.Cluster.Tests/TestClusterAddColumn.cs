@@ -31,7 +31,6 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// receiving the default, and schema convergence on all nodes.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
 public sealed class TestClusterAddColumn
 {
     // ── Helpers ──────────────────────────────────────────────────────────────

@@ -27,9 +27,6 @@ namespace CamusDB.Tests.Cluster;
 /// leader's backfill from reading the table too early.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterSchemaChangeSpanningTransactions
 {
     private const string LateIndex = "CREATE INDEX weather_city_late ON weather (city)";

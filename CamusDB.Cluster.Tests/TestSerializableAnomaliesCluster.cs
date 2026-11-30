@@ -47,9 +47,8 @@ namespace CamusDB.Tests.Cluster;
 /// outcomes for the write-skew scenario across both topologies.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing, which shows up as spurious leadership churn.
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestSerializableAnomaliesCluster
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(

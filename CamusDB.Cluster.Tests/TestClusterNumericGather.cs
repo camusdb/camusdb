@@ -35,8 +35,6 @@ namespace CamusDB.Tests.Cluster;
 /// with 9 fraction digits, so a codec that loses a half or rounds through a double fails.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterNumericGather
 {
     private const int Partitions = 2;

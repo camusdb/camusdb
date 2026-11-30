@@ -37,7 +37,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// with their rows, and roll both back, and every node agrees after <c>COMMIT</c> returns.
 /// </summary>
 [TestFixture]
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestClusterTransactionalDdl
 {
     private static Task<InProcessSchemaCluster> StartClusterAsync(CamusDBOptions? options = null) =>

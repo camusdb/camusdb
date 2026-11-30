@@ -38,8 +38,6 @@ namespace CamusDB.Tests.Cluster;
 /// an older in-flight writer is waited for by every snapshot read, lock or no lock.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestSerializableReadOnlyKeyRangeCluster
 {
     private const int Partitions = 2;

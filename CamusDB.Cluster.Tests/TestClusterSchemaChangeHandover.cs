@@ -29,9 +29,6 @@ namespace CamusDB.Tests.Cluster;
 /// the successor did: it succeeds, with the element published exactly once.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterSchemaChangeHandover
 {
     /// <summary>Several fill batches of 256 and several index batches of 500, so a seam fires inside the long phase.</summary>

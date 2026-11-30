@@ -365,9 +365,10 @@ The test suite is split into two assemblies that you run separately.
   dotnet test CamusDB.Tests/CamusDB.Tests.csproj
   ```
 - **`CamusDB.Cluster.Tests`** is the heavy in-process multi-node cluster suite (real Raft via
-  Kahuna/Kommander). It is a separate assembly because its in-process load (dozens of sequential
-  clusters) made cluster bring-up flaky when it was part of the fast suite. Run it separately and
-  periodically.
+  Kahuna/Kommander). It is a separate assembly because its in-process load (hundreds of clusters)
+  made cluster bring-up flaky when it was part of the fast suite. Its fixtures run in parallel, and
+  so do the tests of its slowest fixtures, so it takes about 9 minutes on 24 cores. Run it
+  separately and periodically.
   ```sh
   dotnet test CamusDB.Cluster.Tests/CamusDB.Cluster.Tests.csproj
   ```

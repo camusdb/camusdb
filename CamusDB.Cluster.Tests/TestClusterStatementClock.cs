@@ -35,8 +35,6 @@ namespace CamusDB.Tests.Cluster;
 /// transaction's start into rows of both spans.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterStatementClock
 {
     private const int Partitions = 2;

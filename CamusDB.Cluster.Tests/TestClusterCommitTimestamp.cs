@@ -29,9 +29,6 @@ namespace CamusDB.Tests.Cluster;
 /// increasing order, and that a commit retried after its coordinator node died reports the same value.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterCommitTimestamp
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

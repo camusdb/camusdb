@@ -56,7 +56,8 @@ namespace CamusDB.Tests.Cluster;
 /// was served without the fence. The clock-jump arm and the deterministic test below cover that shape.</para>
 /// </summary>
 [TestFixture]
-[NonParallelizable]
+// Each test starts a cluster of its own, so the tests of this fixture also run beside each other.
+[Parallelizable(ParallelScope.All)]
 public sealed class TestSnapshotRepeatedPointReadsCluster
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>

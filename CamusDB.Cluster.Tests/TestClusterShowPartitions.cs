@@ -39,8 +39,6 @@ namespace CamusDB.Tests.Cluster;
 /// <para>Leader values change during an election, so each check polls until the cluster settles.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterShowPartitions
 {
     private const int NodeCount = 3;

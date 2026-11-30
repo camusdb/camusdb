@@ -33,8 +33,6 @@ namespace CamusDB.Tests.Cluster;
 /// is. Reads, and the refusals that the refresh fence decides, run on every node.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterViews
 {
     private static readonly ILoggerFactory sharedLoggerFactory = LoggerFactory.Create(builder =>
@@ -259,6 +257,8 @@ public sealed class TestClusterViews
     /// node ends with the same contents and no staging relation.
     /// </summary>
     [Test]
+    // Serial: arms a static view seam, which fires for a view statement of any fixture running alongside.
+    [NonParallelizable]
     public async Task ARebuildIsFencedAgainstStatementsOnOtherNodes()
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await StartAsync();
@@ -320,6 +320,8 @@ public sealed class TestClusterViews
     /// node has the view only under the new name, holding one whole version, and no staging relation.
     /// </summary>
     [Test]
+    // Serial: arms a static view seam, which fires for a view statement of any fixture running alongside.
+    [NonParallelizable]
     public async Task ARenameFromAnotherNodeDuringARebuildLeavesOneWholeView()
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await StartAsync();
@@ -415,6 +417,8 @@ public sealed class TestClusterViews
     /// refused, and no node keeps a broken definition or an edge to a dropped view.
     /// </summary>
     [Test]
+    // Serial: arms a static view seam, which fires for a view statement of any fixture running alongside.
+    [NonParallelizable]
     public async Task CompoundViewDdlNeverBreaksADefinitionOnAnyNode()
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await StartAsync();
@@ -468,6 +472,8 @@ public sealed class TestClusterViews
     /// publish is sent to the leader.
     /// </summary>
     [Test]
+    // Serial: arms a static view seam, which fires for a view statement of any fixture running alongside.
+    [NonParallelizable]
     public async Task AnInterruptedRebuildIsFinishedByAnotherNode()
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await StartAsync();

@@ -191,8 +191,14 @@ internal sealed class PendingChangeSetResolver
     /// <paramref name="changeSetId"/>, after the last element that the transaction staged is removed. Only for
     /// a change set that is not pending: the checkpoint of an abort deletes the key of a pending one. The
     /// transaction cannot commit without the key either, because its prepare finds no job record.
+    ///
+    /// <para>A commit refused because a partition leader moved is tried again from the start: no later step
+    /// deletes the key, so a single refusal would leave it for good.</para>
     /// </summary>
-    internal static async Task DeleteAbortedDecisionAsync(DatabaseDescriptor database, string changeSetId)
+    internal static Task DeleteAbortedDecisionAsync(DatabaseDescriptor database, string changeSetId) =>
+        SerializableRetryHelper.ExecuteAutocommitAsync(_ => DeleteAbortedDecisionOnceAsync(database, changeSetId));
+
+    private static async Task DeleteAbortedDecisionOnceAsync(DatabaseDescriptor database, string changeSetId)
     {
         IKahuna kahuna = database.Kahuna.Kahuna;
         string decisionKey = MetaKeys.ChangeSetDecisionKey(database.Id, changeSetId);
@@ -223,9 +229,13 @@ internal sealed class PendingChangeSetResolver
     /// <summary>
     /// Deletes the decision key of <paramref name="changeSetId"/> in a transaction of its own. Only for a
     /// change set that no publish or abort checkpoint ends, because it had no delta to announce: the
-    /// committer calls it after such a transaction committed.
+    /// committer calls it after such a transaction committed. A refused commit is tried again from the start,
+    /// as in <see cref="DeleteAbortedDecisionAsync"/>.
     /// </summary>
-    internal static async Task DeleteDecisionAsync(DatabaseDescriptor database, string changeSetId)
+    internal static Task DeleteDecisionAsync(DatabaseDescriptor database, string changeSetId) =>
+        SerializableRetryHelper.ExecuteAutocommitAsync(_ => DeleteDecisionOnceAsync(database, changeSetId));
+
+    private static async Task DeleteDecisionOnceAsync(DatabaseDescriptor database, string changeSetId)
     {
         IKahuna kahuna = database.Kahuna.Kahuna;
         string decisionKey = MetaKeys.ChangeSetDecisionKey(database.Id, changeSetId);

@@ -35,8 +35,6 @@ namespace CamusDB.Tests.Cluster;
 /// scales (1.0 and 1 are one group), so a codec that rounds or compares bytes fails.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterJsonbGather
 {
     private const int Partitions = 2;

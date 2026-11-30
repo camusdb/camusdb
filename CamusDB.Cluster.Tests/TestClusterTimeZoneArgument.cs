@@ -38,8 +38,6 @@ namespace CamusDB.Tests.Cluster;
 /// on the peer.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterTimeZoneArgument
 {
     private const int Partitions = 2;

@@ -34,8 +34,6 @@ namespace CamusDB.Tests.Cluster;
 /// -0 = 0) on every node, and a NaN filter ships as a CAST of the text 'NaN'.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterFloatGather
 {
     private const int Partitions = 2;

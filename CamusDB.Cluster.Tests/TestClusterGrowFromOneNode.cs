@@ -39,8 +39,6 @@ namespace CamusDB.Tests.Cluster;
 /// node stopped, the two joiners keep quorum and still serve every row.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterGrowFromOneNode
 {
     private const int Partitions = 3;

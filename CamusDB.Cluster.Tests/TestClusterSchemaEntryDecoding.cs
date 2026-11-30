@@ -34,9 +34,6 @@ namespace CamusDB.Tests.Cluster;
 /// data commit would tax every transaction in the cluster.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterSchemaEntryDecoding
 {
     [Test]

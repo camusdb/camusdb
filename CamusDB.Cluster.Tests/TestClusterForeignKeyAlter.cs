@@ -27,9 +27,6 @@ namespace CamusDB.Tests.Cluster;
 /// TABLE of the parent sent to another node lets exactly one of them win.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster. Concurrent clusters contend for ports and skew
-// each other's Raft election timing.
-[NonParallelizable]
 public sealed class TestClusterForeignKeyAlter
 {
     private const string AddConstraint =

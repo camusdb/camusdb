@@ -36,8 +36,6 @@ namespace CamusDB.Tests.Cluster;
 /// time its statement had left.
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterStatementTimeout
 {
     private const int Partitions = 2;

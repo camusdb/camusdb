@@ -41,8 +41,6 @@ namespace CamusDB.Tests.Cluster;
 /// <c>NotLeader</c> spent seconds of that window on an answer that needs no key.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing).
-[NonParallelizable]
 public sealed class TestClusterSplitRangeLeaderGate
 {
     private const int Partitions = 2;

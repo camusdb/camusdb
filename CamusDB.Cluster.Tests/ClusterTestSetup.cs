@@ -9,6 +9,12 @@ using System;
 using System.Threading;
 using NUnit.Framework;
 
+// Fixtures run side by side. Each cluster has its own in-memory Raft and inter-node transports, and its
+// node names are unique in the process, so two clusters share nothing but the thread pool. A fixture or
+// a test that reads or arms process-wide state (a static seam in Core, Kahuna's process-wide meter) is
+// marked [NonParallelizable] and says why.
+[assembly: Parallelizable(ParallelScope.Fixtures)]
+
 namespace CamusDB.Tests.Cluster;
 
 /// <summary>

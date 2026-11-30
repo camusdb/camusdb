@@ -37,9 +37,6 @@ namespace CamusDB.Tests.Cluster;
 /// split being committed by the meta-partition leader rather than by the node under load.</para>
 /// </summary>
 [TestFixture]
-// Serial: boots a multi-node in-process cluster (port contention / Raft timing) and asserts on the
-// process-wide Kahuna meter.
-[NonParallelizable]
 public sealed class TestKeyRangeAutoSplitCluster
 {
     private const int Partitions = 2;
