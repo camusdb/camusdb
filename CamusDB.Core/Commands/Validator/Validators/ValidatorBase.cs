@@ -9,6 +9,7 @@
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Storage.Kv;
 
 namespace CamusDB.Core.CommandsValidator.Validators;
 
@@ -156,9 +157,46 @@ internal abstract class ValidatorBase
 
 
     /// <summary>
+    /// Refuses an array column whose element type the row codec cannot store, or that has none. Each
+    /// write of a non-NULL value to such a column would fail, so the column is refused when it is
+    /// declared. The SQL path refuses <c>array(numeric)</c> and <c>array(jsonb)</c> while it parses the
+    /// type. The HTTP and gRPC paths fill <see cref="ColumnInfo.ArrayElementType"/> from the request with
+    /// any <see cref="ColumnType"/>, and this check is the one that covers them. The list of storable
+    /// element types is <see cref="CompiledRowCodec.IsStorableArrayElementType"/>.
+    /// </summary>
+    protected static void ValidateColumnArrayElementType(ColumnInfo column, string subject)
+    {
+        if (column.Type != ColumnType.Array)
+            return;
+
+        switch (column.ArrayElementType)
+        {
+            case null or ColumnType.Null:
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"{subject} is an array and has no element type");
+
+            case ColumnType.Array:
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                    $"{subject} is a nested array; an array element must be a scalar type");
+
+            case { } element when !CompiledRowCodec.IsStorableArrayElementType(element):
+                throw new CamusDBException(CamusDBErrorCodes.FeatureNotSupported,
+                    $"{subject} has element type {element}; array({element.ToString().ToLowerInvariant()}) is not supported");
+        }
+    }
+
+    /// <summary>
     /// Validates a column's constant <c>DEFAULT</c> against the column it belongs to: the value must
     /// be convertible to the column's type, and a String/Bytes default must respect the same length
     /// bound a row value would.
+    ///
+    /// <para>The type rule is the rule of an <c>INSERT</c>. The insert path converts a default with
+    /// <see cref="CastScalarFunctions.CoerceToColumnType(ColumnValue, TableColumnSchema)"/> and
+    /// <see cref="Storage.Kv.RowSlotAdapter"/> refuses any value whose type is still not the column
+    /// type. The conversion passes a value through when no implicit conversion applies, so this
+    /// method compares the type after the conversion. Without that comparison an <c>INT64</c> column
+    /// accepted <c>DEFAULT ('abc')</c> and every <c>INSERT</c> that used the default failed. An array
+    /// default converts element by element to the column's element type, as an inserted array
+    /// does.</para>
     ///
     /// <para>This runs at the <em>ticket</em> layer on purpose. The SQL path coerces the default while
     /// building the ticket, but the HTTP/gRPC path copies <c>DefaultValue</c> straight into
@@ -182,14 +220,15 @@ internal abstract class ValidatorBase
 
         try
         {
-            coerced = CastScalarFunctions.CoerceToColumnType(defaultValue, column.Type);
+            coerced = CastScalarFunctions.CoerceToColumnType(defaultValue, column.Type, column.ArrayElementType);
         }
         catch (CamusDBException)
         {
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput,
-                $"{subject} has a DEFAULT of type {defaultValue.Type}, which cannot be converted to the column type {column.Type}");
+            throw DefaultNotConvertible(column, defaultValue, subject);
         }
+
+        if (coerced.Type != column.Type)
+            throw DefaultNotConvertible(column, defaultValue, subject);
 
         if (column.IntegerBits is int bits && IntegerWidth.IsValid(bits))
             IntegerWidth.EnforceOnColumn(bits, coerced, column.Name);
@@ -214,6 +253,20 @@ internal abstract class ValidatorBase
                     CamusDBErrorCodes.ValueTooLong,
                     $"{subject} has a DEFAULT that is too long (max {max}, got {length})");
         }
+    }
+
+    /// <summary>
+    /// The error for a default that the column type cannot hold. An array type is named with its
+    /// element type, as in the error of an <c>INSERT</c>, because two array types differ only there.
+    /// </summary>
+    private static CamusDBException DefaultNotConvertible(ColumnInfo column, ColumnValue defaultValue, string subject)
+    {
+        string from = defaultValue.Type == ColumnType.Array ? $"ARRAY<{defaultValue.ArrayElementType}>" : defaultValue.Type.ToString();
+        string to = column.Type == ColumnType.Array ? $"ARRAY<{column.ArrayElementType}>" : column.Type.ToString();
+
+        return new CamusDBException(
+            CamusDBErrorCodes.InvalidInput,
+            $"{subject} has a DEFAULT of type {from}, which cannot be converted to the column type {to}");
     }
 
     protected static bool HasValidCharacters(string name)

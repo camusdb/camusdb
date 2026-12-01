@@ -522,7 +522,7 @@ internal sealed class SchemaQuerier
                 { "Key", new ColumnValue(ColumnType.String, IsPrimary(column.Name, table.Indexes) ? "PRI" : "") },
                 { "Default", sequenceKind == SequenceDefaultKind.NextVal
                     ? new ColumnValue(ColumnType.String, RenderNextValCall(sequenceName!))
-                    : GetDefaultValue(column) },
+                    : GetDefaultValue(table, column) },
                 { "Extra", new ColumnValue(ColumnType.String, RenderIdentityClause(sequenceKind)) },
             });
         }
@@ -604,7 +604,12 @@ internal sealed class SchemaQuerier
         return false;
     }
 
-    private static ColumnValue GetDefaultValue(TableColumnSchema column)
+    /// <summary>
+    /// The <c>Default</c> cell of <c>SHOW COLUMNS</c>. A scalar shows its value as text. An array shows
+    /// its <c>ARRAY[…]</c> literal, the form <c>SHOW CREATE TABLE</c> prints, because the elements of a
+    /// bare list of values would not tell a string from a number.
+    /// </summary>
+    private static ColumnValue GetDefaultValue(TableDescriptor table, TableColumnSchema column)
     {
         if (column.DefaultFunction is not null)
             return new ColumnValue(ColumnType.String, column.DefaultFunction + "()");
@@ -629,9 +634,22 @@ internal sealed class SchemaQuerier
             ColumnType.Uuid => new ColumnValue(ColumnType.String, column.DefaultValue.UuidValue!),
             ColumnType.Numeric => new ColumnValue(ColumnType.String, column.DefaultValue.NumericValue!),
             ColumnType.Jsonb => new ColumnValue(ColumnType.String, column.DefaultValue.JsonValue!),
-            _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Unknown default type :" + column.DefaultValue.Type),
+            ColumnType.Array => new ColumnValue(ColumnType.String,
+                RenderDefaultLiteral(column.DefaultValue) ?? throw UnrenderableDefault(table, column)),
+            _ => throw UnrenderableDefault(table, column),
         };
     }
+
+    /// <summary>
+    /// The error for a stored default that has no SQL form. A table created before
+    /// <c>ValidatorBase.ValidateColumnDefault</c> compared the type of a default with the column type
+    /// can hold one, such as an interval default on a string column. The statement the user sent is
+    /// valid, so the code is an internal one, and the message names the column to look at.
+    /// </summary>
+    private static CamusDBException UnrenderableDefault(TableDescriptor table, TableColumnSchema column) =>
+        new(CamusDBErrorCodes.InvalidInternalOperation,
+            $"Cannot render the DEFAULT of column '{column.Name}' in table '{table.Name}': " +
+            $"a stored value of type {column.DefaultValue?.Type} has no SQL literal form");
 
 
     /// <summary>
@@ -2238,25 +2256,73 @@ internal sealed class SchemaQuerier
         if (column.DefaultValue is null || column.DefaultValue.Type == ColumnType.Null)
             return "";
 
-        ColumnValue d = column.DefaultValue;
-        string literal = d.Type switch
-        {
-            ColumnType.String => RenderStringLiteral(d.StrValue!),
-            ColumnType.Id => "'" + d.StrValue! + "'",
-            ColumnType.Uuid => "'" + d.UuidValue! + "'",
-            ColumnType.Bool => d.BoolValue ? "true" : "false",
-            ColumnType.Integer64 => d.LongValue.ToString(CultureInfo.InvariantCulture),
-            ColumnType.Float64 => RenderFloatLiteral(d.FloatValue.ToString(CultureInfo.InvariantCulture)),
-            ColumnType.Float32 => RenderFloatLiteral(((float)d.FloatValue).ToString(CultureInfo.InvariantCulture)),
-            ColumnType.Date or ColumnType.DateTime => "'" + d.IsoValue! + "'",
-            ColumnType.Bytes => SqlStringLiteral.QuoteBytes(d.BytesValue ?? []),
-            // The typed literal, so the rendered DDL reads the default back exactly, never through a float.
-            ColumnType.Numeric => "NUMERIC '" + d.NumericValue! + "'",
-            // The typed literal, so the default parses back as a document, not as a string.
-            ColumnType.Jsonb => "JSONB " + SqlStringLiteral.Quote(d.JsonValue!),
-            _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Cannot render default for type: " + d.Type),
-        };
+        string literal = RenderDefaultLiteral(column.DefaultValue) ?? throw UnrenderableDefault(table, column);
         return $" DEFAULT({literal})";
+    }
+
+    /// <summary>
+    /// The SQL literal of a stored default value, in a form that reads back as the same value in the
+    /// column when <c>SHOW CREATE TABLE</c> is replayed, as a logical dump does. A date, datetime, uuid
+    /// or id renders as a string, which the column type converts from. NUMERIC and JSONB render as
+    /// typed literals. Returns null for a type that has no literal form here.
+    ///
+    /// <para>An array renders as <c>ARRAY[…]</c> with each element in its own form, and the column
+    /// converts the elements to its element type. A non-finite float renders as a string, which a float
+    /// column converts. Inside an array it renders as a <c>CAST</c> of that string, because the
+    /// elements of <c>ARRAY[…]</c> need a common type and a string has none with a number.</para>
+    /// </summary>
+    private static string? RenderDefaultLiteral(ColumnValue d, bool arrayElement = false) => d.Type switch
+    {
+        ColumnType.Null => "NULL",
+        ColumnType.String => RenderStringLiteral(d.StrValue!),
+        ColumnType.Id => "'" + d.StrValue! + "'",
+        ColumnType.Uuid => "'" + d.UuidValue! + "'",
+        ColumnType.Bool => d.BoolValue ? "true" : "false",
+        ColumnType.Integer64 => d.LongValue.ToString(CultureInfo.InvariantCulture),
+        ColumnType.Float64 => RenderFloatDefault(d.FloatValue, float32: false, arrayElement),
+        ColumnType.Float32 => RenderFloatDefault(d.FloatValue, float32: true, arrayElement),
+        ColumnType.Date or ColumnType.DateTime => "'" + d.IsoValue! + "'",
+        ColumnType.Bytes => SqlStringLiteral.QuoteBytes(d.BytesValue ?? []),
+        // The typed literal, so the rendered DDL reads the default back exactly, never through a float.
+        ColumnType.Numeric => "NUMERIC '" + d.NumericValue! + "'",
+        // The typed literal, so the default parses back as a document, not as a string.
+        ColumnType.Jsonb => "JSONB " + SqlStringLiteral.Quote(d.JsonValue!),
+        ColumnType.Array when !arrayElement => RenderArrayDefault(d),
+        _ => null,
+    };
+
+    private static string? RenderArrayDefault(ColumnValue array)
+    {
+        IReadOnlyList<ColumnValue> elements = array.ArrayValues ?? [];
+        StringBuilder sb = new("ARRAY[");
+
+        for (int i = 0; i < elements.Count; i++)
+        {
+            if (RenderDefaultLiteral(elements[i], arrayElement: true) is not { } element)
+                return null;
+
+            if (i > 0)
+                sb.Append(", ");
+
+            sb.Append(element);
+        }
+
+        return sb.Append(']').ToString();
+    }
+
+    // 'Infinity', '-Infinity' and 'NaN' have no numeric token. A bare Infinity would read back as a
+    // column name.
+    private static string RenderFloatDefault(double value, bool float32, bool arrayElement)
+    {
+        string text = float32
+            ? ((float)value).ToString(CultureInfo.InvariantCulture)
+            : value.ToString(CultureInfo.InvariantCulture);
+
+        if (double.IsFinite(value))
+            return RenderFloatLiteral(text);
+
+        string quoted = "'" + text + "'";
+        return arrayElement ? $"CAST({quoted} AS {(float32 ? "FLOAT32" : "FLOAT64")})" : quoted;
     }
 
     /// <summary>

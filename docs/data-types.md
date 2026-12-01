@@ -441,6 +441,9 @@ CREATE TABLE t (id oid, tags array(int64), labels array(string), PRIMARY KEY (id
 The current version (v1) has some limitations.
 
 - **Element type must be scalar.** Nested arrays (`array(array(...))`) are rejected.
+- **Element types.** `T` is one of `int64` (or `smallint` / `int`), `float64`, `float32`, `bool`, `string`,
+  `bytes`, `date`, `datetime`, `uuid` or `oid`. `array(numeric)` returns `CADB0533`. `array(jsonb)` is
+  refused: a `jsonb` array holds several documents.
 - **Arrays are not indexable.** An `array` column cannot be a key column of a `PRIMARY KEY`, a unique
   constraint or an index. `CREATE TABLE`, `CREATE [UNIQUE] INDEX` and `ALTER TABLE ... ADD INDEX`,
   `ADD UNIQUE INDEX` or `ADD PRIMARY KEY` refuse it with `CADB0400`, on an empty table and on a table
@@ -964,7 +967,9 @@ PostgreSQL. Both functions follow these rules.
 - All arguments are evaluated, because each one can be the result.
 
 To declare `string(N)` / `array(T)` over HTTP, the create-table column carries `maxLength` and
-`arrayElementType` fields alongside `type`.
+`arrayElementType` fields alongside `type`. An array column without `arrayElementType`, or with an element
+type that is not in the list under [Arrays](#arrays), is refused when the table is created: `CADB0400` for a
+missing element type or `array`, `CADB0533` for `numeric` or `jsonb`.
 
 ---
 

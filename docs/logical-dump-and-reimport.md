@@ -79,6 +79,13 @@ A dump taken from a server older than this release loses sequence defaults and i
 That server's `SHOW CREATE TABLE` did not render them, which means that the restored columns do not
 get a default.
 
+**Column defaults.** An array default is rendered as `ARRAY[…]`. A server older than this release
+could not render it, and a dump from that server stops at the first table that has one. A table
+created by an older server can hold a default that its column cannot hold, such as
+`INT64 DEFAULT ('abc')`. Its `CREATE TABLE` is refused on restore with `CADB0400`
+"... cannot be converted to the column type ...". No `INSERT` could use that default, so remove the
+`DEFAULT` clause from the statement in the dump file. See [Column defaults](column-defaults.md).
+
 **C# extensions.** The dump writes `CREATE EXTENSION name VERSION 'version'` for each extension
 installed in the database, before the first table. The column defaults, CHECK constraints and views
 that call its functions then resolve when they are created. It does not write the members. Those come
