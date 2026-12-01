@@ -184,6 +184,9 @@ internal sealed partial class SchemaDdlService
             else
             {
                 backingIndexId = plan.BackingIndexId!;
+
+                if (plan.ClaimsBackingIndex)
+                    claimedIndexId = backingIndexId;
             }
 
             ForeignKeySchema foreignKey = plan.ToSchema(backingIndexId);
@@ -319,6 +322,9 @@ internal sealed partial class SchemaDdlService
             else
             {
                 backingIndexId = plan.BackingIndexId!;
+
+                if (plan.ClaimsBackingIndex)
+                    claimedIndexId = backingIndexId;
             }
 
             ForeignKeySchema foreignKey = plan.ToSchema(backingIndexId);
@@ -477,6 +483,9 @@ internal sealed partial class SchemaDdlService
                 else
                 {
                     backingIndexId = plan.BackingIndexId!;
+
+                    if (plan.ClaimsBackingIndex)
+                        claimedIndexId = backingIndexId;
                 }
 
                 ForeignKeySchema foreignKey = plan.ToSchema(backingIndexId);
