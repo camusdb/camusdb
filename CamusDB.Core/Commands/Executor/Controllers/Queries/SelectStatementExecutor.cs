@@ -1916,6 +1916,12 @@ internal sealed class SelectStatementExecutor
         long offset = EvalRowCount(ast.extendedFour, ticket.Parameters, "OFFSET");
         long limit = ast.extendedThree is null ? long.MaxValue : EvalRowCount(ast.extendedThree, ticket.Parameters, "LIMIT");
 
+        // The binder reads setval's arguments before anything is evaluated, so a subquery in them runs
+        // first. The returned tree is the one bound and evaluated below, so the subquery runs once.
+        ast = await Functions.SequenceStatementBinder
+            .ResolveSetValSubqueriesAsync(database, ast, ticket, subqueryRewriter)
+            .ConfigureAwait(false);
+
         // A FROM-less SELECT produces exactly one row, so each nextval call site draws exactly one
         // value and the reservation is sized by counting the call sites. This is also where setval
         // is applied: it moves a counter, which is an asynchronous call that takes about one block
