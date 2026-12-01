@@ -34,6 +34,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// rare delivery gap; the fast probe bounds how far it lags every committed DDL, and the ack the
 /// reconciler publishes on each install keeps the schema leader's ack gate waiting for it. The
 /// probe is skipped for a hosted database, so a node that hosts every partition pays nothing.</para>
+///
+/// <para><b>Shutdown.</b> A sweep in progress receives the loop's token down to the transaction start
+/// and the KV reads. Without a leader for the partition it reads, a transaction start retries for
+/// minutes, and <see cref="DisposeAsync"/> awaits the loop: a node whose peers stopped first would
+/// then never finish its graceful shutdown. The token ends such a sweep at once.</para>
 /// </summary>
 internal sealed class SchemaFreshnessSweeper : IAsyncDisposable
 {
@@ -108,7 +113,7 @@ internal sealed class SchemaFreshnessSweeper : IAsyncDisposable
                 if (fullSweep)
                     sinceFullSweepMs = 0;
 
-                await SweepOnceAsync(unhostedOnly: !fullSweep).ConfigureAwait(false);
+                await SweepOnceAsync(unhostedOnly: !fullSweep, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -125,19 +130,42 @@ internal sealed class SchemaFreshnessSweeper : IAsyncDisposable
     /// Probes every open, fully loaded descriptor once and returns how many were repaired.
     /// Public surface for tests, which drive ticks directly instead of waiting out the timer.
     /// </summary>
-    internal Task<int> SweepOnceAsync() => SweepOnceAsync(unhostedOnly: false);
+    internal Task<int> SweepOnceAsync() => SweepOnceAsync(unhostedOnly: false, CancellationToken.None);
+
+    /// <summary>Number of sweeps that started, for diagnostics and tests.</summary>
+    internal int SweepsStarted;
+
+    /// <summary>Number of sweeps that ended, by any path, for diagnostics and tests.</summary>
+    internal int SweepsEnded;
 
     /// <summary>
     /// One sweep. With <paramref name="unhostedOnly"/> set, only the databases whose schema-log
     /// partition this node does not host are probed (the fast cadence); otherwise every open database
-    /// is (the full sweep).
+    /// is (the full sweep). A cancelled <paramref name="ct"/> ends the sweep with
+    /// <see cref="OperationCanceledException"/>; a failure of any other kind on one database is logged
+    /// and the sweep moves to the next.
     /// </summary>
-    private async Task<int> SweepOnceAsync(bool unhostedOnly)
+    private async Task<int> SweepOnceAsync(bool unhostedOnly, CancellationToken ct)
+    {
+        Interlocked.Increment(ref SweepsStarted);
+        try
+        {
+            return await SweepDatabasesAsync(unhostedOnly, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Increment(ref SweepsEnded);
+        }
+    }
+
+    private async Task<int> SweepDatabasesAsync(bool unhostedOnly, CancellationToken ct)
     {
         int reconciled = 0;
 
         foreach (AsyncLazy<DatabaseDescriptor> lazy in databaseDescriptors.Descriptors.Values)
         {
+            ct.ThrowIfCancellationRequested();
+
             // A descriptor still loading runs its own open-time probe; one that failed to load has
             // nothing to probe. Neither is this sweep's business.
             if (!lazy.IsStarted || !lazy.Task.IsCompletedSuccessfully)
@@ -153,11 +181,17 @@ internal sealed class SchemaFreshnessSweeper : IAsyncDisposable
                 if (unhostedOnly && descriptor.Kahuna.HostsSchemaLog(descriptor.Id))
                     continue;
 
-                if (await catalogs.ReconcileSchemaFreshnessAsync(descriptor).ConfigureAwait(false))
+                if (await catalogs.ReconcileSchemaFreshnessAsync(descriptor, cancellationToken: ct).ConfigureAwait(false))
                 {
                     reconciled++;
                     Interlocked.Increment(ref ReconciledCount);
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The sweeper stops; the catch-all below must not turn that into a warning and a
+                // probe of the next database.
+                throw;
             }
             catch (ObjectDisposedException)
             {
@@ -176,8 +210,18 @@ internal sealed class SchemaFreshnessSweeper : IAsyncDisposable
         return reconciled;
     }
 
+    /// <summary>1 once <see cref="DisposeAsync"/> ran; a second call returns at once.</summary>
+    private int disposed;
+
+    /// <summary>
+    /// Cancels the loop and waits for it to end. A sweep in progress sees the cancellation through
+    /// its token, so the wait is short even when the sweep is waiting for a partition leader.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref disposed, 1) == 1)
+            return;
+
         await cts.CancelAsync().ConfigureAwait(false);
 
         if (loop is not null)

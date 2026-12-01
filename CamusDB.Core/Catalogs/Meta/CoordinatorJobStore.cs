@@ -352,8 +352,11 @@ internal static class CoordinatorJobStore
     /// intent has committed, the key's revision has moved past the snapshot recorded on the first
     /// attempt, and Kahuna answers the retried page with <c>Aborted</c>, which fails the whole
     /// scan. Without a session there is no snapshot to be stale against.
+    /// <para><paramref name="cancellationToken"/> reaches the scan, which waits for the leader of the
+    /// partition that holds the meta bucket.</para>
     /// </summary>
-    internal static async Task<List<PersistedCoordinatorJob>> LoadCoordinatorJobsAsync(DatabaseDescriptor database)
+    internal static async Task<List<PersistedCoordinatorJob>> LoadCoordinatorJobsAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
     {
         List<PersistedCoordinatorJob> jobs = [];
         IKahuna kahuna = database.Kahuna.Kahuna;
@@ -367,7 +370,7 @@ internal static class CoordinatorJobStore
             128,
             HLCTimestamp.Zero,
             KeyValueDurability.Persistent,
-            CancellationToken.None).ConfigureAwait(false))
+            cancellationToken).ConfigureAwait(false))
         {
             if (!key.StartsWith(keyPrefix, StringComparison.Ordinal) || entry.Value is null)
                 continue;

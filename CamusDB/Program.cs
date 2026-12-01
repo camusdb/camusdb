@@ -608,7 +608,8 @@ if (config.IsClusterMode)
     // gets by default. Peers never end their streams to a node, so before the gate above ended them
     // every stop waited the full 30 seconds and was killed before it closed its databases. 15 seconds
     // bounds the wait should anything else keep a request open, and leaves the graceful shutdown the
-    // rest of the grace period.
+    // rest of the grace period: its steps have their own time limits, 15 s in all (see the end of
+    // this file).
     builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
 
     // The authentication middleware finds the peer policy here; its absence means peers are not
@@ -865,18 +866,65 @@ finally
 
     SpillFileManager.ReleaseInstanceLock();
 
-    await commandExecutor.DisposeAsync();
-    shutdownLogger.LogInformation("Databases closed");
+    // Each step below has a time limit, so a step that waits for something that never comes (a
+    // partition leader on a node whose peers stopped first) cannot keep the process from exiting. Both
+    // steps finish in well under a second on a healthy node. In cluster mode, together with the host's
+    // 15 s shutdown timeout above, they fit the 30 s grace period a Kubernetes pod gets by default. A
+    // step that is cut keeps running until the process exits; the storage and the Raft log recover
+    // from that as they do from a crash.
+    TimeSpan closeDatabasesLimit = TimeSpan.FromSeconds(10);
+    TimeSpan stopNodeLimit = TimeSpan.FromSeconds(5);
+    bool shutdownComplete = true;
 
-    if (queryResultCache is IDisposable disposableCache)
-        disposableCache.Dispose();
+    if (await FinishesWithinAsync(commandExecutor.DisposeAsync().AsTask(), closeDatabasesLimit))
+    {
+        shutdownLogger.LogInformation("Databases closed");
 
-    await app.Services.GetRequiredService<EmbeddedKahuna>().DisposeAsync();
-    shutdownLogger.LogInformation("Node stopped");
+        if (queryResultCache is IDisposable disposableCache)
+            disposableCache.Dispose();
+    }
+    else
+    {
+        shutdownComplete = false;
+        shutdownLogger.LogError(
+            "Closing the databases did not finish within {LimitSeconds} s; the step '{Step}' was still running. Stopping the node without waiting for it",
+            closeDatabasesLimit.TotalSeconds, commandExecutor.ShutdownStep ?? "(none)");
+    }
 
-    shutdownLogger.LogInformation("Graceful shutdown complete");
+    if (await FinishesWithinAsync(app.Services.GetRequiredService<EmbeddedKahuna>().DisposeAsync().AsTask(), stopNodeLimit))
+    {
+        shutdownLogger.LogInformation("Node stopped");
+    }
+    else
+    {
+        shutdownComplete = false;
+        shutdownLogger.LogError(
+            "Stopping the node did not finish within {LimitSeconds} s; exiting without waiting for it",
+            stopNodeLimit.TotalSeconds);
+    }
+
+    if (shutdownComplete)
+        shutdownLogger.LogInformation("Graceful shutdown complete");
+    else
+        shutdownLogger.LogWarning("Graceful shutdown ended with a step cut by its time limit");
 }
 
 // A clean shutdown is exit code 0. The entry point returns a code because `camusdb init` exits
-// early with a non-zero status when it refuses to overwrite an existing configuration.
+// early with a non-zero status when it refuses to overwrite an existing configuration. A shutdown
+// with a step cut by its time limit also exits with 0: the stop was requested, and a non-zero code
+// could make a restart policy start the node again.
 return 0;
+
+// True when the task finished within the limit; a task that fails within the limit rethrows.
+static async Task<bool> FinishesWithinAsync(Task task, TimeSpan limit)
+{
+    try
+    {
+        await task.WaitAsync(limit);
+        return true;
+    }
+    catch (TimeoutException) when (!task.IsCompleted)
+    {
+        return false;
+    }
+}

@@ -251,8 +251,9 @@ internal static class SchemaChangeEntryFactory
                 Version = src.Version,
                 Columns = columns,
                 // The foreign keys stay behind (below), so an index the engine created for one would
-                // name an owner that does not exist. It is kept as an ordinary index: it still serves
-                // queries, and an ADD CONSTRAINT that follows can reuse it.
+                // name an owner that does not exist. It is kept as an ordinary index under a name SQL
+                // can write: it still serves queries, SHOW CREATE TABLE output replays, DROP INDEX can
+                // name it, and an ADD CONSTRAINT that follows can reuse it.
                 //
                 // Only Public indexes come back. An index in another state belongs to a staged CREATE INDEX
                 // or DROP INDEX that was cut short, and the drop of the table deleted the job that would
@@ -260,7 +261,7 @@ internal static class SchemaChangeEntryFactory
                 // read it or remove it. Its entries stay in the table's key space, which the table's last
                 // purge reclaims (the key-space catalog names every index id), and the drop of the table
                 // already wrote the purge record of an unfinished DROP INDEX.
-                Indexes = PublicIndexesWithoutOwner(src.Indexes),
+                Indexes = PublicIndexesWithoutOwner(src.Indexes, database.Options.MaxIdentifierLength),
                 CheckConstraints = src.CheckConstraints is { Count: > 0 } ? [.. src.CheckConstraints] : null,
                 // Foreign keys are deliberately not relinked. While the table was dropped, no
                 // parent-side check could see its rows, so the parents they reference may be gone.
@@ -282,28 +283,71 @@ internal static class SchemaChangeEntryFactory
         };
     }
 
-    /// <summary>The <c>Public</c> indexes of a relinked table, without their owner constraint; null when there are none.</summary>
-    private static TableIndexSchema[]? PublicIndexesWithoutOwner(List<TableIndexSchema>? indexes)
+    /// <summary>
+    /// The <c>Public</c> indexes of a relinked table, without their owner constraint; null when there
+    /// are none. An index the engine created for a foreign key (named with
+    /// <see cref="ForeignKeyDefinitionBuilder.OwnedIndexPrefix"/>) is renamed to a name SQL can write,
+    /// because the lexer does not accept <c>~</c> in a quoted name: under its old name SHOW CREATE TABLE
+    /// would print DDL that does not parse, and DROP INDEX could not name it. Runs on the proposer only;
+    /// the new names travel in the payload, so every node applies the same ones.
+    /// </summary>
+    private static TableIndexSchema[]? PublicIndexesWithoutOwner(List<TableIndexSchema>? indexes, int maxIdentifierLength)
     {
         if (indexes is not { Count: > 0 })
             return null;
 
+        HashSet<string> takenNames = new(indexes.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (TableIndexSchema index in indexes)
+            takenNames.Add(index.Name);
+
         List<TableIndexSchema> kept = new(indexes.Count);
         foreach (TableIndexSchema index in indexes)
         {
-            if (index.State == SchemaElementState.Public)
-                kept.Add(WithoutOwner(index));
+            if (index.State != SchemaElementState.Public)
+                continue;
+
+            // An index without an Id keys its entries by name (KvId), so only an index with an Id
+            // can be renamed. Every index created for a foreign key has one.
+            string name = index.Name;
+            if (index.Id is not null && name.StartsWith(ForeignKeyDefinitionBuilder.OwnedIndexPrefix, StringComparison.Ordinal))
+            {
+                name = ReleasedIndexName(name[ForeignKeyDefinitionBuilder.OwnedIndexPrefix.Length..], takenNames, maxIdentifierLength);
+                takenNames.Add(name);
+            }
+
+            kept.Add(Released(index, name));
         }
 
         return kept.Count > 0 ? [.. kept] : null;
     }
 
-    private static TableIndexSchema WithoutOwner(TableIndexSchema index) =>
-        index.OwnerConstraintId is null
+    /// <summary>
+    /// <c>{constraint}_idx</c>, or <c>{constraint}_idx{n}</c> when that name is taken, cut to fit
+    /// <paramref name="maxIdentifierLength"/> so DROP INDEX accepts it. A constraint name holds only
+    /// letters, digits and <c>_</c>, so the result is a plain identifier.
+    /// </summary>
+    internal static string ReleasedIndexName(string constraintName, IReadOnlySet<string> takenNames, int maxIdentifierLength)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            string suffix = attempt == 1 ? "_idx" : "_idx" + attempt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string stem = constraintName;
+
+            if (maxIdentifierLength > 0 && stem.Length + suffix.Length > maxIdentifierLength)
+                stem = stem[..Math.Max(0, maxIdentifierLength - suffix.Length)];
+
+            string candidate = stem + suffix;
+            if (!takenNames.Contains(candidate))
+                return candidate;
+        }
+    }
+
+    private static TableIndexSchema Released(TableIndexSchema index, string name) =>
+        index.OwnerConstraintId is null && string.Equals(index.Name, name, StringComparison.Ordinal)
             ? index
             : new TableIndexSchema(
                 index.Id,
-                index.Name,
+                name,
                 index.ColumnIds,
                 index.Type,
                 index.State,

@@ -126,11 +126,17 @@ internal static class SchemaLoader
     /// reconciler runs before it pays for a full snapshot load: one KV read that answers
     /// "did the durable checkpoint move past what this node has in memory". Returns null when
     /// the key is absent, which means a fresh database that never persisted schema.
+    /// <para><paramref name="cancellationToken"/> reaches the transaction start, the read and the
+    /// rollback. Without a leader for the partition it addresses, the start retries for minutes; the
+    /// token is how a stopping node ends the wait. A rollback cut by the token leaves the session to
+    /// the coordinator's reaper.</para>
     /// </summary>
-    internal static async Task<long?> TryReadPersistedVersionAsync(DatabaseDescriptor database)
+    internal static async Task<long?> TryReadPersistedVersionAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
     {
         KvTransaction tx = await database.Transactions.BeginAsync(
-            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
+            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite,
+            cancellationToken: cancellationToken
         ).ConfigureAwait(false);
 
         try
@@ -139,7 +145,7 @@ internal static class SchemaLoader
                 await database.Kahuna.Kahuna.LocateAndTryGetValue(
                     tx.TransactionId, MetaKeys.VersionKey(database.Id), -1,
                     HLCTimestamp.Zero,
-                    KeyValueDurability.Persistent, CancellationToken.None
+                    KeyValueDurability.Persistent, cancellationToken
                 ).ConfigureAwait(false);
             KahunaRetryPolicy.ThrowIfReadRefused(type);
 
@@ -150,7 +156,7 @@ internal static class SchemaLoader
         }
         finally
         {
-            await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+            await database.Transactions.RollbackIfNotCompletedAsync(tx, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -167,8 +173,11 @@ internal static class SchemaLoader
     /// page with <c>Aborted</c> and the whole load fails. The per-key read-committed view is the
     /// same either way; the version fence in the caller handles a load that straddles a schema
     /// change.</para>
+    /// <para><paramref name="cancellationToken"/> reaches every KV read, which waits for a partition
+    /// leader; a cancelled load throws and returns nothing.</para>
     /// </summary>
-    internal static async Task<SchemaSnapshot> LoadSnapshotAsync(DatabaseDescriptor database)
+    internal static async Task<SchemaSnapshot> LoadSnapshotAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
     {
         KvTransaction tx = KvTransaction.CreateReadOnly();
 
@@ -177,7 +186,7 @@ internal static class SchemaLoader
             SchemaSnapshot snapshot = new();
 
             (KeyValueResponseType schemaType, ReadOnlyKeyValueEntry? schemaEntry) =
-                await ReadSnapshotKeyAsync(kahuna, tx, MetaKeys.VersionKey(database.Id), database.Name).ConfigureAwait(false);
+                await ReadSnapshotKeyAsync(kahuna, tx, MetaKeys.VersionKey(database.Id), database.Name, cancellationToken).ConfigureAwait(false);
 
             // A database with persisted schema has a version key. Absent ⟹ a fresh database with an
             // empty schema (version 0, no tables) — there is no legacy single-blob fallback to read
@@ -186,7 +195,7 @@ internal static class SchemaLoader
             {
                 snapshot.HasPersistedSchema = true;
                 snapshot.SchemaVersion = MetaJsonSerializer.DeserializeCompat(schemaEntry.Value, MetaJsonContext.Default.Int64);
-                snapshot.Tables = await LoadTablesAsync(database, tx).ConfigureAwait(false);
+                snapshot.Tables = await LoadTablesAsync(database, tx, cancellationToken).ConfigureAwait(false);
 
                 // Views load after tables so a view's recorded dependency ids can be checked against
                 // relations that are already in the map; a view is only ever a consumer of tables and
@@ -195,11 +204,11 @@ internal static class SchemaLoader
                 // nothing decodes against it, so it needs no ordering of its own — and a third
                 // pass over the bucket would add a scan to every database open for a family most
                 // databases do not have.
-                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.PendingChangeSetRecord) = await LoadViewsAndSequencesAsync(database, tx).ConfigureAwait(false);
+                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.PendingChangeSetRecord) = await LoadViewsAndSequencesAsync(database, tx, cancellationToken).ConfigureAwait(false);
             }
 
             (KeyValueResponseType systemType, ReadOnlyKeyValueEntry? systemEntry) =
-                await ReadSnapshotKeyAsync(kahuna, tx, MetaKeys.SystemKey(database.Id), database.Name).ConfigureAwait(false);
+                await ReadSnapshotKeyAsync(kahuna, tx, MetaKeys.SystemKey(database.Id), database.Name, cancellationToken).ConfigureAwait(false);
 
             if (systemType == KeyValueResponseType.Get && systemEntry?.Value is not null)
                 snapshot.System = MetaJsonSerializer.DeserializeCompat(systemEntry.Value, MetaJsonContext.Default.SystemSchema);
@@ -217,14 +226,14 @@ internal static class SchemaLoader
     /// the open fails and a later statement loads the schema again.
     /// </summary>
     private static async Task<(KeyValueResponseType, ReadOnlyKeyValueEntry?)> ReadSnapshotKeyAsync(
-        IKahuna kahuna, KvTransaction tx, string key, string databaseName)
+        IKahuna kahuna, KvTransaction tx, string key, string databaseName, CancellationToken cancellationToken)
     {
         (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await KahunaRetryPolicy.RetryOnMustRetry(
             () => kahuna.LocateAndTryGetValue(
                 tx.TransactionId, key, -1,
                 HLCTimestamp.Zero,
-                KeyValueDurability.Persistent, CancellationToken.None).AsTask(),
-            CancellationToken.None).ConfigureAwait(false);
+                KeyValueDurability.Persistent, cancellationToken).AsTask(),
+            cancellationToken).ConfigureAwait(false);
 
         if (type is KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist)
             return (type, entry);
@@ -234,7 +243,8 @@ internal static class SchemaLoader
             $"The schema of database '{databaseName}' could not be read from Kahuna ({type}) — retry the statement from BeginAsync.");
     }
 
-    private static async Task<Dictionary<string, TableSchema>> LoadTablesAsync(DatabaseDescriptor database, KvTransaction tx)
+    private static async Task<Dictionary<string, TableSchema>> LoadTablesAsync(
+        DatabaseDescriptor database, KvTransaction tx, CancellationToken cancellationToken)
     {
         Dictionary<string, TableSchema> tables = new(StringComparer.OrdinalIgnoreCase);
         IKahuna kahuna = database.Kahuna.Kahuna;
@@ -251,7 +261,7 @@ internal static class SchemaLoader
             512,
             HLCTimestamp.Zero,
             KeyValueDurability.Persistent,
-            CancellationToken.None).ConfigureAwait(false))
+            cancellationToken).ConfigureAwait(false))
         {
             if (string.Equals(key, versionKey, StringComparison.Ordinal))
                 sawVersionKey = true;
@@ -317,7 +327,7 @@ internal static class SchemaLoader
         Dictionary<string, ExtensionDefinition> Extensions,
         Dictionary<string, InlineFunctionDefinition> Functions,
         byte[]? PendingChangeSetRecord)>
-        LoadViewsAndSequencesAsync(DatabaseDescriptor database, KvTransaction tx)
+        LoadViewsAndSequencesAsync(DatabaseDescriptor database, KvTransaction tx, CancellationToken cancellationToken)
     {
         Dictionary<string, ViewSchema> views = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, SequenceSchema> sequences = new(StringComparer.OrdinalIgnoreCase);
@@ -343,7 +353,7 @@ internal static class SchemaLoader
             512,
             HLCTimestamp.Zero,
             KeyValueDurability.Persistent,
-            CancellationToken.None).ConfigureAwait(false))
+            cancellationToken).ConfigureAwait(false))
         {
             if (string.Equals(key, versionKey, StringComparison.Ordinal))
                 sawVersionKey = true;

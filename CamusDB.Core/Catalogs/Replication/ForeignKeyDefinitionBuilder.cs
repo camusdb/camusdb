@@ -175,6 +175,13 @@ internal static class ForeignKeyDefinitionBuilder
         TableIndexSchema? backingIndex = FindBackingIndex((IReadOnlyList<TableIndexSchema>?)child.Indexes ?? [], childIds);
         string? ownedIndexName = null;
 
+        // An unowned index with the engine's prefix was created for an earlier constraint and lost its
+        // owner: a relink on an older server kept it under that name, or a DROP CONSTRAINT could not
+        // drop it. SQL cannot name it, so the constraint that reuses it takes ownership: SHOW CREATE
+        // TABLE then renders it through the constraint, and dropping the constraint drops it.
+        bool claimsBackingIndex = backingIndex is not null
+            && backingIndex.Name.StartsWith(OwnedIndexPrefix, StringComparison.Ordinal);
+
         if (backingIndex is null)
         {
             ownedIndexName = OwnedIndexPrefix + info.Name;
@@ -200,6 +207,7 @@ internal static class ForeignKeyDefinitionBuilder
             referencedIndex.KvId,
             backingIndex?.KvId,
             ownedIndexName,
+            claimsBackingIndex,
             info.OnDelete,
             info.OnUpdate,
             info.Match);
@@ -510,6 +518,8 @@ internal static class ForeignKeyDefinitionBuilder
 /// One constraint that <c>ALTER TABLE ... ADD CONSTRAINT</c> resolved against the live schema, before
 /// its backing index exists. Exactly one of <see cref="BackingIndexId"/> (an index the table already
 /// has) and <see cref="OwnedIndexName"/> (an index to build for this constraint) is set.
+/// <see cref="ClaimsBackingIndex"/> is true when the existing index is an unowned one the engine created
+/// for an earlier constraint; the constraint then takes ownership of it in the same delta.
 /// </summary>
 internal sealed record ForeignKeyAlterPlan(
     string ConstraintId,
@@ -521,6 +531,7 @@ internal sealed record ForeignKeyAlterPlan(
     string ReferencedIndexId,
     string? BackingIndexId,
     string? OwnedIndexName,
+    bool ClaimsBackingIndex,
     ForeignKeyAction OnDelete,
     ForeignKeyAction OnUpdate,
     ForeignKeyMatch Match)
