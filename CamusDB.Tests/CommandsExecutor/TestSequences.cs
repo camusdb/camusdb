@@ -73,14 +73,14 @@ internal sealed class TestSequences : SharedNodeBaseTest
     }
 
     private static async Task<List<Dictionary<string, ColumnValue>>> Query(
-        CommandExecutor executor, string dbname, string sql)
+        CommandExecutor executor, string dbname, string sql, Dictionary<string, ColumnValue>? parameters = null)
     {
         DatabaseDescriptor database = await executor.OpenDatabase(dbname);
         KvTransaction tx = await database.Transactions.BeginAsync();
         try
         {
             (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
-                await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null));
+                await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, parameters));
 
             List<Dictionary<string, ColumnValue>> rows = [];
             await foreach (QueryResultRow row in cursor)
@@ -631,6 +631,146 @@ internal sealed class TestSequences : SharedNodeBaseTest
 
         // None of the three moved the counter: the first value is still the sequence's start.
         List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('guarded') AS v");
+        Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    /// <c>SELECT setval('s', (SELECT MAX(id) FROM t))</c> moves a sequence past rows loaded with
+    /// explicit ids. The binder reads the value before the statement runs, so the subquery is
+    /// resolved first. A constant expression and a parameter take the same path without a subquery,
+    /// and each form is checked by the value the next <c>nextval</c> returns.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValTakesItsValueFromASubqueryAnExpressionOrAParameter()
+    {
+        (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE TABLE agents (id SERIAL PRIMARY KEY, name string)");
+        await ExecuteNonQuery(executor, dbname, "INSERT INTO agents (id, name) VALUES (5, 'a'), (9, 'b')");
+
+        async Task AssertSetVal(string sql, long returned, long next, Dictionary<string, ColumnValue>? parameters = null)
+        {
+            List<Dictionary<string, ColumnValue>> set = await Query(executor, dbname, sql, parameters);
+            Assert.That(set, Has.Count.EqualTo(1), sql);
+            Assert.That(set[0].Values.Single().LongValue, Is.EqualTo(returned), sql);
+
+            List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('agents_id_seq') AS v");
+            Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(next), sql);
+        }
+
+        // The statement as users write it: no alias, the subquery reads the table.
+        await AssertSetVal("SELECT setval('agents_id_seq', (SELECT MAX(id) FROM agents))", returned: 9, next: 10);
+
+        await AssertSetVal("SELECT setval('agents_id_seq', (SELECT 12)) AS v", returned: 12, next: 13);
+        await AssertSetVal("SELECT setval('agents_id_seq', 9 + 1) AS v", returned: 10, next: 11);
+        await AssertSetVal("SELECT setval('agents_id_seq', @v) AS v", returned: 30, next: 31,
+            new Dictionary<string, ColumnValue> { ["@v"] = new ColumnValue(ColumnType.Integer64, 30) });
+
+        // A subquery inside a larger value expression, with is_called = false.
+        await AssertSetVal("SELECT setval('agents_id_seq', (SELECT MAX(id) FROM agents) + 1, false) AS v", returned: 10, next: 10);
+
+        // A subquery in is_called, and one inside a CASE in the value.
+        await AssertSetVal("SELECT setval('agents_id_seq', 50, EXISTS (SELECT 1 FROM agents WHERE id = 5)) AS v", returned: 50, next: 51);
+        await AssertSetVal(
+            "SELECT setval('agents_id_seq', CASE WHEN 9 IN (SELECT id FROM agents) THEN 70 ELSE 0 END) AS v",
+            returned: 70, next: 71);
+
+        // The rewritten call stays a whole projection next to another item, and keeps its alias.
+        List<Dictionary<string, ColumnValue>> twoColumns = await Query(executor, dbname,
+            "SELECT 'x' AS label, setval('agents_id_seq', (SELECT MIN(id) FROM agents) * 100) AS moved");
+        Assert.That(twoColumns[0]["label"].StrValue, Is.EqualTo("x"));
+        Assert.That(twoColumns[0]["moved"].LongValue, Is.EqualTo(500));
+
+        // An INSERT that omits the key now draws past the moved counter.
+        await ExecuteNonQuery(executor, dbname, "INSERT INTO agents (name) VALUES ('c')");
+        List<Dictionary<string, ColumnValue>> inserted = await Query(executor, dbname, "SELECT id FROM agents WHERE name = 'c'");
+        Assert.That(inserted[0]["id"].LongValue, Is.EqualTo(501));
+    }
+
+    /// <summary>
+    /// The subquery in a <c>setval</c> argument runs under the statement's transaction, so it sees
+    /// a row that transaction inserted and has not committed.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValSubqueryReadsItsOwnTransactionsRows()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE TABLE loaded (id SERIAL PRIMARY KEY, name string)");
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        try
+        {
+            await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+                tx, dbname, "INSERT INTO loaded (id, name) VALUES (40, 'a')", null));
+
+            (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(
+                tx, dbname, "SELECT setval('loaded_id_seq', (SELECT MAX(id) FROM loaded)) AS v", null));
+
+            List<long> values = [];
+            await foreach (QueryResultRow row in cursor)
+                values.Add(row.Row["v"].LongValue);
+
+            Assert.That(values, Is.EqualTo(new long[] { 40 }));
+
+            await database.Transactions.CommitAsync(tx);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+
+        List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('loaded_id_seq') AS v");
+        Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(41));
+    }
+
+    /// <summary>
+    /// Every <c>setval</c> argument form that cannot run is refused with a user error that names the
+    /// problem, never with the internal-error code, and none of them moves the counter.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValArgumentFormsThatCannotRunAreRefusedAsUserErrors()
+    {
+        (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE SEQUENCE target");
+        await ExecuteDdl(executor, dbname, "CREATE SEQUENCE other");
+        await ExecuteDdl(executor, dbname, "CREATE TABLE rows_src (id int64 PRIMARY KEY, name string)");
+        await ExecuteDdl(executor, dbname, "CREATE TABLE empty_src (id int64 PRIMARY KEY)");
+        await ExecuteNonQuery(executor, dbname, "INSERT INTO rows_src (id, name) VALUES (5, 'a'), (9, 'b')");
+
+        (string Sql, string Code)[] refused =
+        [
+            // A sequence call in the value cannot run before the statement's values are reserved.
+            ("SELECT setval('target', nextval('other')) AS v", CamusDBErrorCodes.SequenceCallNotAllowedHere),
+            ("SELECT setval('target', currval('target')) AS v", CamusDBErrorCodes.SequenceCallNotAllowedHere),
+            ("SELECT setval('target', (SELECT nextval('other') FROM rows_src LIMIT 1)) AS v", CamusDBErrorCodes.SequenceCallNotAllowedHere),
+            ("SELECT setval('target', 5, (SELECT nextval('other') FROM rows_src LIMIT 1) > 0) AS v", CamusDBErrorCodes.SequenceCallNotAllowedHere),
+
+            // A nested setval stays refused, and its subquery is not what decides the error.
+            ("SELECT 1 + setval('target', (SELECT MAX(id) FROM rows_src)) AS v", CamusDBErrorCodes.SequenceCallNotAllowedHere),
+
+            // The subquery runs and gives a value setval cannot take.
+            ("SELECT setval('target', (SELECT name FROM rows_src WHERE id = 5)) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval('target', (SELECT MAX(id) FROM empty_src)) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval('target', (SELECT id FROM rows_src)) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval('target', 5, (SELECT 1)) AS v", CamusDBErrorCodes.InvalidInput),
+
+            // The name is still a string literal, even when a subquery could produce it.
+            ("SELECT setval((SELECT 'target'), 5) AS v", CamusDBErrorCodes.InvalidInput),
+        ];
+
+        foreach ((string sql, string code) in refused)
+        {
+            CamusDBException? error = Assert.ThrowsAsync<CamusDBException>(async () => await Query(executor, dbname, sql), sql);
+            Assert.That(error!.Code, Is.Not.EqualTo(CamusDBErrorCodes.InvalidInternalOperation), $"{sql}: {error.Message}");
+            Assert.That(error.Code, Is.EqualTo(code), $"{sql}: {error.Message}");
+        }
+
+        List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('target') AS v");
         Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(1));
     }
 
