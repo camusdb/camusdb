@@ -36,6 +36,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// <para>The same tick ends a transactional change set that its committing transaction left pending, and
 /// removes the data of published change sets that their committing node did not finish
 /// (<see cref="DeferredPurgeRunner"/>).</para>
+///
+/// <para><b>Shutdown.</b> <see cref="DisposeAsync"/> awaits the loop, so a sweep in progress receives the
+/// loop's token: the leadership check, the read of the job records and the purge scan all wait for a
+/// partition leader, which a node whose peers stopped first never gets. The resolution of a pending change
+/// set and a job that is already being driven take no token and run to their own end.</para>
 /// </summary>
 internal sealed class CoordinatorJobSweeper : IAsyncDisposable
 {
@@ -109,7 +114,7 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
             try
             {
                 await Task.Delay(intervalMs, ct).ConfigureAwait(false);
-                await SweepOnceAsync().ConfigureAwait(false);
+                await SweepOnceAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -125,14 +130,17 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
     /// <summary>
     /// One sweep over every open, fully loaded descriptor. Returns how many databases this node leads
     /// and therefore resumed the jobs of. Public surface for tests, which drive ticks directly instead
-    /// of waiting out the timer.
+    /// of waiting out the timer. A cancelled <paramref name="ct"/> ends the sweep with
+    /// <see cref="OperationCanceledException"/>.
     /// </summary>
-    internal async Task<int> SweepOnceAsync()
+    internal async Task<int> SweepOnceAsync(CancellationToken ct = default)
     {
         int swept = 0;
 
         foreach (AsyncLazy<DatabaseDescriptor> lazy in databaseDescriptors.Descriptors.Values)
         {
+            ct.ThrowIfCancellationRequested();
+
             // A descriptor still loading runs its own open-time resume; one that failed to load has
             // nothing to resume. Neither is this sweep's business.
             if (!lazy.IsStarted || !lazy.Task.IsCompletedSuccessfully)
@@ -145,18 +153,23 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
 
             try
             {
-                if (!await descriptor.Kahuna.AmISchemaLeaderAsync(descriptor.Id).ConfigureAwait(false))
+                if (!await descriptor.Kahuna.AmISchemaLeaderAsync(descriptor.Id, ct).ConfigureAwait(false))
                     continue;
 
                 if (changeSetResolver is not null)
                     await changeSetResolver.ResolveAsync(descriptor).ConfigureAwait(false);
 
-                await coordinator.ResumeJobsAsync(descriptor, CoordinatorResumeTrigger.Sweep).ConfigureAwait(false);
+                await coordinator.ResumeJobsAsync(descriptor, CoordinatorResumeTrigger.Sweep, ct).ConfigureAwait(false);
 
                 if (deferredPurges is not null)
-                    await deferredPurges.RunDueAsync(descriptor).ConfigureAwait(false);
+                    await deferredPurges.RunDueAsync(descriptor, ct).ConfigureAwait(false);
 
                 swept++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The sweeper stops; the catch-all below must not log it and move to the next database.
+                throw;
             }
             catch (ObjectDisposedException)
             {
@@ -173,8 +186,15 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
         return swept;
     }
 
+    /// <summary>1 once <see cref="DisposeAsync"/> ran; a second call returns at once.</summary>
+    private int disposed;
+
+    /// <summary>Cancels the loop and waits for it to end; see the class summary for what the token reaches.</summary>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref disposed, 1) == 1)
+            return;
+
         await cts.CancelAsync().ConfigureAwait(false);
 
         if (loop is not null)

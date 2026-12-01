@@ -17,6 +17,15 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// </summary>
 internal sealed class DatabaseCloser : IAsyncDisposable
 {
+    /// <summary>
+    /// Time the engine shutdown gives the rollbacks of transactions still open, across every database.
+    /// A rollback waits for the leader of its coordinator partition and retries for the finalize budget,
+    /// so on a node whose peers stopped first each one would take that whole budget, one after another.
+    /// A healthy node rolls back hundreds of transactions well inside it. The coordinator reaper reclaims
+    /// the sessions this leaves open on their timeout.
+    /// </summary>
+    private static readonly TimeSpan ShutdownRollbackBudget = TimeSpan.FromSeconds(5);
+
     private readonly DatabaseDescriptors databaseDescriptors;
 
     private readonly ILogger<ICamusDB> logger;
@@ -27,7 +36,12 @@ internal sealed class DatabaseCloser : IAsyncDisposable
         this.logger = logger;
     }
 
-    public async Task Close(string id)
+    /// <summary>
+    /// Removes one database from the cache, rolls back its open transactions and disposes it.
+    /// <paramref name="rollbackCancellation"/> bounds only the rollbacks, which are best-effort: the
+    /// descriptor is disposed whether or not they finish.
+    /// </summary>
+    public async Task Close(string id, CancellationToken rollbackCancellation = default)
     {
         if (!databaseDescriptors.Descriptors.TryRemove(id, out AsyncLazy<DatabaseDescriptor>? databaseDescriptorLazy))
             return;
@@ -39,7 +53,7 @@ internal sealed class DatabaseCloser : IAsyncDisposable
         // on the session timeout. Best-effort: a failure here must not block the close.
         try
         {
-            await databaseDescriptor.Transactions.RollbackAllActiveAsync().ConfigureAwait(false);
+            await databaseDescriptor.Transactions.RollbackAllActiveAsync(rollbackCancellation).ConfigureAwait(false);
         }
         catch
         {
@@ -67,9 +81,11 @@ internal sealed class DatabaseCloser : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        using CancellationTokenSource rollbackBudget = new(ShutdownRollbackBudget);
+
         // Keyed by database id, not name — the descriptor cache is id-keyed so a rename cannot orphan
         // an entry. Naming this variable "name" is how it reads as a by-name lookup that it is not.
         foreach (string id in databaseDescriptors.Descriptors.Keys.ToList())
-            await Close(id).ConfigureAwait(false);
+            await Close(id, rollbackBudget.Token).ConfigureAwait(false);
     }
 }

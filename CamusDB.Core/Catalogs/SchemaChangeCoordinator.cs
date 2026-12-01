@@ -2129,8 +2129,14 @@ public sealed class SchemaChangeCoordinator
     /// while it ran is not missed. The caller that was turned away therefore cannot assume the work is
     /// done when its call returns; a caller that needs the outcome polls the record, as the handover
     /// wait does.</para>
+    ///
+    /// <para><paramref name="cancellationToken"/> ends the read of the job records, which waits for a
+    /// partition leader, and stops the resume before its next job. A job already being driven runs to
+    /// its own end. A stopping node's sweep passes its token here; a cancelled resume can drop a request
+    /// that another caller queued on it, which the next resume serves.</para>
     /// </summary>
-    public async Task ResumeJobsAsync(DatabaseDescriptor database, CoordinatorResumeTrigger trigger)
+    public async Task ResumeJobsAsync(
+        DatabaseDescriptor database, CoordinatorResumeTrigger trigger, CancellationToken cancellationToken = default)
     {
         ResumeRun run = resumeRuns.GetOrAdd(database.Id, static _ => new ResumeRun());
 
@@ -2151,7 +2157,7 @@ public sealed class SchemaChangeCoordinator
                 while (Interlocked.Exchange(ref run.Pending, 0) == 1)
                 {
                     bool awaitVisibility = Interlocked.Exchange(ref run.AwaitVisibility, 0) == 1;
-                    await ResumeJobsOnceAsync(database, trigger, awaitVisibility).ConfigureAwait(false);
+                    await ResumeJobsOnceAsync(database, trigger, awaitVisibility, cancellationToken).ConfigureAwait(false);
                 }
             }
             finally
@@ -2232,8 +2238,9 @@ public sealed class SchemaChangeCoordinator
     /// </summary>
     private const int VisibilityReadAttempts = 10;
 
-    /// <summary>One resume, see <see cref="ResumeJobsAsync(DatabaseDescriptor, CoordinatorResumeTrigger)"/>.</summary>
-    private async Task ResumeJobsOnceAsync(DatabaseDescriptor database, CoordinatorResumeTrigger trigger, bool awaitVisibility)
+    /// <summary>One resume, see <see cref="ResumeJobsAsync(DatabaseDescriptor, CoordinatorResumeTrigger, CancellationToken)"/>.</summary>
+    private async Task ResumeJobsOnceAsync(
+        DatabaseDescriptor database, CoordinatorResumeTrigger trigger, bool awaitVisibility, CancellationToken cancellationToken)
     {
         int readAttempts = awaitVisibility ? VisibilityReadAttempts : 1;
         List<PersistedCoordinatorJob> jobs = [];
@@ -2242,9 +2249,9 @@ public sealed class SchemaChangeCoordinator
         {
             try
             {
-                jobs = await catalogs.LoadCoordinatorJobsAsync(database).ConfigureAwait(false);
+                jobs = await catalogs.LoadCoordinatorJobsAsync(database, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 // The sweep, or the next trigger, reads again.
                 logger?.LogWarning(ex, "Failed to load coordinator jobs for database {DbName} on {Trigger} resume; skipping", database.Name, trigger);
@@ -2254,7 +2261,7 @@ public sealed class SchemaChangeCoordinator
             if (jobs.Count > 0 || attempt == readAttempts - 1)
                 break;
 
-            await Task.Delay(100).ConfigureAwait(false);
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }
 
         if (jobs.Count == 0)
@@ -2274,6 +2281,8 @@ public sealed class SchemaChangeCoordinator
 
         foreach (PersistedCoordinatorJob persisted in jobs)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             // Anchor resolution on the immutable table id. Find the live table whose schema
             // id matches. If no table matches, or the table named in the record now has a different
             // id (drop + recreate under the same name), the job is stale — delete it and skip.

@@ -974,6 +974,12 @@ public sealed class CommandExecutor : IAsyncDisposable
     internal Task<int> SweepSchemaFreshnessForTests() => schemaFreshnessSweeper.SweepOnceAsync();
 
     /// <summary>
+    /// Test-only seam: the engine's own freshness sweeper, so a test can watch its timer-driven sweeps
+    /// and dispose it on its own. Disposing it twice is safe, so the engine's disposal still runs after.
+    /// </summary>
+    internal SchemaFreshnessSweeper SchemaFreshnessSweeperForTests => schemaFreshnessSweeper;
+
+    /// <summary>
     /// Test-only seam: runs one coordinator job sweep over every open database this node leads and
     /// returns how many databases were swept, driving the sweep instead of waiting out its timer.
     /// </summary>
@@ -2259,7 +2265,36 @@ public sealed class CommandExecutor : IAsyncDisposable
 
 
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// The step of <see cref="DisposeAsync"/> that runs now, or the last one that ran. The server reads
+    /// it when its shutdown time limit cuts the disposal, so the log names the step that did not finish.
+    /// Null before the disposal starts.
+    /// </summary>
+    internal string? ShutdownStep => Volatile.Read(ref shutdownStep);
+
+    private string? shutdownStep;
+
+    private void EnterShutdownStep(string step) => Volatile.Write(ref shutdownStep, step);
+
+    private readonly object disposalLock = new();
+
+    /// <summary>The disposal the first <see cref="DisposeAsync"/> call started; every later call awaits it.</summary>
+    private Task? disposal;
+
+    /// <summary>
+    /// Stops the background loops, then closes every database. Safe to call more than once: the first
+    /// call runs the disposal and every call awaits that one run, because several of the components it
+    /// disposes cannot be disposed twice.
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        lock (disposalLock)
+            disposal ??= DisposeCoreAsync();
+
+        return new ValueTask(disposal);
+    }
+
+    private async Task DisposeCoreAsync()
     {
         // Unhook from the options holder first: a swap published mid-shutdown must not fan out into
         // components this method is about to dispose.
@@ -2268,22 +2303,30 @@ public sealed class CommandExecutor : IAsyncDisposable
         // Stop the background loops first. Their host awaits its own deferred start, so a scheduler
         // created by an in-flight start is observed before disposal rather than left running.
         if (backgroundSchedulers is not null)
+        {
+            EnterShutdownStep("stop the background schedulers");
             await backgroundSchedulers.DisposeAsync().ConfigureAwait(false);
+        }
 
         // Before the closer: stopping the sweep first means it can never be mid-eviction while
         // shutdown is disposing the very descriptors it is inspecting.
+        EnterShutdownStep("stop the idle database eviction");
         await databaseEvictor.DisposeAsync().ConfigureAwait(false);
 
         // Same ordering argument: the freshness sweep probes descriptors, so it must stop before
         // the closer disposes them.
+        EnterShutdownStep("stop the schema freshness sweep");
         await schemaFreshnessSweeper.DisposeAsync().ConfigureAwait(false);
 
         // The job sweep drives schema changes through descriptors; it stops before they are closed.
+        EnterShutdownStep("stop the schema change job sweep");
         await coordinatorJobSweeper.DisposeAsync().ConfigureAwait(false);
 
         // The same for the removal of dropped data that runs behind a commit.
+        EnterShutdownStep("stop the deferred data removal");
         await deferredPurges.DisposeAsync().ConfigureAwait(false);
 
+        EnterShutdownStep("close the databases");
         await databaseCloser.DisposeAsync();
         await sqlParserCache.DisposeAsync().ConfigureAwait(false);
 
@@ -2298,6 +2341,8 @@ public sealed class CommandExecutor : IAsyncDisposable
 
         if (ownsRegistry)
         {
+            EnterShutdownStep("close the database registry");
+
             // Disposal must never crash graceful shutdown. Awaiting registryTask here can re-throw a
             // fault the registry-open captured earlier — e.g. its startup scan's rollback tried to
             // reach a Raft partition that was not yet ready at boot or is already torn down at
