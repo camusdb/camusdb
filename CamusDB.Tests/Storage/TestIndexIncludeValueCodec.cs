@@ -99,6 +99,34 @@ public sealed class TestIndexIncludeValueCodec
         Assert.AreEqual(ColumnType.Null, decoded.Values[1].Type);
     }
 
+    /// <summary>
+    /// An array of object ids in an INCLUDE tuple decodes back, and a projection that skips it still reads
+    /// the column after it.
+    /// </summary>
+    [Test]
+    public void IdArray_RoundTripsAndIsSkipped()
+    {
+        string[] cols = ["ids", "n"];
+        Dictionary<string, ColumnValue> row = new()
+        {
+            ["ids"] = ColumnValue.FromArray(ColumnType.Id,
+                [new ColumnValue(ColumnType.Id, "507f1f77bcf86cd799439011"), ColumnValue.Null]),
+            ["n"] = new ColumnValue(ColumnType.Integer64, 7),
+        };
+        byte[] tuple = Encode(cols, row);
+        ColumnType[] types = [ColumnType.Array, ColumnType.Integer64];
+
+        CompositeColumnValue decoded = Decode(types, tuple);
+        Assert.AreEqual(ColumnType.Id, decoded.Values[0].ArrayElementType);
+        Assert.AreEqual("507f1f77bcf86cd799439011", decoded.Values[0].ArrayValues![0].StrValue);
+        Assert.AreEqual(ColumnType.Null, decoded.Values[0].ArrayValues![1].Type);
+        Assert.AreEqual(7, decoded.Values[1].LongValue);
+
+        ColumnValue[] output = new ColumnValue[1];
+        IndexIncludeValueCodec.DecodeTupleInto(types, [-1, 0], output, tuple);
+        Assert.AreEqual(7, output[0].LongValue);
+    }
+
     [Test]
     public void DecodeTupleInto_DecodesOnlyProjectedPositions_SkippingOthers()
     {

@@ -84,7 +84,7 @@ internal sealed class SQLExecutorAlterTableCreator : SQLExecutorBaseCreator
 
         ColumnValue? defaultValue = GetDefaultFromConstraints(constraintTypes);
         if (defaultValue is not null)
-            defaultValue = CastScalarFunctions.CoerceToColumnType(defaultValue, colType);
+            defaultValue = CoerceDefaultToColumnType(defaultValue, colType, elemType);
 
         string? defaultFunction = GetDefaultFunctionFromConstraints(constraintTypes);
         if (defaultFunction is not null)

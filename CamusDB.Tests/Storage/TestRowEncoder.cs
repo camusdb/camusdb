@@ -8,6 +8,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
@@ -629,6 +630,25 @@ public sealed class TestRowEncoder
         Assert.That(decoded["a"].ArrayElementType, Is.EqualTo(ColumnType.Uuid));
         Assert.That(decoded["a"].ArrayValues![0].ToGuid(), Is.EqualTo(g1));
         Assert.That(decoded["a"].ArrayValues![1].ToGuid(), Is.EqualTo(g2));
+    }
+
+    [Test]
+    public void RoundTrip_Id_Array()
+    {
+        TableSchema schema = MakeSchema(0, ArrayCol("a", ColumnType.Id));
+        ObjectIdValue rowId = RowId();
+
+        Dictionary<string, ColumnValue> row = new()
+        {
+            ["a"] = ColumnValue.FromArray(ColumnType.Id,
+                [new ColumnValue(ColumnType.Id, "507f1f77bcf86cd799439011"), ColumnValue.Null, new ColumnValue(ColumnType.Id, "ffffffffffffffffffffffff")])
+        };
+        byte[] bytes = RowEncoder.Encode(schema, row, rowId);
+        Dictionary<string, ColumnValue> decoded = RowEncoder.Decode(schema, rowId, bytes);
+
+        Assert.That(decoded["a"].ArrayElementType, Is.EqualTo(ColumnType.Id));
+        Assert.That(decoded["a"].ArrayValues!.Select(v => v.Type == ColumnType.Null ? null : v.StrValue),
+            Is.EqualTo(new[] { "507f1f77bcf86cd799439011", null, "ffffffffffffffffffffffff" }));
     }
 
     [Test]

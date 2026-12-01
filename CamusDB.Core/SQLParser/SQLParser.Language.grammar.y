@@ -1989,7 +1989,10 @@ create_table_field_constraint : TNULL { $$.n = NodeAst.ConstraintNull; }
                         | TCONSTRAINT any_identifier TNOT TNULL { $$.n = new(NodeType.ConstraintNotNullNamed, null, null, null, null, null, null, null, $2.n.yytext); }
 						| TPRIMARY TKEY { $$.n = NodeAst.ConstraintPrimaryKey; }
                         | TUNIQUE { $$.n = NodeAst.ConstraintUnique; }
-                        | TDEFAULT LPAREN default_expr RPAREN { $$.n = new(NodeType.ConstraintDefault, $3.n, null, null, null, null, null, null, null); }
+                        /* The parentheses delimit the default, so it can be any expression, as in a CHECK.
+                           GetColumnConstraintList decides what a default may hold: no column, subquery,
+                           window function or parameter, and a volatile call only on its own. */
+                        | TDEFAULT LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintDefault, $3.n, null, null, null, null, null, null, null); }
                         | TCHECK LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintCheck, $3.n, null, null, null, null, null, null, null); }
                         | TCOMMENT string { $$.n = new(NodeType.ConstraintComment, $2.n, null, null, null, null, null, null, null); }
                         /* REFERENCES and each of its clauses are separate column constraints. A clause
@@ -2050,18 +2053,6 @@ opt_as_identity : TAS TIDENTIFIER
                   }
                 | { $$.s = null; }
                 ;
-
-default_expr : int { $$.n = $1.n; $$.s = $1.s; }
-             | float { $$.n = $1.n; $$.s = $1.s; }
-             | bytes { $$.n = $1.n; $$.s = $1.s; }
-             | string { $$.n = $1.n; $$.s = $1.s; }
-             | bool { $$.n = $1.n; $$.s = $1.s; }
-             | null { $$.n = $1.n; $$.s = $1.s; }
-             | fcall_expr { $$.n = $1.n; $$.s = $1.s; }
-             | numeric_literal { $$.n = $1.n; $$.s = $1.s; }
-             | temporal_literal { $$.n = $1.n; $$.s = $1.s; }
-             | identifier_typed_literal { $$.n = $1.n; $$.s = $1.s; }
-			 ;
 
 field_type : TTYPE_OBJECT_ID { $$.n = NodeAst.TypeObjectId; }
            | TTYPE_STRING { $$.n = NodeAst.TypeString; }
@@ -2446,9 +2437,9 @@ fcall_expr : identifier LPAREN RPAREN { $$.n = new(NodeType.ExprFuncCall, $1.n, 
            ;
 
 /* A window function call: fn(args) OVER (PARTITION BY … ORDER BY … frame). Only `expr` admits it,
-   not the narrower operand rules (between_bound, position_operand, default_expr), so a window call in
-   a BETWEEN bound or a column DEFAULT is a syntax error. WindowAst checks every plain word and
-   refuses the frame forms CamusDB does not run with a named InvalidInput error. `OVER name` names a
+   not the narrower operand rules (between_bound, position_operand), so a window call in a BETWEEN
+   bound is a syntax error. A column DEFAULT parses one and the executor refuses it. WindowAst checks
+   every plain word and refuses the frame forms CamusDB does not run with a named InvalidInput error. `OVER name` names a
    window from a WINDOW clause, which is not supported; it is parsed only to refuse it by name. */
 window_call_expr : fcall_expr TOVER LPAREN RPAREN { $$.n = WindowAst.Call($1.n, null); }
                  | fcall_expr TOVER LPAREN window_spec RPAREN { $$.n = WindowAst.Call($1.n, $4.n); }

@@ -1486,6 +1486,7 @@ public static class RowEncoder
                 ColumnType.String    => 1 + SerializatorTypeSizes.TypeInteger32 + Encoding.Unicode.GetByteCount(el.StrValue!),
                 ColumnType.Bytes     => 1 + SerializatorTypeSizes.TypeInteger32 + (el.BytesValue?.Length ?? 0),
                 ColumnType.Uuid      => 1 + SerializatorTypeSizes.TypeUuid,
+                ColumnType.Id        => 1 + SerializatorTypeSizes.TypeObjectId,
                 _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Array element type not supported in size: " + el.Type)
             };
         }
@@ -1526,6 +1527,10 @@ public static class RowEncoder
                 Serializator.WriteType(buffer, SerializatorTypes.TypeUuid, ref pointer);
                 Serializator.WriteUuid(buffer, el.UuidHigh, el.LongValue, ref pointer);
                 break;
+            case ColumnType.Id:
+                Serializator.WriteType(buffer, SerializatorTypes.TypeId, ref pointer);
+                Serializator.WriteObjectId(buffer, ObjectId.ToValue(el.StrValue!), ref pointer);
+                break;
             case ColumnType.Date:
                 Serializator.WriteType(buffer, SerializatorTypes.TypeDate, ref pointer);
                 Serializator.WriteInt64(buffer, el.LongValue, ref pointer);
@@ -1554,6 +1559,7 @@ public static class RowEncoder
             ColumnType.String    => new(ColumnType.String,    Serializator.ReadString(data, ref pointer)),
             ColumnType.Bytes     => new(Serializator.ReadBytesPayload(data, ref pointer)),
             ColumnType.Uuid      => ReadUuidElement(data, ref pointer),
+            ColumnType.Id        => new(ColumnType.Id,        Serializator.ReadObjectId(data, ref pointer).ToString()),
             ColumnType.Date      => new(ColumnType.Date,      Serializator.ReadInt64(data, ref pointer)),
             ColumnType.DateTime  => new(ColumnType.DateTime,  Serializator.ReadInt64(data, ref pointer)),
             _ => throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, "Unknown array element type: " + elementType)
@@ -1598,6 +1604,9 @@ public static class RowEncoder
                 break;
             case SerializatorTypes.TypeUuid:
                 pointer += SerializatorTypeSizes.TypeUuid;
+                break;
+            case SerializatorTypes.TypeId:
+                pointer += SerializatorTypeSizes.TypeObjectId;
                 break;
             default:
                 throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, "Unknown array element disk type: " + t);

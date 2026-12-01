@@ -253,6 +253,8 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, CONSTRAINT c CHECK (missing > 0))", CamusDBErrorCodes.InvalidInput, "unknown column 'missing'")]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, CONSTRAINT c CHECK (v > 0), CONSTRAINT c CHECK (v > 1))", CamusDBErrorCodes.InvalidInput, "Duplicate constraint name 'c'")]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags array(INT64), KEY k (tags))", CamusDBErrorCodes.InvalidInput, "cannot be used in an index")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, w INT64 DEFAULT('abc'))", CamusDBErrorCodes.InvalidInput, "Column 'w' has a DEFAULT of type String, which cannot be converted to the column type Integer64")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING) DEFAULT (ARRAY[1, 2]))", CamusDBErrorCodes.InvalidInput, "Column 'tags' has a DEFAULT of type ARRAY<Integer64>, which cannot be converted to the column type ARRAY<String>")]
     // DROP TABLE
     [TestCase("", "DROP TABLE t", CamusDBErrorCodes.TableDoesntExist, "Table 't' doesn't exist")]
     [TestCase(Viewed, "DROP TABLE w", CamusDBErrorCodes.ViewNotUpdatable, NotATable)]
@@ -290,6 +292,8 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
     [TestCase(T, "ALTER TABLE t ADD COLUMN x INT64 UNIQUE", CamusDBErrorCodes.FeatureNotSupported, "cannot declare it UNIQUE")]
     [TestCase(Viewed, "ALTER TABLE w ADD COLUMN x INT64", CamusDBErrorCodes.ViewNotUpdatable, NotATable)]
     [TestCase("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 CONSTRAINT nn NOT NULL)", "ALTER TABLE t ADD COLUMN x INT64 CONSTRAINT nn NOT NULL DEFAULT(1)", CamusDBErrorCodes.InvalidInput, "Constraint 'nn' already exists")]
+    [TestCase(T, "ALTER TABLE t ADD COLUMN w INT64 DEFAULT('abc')", CamusDBErrorCodes.InvalidInput, "Column 'w' has a DEFAULT of type String, which cannot be converted to the column type Integer64")]
+    [TestCase(T + "; INSERT INTO t (id) VALUES (1)", "ALTER TABLE t ADD COLUMN w BOOL DEFAULT (1)", CamusDBErrorCodes.InvalidInput, "Column 'w' has a DEFAULT of type Integer64, which cannot be converted to the column type Bool")]
     // DROP COLUMN
     [TestCase("", "ALTER TABLE t DROP COLUMN v", CamusDBErrorCodes.TableDoesntExist, "Table 't' doesn't exist")]
     [TestCase(T, "ALTER TABLE t DROP COLUMN missing", CamusDBErrorCodes.InvalidInput, "Column missing does not exist")]

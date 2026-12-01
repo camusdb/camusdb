@@ -528,6 +528,11 @@ public static class DecidedDivergences
             CamusDBErrorCodes.SqlSyntaxError, "CREATE TABLE",
             NotSupportedYet),
 
+        new("A volatile DEFAULT must be one call on its own", NoSetup,
+            "CREATE TABLE dv (id INT64 PRIMARY KEY, v FLOAT64 DEFAULT (random() * 10))",
+            CamusDBErrorCodes.InvalidInput, "CREATE TABLE",
+            "The insert path evaluates a default for each row only when the default is one zero-argument call, such as DEFAULT (random()). A deterministic expression such as DEFAULT (1 + 2) is evaluated once, when the table is created. An expression around a volatile call fits neither form, and it is refused so that it is not frozen to one value."),
+
         new("A set-returning function is not supported in a select list", RowTable,
             "SELECT generate_series(1, 2) FROM d",
             CamusDBErrorCodes.FeatureNotSupported, "1",
