@@ -62,10 +62,13 @@ internal sealed class BroadcastJoinPlanner
     /// (a remote probe returns matched rows only, so it cannot pad), a positive
     /// broadcast cap the build's <b>actual</b> row count fits under, a plain primary-row base
     /// table on the probe side (the left leaf when the right side was built; the right table
-    /// source when the left subtree was built), a transaction whose reads need no session
-    /// folding and takes no exclusive predicate locks, no dependency collector, shippable ON
-    /// and probe-filter predicates, and a multi-span key-range placement with at least one
-    /// non-local leader (an all-local placement gains nothing from shipping the build).
+    /// source when the left subtree was built), a transaction that does not validate its reads
+    /// at commit (<see cref="KvTransaction.ValidatesReads"/>: a remote probe reads with no
+    /// transaction identity), has no uncommitted writes (<see cref="KvTransaction.HasPendingWrites"/>:
+    /// a remote probe returns committed rows only) and takes no exclusive predicate locks, no
+    /// dependency collector, shippable ON and probe-filter predicates, and a multi-span key-range
+    /// placement with at least one non-local leader (an all-local placement gains nothing from
+    /// shipping the build).
     /// </summary>
     internal BroadcastJoinPlan? TryPrepareBroadcastJoin(
         HashJoinNode joinNode,
@@ -122,8 +125,16 @@ internal sealed class BroadcastJoinPlanner
             probeRequired = JoinAliasMetadata.GetRequiredColumnsForAlias(plan, probeAlias);
         }
 
-        if (plan.Ticket.TxnState.FoldReads || plan.Ticket.ExclusivePredicateLocks || plan.DepCollector is not null)
-            return Decline(plan, $"transaction shape (foldReads={plan.Ticket.TxnState.FoldReads}, exclusiveLocks={plan.Ticket.ExclusivePredicateLocks}, depCollector={plan.DepCollector is not null})");
+        // ValidatesReads holds before the session of a deferred transaction opens. FoldReads is false
+        // until then, and a build side that reads no table (a function in FROM) leaves the session
+        // closed when this gate runs.
+        bool validatesReads = plan.Ticket.TxnState.ValidatesReads;
+
+        // A remote probe returns committed rows only, so it does not show a write of this transaction.
+        bool pendingWrites = plan.Ticket.TxnState.HasPendingWrites;
+
+        if (validatesReads || pendingWrites || plan.Ticket.ExclusivePredicateLocks || plan.DepCollector is not null)
+            return Decline(plan, $"transaction shape (validatesReads={validatesReads}, pendingWrites={pendingWrites}, exclusiveLocks={plan.Ticket.ExclusivePredicateLocks}, depCollector={plan.DepCollector is not null})");
 
         if (joinNode.OnPredicate is null || !FragmentFilterShippability.IsShippable(joinNode.OnPredicate))
             return Decline(plan, "ON predicate is not shippable");

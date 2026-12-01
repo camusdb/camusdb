@@ -388,6 +388,15 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         /// </summary>
         internal string? TimeZoneDataVersionOverride { get; set; }
 
+        /// <summary>
+        /// When set, runs before each fragment request reaches the peer, and the request waits for it.
+        /// A test uses it to commit a change after a statement starts and before a span is read.
+        /// </summary>
+        internal Func<CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRequest, Task>? BeforeExecute { get; set; }
+
+        /// <summary>When set, runs when a fragment ends: after its last row, or on a failure.</summary>
+        internal Action<CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRequest>? AfterExecute { get; set; }
+
         public async IAsyncEnumerable<CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRow> ExecuteFragmentAsync(
             string targetRaftEndpoint,
             CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRequest request,
@@ -408,17 +417,27 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
             if (TimeZoneDataVersionOverride is not null && request.TimeZoneDataVersion is not null)
                 request.TimeZoneDataVersion = TimeZoneDataVersionOverride;
 
-            await foreach (CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRow row in
-                inner.ExecuteFragmentAsync(targetRaftEndpoint, request, cancellationToken).ConfigureAwait(false))
+            if (BeforeExecute is { } beforeExecute)
+                await beforeExecute(request).ConfigureAwait(false);
+
+            try
             {
-                // Terminal stats frames are protocol bookkeeping, not shipped survivors.
-                if (row.Stats is null)
-                    Interlocked.Increment(ref rowsReturned);
+                await foreach (CamusDB.Core.CommandsExecutor.Models.Queries.QueryFragmentRow row in
+                    inner.ExecuteFragmentAsync(targetRaftEndpoint, request, cancellationToken).ConfigureAwait(false))
+                {
+                    // Terminal stats frames are protocol bookkeeping, not shipped survivors.
+                    if (row.Stats is null)
+                        Interlocked.Increment(ref rowsReturned);
 
-                if (row.CellsJson is not null)
-                    Interlocked.Add(ref cellBytesReturned, row.CellsJson.Length);
+                    if (row.CellsJson is not null)
+                        Interlocked.Add(ref cellBytesReturned, row.CellsJson.Length);
 
-                yield return row;
+                    yield return row;
+                }
+            }
+            finally
+            {
+                AfterExecute?.Invoke(request);
             }
         }
     }

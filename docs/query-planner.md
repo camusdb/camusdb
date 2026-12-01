@@ -833,8 +833,30 @@ The instrumentation follows four design rules.
 CamusDB gathers eligible key-range scans concurrently by span. A peer leader can execute a
 fragment when the plan has a shippable filter, a partial aggregate, or an eligible inner hash-join
 probe. These paths are opt-in through `distributed_query_execution` and require a multi-span
-cluster placement; other plan shapes use their ordinary execution path. Plan nodes carry five
-distributed-ready properties.
+cluster placement; other plan shapes use their ordinary execution path.
+
+A fragment on a peer reads with no transaction identity. Three rules for a statement of a
+transaction follow from that.
+
+- **Read validation.** A transaction that validates its reads at commit does not use these paths.
+  This is an optimistic transaction, or a transaction with read validation on. The commit cannot
+  check the rows that a fragment returns. The transaction therefore reads all rows through its own
+  session, and each row goes into its read set. The rule applies from the first statement of the
+  transaction, before its session opens. `EXPLAIN` then shows
+  `distributed=no (transaction folds reads (optimistic read-set needs one session stream))`.
+- **Uncommitted writes.** A transaction with uncommitted writes does not use these paths. A fragment
+  returns committed rows only. It does not return a row that the transaction inserted, it returns
+  the committed value of a row that the transaction updated, and it returns a row that the
+  transaction deleted. After its first write, the transaction therefore reads all rows through its
+  own session. A write to one table stops distributed reads of every table until the transaction
+  ends. `EXPLAIN` then shows
+  `distributed=no (transaction has uncommitted writes (a peer reads committed rows only))`.
+- **Read timestamp.** Each fragment carries the read timestamp of its statement. For a statement
+  of a Read Committed transaction, this is the statement timestamp. A span on a peer and a span on
+  the coordinator therefore read the same view: a commit that lands while the statement runs is
+  visible in every span or in none.
+
+Plan nodes carry five distributed-ready properties.
 
 | Property | Meaning | Status today |
 |----------|---------|--------------|

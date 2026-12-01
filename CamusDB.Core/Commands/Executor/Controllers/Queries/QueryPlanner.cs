@@ -85,11 +85,23 @@ public sealed class QueryPlanner
     /// Eligibility, all required:
     /// distribution enabled, key-range sharding on, cluster mode (a standalone node has one
     /// span by construction), a plain primary-row table scan (index scans, forced-index scans
-    /// and point lookups keep today's plan), a transaction that neither folds reads (an
-    /// optimistic read-set must be built by one session stream) nor takes exclusive predicate
-    /// locks (the DML write path), and a placement with more than one span whose interior
-    /// boundaries all parse as row ids. Anything else returns the scan unchanged — with the
-    /// flag off the plan is byte-identical to the non-distributed engine.
+    /// and point lookups keep today's plan), a transaction that neither validates its reads at
+    /// commit (an optimistic read-set must be built by one session stream) nor takes exclusive
+    /// predicate locks (the DML write path) nor has uncommitted writes, and a placement with more
+    /// than one span whose interior boundaries all parse as row ids. Anything else returns the scan
+    /// unchanged — with the flag off the plan is byte-identical to the non-distributed engine.
+    ///
+    /// <para>The transaction check reads <see cref="Transactions.KvTransaction.ValidatesReads"/>.
+    /// This method runs before the statement reads, so the session of a deferred transaction can
+    /// still be closed here. <see cref="Transactions.KvTransaction.FoldReads"/> is false then, and
+    /// a gather planned on it sends spans to peers that read with no transaction identity: the
+    /// commit does not check those rows.</para>
+    ///
+    /// <para>A span on a peer returns committed rows only, for the same reason. A transaction with
+    /// uncommitted writes (<see cref="Transactions.KvTransaction.HasPendingWrites"/>) therefore
+    /// scans every span through its own session, where a row it updated or inserted is visible and
+    /// a row it deleted is absent. The check covers a write to any table, as the check in
+    /// <see cref="Transactions.KvTransaction.RangeScanIdentityFor"/> does.</para>
     /// </summary>
     private PhysicalPlanNode TryWrapScanInGather(
         DatabaseDescriptor database,
@@ -109,10 +121,12 @@ public sealed class QueryPlanner
             reason = "not a primary-row full scan";
         else if (!database.Kahuna.IsClusterMode)
             reason = "standalone node";
-        else if (ticket.TxnState.FoldReads)
+        else if (ticket.TxnState.ValidatesReads)
             reason = "transaction folds reads (optimistic read-set needs one session stream)";
         else if (ticket.ExclusivePredicateLocks)
             reason = "exclusive predicate locks (DML write path)";
+        else if (ticket.TxnState.HasPendingWrites)
+            reason = "transaction has uncommitted writes (a peer reads committed rows only)";
 
         if (reason is not null)
         {

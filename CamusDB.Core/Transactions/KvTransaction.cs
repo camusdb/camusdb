@@ -592,6 +592,26 @@ public sealed class KvTransaction
     public ReadValidation ReadValidation { get; }
 
     /// <summary>
+    /// True when the commit of this transaction checks the keys it read: optimistic locking, or a
+    /// <see cref="ReadValidation.TrackAndValidate"/> request, on a transaction that reads the latest
+    /// version and has a coordinator session or can open one. A fixed <see cref="ReadTimestamp"/>
+    /// carries no live read dependency, and a zero-identity transaction with no
+    /// <see cref="SessionStarter"/> has no session to check its reads.
+    ///
+    /// <para>The value is the same before and after the session of a deferred transaction opens,
+    /// because <c>SET TRANSACTION</c> can change the locking and the read snapshot only before the
+    /// first statement. A decision made before the first read of a statement uses this property: the
+    /// plan shape, and whether a read can run on another node. Such a read runs outside the
+    /// coordinator session, so the commit does not check the rows it returns.
+    /// <see cref="FoldReads"/> is false until the session opens, and gives the wrong answer there.</para>
+    /// </summary>
+    public bool ValidatesReads =>
+        ReadTimestamp.IsNull() &&
+        (TransactionId != HLCTimestamp.Zero || SessionStarter is not null) &&
+        (Locking == KeyValueTransactionLocking.Optimistic ||
+         ReadValidation == ReadValidation.TrackAndValidate);
+
+    /// <summary>
     /// Whether each read this transaction performs should be registered with the coordinator so its
     /// existence/base-revision observation folds into the server-owned working set and is validated
     /// at commit. True only when the transaction actually wants read-set validation — optimistic
@@ -600,6 +620,11 @@ public sealed class KvTransaction
     /// transaction reading the latest version (a <see cref="HLCTimestamp.Zero"/> identity has no
     /// coordinator session to fold into, and a fixed <see cref="ReadTimestamp"/> snapshot carries no
     /// live read dependency).
+    ///
+    /// <para><b>Read it after <see cref="EnsureSessionStartedAsync"/>.</b> A deferred transaction has
+    /// a Zero identity until its session opens, so this is false before the first read even when the
+    /// transaction validates its reads. A read path opens the session and then reads this flag. A
+    /// decision made before that point uses <see cref="ValidatesReads"/>.</para>
     ///
     /// <para><b>Consumed by every read path</b> — point reads, batch reads, and both scan families
     /// pass the coordinator key when this is set, so an optimistic transaction detects read-write
@@ -612,11 +637,7 @@ public sealed class KvTransaction
     /// checks, so a single-key read needs no lock to be proved (see
     /// <see cref="CamusDBOptions.SerializableOptimisticPointLocks"/>).</para>
     /// </summary>
-    public bool FoldReads =>
-        TransactionId != HLCTimestamp.Zero &&
-        ReadTimestamp.IsNull() &&
-        (Locking == KeyValueTransactionLocking.Optimistic ||
-         ReadValidation == ReadValidation.TrackAndValidate);
+    public bool FoldReads => TransactionId != HLCTimestamp.Zero && ValidatesReads;
 
     /// <summary>
     /// The Kahuna identity a <b>range scan</b> of <paramref name="bucketPrefix"/> issued by this
@@ -813,6 +834,23 @@ public sealed class KvTransaction
     /// See <see cref="QueryReadView"/>.
     /// </summary>
     public KvReadView LatestReadView => new(ReadTimestamp, KeyValueReadMode.Default);
+
+    /// <summary>
+    /// The timestamp that a query read of this transaction carries when another node runs it: the
+    /// timestamp of <see cref="QueryReadView"/>. Zero means the latest committed value.
+    ///
+    /// <para>A read on another node has no transaction identity, so Kahuna serves it the committed
+    /// state at this timestamp. <see cref="QueryReadView"/> serves the same state on this node for
+    /// every key the transaction did not write. The spans of one statement therefore read one view
+    /// on every node. With <see cref="ReadTimestamp"/> in its place, a remote span of a Read Committed
+    /// statement reads the latest value while a local span reads at the statement timestamp, and a
+    /// commit between the two reads is visible in one span only.</para>
+    ///
+    /// <para>A read on another node does not show the staged writes of this transaction. The planner
+    /// sends no read to another node while <see cref="HasPendingWrites"/> is true. Read this property
+    /// while the statement runs: the statement snapshot is closed between statements.</para>
+    /// </summary>
+    public HLCTimestamp RemoteReadTimestamp => QueryReadView.Timestamp;
 
     /// <summary>
     /// Monotonic elapsed-time counter started when the Kahuna coordinator session begins. Used to
@@ -2255,6 +2293,11 @@ public sealed class KvTransaction
     /// a snapshot read blocks on a foreign live intent whose commit timestamp is undetermined, and
     /// these intents can only be resolved by the very caller that is waiting for the read — a
     /// self-deadlock that resolves only when the session reaper eventually aborts the transaction.
+    ///
+    /// <para>A read with no transaction identity returns committed rows only, so it does not show
+    /// these writes. A range scan carries the identity while this is true
+    /// (<see cref="RangeScanIdentityFor"/>), and no scan of the transaction runs on another node,
+    /// where it has no identity (see <see cref="RemoteReadTimestamp"/>).</para>
     /// </summary>
     public bool HasPendingWrites
     {

@@ -771,8 +771,8 @@ internal sealed class QueryScanner
         GatherNode gather)
     {
         TableDescriptor table = plan.Table;
-        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
-        HLCTimestamp readTs = plan.Ticket.TxnState.ReadTimestamp;
+        // The timestamp of the statement, so a remote span reads the view a local span reads.
+        HLCTimestamp readTs = plan.Ticket.TxnState.RemoteReadTimestamp;
         int visibilityVersion = plan.TableSchemaVersion;
         CamusDBOptions options = plan.Database.Options;
         IReadOnlySet<string>? requiredColumns = plan.ScanRequiredColumns;
@@ -801,6 +801,9 @@ internal sealed class QueryScanner
         // The session must exist before workers read tx.TransactionId concurrently; a no-op
         // for eager, read-only, and already-started transactions.
         await plan.Ticket.TxnState.EnsureSessionStartedAsync(CancellationToken.None, table.Store.PlacementGroup).ConfigureAwait(false);
+
+        // Read after the session start: the identity of a deferred transaction is Zero before it.
+        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
 
         // Linked to the request: every worker already reads and writes through this token, so one
         // link stops the local scans, the remote fragments and the channel writes together.
