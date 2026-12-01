@@ -101,6 +101,12 @@ internal sealed class CreateTableAsSelectExecutor
     /// an empty table is left behind. The load itself runs in the caller's transaction, so the rows
     /// become durable only when the caller commits, while the table already is.</para>
     ///
+    /// <para><b>In an autocommit wrapper the commit after the statement is covered too.</b> When the
+    /// transport's commit of the wrapper is refused or aborted (the serializable lifetime, a conflict),
+    /// the transaction manager drops the table (<see cref="DropUncommittedCopyAsync"/>), so the
+    /// retryable code the client gets is true and a replay starts clean. After an unknown commit outcome
+    /// the table stays, because its rows can be committed.</para>
+    ///
     /// <para><b>Inside a transaction with a private schema it is atomic.</b> The table joins the
     /// transaction's change set and the rows are the transaction's writes, so one commit publishes both
     /// and a rollback leaves neither. A failed load needs no compensation there: the failure leaves the
@@ -214,6 +220,16 @@ internal sealed class CreateTableAsSelectExecutor
                             loadTicket, ticket, sourceColumns, source.Cursor)
                         .ConfigureAwait(false);
 
+                    // The rows are this transaction's writes, and the transport commits it after the
+                    // statement. In an autocommit wrapper that commit can still be refused or aborted
+                    // (the lifetime, a conflict), and the table must then go too; see
+                    // KvTransaction.SetAbortCompensation.
+                    if (ticket.TxnState is { IsSessionOwned: false, SchemaChanges: null } wrapper)
+                    {
+                        string createdId = createdTable.Schema.Id!;
+                        wrapper.SetAbortCompensation(() => DropUncommittedCopyAsync(database, tableName, createdId));
+                    }
+
                     return (true, loaded, WarnIfTimeTravelCopyReadNothing(source, loaded, tableName));
                 }
                 catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.SchemaCatchingUp && fenceAttempt < SelectStatementExecutor.MaxFenceRetries)
@@ -252,6 +268,37 @@ internal sealed class CreateTableAsSelectExecutor
             }
 
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Drops the table that an autocommit <c>CREATE TABLE … AS SELECT</c> created, after the wrapper
+    /// transaction that held its rows ended without committing. The transaction manager runs it once,
+    /// after a definite non-commit only; see <see cref="Transactions.KvTransaction.SetAbortCompensation"/>.
+    /// </summary>
+    /// <remarks>
+    /// The drop carries the id of the table the statement created. When another session renamed it and
+    /// gave the name to a different table in the meantime, the drop refuses and that table stays. A
+    /// failure is logged with the table name, because the client sees only the commit refusal.
+    /// </remarks>
+    private async Task DropUncommittedCopyAsync(DatabaseDescriptor database, string tableName, string tableId)
+    {
+        // This runs in the transport's commit, after the statement. A deadline of the request must not
+        // stop it.
+        StatementDeadline.Suspend();
+
+        try
+        {
+            await schemaDdl.DropTable(
+                new DropTableTicket(database.Name, tableName, ifExists: true, force: true, expectedTableId: tableId)).ConfigureAwait(false);
+        }
+        catch (Exception dropError)
+        {
+            context.Logger.LogWarning(
+                dropError,
+                "CREATE TABLE AS SELECT loaded '{TableName}', but the transaction that held its rows did not commit, " +
+                "and the empty table could not be dropped; drop it manually",
+                tableName);
         }
     }
 

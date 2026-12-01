@@ -375,6 +375,41 @@ public sealed class KvTransaction
     internal void MarkStatementCommittedApart() => Volatile.Write(ref statementCommittedApart, true);
 
     /// <summary>
+    /// Undoes the part of a statement that committed apart from this transaction, when this transaction
+    /// ends without committing. Null when there is nothing to undo.
+    /// </summary>
+    /// <remarks>
+    /// <para><c>CREATE TABLE … AS SELECT</c> in an autocommit wrapper creates its table in a DDL
+    /// transaction of its own, then loads the rows through this one. When this commit is refused or
+    /// aborted, the rows are gone but the table stays, and the client gets a retryable code that a retry
+    /// loop replays into "table already exists". The action drops the empty table, so the statement
+    /// leaves nothing and the retryable code is true.</para>
+    ///
+    /// <para><see cref="KvTransactionsManager"/> runs it at most once (<see cref="TakeAbortCompensation"/>),
+    /// and only after a definite non-commit: a commit refused before any commit request, a commit the
+    /// coordinator aborted, or a rollback that is the transaction's first finalize. It never runs after an
+    /// unknown outcome, because the rows can be committed. It runs after the transaction is terminal and
+    /// untracked, so a schema change that waits for commits in flight does not wait on this one.</para>
+    /// </remarks>
+    private Func<Task>? abortCompensation;
+
+    /// <summary>
+    /// Sets the action that <see cref="KvTransactionsManager"/> runs when this transaction ends without
+    /// committing. See <see cref="abortCompensation"/>. A second call replaces the first.
+    /// </summary>
+    internal void SetAbortCompensation(Func<Task> compensation)
+    {
+        ArgumentNullException.ThrowIfNull(compensation);
+        Volatile.Write(ref abortCompensation, compensation);
+    }
+
+    /// <summary>
+    /// Removes and returns the action set by <see cref="SetAbortCompensation"/>, or null. Atomic, so two
+    /// finalize paths that race can never both run it.
+    /// </summary>
+    internal Func<Task>? TakeAbortCompensation() => Interlocked.Exchange(ref abortCompensation, null);
+
+    /// <summary>
     /// The schema changes this transaction's DDL statements made, or null. Set by the first DDL
     /// statement of a session-owned transaction when transactional DDL is on, and never replaced; the
     /// commit and the rollback call its hooks. See <see cref="ITransactionSchemaChanges"/>.

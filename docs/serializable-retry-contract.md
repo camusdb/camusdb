@@ -234,6 +234,13 @@ transaction the server wraps around it holds no lock and no write, and the serve
 instead of committing it. A statement that also writes rows through that transaction, such as
 `CREATE TABLE ... AS SELECT`, is still bounded by the lifetime.
 
+An autocommit `CREATE TABLE ... AS SELECT` creates its table in a DDL transaction of its own and loads
+the rows through the wrapping transaction. When the commit of that transaction is refused (this error,
+`TransactionConflict`) or the transaction is rolled back, the server drops the table it created. The
+retryable code is then true: nothing of the statement remains, and a retry starts clean instead of
+failing with "table already exists". After an unknown commit outcome (`TransactionFinalizeUnresolved`
+or `TransactionAlreadyCompleted`) the table stays, because its rows can be committed.
+
 A wait that is not a conflict has a separate budget. A key whose value is replicating, or
 whose previous writer has committed but not yet settled, answers the store's `WaitingForReplication`.
 This answer is distinct from a lock refusal. No transaction has the key locked, and there is no deadlock

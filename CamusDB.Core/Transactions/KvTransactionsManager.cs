@@ -1295,6 +1295,11 @@ public sealed class KvTransactionsManager : IDisposable
                     result == KeyValueResponseType.Aborted ? SchemaChangesCommitOutcome.Aborted : SchemaChangesCommitOutcome.Unknown
                 ).ConfigureAwait(false);
 
+            // Only Aborted is a definite non-commit. After Errored the rows can be committed, so the table
+            // they belong to must stay.
+            if (result == KeyValueResponseType.Aborted)
+                await RunAbortCompensationAsync(tx).ConfigureAwait(false);
+
             // Aborted = definite non-commit (conflict/deadline). Nothing was committed, so replaying
             // the whole operation from a fresh BeginAsync is safe → CADB0502 (retried by
             // SerializableRetryHelper for autocommit statements). The message carries the refusal class
@@ -1390,6 +1395,32 @@ public sealed class KvTransactionsManager : IDisposable
 
         if (tx.SchemaChanges is { } refusedChanges)
             await refusedChanges.DiscardAsync(tx).ConfigureAwait(false);
+
+        await RunAbortCompensationAsync(tx).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs the action that undoes the part of a statement that committed apart from
+    /// <paramref name="tx"/> (<see cref="KvTransaction.SetAbortCompensation"/>), if one is set.
+    ///
+    /// <para>Call it only after a definite non-commit, and only after the transaction is terminal and
+    /// untracked: the action is a schema change, and one that waits for commits in flight must not wait
+    /// on this transaction. A failure is logged and never thrown, so it cannot mask the outcome the
+    /// caller must see. The action reports what it left behind itself.</para>
+    /// </summary>
+    private async Task RunAbortCompensationAsync(KvTransaction tx)
+    {
+        if (tx.TakeAbortCompensation() is not { } compensation)
+            return;
+
+        try
+        {
+            await compensation().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Transaction {TransactionId} ended without committing, and undoing its statement's committed schema change failed", tx.UniqueId);
+        }
     }
 
     /// <summary>
@@ -1650,6 +1681,11 @@ public sealed class KvTransactionsManager : IDisposable
         // aborted, unless an earlier commit attempt left the KV outcome unknown.
         if (tx.SchemaChanges is { } rolledBackChanges)
             await rolledBackChanges.DiscardAsync(tx).ConfigureAwait(false);
+
+        // A first finalize means no commit request was ever sent, so nothing of this transaction can be
+        // committed. A rollback that resumes a finalize cannot tell that, so it leaves the change alone.
+        if (firstFinalize)
+            await RunAbortCompensationAsync(tx).ConfigureAwait(false);
     }
 
     /// <summary>
