@@ -192,9 +192,16 @@ internal static class CastScalarFunctions
     /// caught by the row encoder or constraint layer).
     /// </summary>
     internal static ColumnValue CoerceToColumnType(ColumnValue value, TableColumnSchema column)
-        => column.Type == ColumnType.Array && column.ArrayElementType is { } elementType
+        => CoerceToColumnType(value, column.Type, column.ArrayElementType);
+
+    /// <summary>
+    /// The coercion of the <see cref="TableColumnSchema"/> overload, for a caller that holds the
+    /// column type and the array element type without a schema, such as a DDL ticket.
+    /// </summary>
+    internal static ColumnValue CoerceToColumnType(ColumnValue value, ColumnType columnType, ColumnType? arrayElementType)
+        => columnType == ColumnType.Array && arrayElementType is { } elementType
             ? CoerceArrayToElementType(value, elementType)
-            : CoerceToColumnType(value, column.Type);
+            : CoerceToColumnType(value, columnType);
 
     /// <summary>
     /// Adapts an array value to a column's declared element type.

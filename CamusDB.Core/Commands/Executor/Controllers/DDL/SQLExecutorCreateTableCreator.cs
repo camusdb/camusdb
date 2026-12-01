@@ -299,7 +299,7 @@ internal sealed class SQLExecutorCreateTableCreator : SQLExecutorBaseCreator
 
                 ColumnValue? defaultValue = GetDefaultFromConstraints(constraintTypes);
                 if (defaultValue is not null)
-                    defaultValue = CastScalarFunctions.CoerceToColumnType(defaultValue, colType);
+                    defaultValue = CoerceDefaultToColumnType(defaultValue, colType, elemType);
 
                 string columnName = fieldList.leftAst.yytext! ?? "";
                 string? defaultFunction = GetDefaultFunctionFromConstraints(constraintTypes);

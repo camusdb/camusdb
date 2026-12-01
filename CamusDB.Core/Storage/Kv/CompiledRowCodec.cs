@@ -988,8 +988,9 @@ internal sealed class CompiledRowCodec
     //
     // Array blob: elementCount:u32 | elementNullBitmap | (dense fixed elements) | (u32 endOffsets + payloads).
     // The element type is compiled from the column schema and never written per element. Nullable
-    // elements are tracked by the element null bitmap. Supported element types match the legacy codec:
-    // scalar fixed types, Bool (one byte per element in arrays), String and Bytes. No nested arrays.
+    // elements are tracked by the element null bitmap. Supported element types match the legacy codec
+    // and are listed by IsStorableArrayElementType: the fixed types Integer64, Float64, Float32, Date,
+    // DateTime, Id and Uuid, Bool (one byte per element in arrays), String and Bytes. No nested arrays.
 
     private static int ArrayBlobSize(ColumnType elementType, ValueSlot[] elements)
     {
@@ -1141,6 +1142,9 @@ internal sealed class CompiledRowCodec
                 BinaryPrimitives.WriteInt64LittleEndian(dest, slot.UuidHigh);
                 BinaryPrimitives.WriteInt64LittleEndian(dest[8..], slot.UuidLow);
                 break;
+            case ColumnType.Id:
+                WriteObjectId(dest, ObjectId.ToValue(slot.AsString!));
+                break;
             case ColumnType.Bool:
                 dest[0] = slot.AsBool ? (byte)1 : (byte)0;
                 break;
@@ -1157,6 +1161,7 @@ internal sealed class CompiledRowCodec
         ColumnType.Float64 => ValueSlot.FromDouble(ColumnType.Float64, BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(src))),
         ColumnType.Float32 => ValueSlot.FromDouble(ColumnType.Float32, BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(src))),
         ColumnType.Uuid => ValueSlot.FromUuid(BinaryPrimitives.ReadInt64LittleEndian(src), BinaryPrimitives.ReadInt64LittleEndian(src[8..])),
+        ColumnType.Id => ValueSlot.FromId(ReadObjectId(src).ToString()),
         ColumnType.Bool => ValueSlot.FromBool(src[0] != 0),
         _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Array element type not supported: " + type),
     };
@@ -1184,11 +1189,23 @@ internal sealed class CompiledRowCodec
     {
         ColumnType.Integer64 or ColumnType.Float64 or ColumnType.Date or ColumnType.DateTime => 8,
         ColumnType.Float32 => 4,
+        ColumnType.Id => 12,
         ColumnType.Uuid => 16,
         ColumnType.Bool => 1,
         ColumnType.String or ColumnType.Bytes => -1,
         _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Array element type not supported: " + type),
     };
+
+    /// <summary>
+    /// True when an array column with this element type can be stored: the array blob has an element
+    /// form for it. DDL checks a new array column against this list
+    /// (<c>ValidatorBase.ValidateColumnArrayElementType</c>), so a column whose values cannot be written
+    /// is refused when it is declared. The legacy serializer that encodes an index <c>INCLUDE</c> tuple
+    /// (<see cref="RowEncoder"/>) supports the same list.
+    /// </summary>
+    internal static bool IsStorableArrayElementType(ColumnType type) => type is
+        ColumnType.Integer64 or ColumnType.Float64 or ColumnType.Float32 or ColumnType.Date or ColumnType.DateTime or
+        ColumnType.Id or ColumnType.Uuid or ColumnType.Bool or ColumnType.String or ColumnType.Bytes;
 
     private static int CeilDiv(int value, int divisor) => (value + divisor - 1) / divisor;
 

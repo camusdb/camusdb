@@ -295,6 +295,7 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT COUNT(*) FILTER (WHERE v > 10) FROM d` | `CADB0406` | `1` |
 | `SELECT POSITION('a' IN 'x' \|\| 'a')` | `CADB0406` | `2` |
 | `CREATE TABLE dd (id INT64 PRIMARY KEY, v INT64 DEFAULT 1)` | `CADB0406`; write `DEFAULT (1)` | Accepted |
+| `CREATE TABLE dv (id INT64 PRIMARY KEY, v FLOAT64 DEFAULT (random() * 10))` | `CADB0400`; a volatile default is one call on its own, such as `DEFAULT (random())`. See [Column defaults](column-defaults.md) | Accepted, with a value for each row |
 | `SELECT generate_series(1, 2) FROM d` | `CADB0533`; use `generate_series` in `FROM` | 4 rows |
 | `CREATE VIEW vv AS SELECT 1` | `CADB0400`; name the column with `AS` | Accepted, with the column `?column?` |
 | `SELECT x FROM (SELECT 5 AS x) d FOR UPDATE` | `CADB0400` | `5` |
