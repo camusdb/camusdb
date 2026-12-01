@@ -71,8 +71,9 @@ internal sealed class SequenceStatementBinder
         this.allocator = allocator;
     }
 
-    // setval's value arguments are literals or bind parameters, never row columns — the binder
-    // runs before any row exists — so one shared empty row is reused instead of allocating one.
+    // setval's value arguments never read a row column, because the binder runs before any row exists,
+    // so one shared empty row is reused instead of allocating one. A subquery in them was replaced with
+    // its value before binding (ResolveSetValSubqueriesAsync).
     private static readonly Dictionary<string, ColumnValue> EmptyRow = new();
 
     /// <summary>The sequence functions, by the name they are called under.</summary>
@@ -271,6 +272,136 @@ internal sealed class SequenceStatementBinder
             ticket.RetryableAborts,
             ticket.DiscardReturningRows);
     }
+
+    /// <summary>
+    /// Replaces each subquery in the value and <c>is_called</c> arguments of a top-level <c>setval</c>
+    /// projection with the value it returns, so that <see cref="BindAsync"/> can read those arguments.
+    /// Returns <paramref name="fromlessSelect"/> itself when there is nothing to replace.
+    /// </summary>
+    /// <remarks>
+    /// <para>The binder reads the arguments before the statement runs, because that is when it moves
+    /// the counter, and it reads them with the synchronous evaluator, which cannot run a query.
+    /// <c>SELECT setval('s', (SELECT MAX(id) FROM t))</c> is the usual way to move a sequence past rows
+    /// loaded with explicit ids, so its subquery is folded here first. The subquery runs under the
+    /// statement's transaction and reads what that transaction may read, its own uncommitted rows
+    /// included.</para>
+    ///
+    /// <para>Only a call the binder can accept is resolved: a whole projection, with a string literal
+    /// as its name and two or three arguments. Every other shape is left as written, and the binder
+    /// refuses it without running the subquery. A call whose arguments hold a sequence call is also
+    /// left, so the binder refuses it before a subquery could evaluate that call outside the bound
+    /// statement.</para>
+    ///
+    /// <para>The caller must bind and evaluate the returned tree, so each subquery runs once. Every
+    /// execution of the same SQL text shares the parsed tree, so the changed nodes are copies.</para>
+    /// </remarks>
+    internal static async ValueTask<NodeAst> ResolveSetValSubqueriesAsync(
+        DatabaseDescriptor database,
+        NodeAst fromlessSelect,
+        ExecuteSQLTicket ticket,
+        Queries.SubqueryRewriter subqueryRewriter)
+    {
+        if (fromlessSelect.leftAst is not { } projectionList)
+            return fromlessSelect;
+
+        // Walks the list spine without recursion. The stack is allocated only for a list of two or
+        // more items, and the result only when a call needs resolving.
+        List<NodeAst>? toResolve = null;
+        Stack<NodeAst>? pending = null;
+        NodeAst? node = projectionList;
+
+        while (node is not null)
+        {
+            if (node.nodeType == NodeType.IdentifierList)
+            {
+                if (node.rightAst is not null)
+                    (pending ??= new()).Push(node.rightAst);
+
+                node = node.leftAst;
+                continue;
+            }
+
+            NodeAst item = node.nodeType == NodeType.ExprAlias && node.leftAst is not null ? node.leftAst : node;
+
+            if (IsSetValCallToResolve(item))
+                (toResolve ??= []).Add(item);
+
+            node = pending is { Count: > 0 } ? pending.Pop() : null;
+        }
+
+        if (toResolve is null)
+            return fromlessSelect;
+
+        Dictionary<NodeAst, NodeAst> resolved = new(toResolve.Count, ReferenceEqualityComparer.Instance);
+
+        foreach (NodeAst call in toResolve)
+            resolved[call] = await subqueryRewriter
+                .RewriteExpressionAsync(database, call, ticket, "the arguments of setval")
+                .ConfigureAwait(false);
+
+        return CopyWithChildren(fromlessSelect, ReplaceProjections(projectionList, resolved), fromlessSelect.rightAst);
+    }
+
+    /// <summary>
+    /// True when <paramref name="item"/> is a <c>setval</c> call that the binder can accept and whose
+    /// value or <c>is_called</c> argument holds a subquery.
+    /// </summary>
+    private static bool IsSetValCallToResolve(NodeAst item)
+    {
+        if (item.nodeType != NodeType.ExprFuncCall
+            || !string.Equals(item.leftAst?.yytext, "setval", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        List<NodeAst> arguments = [];
+        FlattenArguments(item.rightAst, arguments);
+
+        if (arguments.Count is < 2 or > 3 || arguments[0].nodeType != NodeType.String)
+            return false;
+
+        bool hasSubquery = false;
+
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            if (ContainsSequenceCall(arguments[i]))
+                return false;
+
+            hasSubquery |= Queries.SubqueryNodeScan.Contains(
+                arguments[i], Queries.SubqueryNodeKinds.Rewritable | Queries.SubqueryNodeKinds.Exists);
+        }
+
+        return hasSubquery;
+    }
+
+    /// <summary>
+    /// A copy of the projection list <paramref name="node"/> in which each item found in
+    /// <paramref name="resolved"/> is replaced, keeping its alias. Unchanged parts are shared with
+    /// the original tree. The recursion follows the list spine, as the projection flattening of the
+    /// FROM-less path does.
+    /// </summary>
+    private static NodeAst ReplaceProjections(NodeAst node, Dictionary<NodeAst, NodeAst> resolved)
+    {
+        if (resolved.TryGetValue(node, out NodeAst? replacement))
+            return replacement;
+
+        if (node.nodeType == NodeType.ExprAlias)
+            return node.leftAst is not null && resolved.TryGetValue(node.leftAst, out NodeAst? aliased)
+                ? CopyWithChildren(node, aliased, node.rightAst)
+                : node;
+
+        if (node.nodeType != NodeType.IdentifierList)
+            return node;
+
+        NodeAst? left = node.leftAst is null ? null : ReplaceProjections(node.leftAst, resolved);
+        NodeAst? right = node.rightAst is null ? null : ReplaceProjections(node.rightAst, resolved);
+
+        return ReferenceEquals(left, node.leftAst) && ReferenceEquals(right, node.rightAst)
+            ? node
+            : CopyWithChildren(node, left, right);
+    }
+
+    private static NodeAst CopyWithChildren(NodeAst node, NodeAst? left, NodeAst? right) =>
+        new(node.nodeType, left, right, node.extendedOne, node.extendedTwo, node.extendedThree,
+            node.extendedFour, node.extendedFive, node.yytext, node.extendedSix, node.extendedSeven);
 
     /// <summary>
     /// Reserves a run and installs it as the statement's cursor for one sequence. Called again for
@@ -556,6 +687,17 @@ internal sealed class SequenceStatementBinder
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
                 "setval takes the sequence name, the value, and optionally is_called");
+
+        // The arguments are read here, before any value is reserved or any currval is seeded, so a
+        // sequence call in them would read a statement state that does not exist yet.
+        for (int i = 1; i < arguments.Count; i++)
+        {
+            if (ContainsSequenceCall(arguments[i]))
+                throw new CamusDBException(
+                    CamusDBErrorCodes.SequenceCallNotAllowedHere,
+                    $"setval('{sequenceName}', …) cannot call a sequence function in its value or is_called " +
+                    "argument. Read that value in its own statement first, then pass it to setval.");
+        }
 
         ColumnValue value = SqlExecutor.EvalExpr(arguments[1], EmptyRow, parameters);
 
