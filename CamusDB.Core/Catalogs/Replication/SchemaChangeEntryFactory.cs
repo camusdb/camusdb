@@ -414,18 +414,26 @@ internal static class SchemaChangeEntryFactory
     /// (Public state, generated index id, column ids resolved against <paramref name="columns"/>).
     /// Mirrors the validation the standalone AddIndex path performs (column existence, duplicate
     /// index name) since those constraints no longer flow through it.
+    /// <para>
+    /// Column names and index names ignore letter case here, as they do in <c>CREATE INDEX</c>, in
+    /// <see cref="CamusDB.Core.CommandsValidator.Validators.CreateTableValidator"/> and in the table's index
+    /// dictionary. <c>KEY k (V)</c> on a column <c>v</c> resolves to that column. Two inline indexes
+    /// whose names differ only in letter case are refused, because the table can keep only one of them.
+    /// The delta carries column ids, so every node applies the same result.
+    /// </para>
     /// </summary>
     internal static TableIndexSchema[]? BuildInlineIndexes(CreateTableTicket ticket, SchemaColumnPayload[] columns, CamusDBOptions options)
     {
         if (ticket.Constraints.Length == 0)
             return null;
 
-        Dictionary<string, string> columnIdByName = new(columns.Length, StringComparer.Ordinal);
+        // The validator refuses two columns whose names differ only in letter case, so no name is lost here.
+        Dictionary<string, string> columnIdByName = new(columns.Length, StringComparer.OrdinalIgnoreCase);
         foreach (SchemaColumnPayload column in columns)
             columnIdByName[column.Name] = column.Id!;
 
         List<TableIndexSchema> indexes = new(ticket.Constraints.Length);
-        HashSet<string> seenNames = new(StringComparer.Ordinal);
+        HashSet<string> seenNames = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ConstraintInfo constraint in ticket.Constraints)
         {
@@ -526,7 +534,8 @@ internal static class SchemaChangeEntryFactory
     /// constraint declared in CREATE TABLE: each must exist, must not duplicate another include column,
     /// and must not also be a key column of the same index. Returns their column ids in declared order,
     /// or null when the constraint has no INCLUDE clause. (Column public-state is not checked here
-    /// because every column in a fresh CREATE TABLE is public.)
+    /// because every column in a fresh CREATE TABLE is public.) Names ignore letter case, so
+    /// <c>KEY k (v) INCLUDE (V)</c> and <c>INCLUDE (w, W)</c> are refused.
     /// </summary>
     internal static string[]? ResolveInlineIncludeColumnIds(
         CreateTableTicket ticket,
@@ -536,11 +545,11 @@ internal static class SchemaChangeEntryFactory
         if (constraint.IncludeColumns.Length == 0)
             return null;
 
-        HashSet<string> keyColumns = new(StringComparer.Ordinal);
+        HashSet<string> keyColumns = new(StringComparer.OrdinalIgnoreCase);
         foreach (ColumnIndexInfo keyColumn in constraint.Columns)
             keyColumns.Add(keyColumn.Name);
 
-        HashSet<string> seen = new(StringComparer.Ordinal);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
         string[] includeColumnIds = new string[constraint.IncludeColumns.Length];
 
         for (int i = 0; i < constraint.IncludeColumns.Length; i++)

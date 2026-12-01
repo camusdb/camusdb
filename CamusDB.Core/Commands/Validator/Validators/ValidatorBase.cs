@@ -44,6 +44,37 @@ internal abstract class ValidatorBase
     }
 
     /// <summary>
+    /// Refuses an index key that names one column more than once, in any letter case. A repeated column
+    /// writes a second copy of the same value into every index entry and adds no order and no uniqueness,
+    /// so the statement most likely has a wrong column name. Shared by the inline keys of CREATE TABLE and
+    /// by CREATE INDEX, ALTER TABLE ADD INDEX and ADD PRIMARY KEY, from SQL or from the HTTP API.
+    /// <para>
+    /// An expression key part is skipped, because its text is bound to the table later. The check runs on
+    /// the statement only: an index that an earlier version stored with a repeated column stays readable,
+    /// writable and droppable.
+    /// </para>
+    /// </summary>
+    protected static void ValidateNoRepeatedKeyColumn(ColumnIndexInfo[] columns, string? indexName, bool primaryKey)
+    {
+        if (columns.Length < 2)
+            return;
+
+        HashSet<string> seen = new(columns.Length, StringComparer.OrdinalIgnoreCase);
+
+        foreach (ColumnIndexInfo column in columns)
+        {
+            if (column.IsExpression || seen.Add(column.Name))
+                continue;
+
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                primaryKey
+                    ? $"Primary key names column '{column.Name}' more than once"
+                    : $"Index '{indexName}' names column '{column.Name}' more than once");
+        }
+    }
+
+    /// <summary>
     /// Checks one declared foreign key: its shape, then whether CamusDB supports each clause. Shared by
     /// every ticket that can carry one — CREATE TABLE and ALTER TABLE ADD FOREIGN KEY, from SQL or from
     /// the HTTP API — so a clause is refused the same way wherever it was written.

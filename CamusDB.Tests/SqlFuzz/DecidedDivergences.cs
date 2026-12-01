@@ -107,6 +107,9 @@ public static class DecidedDivergences
     private const string ExpressionColumnName =
         "An expression column that has no alias takes its position in the select list as its name, starting at 0. PostgreSQL takes the name of the function, or ?column?. Write AS to give the column a name.";
 
+    private const string RepeatedKeyColumn =
+        "A repeated column copies the same value into every index entry and adds no order and no uniqueness, so the statement most likely has a wrong column name. PostgreSQL refuses the repeat in a PRIMARY KEY or UNIQUE constraint, and accepts it in CREATE INDEX.";
+
     private static readonly string[] TwoMatchTables =
     [
         "CREATE TABLE d (id INT64 PRIMARY KEY, v INT64)",
@@ -731,5 +734,20 @@ public static class DecidedDivergences
             "SELECT v FROM (SELECT (SELECT * FROM (SELECT v FROM d WHERE id = 1) s)) q",
             CamusDBErrorCodes.UnknownColumn, "10",
             ExpressionColumnName),
+
+        new("An index key that names one column twice is refused", RowTable,
+            "CREATE INDEX k ON d (v, v)",
+            CamusDBErrorCodes.InvalidInput, "CREATE INDEX",
+            RepeatedKeyColumn),
+
+        new("A unique index key that names one column twice is refused", RowTable,
+            "CREATE UNIQUE INDEX k ON d (v, V)",
+            CamusDBErrorCodes.InvalidInput, "CREATE INDEX",
+            RepeatedKeyColumn),
+
+        new("An INCLUDE column that is also a key column is refused", RowTable,
+            "CREATE INDEX k ON d (v) INCLUDE (v)",
+            CamusDBErrorCodes.InvalidInput, "CREATE INDEX",
+            "Each entry would store the column two times, once in the key and once in the INCLUDE payload, and an index-only read would have two places for one output column. The key already holds the value, so INCLUDE adds nothing. PostgreSQL accepts it."),
     ];
 }

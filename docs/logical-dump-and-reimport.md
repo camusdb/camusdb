@@ -386,6 +386,11 @@ the second run.
 camus-cli -c "Endpoint=http://db1.internal:5095;Database=test" -e "drop database shop"
 ```
 
+A definition that an earlier version accepted can fail on restore, because the new version refuses
+it. An index key that names one column twice, such as `KEY k (v, v)`, fails with `CADB0400`. Remove
+the repeated column from the `KEY` or `CREATE INDEX` statement in the dump file, and load the file
+again.
+
 With authentication on, log in as the superuser.
 
 ```shell

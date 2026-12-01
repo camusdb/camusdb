@@ -63,7 +63,9 @@ You can confirm this with `EXPLAIN (ANALYZE)`. The index scan node shows **`rows
 ### Rules
 
 - An included column must exist and be a normal (public) column.
-- An included column **cannot** also be a key column of the same index.
+- An included column **cannot** also be a key column of the same index, and `INCLUDE (…)` names each
+  column one time. Column names ignore letter case, so `KEY k (v) INCLUDE (V)` and `INCLUDE (w, W)`
+  are refused.
 - Included columns are **unordered** payload — no `ASC`/`DESC` is allowed in `INCLUDE (…)`.
 - Included columns may be any storable type, including `Array`/`Bytes` (they are stored in the value,
   and the order-preserving key does not contain them).

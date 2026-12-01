@@ -312,6 +312,8 @@ internal sealed class TableOpener
                     ix => new TableIndexSchema(ix.Id, ix.Name, ix.ColumnIds, ix.Type, ix.State, ix.StartOffset)
                 ).ToList();
 
+        LogRemovedIndexNameCollisions(tableSchema, indexSource);
+
         foreach (TableIndexSchema entry in indexSource)
         {
             string[] columnNames;
@@ -453,6 +455,35 @@ internal sealed class TableOpener
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Logs each index definition that <see cref="TableSchema.Indexes"/> removed on load because a later
+    /// definition has the same name with letter case ignored, so the operator can create the index again
+    /// under another name. The record is cleared when it is taken, so a table logs it one time per load.
+    /// A column that no longer exists is shown by its id.
+    /// </summary>
+    private void LogRemovedIndexNameCollisions(TableSchema tableSchema, IReadOnlyList<TableIndexSchema> kept)
+    {
+        if (tableSchema.TakeRemovedIndexNameCollisions() is not { } removed)
+            return;
+
+        foreach (TableIndexSchema index in removed)
+        {
+            string keptName = index.Name;
+            foreach (TableIndexSchema candidate in kept)
+            {
+                if (string.Equals(candidate.Name, index.Name, StringComparison.OrdinalIgnoreCase))
+                    keptName = candidate.Name;
+            }
+
+            string columns = index.KeyExpressions is { Length: > 0 }
+                ? "expression key"
+                : string.Join(", ", (index.ColumnIds ?? index.Columns ?? []).Select(id =>
+                    tableSchema.Columns?.Find(c => string.Equals(c.Id, id, StringComparison.Ordinal))?.Name ?? id));
+
+            Log.LogIndexNameCollisionRemoved(logger, tableSchema.Name ?? "", index.Name, columns, keptName);
+        }
     }
 
     private static string[] MapColumnsIdsToNames(List<TableColumnSchema>? columns, string[] columnIds)

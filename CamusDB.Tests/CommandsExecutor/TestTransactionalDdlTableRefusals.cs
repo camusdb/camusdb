@@ -234,6 +234,14 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
     [TestCase("", "CREATE TABLE t (tags ARRAY(INT64) PRIMARY KEY)", CamusDBErrorCodes.InvalidInput, ArrayKey)]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING), KEY k (tags))", CamusDBErrorCodes.InvalidInput, ArrayKey)]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING), UNIQUE KEY k (TAGS))", CamusDBErrorCodes.InvalidInput, "Column 'TAGS' has type Array")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, tags ARRAY(STRING), KEY k (TAGS))", CamusDBErrorCodes.InvalidInput, "Column 'TAGS' has type Array")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, KEY k (v) INCLUDE (V))", CamusDBErrorCodes.InvalidInput, "Column 'V' is already indexed as a key column of index 'k'")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, KEY k (v) INCLUDE (w, W))", CamusDBErrorCodes.InvalidInput, "Duplicate INCLUDE column 'W' on index 'k'")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, KEY k (v), KEY K (w))", CamusDBErrorCodes.InvalidInput, "Index 'K' already exists on table 't'")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, KEY k (v, V))", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'V' more than once")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, KEY k (v, v))", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'v' more than once")]
+    [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, UNIQUE KEY k (v, id, V DESC))", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'V' more than once")]
+    [TestCase("", "CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id, ID))", CamusDBErrorCodes.InvalidInput, "Primary key names column 'ID' more than once")]
     [TestCase("", "CREATE TABLE t (id INT64 PRIMARY KEY, p INT64 REFERENCES missing (id))", CamusDBErrorCodes.TableDoesntExist, "references table 'missing', which does not exist")]
     [TestCase(Viewed, "CREATE TABLE c (id INT64 PRIMARY KEY, p INT64 REFERENCES w (id))", CamusDBErrorCodes.InvalidForeignKeyDefinition, "it is a view")]
     [TestCase(T, "CREATE TABLE c (id INT64 PRIMARY KEY, p INT64 REFERENCES t (v))", CamusDBErrorCodes.InvalidForeignKeyDefinition, "there is no unique index or primary key on 't'")]
@@ -311,6 +319,13 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (missing)", CamusDBErrorCodes.InvalidInput, "INCLUDE column 'missing' does not exist")]
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (name, name)", CamusDBErrorCodes.InvalidInput, "Duplicate INCLUDE column 'name'")]
     [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (v)", CamusDBErrorCodes.InvalidInput, "already indexed as a key column")]
+    [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (V)", CamusDBErrorCodes.InvalidInput, "Column 'V' is already indexed as a key column of index 'k'")]
+    [TestCase(T, "CREATE INDEX k ON t (v) INCLUDE (name, NAME)", CamusDBErrorCodes.InvalidInput, "Duplicate INCLUDE column 'NAME' on index 'k'")]
+    [TestCase(T, "ALTER TABLE t ADD UNIQUE INDEX k (v) INCLUDE (V)", CamusDBErrorCodes.InvalidInput, "Column 'V' is already indexed as a key column of index 'k'")]
+    [TestCase(T, "CREATE INDEX k ON t (v, V)", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'V' more than once")]
+    [TestCase(T, "CREATE UNIQUE INDEX k ON t (v, name, v)", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'v' more than once")]
+    [TestCase(T, "ALTER TABLE t ADD INDEX k (v, V DESC)", CamusDBErrorCodes.InvalidInput, "Index 'k' names column 'V' more than once")]
+    [TestCase(T, "ALTER TABLE t ADD PRIMARY KEY (v, V)", CamusDBErrorCodes.InvalidInput, "Primary key names column 'V' more than once")]
     [TestCase(Viewed, "CREATE INDEX k ON w (id)", CamusDBErrorCodes.ViewNotUpdatable, NotATable)]
     [TestCase(T, "CREATE INDEX k ON t (lower(missing))", CamusDBErrorCodes.InvalidIndexExpression, "column 'missing' does not exist")]
     [TestCase(T, "CREATE INDEX k ON t (random())", CamusDBErrorCodes.InvalidIndexExpression, "its result can change")]
@@ -817,6 +832,63 @@ internal abstract class TransactionalDdlTableRefusalScenarios : SharedNodeBaseTe
 
         Refusal duplicate = await RefusalOf(() => Autocommit(executor, database, db, "INSERT INTO t (id, v, w) VALUES (4, 9, 11)"), "a duplicate");
         Assert.AreEqual(CamusDBErrorCodes.DuplicateUniqueKeyValue, duplicate.Code);
+    }
+
+    /// <summary>
+    /// An inline key of CREATE TABLE that names its columns in another letter case builds the index that the
+    /// declared names build, as CREATE INDEX does. The index holds the rows of the transaction that created
+    /// the table and the rows written later, a read through it finds them, and SHOW CREATE TABLE prints the
+    /// declared column names.
+    /// </summary>
+    [TestCase("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, KEY k (V))", "KEY `k` (`v`)")]
+    [TestCase("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, UNIQUE KEY k (V))", "UNIQUE KEY `k` (`v`)")]
+    [TestCase("CREATE TABLE t (id INT64, v INT64, w INT64, PRIMARY KEY (ID), KEY k (v))", "PRIMARY KEY (`id`)")]
+    [TestCase("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, KEY k (v) INCLUDE (W))", "KEY `k` (`v`) INCLUDE (`w`)")]
+    [TestCase("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, w INT64, UNIQUE KEY k (V DESC, Id) INCLUDE (W))", "UNIQUE KEY `k` (`v` DESC, `id`) INCLUDE (`w`)")]
+    [TestCase("CREATE TABLE t (ID INT64, V INT64, W INT64, PRIMARY KEY (id), KEY k (v) INCLUDE (w))", "KEY `k` (`V`) INCLUDE (`W`)")]
+    public async Task AnInlineKeyThatNamesItsColumnsInAnotherCase_HoldsEveryRow(string create, string shown)
+    {
+        const string rows = "INSERT INTO t (id, v, w) VALUES (1, 5, 7), (2, 6, 8)";
+
+        foreach (bool inside in new[] { false, true })
+        {
+            (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+            string where = inside ? "created inside a transaction" : "created outside a transaction";
+
+            if (inside)
+            {
+                KvTransaction tx = await BeginSessionAsync(database);
+                await RunAll(executor, tx, db, create + ";" + rows);
+
+                List<Dictionary<string, ColumnValue>> found = await Rows(executor, database, db, "SELECT w FROM t@{FORCE_INDEX=k} WHERE v = 6", tx);
+                Assert.AreEqual(8, found.Single().Values.Single().LongValue, $"{where}: a read in the transaction");
+
+                await database.Transactions.CommitAsync(tx);
+            }
+            else
+            {
+                await Autocommit(executor, database, db, create + ";" + rows);
+            }
+
+            await Autocommit(executor, database, db, "INSERT INTO t (id, v, w) VALUES (3, 9, 10)");
+
+            foreach ((long v, long w) in new[] { (5L, 7L), (6L, 8L), (9L, 10L) })
+            {
+                List<Dictionary<string, ColumnValue>> found = await Rows(executor, database, db, $"SELECT w FROM t@{{FORCE_INDEX=k}} WHERE v = {v}");
+                Assert.AreEqual(w, found.Single().Values.Single().LongValue, $"{where}: v = {v}");
+            }
+
+            List<Dictionary<string, ColumnValue>> plan = await Rows(executor, database, db, "EXPLAIN SELECT w FROM t@{FORCE_INDEX=k} WHERE v = 6");
+            string planText = string.Join("\n", plan.SelectMany(r => r.Values).Select(value => value.StrValue));
+            StringAssert.Contains("index=k", planText, $"{where}: the read goes through index k");
+
+            // The primary key holds id in every case, so a repeated id is refused.
+            Refusal repeated = await RefusalOf(() => Autocommit(executor, database, db, "INSERT INTO t (id, v, w) VALUES (1, 11, 12)"), "a repeated id");
+            Assert.AreEqual(CamusDBErrorCodes.DuplicateUniqueKeyValue, repeated.Code, $"{where}: {repeated.Message}");
+
+            string ddl = (await Rows(executor, database, db, "SHOW CREATE TABLE t")).Single()["Create Table"].StrValue!;
+            StringAssert.Contains(shown, ddl, where);
+        }
     }
 
     /// <summary>

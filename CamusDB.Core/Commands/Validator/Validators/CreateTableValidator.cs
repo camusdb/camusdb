@@ -95,6 +95,8 @@ internal sealed class CreateTableValidator : ValidatorBase
                 if (!inverted && declared.Type == ColumnType.Array)
                     throw KeyEncoder.ArrayKeyColumn(keyColumn.Name);
             }
+
+            ValidateNoRepeatedKeyColumn(constraint.Columns, constraint.Name, constraint.Type == ConstraintType.PrimaryKey);
         }
 
         if (!havePrimaryKey)
