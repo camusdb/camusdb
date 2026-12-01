@@ -1320,6 +1320,18 @@ public static class CamusDBErrorCodes
     public const string ReadOnlyTransaction = "CADB0849";
 
     /// <summary>
+    /// A read in a branch database named a snapshot older than the fork of the branch.
+    ///
+    /// <para>A branch reads its own keys at the snapshot and each ancestor at the fork timestamp of
+    /// that ancestor. The branch has no keys from before its fork, so a snapshot before the fork would
+    /// return the rows the source held at the fork, which is a later point than the one the statement
+    /// named. The statement is refused before it reads a row. A snapshot at or after the fork is
+    /// allowed. To read the earlier state, run the read in the source database at that time. Maps to
+    /// HTTP 400 and gRPC <c>FailedPrecondition</c>.</para>
+    /// </summary>
+    public const string SnapshotPrecedesBranchFork = "CADB0850";
+
+    /// <summary>
     /// Returns the HTTP status code that should be used when surfacing <paramref name="code"/>
     /// to an API caller. Client errors (permanent, non-retryable caller mistakes) map to 400;
     /// all other codes map to 500.
@@ -1471,6 +1483,7 @@ public static class CamusDBErrorCodes
         SnapshotTooOld => 409,
         InlineDefinitionRateExceeded => 429,
         ReadOnlyTransaction => 400,
+        SnapshotPrecedesBranchFork => 400,
         _ => 500
 
     };

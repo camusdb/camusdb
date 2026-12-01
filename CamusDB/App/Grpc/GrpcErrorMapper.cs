@@ -123,6 +123,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.AnalyzeRequiresNoPendingWrites => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.StatementNotAllowedInTransaction => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesContentsGeneration => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.SnapshotPrecedesBranchFork => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.QueryNotCancellable => StatusCode.FailedPrecondition,
 
         // CANCEL QUERY stopped the statement. CANCELLED is what gRPC names this, and the trailer code

@@ -2190,6 +2190,7 @@ internal sealed class SelectStatementExecutor
 
     internal static void PinSchemaVersion(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx)
     {
+        RequireSnapshotAtOrAfterFork(database, table, tx);
         RequireSnapshotWithinContentsGeneration(table, tx);
 
         string resource = $"{database.Id}/{table.Id}";
@@ -2246,6 +2247,53 @@ internal sealed class SelectStatementExecutor
             $"Cannot read table '{table.Name}' AS OF SYSTEM TIME {snapshot}: its contents were replaced at " +
             $"{cut}, and the rows it held before that point are no longer reachable through this table. " +
             "Read at or after that timestamp, or recover the retired contents with CREATE TABLE … RELINK TO.");
+    }
+
+    /// <summary>
+    /// Refuses a read of a branch database at a snapshot older than the fork of the branch.
+    /// </summary>
+    /// <remarks>
+    /// <para>A branch reads its own keys at the snapshot and each ancestor level at the fork timestamp
+    /// of that level (<see cref="KvTableStore"/>). The branch holds no key from before its fork. A
+    /// snapshot before the fork therefore finds nothing at the branch level and returns the ancestor
+    /// rows as of the fork, which is a later point than the one the statement named. A recovery copy
+    /// (<c>INSERT … SELECT … AS OF SYSTEM TIME</c>) would then write the wrong rows with no error.</para>
+    ///
+    /// <para><c>Ancestors[0]</c> is the immediate parent, and its fork is the newest of the chain, so
+    /// one comparison covers every ancestor level.</para>
+    ///
+    /// <para>Equality passes: at the fork instant the branch equals its source. A transaction with no
+    /// fixed snapshot reads the latest state and is not checked. A snapshot that the server picks on
+    /// this node is newer than the fork, because <see cref="DatabaseOpener"/> moves the local clock
+    /// past the fork when it loads the branch. A snapshot can be older only when the statement named
+    /// it (<c>AS OF SYSTEM TIME</c>), or when its transaction began before this node loaded the
+    /// branch. The refusal is correct for the two cases: the branch did not exist at that point.</para>
+    ///
+    /// <para>Called from <see cref="PinSchemaVersion"/> for the same reason as
+    /// <see cref="RequireSnapshotWithinContentsGeneration"/>: every statement shape that reads a
+    /// relation resolves it through there.</para>
+    /// </remarks>
+    private static void RequireSnapshotAtOrAfterFork(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx)
+    {
+        if (database.Ancestors.Count == 0)
+            return;
+
+        HLCTimestamp snapshot = tx.ReadTimestamp;
+        if (snapshot.IsNull() || snapshot == HLCTimestamp.Zero)
+            return;
+
+        HLCTimestamp fork = database.Ancestors[0].ForkTimestamp;
+        if (snapshot >= fork)
+            return;
+
+        string forkUtc = DateTimeOffset.FromUnixTimeMilliseconds(fork.L).UtcDateTime
+            .ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.SnapshotPrecedesBranchFork,
+            $"Cannot read table '{table.Name}' at the snapshot {snapshot}: database '{database.Name}' is a branch " +
+            $"forked at {fork} ({forkUtc}), and it has no state before its fork. Read at or after the fork, or run " +
+            $"the read in the source database at that time (SHOW ANCESTORS FROM {database.Name} lists it).");
     }
 
     /// <summary>

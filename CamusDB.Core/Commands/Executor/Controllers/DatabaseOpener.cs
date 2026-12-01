@@ -235,6 +235,14 @@ internal sealed class DatabaseOpener
             return sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
         }
 
+        // A branch refuses a read at a snapshot older than its fork
+        // (CamusDBErrorCodes.SnapshotPrecedesBranchFork). The fork timestamp can come from the clock
+        // of another node, and the clock of this node can be behind it. Move the local clock past the
+        // fork before any transaction of the branch is minted here, so that a snapshot the server
+        // picks is never older than the fork and only a snapshot a statement named can be refused.
+        if (ancestors.Count > 0 && ancestors[0].ForkTimestamp.L > 0)
+            sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), ancestors[0].ForkTimestamp);
+
         KvTransactionsManager transactions = new(sharedNode.Kahuna, options, (Func<HLCTimestamp?, HLCTimestamp>)mintLocalT, logger, cache, diskSpace);
         ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> tableDescriptors = new(StringComparer.OrdinalIgnoreCase);
 

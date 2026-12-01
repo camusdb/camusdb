@@ -26,6 +26,10 @@ namespace CamusDB.Core.Storage.Kv;
 /// read. <see cref="ForkTimestamp"/> is the HLC instant this database was forked from that ancestor,
 /// and it is the read timestamp every probe of the level uses — never the reading transaction's own
 /// timestamp, so a branch observes its parent frozen at the fork rather than as it is today.</para>
+///
+/// <para>A reader with a snapshot older than the fork would get ancestor rows that are newer than
+/// its snapshot. The statement binding refuses such a read before it reaches this layer
+/// (<see cref="CamusDBErrorCodes.SnapshotPrecedesBranchFork"/>).</para>
 /// </summary>
 internal readonly record struct BranchLevel(KvKeyBuilder Keys, KvBranchReader Reader, HLCTimestamp ForkTimestamp);
 
