@@ -242,14 +242,6 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             // transaction that never started, which commits nothing, change set included.
             await tx.EnsureSessionStartedAsync(CancellationToken.None).ConfigureAwait(false);
 
-            // The statements before this one planned against the shared schema. A change since then
-            // would make the copy below a base those statements never saw.
-            if (!tx.TryValidateSchemaPins(out string? refusal))
-                throw new CamusDBException(
-                    CamusDBErrorCodes.TransactionConflict,
-                    $"The transaction cannot change the schema: {refusal}; a schema change landed after an earlier " +
-                    "statement of the transaction; roll back and retry it from BEGIN");
-
             Schema shared = database.Schema;
             Schema copy;
             long baseVersion;
@@ -257,6 +249,17 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             await shared.AcquireLockAsync().ConfigureAwait(false);
             try
             {
+                // The statements before this one planned against the shared schema. A change since then
+                // would make the copy below a base those statements never saw. The wait for the DDL lock
+                // above can be long, and the holder's change set is published during it. Checked under
+                // the schema lock, which every apply of the schema log takes, so no change lands between
+                // this check and the copy.
+                if (!tx.TryValidateSchemaPins(out string? refusal))
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.TransactionConflict,
+                        $"The transaction cannot change the schema: {refusal}; a schema change landed after an earlier " +
+                        "statement of the transaction; roll back and retry it from BEGIN");
+
                 if (shared.PendingChangeSet is { } pending)
                     throw new CamusDBException(
                         CamusDBErrorCodes.TransactionMustRetry,

@@ -2286,7 +2286,7 @@ internal sealed class SelectStatementExecutor
         tx.PinSchemaVersion(
             resource,
             table.Schema.Version,
-            () => table.Schema.Version,
+            () => CatalogSchemaOf(database, table).Version,
             () => database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current)
                   && current.Id == table.Id
         );
@@ -2298,10 +2298,32 @@ internal sealed class SelectStatementExecutor
         tx.PinSchemaVersion(
             $"{resource}#contents",
             table.Schema.ContentsGeneration,
-            () => table.Schema.ContentsGeneration,
-            () => string.Equals(table.Schema.EffectiveStorageId, pinnedStorageId, StringComparison.Ordinal)
+            () => CatalogSchemaOf(database, table).ContentsGeneration,
+            () => string.Equals(CatalogSchemaOf(database, table).EffectiveStorageId, pinnedStorageId, StringComparison.Ordinal)
         );
     }
+
+    /// <summary>
+    /// The schema object the catalog holds now for the relation <paramref name="table"/> was opened on:
+    /// the table of the same name and id. A pin reads its current values from this object, never from
+    /// the one the descriptor captured.
+    ///
+    /// <para>A single schema statement changes the captured object in place, so both objects are the
+    /// same one. The publish of a change set installs a new object for each table it changes
+    /// (<see cref="Catalogs.Apply.ChangeSetDeltaApplier.ApplyPublish"/>), and the captured object keeps
+    /// the version it had: a pin that read it would let a transaction commit, or open its private
+    /// schema, on a layout that another transaction changed after it read the table.</para>
+    ///
+    /// <para>Inside a statement or a commit of a transaction that changed the schema,
+    /// <see cref="DatabaseDescriptor.Schema"/> is its private schema, so a pin taken on a table that the
+    /// transaction created or changed reads the private object. Returns the captured object when the
+    /// catalog holds no such relation under that name; the validity check of the version pin reports
+    /// that case.</para>
+    /// </summary>
+    private static TableSchema CatalogSchemaOf(DatabaseDescriptor database, TableDescriptor table) =>
+        database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current) && current.Id == table.Id
+            ? current
+            : table.Schema;
 
     /// <summary>
     /// Refuses a read pinned to a point in time before the table's current contents generation began.

@@ -1260,4 +1260,62 @@ public sealed class TestClusterTransactionalDdl
         Assert.AreEqual(0, await CountKeysAsync(leader.Database!, MetaKeys.MetaBucketPrefix(leader.Database!.Id), MetaKeys.CoordinatorKeyPrefix(leader.Database!.Id)),
             "no job record is left");
     }
+
+    /// <summary>
+    /// A transaction on one node reads a table, and its first schema statement then waits for the DDL lock
+    /// that a transaction on another node holds. The holder adds a column to that table and commits, which
+    /// publishes its change set on every node. The statement that waited must be refused on its own node:
+    /// its transaction read the table before that column, and would add its own column after it.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FirstSchemaStatement_ThatWaitedForTheDdlLock_IsRefused_WhenAnotherNodeChangedATableItRead(bool holderOnLeader)
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+        InProcessSchemaCluster.Node holderNode = holderOnLeader
+            ? leader
+            : cluster.Nodes.First(n => n.Index != leader.Index && n.Index != follower.Index);
+
+        KvTransaction reader = await BeginSessionAsync(follower);
+        KvTransaction holder = await BeginSessionAsync(holderNode);
+
+        try
+        {
+            (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
+                await follower.Executor.ExecuteSQLQuery(new ExecuteSQLTicket(reader, db, "SELECT * FROM base WHERE id = 1", null));
+
+            int read = 0;
+            await foreach (QueryResultRow _ in cursor)
+                read++;
+
+            Assert.AreEqual(1, read);
+
+            await Ddl(holderNode, holder, db, "ALTER TABLE base ADD COLUMN held int64 NULL");
+
+            Task waiting = Task.Run(() => Ddl(follower, reader, db, "ALTER TABLE base ADD COLUMN late int64 NULL"));
+
+            await Task.Delay(500);
+            Assert.IsFalse(waiting.IsCompleted, "the first schema statement waits for the DDL lock of the other node's transaction");
+
+            // The publish waits for every live node, so the reader's node holds the new table when this returns.
+            await holderNode.Database!.Transactions.CommitAsync(holder);
+
+            string code = await RefusalCode(() => waiting.WaitAsync(TimeSpan.FromSeconds(60)), "ALTER TABLE base ADD COLUMN late");
+            Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, code);
+        }
+        finally
+        {
+            await follower.Database!.Transactions.RollbackIfNotCompletedAsync(reader);
+            await holderNode.Database!.Transactions.RollbackIfNotCompletedAsync(holder);
+        }
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            List<string> columns = node.Database!.Schema.Tables["base"].Columns!.Select(c => c.Name).ToList();
+            CollectionAssert.Contains(columns, "held", $"node {node.Index} holds the committed column");
+            CollectionAssert.DoesNotContain(columns, "late", $"node {node.Index} holds no column of the refused transaction");
+        }
+    }
 }

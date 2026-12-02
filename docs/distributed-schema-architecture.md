@@ -1427,15 +1427,18 @@ A DML/read statement opens the table, captures `table.Schema.Version`, and **pin
 its `KvTransaction`:
 
 ```csharp
-// CommandExecutor.PinSchemaVersion
-string resource = $"{database.Name}/{table.Id}";
+// SelectStatementExecutor.PinSchemaVersion
+string resource = $"{database.Id}/{table.Id}";
 tx.PinSchemaVersion(
     resource,
     table.Schema.Version,
-    currentVersion: () => table.Schema.Version,
+    currentVersion: () => CatalogSchemaOf(database, table).Version,
     isStillValid:   () => database.Schema.Tables.TryGetValue(table.Name, out var cur)
                           && cur.Id == table.Id);
 ```
+
+`CatalogSchemaOf` returns the `TableSchema` that the catalog holds now for the relation, found by the
+table's name and id.
 
 At commit, `KvTransactionsManager.CommitAsync` calls `tx.TryValidateSchemaPins()`, which:
 
@@ -1452,12 +1455,16 @@ A later statement of the same transaction that finds the table at another versio
 one is refused at the statement with the same code (`KvTransaction.PinSchemaVersion`). (Transparent
 retry inside the server is a future-work item — see §13; today the client does the replay.)
 
-This works without extra plumbing: `ApplyAlterColumn`/`ApplyElementState` mutate the
-**same `TableSchema` instance** the cached `TableDescriptor` holds (`Version++` in place),
-so the pin closure observes the bump. **This in-place-mutation identity is an invariant** —
-if a future change ever replaces `Schema.Tables[name]` with a *new* `TableSchema` object
-instead of mutating in place, the pin closure (and the per-alias query visibility version)
-would silently stop observing changes. Keep apply mutating in place, or update pinning.
+The pin reads the current version from the catalog, and never from the `TableSchema` object that
+the statement was planned with. The two are the same object after a single schema statement:
+`ApplyAlterColumn` and `ApplyElementState` change the object in place (`Version++`). They are
+different objects after the publish of a change set (§9.2), which installs a new `TableSchema` for
+each table it changes and leaves the old object at the version it had. A pin that read the old
+object would let a transaction commit, or open its private schema, on a layout that another
+transaction changed after it read the table.
+
+The first schema statement of a transaction runs the same check right after it got the DDL lock
+(§9.2), so a change that committed while the statement waited for the lock refuses it.
 
 Read queries capture the visibility version at **plan time** (`QueryPlan.TableSchemaVersion`,
 and per-alias `TableSchemaVersionByAlias` for joins) and decode against it, so a long scan
@@ -2093,7 +2100,10 @@ moves or dies, the client goes away, or the node is slower than its lease. Each 
 change set or none of it, as the KV commit decided. `TestTransactionalDdlConcurrency` (one node) and
 `CamusDB.Cluster.Tests/TestClusterTransactionalDdlConcurrency` (three nodes) run random DDL transactions
 beside each other, beside schema statements outside a transaction, and beside transactions that write the
-same table, and compare the result with a model.
+same table, and compare the result with a model. `TestSchemaPinsAcrossChangeSets` (one node) and two
+cases of `TestClusterTransactionalDdl` (the reader and the changer on different nodes) cover the pin of
+a read against a change set: a first schema statement that waited for the DDL lock while the holder
+changed a table it read, and a commit after such a change.
 
 ---
 
