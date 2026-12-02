@@ -83,7 +83,8 @@ internal sealed class SequenceStatementBinder
     /// <summary>True when <paramref name="ast"/> or any descendant calls a sequence function.</summary>
     internal static bool ContainsSequenceCall(NodeAst? ast) => NodeAstWalk.Any(ast, IsSequenceCall);
 
-    private static bool IsSequenceCall(NodeAst node)
+    /// <summary>True when <paramref name="node"/> itself is a call of a sequence function.</summary>
+    internal static bool IsSequenceCall(NodeAst node)
         => node.nodeType == NodeType.ExprFuncCall
            && node.leftAst?.yytext is { Length: > 0 } name
            && FunctionNames.Contains(name);
@@ -222,11 +223,15 @@ internal sealed class SequenceStatementBinder
         // A transaction that the client declared read-only draws no value and moves no counter. A
         // sequence is not transactional, so a rollback could not undo either. The check comes before
         // anything is reserved or set. A snapshot that the server picked for an autocommit SELECT
-        // allows both, because the client asked for no read-only transaction.
+        // allows both, because the client asked for no read-only transaction. A setval with a NULL
+        // argument moves nothing, so it is allowed, as in PostgreSQL.
         if (ticket.TxnState is { IsDeclaredReadOnly: true } readOnlyTransaction)
         {
-            if (setValRequests.Count > 0)
-                readOnlyTransaction.RequireReadWriteMode("setval()");
+            foreach (SetValRequest request in setValRequests)
+            {
+                if (!request.HasNullArgument)
+                    readOnlyTransaction.RequireReadWriteMode("setval()");
+            }
 
             foreach (int needed in demandById.Values)
             {
@@ -243,9 +248,19 @@ internal sealed class SequenceStatementBinder
             SeedRecordedValue(parameters, sequence, ticket.TxnState);
 
         // setval runs before anything is reserved: it moves the counter, so a run reserved from the
-        // old incarnation would be voided by it anyway.
+        // old incarnation would be voided by it anyway. A call with a NULL argument does not run, as
+        // PostgreSQL's strict setval does not: the counter, currval and lastval stay as they were, and
+        // the marker makes the evaluator report NULL.
         foreach (SetValRequest request in setValRequests)
+        {
+            if (request.HasNullArgument)
+            {
+                parameters[SequenceScalarFunctions.NullSetValKeyPrefix + request.Sequence.Id] = ColumnValue.True;
+                continue;
+            }
+
             await ApplySetValAsync(database, request, parameters, ticket.TxnState, cancellationToken).ConfigureAwait(false);
+        }
 
         foreach ((string sequenceId, int needed) in demandById)
         {
@@ -613,7 +628,12 @@ internal sealed class SequenceStatementBinder
     }
 
     /// <summary>The resolved target and arguments of one <c>setval</c> call, read at bind time.</summary>
-    private readonly record struct SetValRequest(SequenceSchema Sequence, long Value, bool IsCalled);
+    /// <param name="HasNullArgument">
+    /// True when the value or <c>is_called</c> argument is NULL. Such a call does not run: it moves no
+    /// counter, records no value and returns NULL. <paramref name="Value"/> and
+    /// <paramref name="IsCalled"/> carry nothing then.
+    /// </param>
+    private readonly record struct SetValRequest(SequenceSchema Sequence, long Value, bool IsCalled, bool HasNullArgument);
 
     /// <summary>
     /// Moves the counter so the next value it issues follows <paramref name="request"/>, then
@@ -699,28 +719,37 @@ internal sealed class SequenceStatementBinder
                     "argument. Read that value in its own statement first, then pass it to setval.");
         }
 
+        // Both arguments are type-checked before a NULL in either one decides the call, so a value of
+        // the wrong type is refused also when the other argument is NULL.
         ColumnValue value = SqlExecutor.EvalExpr(arguments[1], EmptyRow, parameters);
 
-        if (value.Type != ColumnType.Integer64)
+        if (value.Type is not (ColumnType.Integer64 or ColumnType.Null))
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
                 $"setval('{sequenceName}', …) needs an integer value");
 
         bool isCalled = true;
+        bool flagIsNull = false;
 
         if (arguments.Count == 3)
         {
             ColumnValue flag = SqlExecutor.EvalExpr(arguments[2], EmptyRow, parameters);
 
-            if (flag.Type != ColumnType.Bool)
+            if (flag.Type is not (ColumnType.Bool or ColumnType.Null))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInput,
                     $"setval('{sequenceName}', …) third argument must be true or false");
 
-            isCalled = flag.BoolValue;
+            flagIsNull = flag.Type == ColumnType.Null;
+            isCalled = !flagIsNull && flag.BoolValue;
         }
 
-        return new SetValRequest(sequence, value.LongValue, isCalled);
+        // PostgreSQL declares setval STRICT, so a NULL argument means the call does not run and
+        // returns NULL. SELECT setval('s', (SELECT MAX(id) FROM t)) on an empty table is the common case.
+        if (value.Type == ColumnType.Null || flagIsNull)
+            return new SetValRequest(sequence, Value: 0, IsCalled: false, HasNullArgument: true);
+
+        return new SetValRequest(sequence, value.LongValue, isCalled, HasNullArgument: false);
     }
 
     /// <summary>

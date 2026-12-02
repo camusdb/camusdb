@@ -70,6 +70,14 @@ internal static class SequenceScalarFunctions
     /// <summary>The value to report for <c>lastval</c>.</summary>
     internal const string LastValueKey = "@@seqlast";
 
+    /// <summary>
+    /// Marks, by sequence id, a <c>setval</c> call whose value or <c>is_called</c> argument is NULL. The
+    /// binder did not move the counter for it, so the call reports NULL. The <see cref="CurrentKeyPrefix"/>
+    /// entry for the same sequence can still hold the transaction's earlier <c>currval</c>, which the call
+    /// must not report.
+    /// </summary>
+    internal const string NullSetValKeyPrefix = "@@seqsetvalnull:";
+
     public static void Register(ScalarFunctionRegistry registry)
     {
         registry.Register(new ScalarFunctionDescriptor
@@ -247,6 +255,12 @@ internal static class SequenceScalarFunctions
     /// the statement ran, because moving it is an asynchronous call that takes about one block
     /// lease to answer — far too slow, and far too consequential, to run from a row evaluator.
     /// </summary>
+    /// <remarks>
+    /// A call with a NULL value or <c>is_called</c> reports NULL, as PostgreSQL's strict <c>setval</c>
+    /// does. The binder's marker decides that, and the arguments here do not: the binder read them
+    /// before the statement ran and already chose whether to move the counter, so the result must
+    /// follow that choice.
+    /// </remarks>
     private static ColumnValue SetVal(
         string calledName, IReadOnlyList<ColumnValue> arguments, Dictionary<string, ColumnValue>? parameters)
     {
@@ -259,6 +273,9 @@ internal static class SequenceScalarFunctions
 
         lock (parameters)
         {
+            if (parameters.ContainsKey(NullSetValKeyPrefix + sequenceId))
+                return ColumnValue.Null;
+
             if (parameters.TryGetValue(CurrentKeyPrefix + sequenceId, out ColumnValue? installed))
                 return installed;
         }
