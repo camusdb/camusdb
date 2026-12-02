@@ -842,6 +842,17 @@ public static class CamusDBErrorCodes
     /// </summary>
     public const string TransactionKillRollbackFailed = "CADB0569";
 
+    /// <summary>
+    /// A configuration value is not valid: a key the reader does not know, a value out of range, or a
+    /// rule between two settings that the result breaks. Startup reads the configuration and stops the
+    /// node on this code, before any request arrives. At runtime, <c>SET CLUSTER SETTING</c> raises it
+    /// for a value that the caller sent, so it maps to HTTP 400 and gRPC <c>FailedPrecondition</c>,
+    /// and it is logged as a warning.
+    ///
+    /// <para>Do not raise it on a request path for a fault of this node's configuration that the caller
+    /// cannot fix. Use <see cref="InvalidInternalOperation"/>, which maps to HTTP 500, so that the
+    /// operator sees an error and a load balancer can take the node out of service.</para>
+    /// </summary>
     public const string InvalidConfig = "CADB0600";
 
     /// <summary>
@@ -1332,24 +1343,53 @@ public static class CamusDBErrorCodes
     public const string SnapshotPrecedesBranchFork = "CADB0850";
 
     /// <summary>
-    /// Returns the HTTP status code that should be used when surfacing <paramref name="code"/>
-    /// to an API caller. Client errors (permanent, non-retryable caller mistakes) map to 400;
-    /// all other codes map to 500.
+    /// Returns the HTTP status that a REST endpoint sends for <paramref name="code"/>. A caller mistake
+    /// maps to a 4xx status, a retryable conflict maps to 409, and a fault of the server maps to a 5xx
+    /// status. A code with no entry maps to 500, so a new code is a server fault until it gets an
+    /// entry.
     ///
-    /// <para><see cref="InvalidInput"/> is a caller mistake — a malformed request, a bad name, an
-    /// unknown option — so it is a 400, as gRPC already reports it as <c>InvalidArgument</c>. A 500
-    /// told the caller that the server failed and that a retry could help, and neither was true.</para>
+    /// <para>Load balancers, proxies and HTTP retry middleware read only the status. A 500 tells them
+    /// that the node failed: a load balancer can take a healthy node out of service during contention,
+    /// and retry middleware can send a syntax error again. A client error or a conflict must therefore
+    /// never fall through to 500. Clients still decide what to do from the code, because several codes
+    /// share one status.</para>
     ///
-    /// <para><see cref="DatabaseDoesntExist"/> is a 404 for the same reason, as gRPC reports it as
-    /// <c>NotFound</c>. It is also the answer for a database the caller holds no grant on, so the two
-    /// cases must keep one status: a different one would tell the caller that the name is
-    /// registered.</para>
+    /// <para>Keep this map in step with <c>GrpcErrorMapper.GetGrpcStatus</c>: a code that gRPC reports
+    /// as a caller error gets a 4xx status here. A code that some paths raise for a caller mistake and
+    /// other paths raise for an internal fault, such as <see cref="UnknownType"/> or
+    /// <see cref="TransactionAlreadyCompleted"/>, stays at 500, because a 4xx status for an internal
+    /// fault hides it from the operator.</para>
+    ///
+    /// <para><see cref="DatabaseDoesntExist"/> is also the answer for a database the caller holds no
+    /// grant on, so the two cases must keep one status: a different one would tell the caller that the
+    /// name is registered.</para>
     /// </summary>
     public static int GetHttpStatus(string code) => code switch
     {
         InvalidInput => 400,
         DuplicateColumn => 400,
+        SqlSyntaxError => 400,
+        UnknownColumn => 400,
+        NotNullViolation => 400,
+        ValueTooLong => 400,
+        SchemaLimitExceeded => 400,
+        InvalidIndexExpression => 400,
+        DatabaseNameReserved => 400,
+        InvalidConfig => 400,
         DatabaseDoesntExist => 404,
+        TableDoesntExist => 404,
+        IndexDoesntExist => 404,
+        UnknownKey => 404,
+        DuplicateUniqueKeyValue => 409,
+        DuplicatePrimaryKey => 409,
+        DatabaseHasLiveDescendants => 409,
+
+        // A retryable conflict: run the transaction again from BEGIN. 409 and not 503, because 503
+        // tells a load balancer that the node is unavailable, and these codes come from contention.
+        TransactionConflict => 409,
+        TransactionMustRetry => 409,
+        TransactionLifetimeExceeded => 409,
+
         BackupNotConfigured => 503,
         BackupChainInvalid => 422,
         BackupNeedsFullBackup => 409,

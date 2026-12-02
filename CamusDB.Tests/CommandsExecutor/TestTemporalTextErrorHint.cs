@@ -21,10 +21,12 @@ using CamusDB.Core.Transactions;
 namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
-/// Date and datetime text copied from a word processor often holds an en dash (U+2013) in place of
-/// '-'. The two look the same in a terminal, so the parse error names the first non-ASCII character,
-/// its code point and position, and the ASCII character to type when there is a clear match. CAST, a
-/// typed literal, a comparison and an INSERT share one parse, so each must give the hint.
+/// The parse error for date and datetime text points at the fault. Text copied from a word processor
+/// often holds an en dash (U+2013) in place of '-'; the two look the same in a terminal, so the error
+/// names the first non-ASCII character, its code point and position, and the ASCII character to type
+/// when there is a clear match. Text with the right form and a field out of range, such as
+/// '2026-02-30', names that field instead of the expected form. CAST, a typed literal, a comparison
+/// and an INSERT share one parse, so each must give the same message.
 /// </summary>
 public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
 {
@@ -155,9 +157,76 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
 
-        string message = await QueryError(executor, database, dbname, "SELECT DATE '2019-13-45'");
+        string message = await QueryError(executor, database, dbname, "SELECT DATE '2026/02/03'");
 
         Assert.That(message, Does.Contain("expected yyyy-MM-dd"));
         Assert.That(message, Does.Not.Contain("non-ASCII"));
+    }
+
+    private const string February30 = "day 30 is out of range for February 2026, which has 28 days";
+
+    [TestCase("SELECT DATE '2026-02-30'", February30)]
+    [TestCase("SELECT CAST('2026-02-30' AS date)", February30)]
+    [TestCase("SELECT DATE '2026-13-01'", "month 13 is out of range (1-12)")]
+    [TestCase("SELECT DATE '2026-00-10'", "month 0 is out of range (1-12)")]
+    [TestCase("SELECT DATE '2026-04-31'", "day 31 is out of range for April 2026, which has 30 days")]
+    [TestCase("SELECT DATE '2026-04-00'", "day 0 is out of range for April 2026, which has 30 days")]
+    [TestCase("SELECT DATE '2024-02-30'", "day 30 is out of range for February 2024, which has 29 days")]
+    [TestCase("SELECT DATE '0000-01-01'", "year 0 is outside the years 1-9999")]
+    [TestCase("SELECT DATETIME '2026-02-30T00:00:00Z'", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-02-30T00:00:00.123Z'", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-02-30T00:00:00+02:00'", February30)]
+    [TestCase("SELECT CAST('2026-02-30' AS datetime)", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-01-01T25:00:00Z'", "hour 25 is out of range (0-23)")]
+    [TestCase("SELECT TIMESTAMP '2026-01-01T10:60:00Z'", "minute 60 is out of range (0-59)")]
+    [TestCase("SELECT TIMESTAMP '2026-01-01T10:00:60'", "second 60 is out of range (0-59)")]
+    [TestCase("SELECT TIMESTAMP '0001-01-01T00:00:00+01:00'", "the time zone offset moves the value outside the years 1-9999 in UTC")]
+    public async Task WellFormedText_NamesTheFieldOutOfRange(string sql, string reason)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+
+        string message = await QueryError(executor, database, dbname, sql);
+
+        Assert.That(message, Does.Contain(reason));
+        Assert.That(message, Does.Not.Contain("expected"));
+    }
+
+    [TestCase("SELECT DATE '2026/02/03'", "expected yyyy-MM-dd")]
+    [TestCase("SELECT DATE '2026-2-03'", "expected yyyy-MM-dd")]
+    [TestCase("SELECT DATE '2026-02-30T00:00:00Z'", "expected yyyy-MM-dd")]
+    [TestCase("SELECT TIMESTAMP '2026-02-30T00:00'", "expected ISO-8601 UTC format")]
+    [TestCase("SELECT TIMESTAMP '2026-01-01T10:00:00+15:00'", "expected ISO-8601 UTC format")]
+    public async Task MalformedText_NamesTheExpectedForm(string sql, string reason)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+
+        string message = await QueryError(executor, database, dbname, sql);
+
+        Assert.That(message, Does.Contain(reason));
+        Assert.That(message, Does.Not.Contain("out of range"));
+    }
+
+    [Test]
+    public async Task Insert_NamesTheFieldOutOfRange()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateEmployees();
+
+        string message = await NonQueryError(executor, database, dbname,
+            "INSERT INTO employees VALUES (2, 'Luis', '2026-02-30', '2019-01-01T10:00:00Z')");
+        Assert.That(message, Does.Contain(February30));
+
+        message = await NonQueryError(executor, database, dbname,
+            "INSERT INTO employees VALUES (2, 'Luis', '2019-01-01', '2019-01-01T24:00:00Z')");
+        Assert.That(message, Does.Contain("hour 24 is out of range (0-23)"));
+    }
+
+    [Test]
+    public async Task Comparison_NamesTheFieldOutOfRange()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateEmployees();
+
+        string message = await QueryError(executor, database, dbname, "SELECT id FROM employees WHERE hired = '2026-02-30'");
+
+        Assert.That(message, Does.Contain("Cannot compare a date with '2026-02-30': " + February30));
     }
 }

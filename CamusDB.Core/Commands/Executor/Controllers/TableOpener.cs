@@ -400,6 +400,10 @@ internal sealed class TableOpener
     /// (<see cref="CamusDB.Core.Config.RoutingModeStartupCheck"/>) refuses that on the server host, and
     /// this is the last line for hosts and joins it cannot see. The range map is node-local and only
     /// ever lags, so it can hide a descriptor but never invent one: there are no false refusals.
+    ///
+    /// <para>The refusal is <see cref="CamusDBErrorCodes.InvalidInternalOperation"/>, which maps to HTTP
+    /// 500. The configuration of this node is wrong and the caller cannot fix it, so the operator must
+    /// see an error, and a load balancer can take the node out of service.</para>
     /// </summary>
     private static void RefuseKeyRangeSpaceUnderHashRouting(DatabaseDescriptor database, string rowKeySpace, string? tableName)
     {
@@ -409,7 +413,7 @@ internal sealed class TableOpener
                 continue;
 
             throw new CamusDBException(
-                CamusDBErrorCodes.InvalidConfig,
+                CamusDBErrorCodes.InvalidInternalOperation,
                 $"Table '{tableName}' is stored under key-range routing, but key_range_sharding is off on this node. " +
                 "A cluster's routing mode is fixed when it is created: set key_range_sharding to true on every node, " +
                 "or remove it so the node follows the cluster's recorded mode.");

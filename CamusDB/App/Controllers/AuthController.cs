@@ -5,7 +5,6 @@
  * file that was distributed with this source code.
  */
 
-using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core;
 using CamusDB.Core.Auth;
@@ -45,7 +44,7 @@ public sealed class AuthController : CommandsController
             // A password must never travel over a plaintext connection.
             EnsureSecureTransport();
 
-            LoginRequest? request = await JsonSerializer.DeserializeAsync<LoginRequest>(Request.Body, jsonOptions).ConfigureAwait(false);
+            LoginRequest? request = await ReadBodyAsync<LoginRequest>(CancellationToken.None).ConfigureAwait(false);
 
             // Stashed before the failure paths below can run: the body is a one-shot stream, so a catch
             // block cannot go back and read who was being attempted.

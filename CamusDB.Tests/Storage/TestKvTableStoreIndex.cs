@@ -70,6 +70,19 @@ public sealed class TestKvTableStoreIndex
 
     private static CompositeColumnValue CV(ColumnValue value) => new(new[] { value });
 
+    /// <summary>
+    /// Asserts that a write into an index entry that an older transaction's range lock covers is refused
+    /// at once. Kahuna holds the write back and names the lock holder. The writer is younger and already
+    /// holds the exclusive lock of the entry (pessimistic), so wait-die refuses it with
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/>. A write that waits for the lock instead runs
+    /// into the caller's cancellation token, and the assertion fails.
+    /// </summary>
+    private static void AssertRefusedByOlderRangeLock(AsyncTestDelegate write, string message)
+    {
+        CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(write, message);
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code, message);
+    }
+
     // ---- tests: LookupUnique ---------------------------------------------
 
     [Test]
@@ -649,10 +662,10 @@ public sealed class TestKvTableStoreIndex
     [NonParallelizable]
     public async Task BoundedIndexRangeLock_BlocksWriteInsideRange_AllowsWriteOutside()
     {
-        // Key-range sharding on — the store and transactions take it as configuration. The engine's
-        // lock-wait deadline is raised far above the test's 500 ms cancellation so a blocked write
-        // deterministically surfaces as OperationCanceledException instead of racing the engine's
-        // own lock-wait-deadline error (both default to 500 ms).
+        // Key-range sharding on — the store and transactions take it as configuration. A blocked write
+        // is refused at once by wait-die (see AssertRefusedByOlderRangeLock). The lock-wait deadline is
+        // raised far above the test's 500 ms cancellation, so a write that waits for the lock instead
+        // fails as a cancellation and not as the engine's deadline error.
         CamusDBOptions sharded = CamusDBOptions.Default with { KeyRangeShardingEnabled = true, LockWaitDeadlineMs = 10_000 };
         {
             (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync("irange-f1", sharded);
@@ -671,13 +684,12 @@ public sealed class TestKvTableStoreIndex
             Assert.AreEqual(1, txA.GetAcquiredRangeLocks().Count, "txA must hold the [1,50] range lock");
 
             // txB tries to write value=25 (inside [1,50]) — must be blocked.
-            // Kahuna returns MustRetry (key falls in the locked range), so RetryOnMustRetry loops
-            // until the CancellationToken fires.  We give it 500 ms; the first retry delay is 1 ms
-            // so cancellation happens well before the 32-retry budget would expire.
+            // Kahuna answers MustRetry (the key falls in the locked range) and names txA. txB is younger
+            // and holds the key lock of its entry, so it gives way at once.
             KvTransaction txB = await transactions.BeginAsync();
             ObjectIdValue rowId25 = new(25, 0, 0);
             using CancellationTokenSource ctsInside = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txB, "idx_age", cv25, rowId25, unique: false, cancellationToken: ctsInside.Token),
                 "write at value=25 must be blocked by the active [1,50] range lock");
 
@@ -846,9 +858,10 @@ public sealed class TestKvTableStoreIndex
     [NonParallelizable]
     public async Task NonUniqueSentinel_CoversAllRowIdSuffixesAtUpperBound()
     {
-        // Key-range sharding on — the store and transactions take it as configuration. The engine's
-        // lock-wait deadline is raised far above the test's 500 ms cancellation so blocked writes
-        // deterministically surface as OperationCanceledException (see BlocksWriteInsideRange test).
+        // Key-range sharding on — the store and transactions take it as configuration. A blocked write
+        // is refused at once by wait-die (see AssertRefusedByOlderRangeLock). The lock-wait deadline is
+        // raised far above the test's 500 ms cancellation, so a write that waits for the lock instead
+        // fails as a cancellation and not as the engine's deadline error.
         CamusDBOptions sharded = CamusDBOptions.Default with { KeyRangeShardingEnabled = true, LockWaitDeadlineMs = 10_000 };
         {
             (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync("irange-f2a", sharded);
@@ -868,7 +881,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txB = await transactions.BeginAsync();
             ObjectIdValue rowId50a = new(0, 50, 0);
             using CancellationTokenSource cts50a = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txB, "idx_age", cv50, rowId50a, unique: false, cancellationToken: cts50a.Token),
                 "write at value=50 rowId=(0,50,0) must be blocked — sentinel covers all rowId suffixes");
 
@@ -876,7 +889,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txC = await transactions.BeginAsync();
             ObjectIdValue rowId50b = new(0, 99, 0);
             using CancellationTokenSource cts50b = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txC, "idx_age", cv50, rowId50b, unique: false, cancellationToken: cts50b.Token),
                 "write at value=50 rowId=(0,99,0) must also be blocked");
 
@@ -900,9 +913,10 @@ public sealed class TestKvTableStoreIndex
     [NonParallelizable]
     public async Task StringBounds_BlocksWriteInsideRange_AllowsWriteOutside()
     {
-        // Key-range sharding on — the store and transactions take it as configuration. The engine's
-        // lock-wait deadline is raised far above the test's 500 ms cancellation so blocked writes
-        // deterministically surface as OperationCanceledException (see BlocksWriteInsideRange test).
+        // Key-range sharding on — the store and transactions take it as configuration. A blocked write
+        // is refused at once by wait-die (see AssertRefusedByOlderRangeLock). The lock-wait deadline is
+        // raised far above the test's 500 ms cancellation, so a write that waits for the lock instead
+        // fails as a cancellation and not as the engine's deadline error.
         CamusDBOptions sharded = CamusDBOptions.Default with { KeyRangeShardingEnabled = true, LockWaitDeadlineMs = 10_000 };
         {
             (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync("irange-f2b", sharded);
@@ -923,7 +937,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txB = await transactions.BeginAsync();
             ObjectIdValue rowBanana = new(0, 1, 0);
             using CancellationTokenSource ctsBanana = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txB, "idx_name", cvBanana, rowBanana, unique: false, cancellationToken: ctsBanana.Token),
                 "write \"banana\" must be blocked — it is inside [\"apple\",\"mango\"]");
 
@@ -931,7 +945,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txC = await transactions.BeginAsync();
             ObjectIdValue rowMango = new(0, 2, 0);
             using CancellationTokenSource ctsMango = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txC, "idx_name", cvMango, rowMango, unique: false, cancellationToken: ctsMango.Token),
                 "write \"mango\" must be blocked — sentinel covers all rowId suffixes at the upper bound");
 
@@ -955,9 +969,10 @@ public sealed class TestKvTableStoreIndex
     [NonParallelizable]
     public async Task ExclusiveBounds_UniqueIndex_BoundaryAllowed_InteriorBlocked()
     {
-        // Key-range sharding on — the store and transactions take it as configuration. The engine's
-        // lock-wait deadline is raised far above the test's 500 ms cancellation so the blocked write
-        // deterministically surfaces as OperationCanceledException (see BlocksWriteInsideRange test).
+        // Key-range sharding on — the store and transactions take it as configuration. A blocked write
+        // is refused at once by wait-die (see AssertRefusedByOlderRangeLock). The lock-wait deadline is
+        // raised far above the test's 500 ms cancellation, so a write that waits for the lock instead
+        // fails as a cancellation and not as the engine's deadline error.
         CamusDBOptions sharded = CamusDBOptions.Default with { KeyRangeShardingEnabled = true, LockWaitDeadlineMs = 10_000 };
         {
             (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync("irange-f2c", sharded);
@@ -985,7 +1000,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txC = await transactions.BeginAsync();
             ObjectIdValue rowId25 = new(0, 25, 0);
             using CancellationTokenSource cts25 = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txC, "idx_age", cv25, rowId25, unique: true, cancellationToken: cts25.Token),
                 "write at interior value=25 must be blocked by the exclusive (1,50) range lock");
 
@@ -1009,9 +1024,10 @@ public sealed class TestKvTableStoreIndex
     [NonParallelizable]
     public async Task CompositeBounds_BlocksWriteInsideRange_AllowsWriteOutside()
     {
-        // Key-range sharding on — the store and transactions take it as configuration. The engine's
-        // lock-wait deadline is raised far above the test's 500 ms cancellation so the blocked write
-        // deterministically surfaces as OperationCanceledException (see BlocksWriteInsideRange test).
+        // Key-range sharding on — the store and transactions take it as configuration. A blocked write
+        // is refused at once by wait-die (see AssertRefusedByOlderRangeLock). The lock-wait deadline is
+        // raised far above the test's 500 ms cancellation, so a write that waits for the lock instead
+        // fails as a cancellation and not as the engine's deadline error.
         CamusDBOptions sharded = CamusDBOptions.Default with { KeyRangeShardingEnabled = true, LockWaitDeadlineMs = 10_000 };
         {
             (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync("irange-f2d", sharded);
@@ -1039,7 +1055,7 @@ public sealed class TestKvTableStoreIndex
             KvTransaction txB = await transactions.BeginAsync();
             ObjectIdValue rowTools25 = new(1, 25, 0);
             using CancellationTokenSource ctsTools25 = new(TimeSpan.FromMilliseconds(500));
-            Assert.CatchAsync<OperationCanceledException>(
+            AssertRefusedByOlderRangeLock(
                 async () => await store.PutIndexEntry(txB, "idx_cat_age", tools25, rowTools25, unique: false, cancellationToken: ctsTools25.Token),
                 "write at (\"tools\",25) must be blocked — it is inside [(\"tools\",10),(\"tools\",50)]");
 

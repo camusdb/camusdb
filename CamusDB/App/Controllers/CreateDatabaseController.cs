@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.CommandsExecutor;
@@ -33,7 +32,7 @@ public sealed class CreateDatabaseController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted);
 
-            CreateDatabaseRequest? request = JsonSerializer.Deserialize<CreateDatabaseRequest>(body, jsonOptions);
+            CreateDatabaseRequest? request = ParseBody<CreateDatabaseRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "CreateDatabase request is not valid");
 
@@ -50,12 +49,10 @@ public sealed class CreateDatabaseController : CommandsController
         {
             LogCommandFailure(e);
 
-            return new JsonResult(new CreateDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = 500 };
+            return new JsonResult(new CreateDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = CamusDBErrorCodes.GetHttpStatus(e.Code) };
         }
         catch (Exception e)
         {
-            Console.WriteLine("{0}: {1}\n{2}", e.GetType().Name, e.Message, e.StackTrace);
-
             return new JsonResult(new CreateDatabaseResponse("failed", UnclassifiedErrorCode, LogUnclassifiedFailure(e))) { StatusCode = 500 };
         }
     }

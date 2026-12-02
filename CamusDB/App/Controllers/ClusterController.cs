@@ -6,7 +6,6 @@
  */
 
 using System.Net;
-using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Kommander;
 using Kommander.Data;
@@ -359,7 +358,7 @@ public sealed class ClusterController : CommandsController
 
             SetReplicationFactorRequest? request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<SetReplicationFactorRequest>(body, jsonOptions);
+                : ParseBody<SetReplicationFactorRequest>(body);
 
             if (request is null || request.PartitionId <= 0 || request.ReplicationFactor < 0)
                 throw new CamusDBException(
@@ -436,7 +435,7 @@ public sealed class ClusterController : CommandsController
 
             request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<ClusterTransferLeadershipRequest>(body, jsonOptions);
+                : ParseBody<ClusterTransferLeadershipRequest>(body);
 
             if (request is null || request.PartitionId <= 0 || string.IsNullOrWhiteSpace(request.TargetEndpoint))
                 throw new CamusDBException(
@@ -544,7 +543,7 @@ public sealed class ClusterController : CommandsController
 
             request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<ClusterSplitRangeRequest>(body, jsonOptions);
+                : ParseBody<ClusterSplitRangeRequest>(body);
 
             if (request is null || string.IsNullOrWhiteSpace(request.Database) || string.IsNullOrWhiteSpace(request.Table))
                 throw new CamusDBException(

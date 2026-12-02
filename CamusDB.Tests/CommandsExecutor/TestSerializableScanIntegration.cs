@@ -133,8 +133,10 @@ public sealed class TestSerializableScanIntegration : SharedNodeBaseTest
         KvTransaction inserter = await database.Transactions.BeginAsync();
         CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
             () => InsertRow(dbname, executor, inserter, ObjectIdGenerator.Generate().ToString(), 2L));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
-            "Insert into the row space must fail with TransactionMustRetry while scanner holds the range lock");
+        // Kahuna holds the insert back and names the scanner. The inserter is younger and already
+        // holds the exclusive locks of its keys, so wait-die makes it give way at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
+            "Insert into the row space must fail at once with TransactionConflict while an older scanner holds the range lock");
 
         await database.Transactions.RollbackAsync(inserter);
         await database.Transactions.CommitAsync(scanner);

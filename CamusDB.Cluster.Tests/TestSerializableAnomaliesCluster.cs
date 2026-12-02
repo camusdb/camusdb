@@ -408,8 +408,10 @@ public sealed class TestSerializableAnomaliesCluster
                     { "name",    new(ColumnType.String,    "carol") },
                     { "balance", new(ColumnType.Integer64, 50L) },
                 }})));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
-            "Cluster: phantom insert into a Serializable+RW scan range must fail with TransactionMustRetry");
+        // Kahuna holds the insert back and names TxA. The inserter is younger and already holds the
+        // exclusive locks of its keys (pessimistic), so wait-die makes it give way at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
+            "Cluster: phantom insert into a Serializable+RW scan range must fail at once with TransactionConflict");
 
         await database.Transactions.RollbackAsync(inserter);
 

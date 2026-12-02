@@ -256,8 +256,12 @@ Two things keep range locks from becoming a bottleneck:
   transaction tries to insert/update/delete a key that falls inside a range another transaction has
   locked, that write is held back (it retries). This is what stops a phantom row from
   appearing mid-scan — including a *brand-new* key that didn't exist when the scan started.
-  A write held back past `lock_wait_deadline_ms` fails with `CADB0504` (`TransactionMustRetry`).
-  Kahuna names no holder for this refusal, so the age rule of §9.3 does not apply to it.
+  Kahuna names the transaction that holds the range lock, and the write applies the age rule of
+  §9.3. A writer that is younger than the holder and already holds a lock or a write fails at once
+  with `CADB0502` (`TransactionConflict`). Any other writer waits, and fails with `CADB0504`
+  (`TransactionMustRetry`) if it is still held back at `lock_wait_deadline_ms`. The batched writes of
+  `INSERT`, `UPDATE` and `DELETE` apply this rule. A few single-key writes, such as a unique index
+  entry in a branch database, get no holder from Kahuna and wait to the deadline whatever their age.
 
 Range locks are acquired by every scan path in the query executor: the full-table scan, the index
 scan, the bounded index range scan and the `IN`-list scan of a single-table `SELECT`, and the same four
@@ -737,10 +741,10 @@ Conflicts are detected and resolved **promptly** — a blocked writer or a deadl
 rather than stalling on a lock timeout. Deadlocks have a **deterministic winner**: when two transactions
 contend, the older one waits and commits while the younger aborts and retries (a *wait-die* ordering), so
 two transactions can never both abort each other. The per-key locks of every pessimistic write and of
-`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). Current behavior has one
-exception: a write held back by another transaction's scan range lock (§6.2) has no holder to compare
-with. In a write-skew pair (both transactions scan, then each writes a row of the other's scan), both
-writers wait, and the first to reach `lock_wait_deadline_ms` fails with `CADB0504`, whatever its age. One requester is exempt from the age rule: a transaction
+`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). So does a write held back
+by another transaction's scan range lock (§6.2). In a write-skew pair (both transactions scan, then
+each writes a row of the other's scan), the younger writer fails at once with `CADB0502`, and the older
+one waits until the younger rolls back and then commits. One requester is exempt from the age rule: a transaction
 that holds no lock and has staged no write yet is nobody's holder, so its wait can never close a cycle, and
 it waits out the lock-wait deadline whatever its age. That is what lets a fresh `SELECT`, or a DDL fence such
 as `TRUNCATE`, ride out a short in-flight writer instead of failing on its first lock. A staged write counts

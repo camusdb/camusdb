@@ -206,8 +206,9 @@ public sealed class TestSerializableUpdateDelete
         CompositeColumnValue keyInside = new(new ColumnValue(ColumnType.Integer64, 15L));
         CamusDBException? exInside = Assert.ThrowsAsync<CamusDBException>(
             () => store.PutIndexEntry(inserter1, IndexName, keyInside, rowId1, unique: true));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, exInside?.Code,
-            "Insert within the exclusive bounded range must fail with TransactionMustRetry");
+        // The inserter is younger than the updater and already wrote its row, so it gives way at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, exInside?.Code,
+            "Insert within the exclusive bounded range must fail at once with TransactionConflict");
         await mgr.RollbackAsync(inserter1);
 
         // Insert outside bounds (key = 50) — must succeed.

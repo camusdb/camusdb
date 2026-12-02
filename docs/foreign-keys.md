@@ -457,13 +457,13 @@ work, tagged by `kind`: `lock_acquired`, `lock_covered`, `parent_lock`, `child_p
 | `CADB0306` | `ForeignKeyRestrictUpdate` | An UPDATE changes a parent key that a child references. | 409 | `FailedPrecondition` |
 | `CADB0415` | `InvalidForeignKeyDefinition` | A count or type mismatch; no primary key or unique index over exactly the referenced columns; a view or a materialized view; another database. | 400 | `InvalidArgument` |
 | `CADB0416` | `ForeignKeyCycle` | ADD CONSTRAINT would close a cycle of two or more tables. | 400 | `InvalidArgument` |
-| `CADB0011` | `TableDoesntExist` | The referenced table does not exist. | 500 | `NotFound` |
+| `CADB0011` | `TableDoesntExist` | The referenced table does not exist. | 404 | `NotFound` |
 | `CADB0400` | `InvalidInput` | A name that another constraint of the table uses; a fork while a constraint is WriteOnly. | 400 | `InvalidArgument` |
 | `CADB0517` | `InsufficientPrivilege` | No `SELECT` on the parent table. | 403 | `PermissionDenied` |
 | `CADB0530` | `DependentObjectsExist` | A schema change that section 7 lists as refused. | 409 | `FailedPrecondition` |
 | `CADB0533` | `FeatureNotSupported` | An action other than NO ACTION and RESTRICT; MATCH FULL or PARTIAL; DEFERRABLE; row-level TTL on a parent. | 501 | `Internal` |
-| `CADB0504` | `TransactionMustRetry` | A parent write waited for a child transaction longer than `lock_wait_deadline_ms`. | 500 | `Aborted` |
-| `CADB0502` | `TransactionConflict` | An optimistic transaction lost the rendezvous at commit; or the transaction wrote the child or the parent before an `ADD CONSTRAINT` and commits after it started (section 6). | 500 | `Aborted` |
+| `CADB0504` | `TransactionMustRetry` | A parent write waited for a child transaction longer than `lock_wait_deadline_ms`. | 409 | `Aborted` |
+| `CADB0502` | `TransactionConflict` | An optimistic transaction lost the rendezvous at commit; or the transaction wrote the child or the parent before an `ADD CONSTRAINT` and commits after it started (section 6). | 409 | `Aborted` |
 
 Each violation message names the constraint, the child table, the parent table and the key values.
 

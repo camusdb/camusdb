@@ -6,7 +6,6 @@
  * file that was distributed with this source code.
  */
 
-using System.Text.Json;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 
@@ -62,7 +61,7 @@ public sealed class PreparedStatementsController : CommandsController
         try
         {
             PrepareStatementRequest? request =
-                await JsonSerializer.DeserializeAsync<PrepareStatementRequest>(Request.Body, jsonOptions).ConfigureAwait(false);
+                await ReadBodyAsync<PrepareStatementRequest>(CancellationToken.None).ConfigureAwait(false);
 
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "PrepareSQLStatement request is not valid");
@@ -112,7 +111,7 @@ public sealed class PreparedStatementsController : CommandsController
         try
         {
             CloseStatementRequest? request =
-                await JsonSerializer.DeserializeAsync<CloseStatementRequest>(Request.Body, jsonOptions).ConfigureAwait(false);
+                await ReadBodyAsync<CloseStatementRequest>(CancellationToken.None).ConfigureAwait(false);
 
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "CloseSQLStatement request is not valid");
