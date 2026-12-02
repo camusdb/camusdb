@@ -12,7 +12,6 @@ using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Transactions;
-using System.Text.Json;
 using CamusDB.App.Services;
 using System;
 using Kahuna.Shared.KeyValue;
@@ -39,7 +38,7 @@ public sealed class TransactionsController : CommandsController
 
             StartTransactionRequest? request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<StartTransactionRequest>(body, jsonOptions);
+                : ParseBody<StartTransactionRequest>(body);
 
             if (string.IsNullOrEmpty(request?.DatabaseName))
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "DatabaseName is required");
@@ -97,7 +96,7 @@ public sealed class TransactionsController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted).ConfigureAwait(false);
 
-            CommitTransactionRequest? request = JsonSerializer.Deserialize<CommitTransactionRequest>(body, jsonOptions);
+            CommitTransactionRequest? request = ParseBody<CommitTransactionRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Query request is not valid");
 
@@ -139,7 +138,7 @@ public sealed class TransactionsController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted).ConfigureAwait(false);
 
-            CommitTransactionRequest? request = JsonSerializer.Deserialize<CommitTransactionRequest>(body, jsonOptions);
+            CommitTransactionRequest? request = ParseBody<CommitTransactionRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Query request is not valid");
 

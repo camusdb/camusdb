@@ -50,13 +50,6 @@ public abstract class CommandsController : ControllerBase
     }
 
     /// <summary>
-    /// Resolves the authenticated principal for the current request from the <c>Authorization: Bearer</c>
-    /// header. Returns <c>null</c> when <see cref="CamusDBOptions.AuthenticationEnabled"/> is off (no auth
-    /// in force). When on, a missing/invalid/expired token throws
-    /// <see cref="CamusDBErrorCodes.AuthenticationFailed"/> (HTTP 401) — the engine gate then never sees
-    /// a null principal while auth is enabled.
-    /// </summary>
-    /// <summary>
     /// Refuses a credential-bearing request over a plaintext connection when authentication is enabled
     /// and <see cref="CamusDBOptions.RequireTlsWhenAuthEnabled"/> is set, so a bearer token or password
     /// is never accepted in the clear. A loopback peer is exempted for single-host development. A no-op
@@ -92,20 +85,6 @@ public abstract class CommandsController : ControllerBase
     protected const string UnclassifiedErrorCode = "CA0000";
 
     /// <summary>
-    /// Logs an unclassified exception in full and returns the message to send the client instead.
-    ///
-    /// <para><b>Why the real message must not travel.</b> An exception that reached a controller's
-    /// generic catch was not shaped for a caller: its text routinely carries file paths, KV key names,
-    /// or internal state. A <see cref="CamusDBException"/> is different — those messages are the domain
-    /// error surface that clients branch on — so this is only for the unclassified case, and callers
-    /// must keep passing a domain error's own message through.</para>
-    ///
-    /// <para>The returned text carries the request's trace identifier, which is also on the logged
-    /// line. That is what keeps the answer useful: the caller reports an opaque id, and the operator
-    /// greps for it and finds the stack trace. Reusing <c>TraceIdentifier</c> rather than minting a
-    /// second identifier means the id also matches the one the error page shows.</para>
-    /// </summary>
-    /// <summary>
     /// The client error for a request body that does not parse as the request JSON, so the client gets
     /// <see cref="CamusDBErrorCodes.InvalidInput"/> and the place in the body, and not an internal
     /// error. One case is an escaped half of a surrogate pair in a string, which the JSON reader
@@ -122,6 +101,58 @@ public abstract class CommandsController : ControllerBase
         return new CamusDBException(CamusDBErrorCodes.InvalidInput, $"The request body is not valid JSON{path}{place}.");
     }
 
+    /// <summary>
+    /// Parses a request body that the controller already read. Every controller parses its body through
+    /// this method or <see cref="ReadBodyAsync{T}"/>, so a malformed body gets
+    /// <see cref="CamusDBErrorCodes.InvalidInput"/> and HTTP 400 on every endpoint, and one warning in
+    /// the log. A raw <see cref="JsonException"/> reaches the generic catch of the controller, which
+    /// answers HTTP 500 and logs a stack trace at error level. The <see cref="JsonException"/> of a
+    /// request converter becomes the same client error.
+    /// </summary>
+    protected T? ParseBody<T>(string body)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(body, jsonOptions);
+        }
+        catch (JsonException e)
+        {
+            throw InvalidRequestBody(e);
+        }
+    }
+
+    /// <summary>
+    /// Reads and parses the request body stream, with the same client error as
+    /// <see cref="ParseBody{T}"/>. An empty body is a <see cref="JsonException"/>, so it gets that error
+    /// too. A controller that accepts an empty body reads the text first and calls
+    /// <see cref="ParseBody{T}"/> only when the text is not blank.
+    /// </summary>
+    protected async ValueTask<T?> ReadBodyAsync<T>(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await JsonSerializer.DeserializeAsync<T>(Request.Body, jsonOptions, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonException e)
+        {
+            throw InvalidRequestBody(e);
+        }
+    }
+
+    /// <summary>
+    /// Logs an unclassified exception in full and returns the message to send the client instead.
+    ///
+    /// <para><b>Why the real message must not travel.</b> An exception that reached a controller's
+    /// generic catch was not shaped for a caller: its text routinely carries file paths, KV key names,
+    /// or internal state. A <see cref="CamusDBException"/> is different — those messages are the domain
+    /// error surface that clients branch on — so this is only for the unclassified case, and callers
+    /// must keep passing a domain error's own message through.</para>
+    ///
+    /// <para>The returned text carries the request's trace identifier, which is also on the logged
+    /// line. That is what keeps the answer useful: the caller reports an opaque id, and the operator
+    /// greps for it and finds the stack trace. Reusing <c>TraceIdentifier</c> rather than minting a
+    /// second identifier means the id also matches the one the error page shows.</para>
+    /// </summary>
     protected string LogUnclassifiedFailure(Exception e)
     {
         string requestId = HttpContext.TraceIdentifier;
@@ -153,6 +184,13 @@ public abstract class CommandsController : ControllerBase
         return "The client closed the request";
     }
 
+    /// <summary>
+    /// Resolves the authenticated principal for the current request from the <c>Authorization: Bearer</c>
+    /// header. Returns <c>null</c> when <see cref="CamusDBOptions.AuthenticationEnabled"/> is off (no auth
+    /// in force). When on, a missing/invalid/expired token throws
+    /// <see cref="CamusDBErrorCodes.AuthenticationFailed"/> (HTTP 401) — the engine gate then never sees
+    /// a null principal while auth is enabled.
+    /// </summary>
     protected async Task<Principal?> ResolveRequestPrincipalAsync()
     {
         if (!options.AuthenticationEnabled)

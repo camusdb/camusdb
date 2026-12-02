@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.CommandsExecutor;
@@ -33,7 +32,7 @@ public sealed class CreateDatabaseController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted);
 
-            CreateDatabaseRequest? request = JsonSerializer.Deserialize<CreateDatabaseRequest>(body, jsonOptions);
+            CreateDatabaseRequest? request = ParseBody<CreateDatabaseRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "CreateDatabase request is not valid");
 

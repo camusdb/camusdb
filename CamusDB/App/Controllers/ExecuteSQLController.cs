@@ -32,35 +32,6 @@ namespace CamusDB.App.Controllers;
 [ApiController]
 public sealed class ExecuteSQLController : CommandsController
 {
-    /// <summary>
-    /// Reads the request body as an <see cref="ExecuteSQLRequest"/>. A body that does not parse is a
-    /// client error (<see cref="CommandsController.InvalidRequestBody"/>), not an internal one.
-    /// </summary>
-    private async ValueTask<ExecuteSQLRequest?> ReadRequestAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await JsonSerializer.DeserializeAsync<ExecuteSQLRequest>(Request.Body, jsonOptions, cancellationToken).ConfigureAwait(false);
-        }
-        catch (JsonException e)
-        {
-            throw InvalidRequestBody(e);
-        }
-    }
-
-    /// <summary>The same as <see cref="ReadRequestAsync"/>, for a body that is already read.</summary>
-    private ExecuteSQLRequest? ParseRequest(string body)
-    {
-        try
-        {
-            return JsonSerializer.Deserialize<ExecuteSQLRequest>(body, jsonOptions);
-        }
-        catch (JsonException e)
-        {
-            throw InvalidRequestBody(e);
-        }
-    }
-
     private readonly PreparedStatementRegistry preparedStatements;
 
     private readonly StatementRoutingResolver? routing;
@@ -244,7 +215,7 @@ public sealed class ExecuteSQLController : CommandsController
 
         try
         {
-            ExecuteSQLRequest? request = await ReadRequestAsync(requestAborted).ConfigureAwait(false);
+            ExecuteSQLRequest? request = await ReadBodyAsync<ExecuteSQLRequest>(requestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ExecuteSQLQuery request is not valid");
 
@@ -462,7 +433,7 @@ public sealed class ExecuteSQLController : CommandsController
         // can still be reported as a normal JSON error response with the correct HTTP status code.
         try
         {
-            request = await ReadRequestAsync(ct).ConfigureAwait(false);
+            request = await ReadBodyAsync<ExecuteSQLRequest>(ct).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ExecuteSQLQuery request is not valid");
 
@@ -776,10 +747,16 @@ public sealed class ExecuteSQLController : CommandsController
     /// Writes a normal single-object JSON error response for a streaming request that failed before any
     /// stream bytes were sent, using the same <see cref="ExecuteSQLQueryResponse"/> failure shape and
     /// HTTP status mapping as the buffered endpoint.
+    ///
+    /// <para>The log level follows the buffered endpoint too. A <see cref="CamusDBException"/> goes
+    /// through <see cref="CommandsController.LogCommandFailure"/>, so a client error such as a malformed
+    /// body is one warning. <see cref="ToErrorCodeMessage"/> logs any other exception in full at error
+    /// level.</para>
     /// </summary>
     private async Task WriteSetupErrorAsync(Exception e, Stopwatch stopwatch)
     {
-        logger.LogError("{Name}: {Message}\n{StackTrace}", e.GetType().Name, e.Message, e.StackTrace);
+        if (e is CamusDBException domain)
+            LogCommandFailure(domain);
 
         (string code, string message) = ToErrorCodeMessage(e);
         int status = e is CamusDBException cdb ? CamusDBErrorCodes.GetHttpStatus(cdb.Code) : 500;
@@ -812,7 +789,7 @@ public sealed class ExecuteSQLController : CommandsController
 
         try
         {
-            ExecuteSQLRequest? request = await ReadRequestAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+            ExecuteSQLRequest? request = await ReadBodyAsync<ExecuteSQLRequest>(HttpContext.RequestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ExecuteNonSQLQuery request is not valid");
 
@@ -960,7 +937,7 @@ public sealed class ExecuteSQLController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted).ConfigureAwait(false);
 
-            ExecuteSQLRequest? request = ParseRequest(body);
+            ExecuteSQLRequest? request = ParseBody<ExecuteSQLRequest>(body);
 
             LogRequestRedacted(request);
 

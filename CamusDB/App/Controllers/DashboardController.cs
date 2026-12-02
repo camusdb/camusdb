@@ -979,9 +979,9 @@ public sealed class DashboardController : CommandsController
         {
             return System.Text.Json.JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), jsonOptions);
         }
-        catch (System.Text.Json.JsonException)
+        catch (System.Text.Json.JsonException e)
         {
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "The request body is not valid JSON");
+            throw InvalidRequestBody(e);
         }
     }
 

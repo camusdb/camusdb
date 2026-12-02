@@ -14,7 +14,6 @@ using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Transactions;
 using CamusDB.App.Services;
 using Microsoft.AspNetCore.Mvc;
-using System.Text.Json;
 
 namespace CamusDB.App.Controllers;
 
@@ -32,7 +31,7 @@ public sealed class UpdateController : CommandsController
     {
         try
         {
-            UpdateRequest? request = await JsonSerializer.DeserializeAsync<UpdateRequest>(Request.Body, jsonOptions, HttpContext.RequestAborted).ConfigureAwait(false);
+            UpdateRequest? request = await ReadBodyAsync<UpdateRequest>(HttpContext.RequestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Update request is not valid");
 
