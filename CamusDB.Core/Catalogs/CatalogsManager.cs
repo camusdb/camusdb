@@ -710,6 +710,11 @@ public sealed class CatalogsManager
         DatabaseDescriptor database, CancellationToken cancellationToken = default)
         => await CoordinatorJobStore.LoadCoordinatorJobsAsync(database, cancellationToken).ConfigureAwait(false);
 
+    /// <inheritdoc cref="CoordinatorJobStore.LoadOwnedCoordinatorJobsAsync"/>
+    internal Task<List<PersistedCoordinatorJob>> LoadOwnedCoordinatorJobsAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
+        => CoordinatorJobStore.LoadOwnedCoordinatorJobsAsync(database, cancellationToken);
+
     public async Task PersistRefreshJobAsync(DatabaseDescriptor database, MaterializedViewRefreshJob job)
         => await MaterializedViewRefreshJobStore.PersistRefreshJobAsync(database, job).ConfigureAwait(false);
 

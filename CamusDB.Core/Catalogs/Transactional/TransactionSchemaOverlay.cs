@@ -228,9 +228,17 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     /// Opens the overlay of <paramref name="tx"/> on <paramref name="database"/>: takes the DDL lock, checks
     /// that no schema change landed under the transaction's earlier statements, and copies the shared
     /// schema. The caller then names the transaction for its flow (<see cref="TransactionSchemaScope.Enter"/>).
+    ///
+    /// <para>The copy must hold no element that another transaction staged on a shared table and did not
+    /// commit; see <see cref="SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync"/>, which
+    /// <paramref name="coordinator"/> runs after the copy. The job record of a staged element is written
+    /// before the element reaches the schema, so a read of the records that comes after the copy finds the
+    /// record of every staged element in it. A removal moves the schema, and the copy is then taken again,
+    /// up to <see cref="MaxSettleRounds"/> times. A change of the schema after the last round moves the base
+    /// version, which refuses the commit.</para>
     /// </summary>
     internal static async Task<TransactionSchemaOverlay> OpenAsync(
-        DatabaseDescriptor database, KvTransaction tx, ChangeSetCommitter committer, ILogger logger)
+        DatabaseDescriptor database, KvTransaction tx, ChangeSetCommitter committer, SchemaChangeCoordinator coordinator, ILogger logger)
     {
         TransactionalDdlLock ddlLock = await TransactionalDdlLock.AcquireAsync(
             database, TransactionalDdlLock.DefaultWaitTimeout, logger).ConfigureAwait(false);
@@ -246,35 +254,47 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             Schema copy;
             long baseVersion;
 
-            await shared.AcquireLockAsync().ConfigureAwait(false);
-            try
+            for (int round = 1; ; round++)
             {
-                // The statements before this one planned against the shared schema. A change since then
-                // would make the copy below a base those statements never saw. The wait for the DDL lock
-                // above can be long, and the holder's change set is published during it. Checked under
-                // the schema lock, which every apply of the schema log takes, so no change lands between
-                // this check and the copy.
-                if (!tx.TryValidateSchemaPins(out string? refusal))
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.TransactionConflict,
-                        $"The transaction cannot change the schema: {refusal}; a schema change landed after an earlier " +
-                        "statement of the transaction; roll back and retry it from BEGIN");
+                await shared.AcquireLockAsync().ConfigureAwait(false);
+                try
+                {
+                    // The statements before this one planned against the shared schema. A change since then
+                    // would make the copy below a base those statements never saw. The wait for the DDL lock
+                    // above can be long, and the holder's change set is published during it. Checked under
+                    // the schema lock, which every apply of the schema log takes, so no change lands between
+                    // this check and the copy.
+                    if (!tx.TryValidateSchemaPins(out string? refusal))
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.TransactionConflict,
+                            $"The transaction cannot change the schema: {refusal}; a schema change landed after an earlier " +
+                            "statement of the transaction; roll back and retry it from BEGIN");
 
-                if (shared.PendingChangeSet is { } pending)
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.TransactionMustRetry,
-                        $"The schema changes of another transaction (change set {pending.ChangeSetId}) are being " +
-                        "published; retry the statement");
+                    if (shared.PendingChangeSet is { } pending)
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.TransactionMustRetry,
+                            $"The schema changes of another transaction (change set {pending.ChangeSetId}) are being " +
+                            "published; retry the statement");
 
-                // The tables are shared until a delta of the transaction changes one. A change of the shared
-                // schema by somebody else would show through, and it moves the base version, which refuses
-                // the commit.
-                copy = SchemaReplicator.CloneSchema(shared, static (_, _) => false);
-                baseVersion = shared.SchemaVersion;
-            }
-            finally
-            {
-                shared.ReleaseLock();
+                    // The tables are shared until a delta of the transaction changes one. A change of the shared
+                    // schema by somebody else would show through, and it moves the base version, which refuses
+                    // the commit.
+                    copy = SchemaReplicator.CloneSchema(shared, static (_, _) => false);
+                    baseVersion = shared.SchemaVersion;
+                }
+                finally
+                {
+                    shared.ReleaseLock();
+                }
+
+                if (!await coordinator.SettleAbandonedOwnedJobsAsync(database).ConfigureAwait(false))
+                    throw StagedElementNotRemoved(database);
+
+                if (shared.SchemaVersion == baseVersion)
+                    break;
+
+                if (round == MaxSettleRounds)
+                    throw StagedElementNotRemoved(database);
             }
 
             copy.PendingChangeSet = null;
@@ -307,6 +327,22 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             throw;
         }
     }
+
+    /// <summary>
+    /// How often <see cref="OpenAsync"/> copies the schema again after a removal of a staged element moved
+    /// it. One removal round is the expected case; more means that a transaction without the DDL lock keeps
+    /// staging elements, and the statement is refused.
+    /// </summary>
+    private const int MaxSettleRounds = 3;
+
+    /// <summary>
+    /// The retryable refusal of a schema statement that found an element which another transaction staged
+    /// and did not commit, and could not remove it. Also used by a schema statement outside a transaction.
+    /// </summary>
+    internal static CamusDBException StagedElementNotRemoved(DatabaseDescriptor database) => new(
+        CamusDBErrorCodes.TransactionMustRetry,
+        $"A schema change that another transaction staged on a table of database '{database.Name}' and did not commit " +
+        "is still being removed; retry the statement");
 
     /// <summary>
     /// Applies one delta of a DDL statement to the private schema and adds it to the change set. Called
@@ -714,6 +750,36 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
         ReleaseTriggerBindings();
 
         await ddlLock.ReleaseAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// True when Kahuna confirms that the transaction still holds the DDL lock; see
+    /// <see cref="TransactionalDdlLock.ConfirmHeldAsync"/>. The rollback asks before it removes the elements
+    /// the transaction staged on shared tables.
+    /// </summary>
+    internal Task<bool> ConfirmDdlLockAsync() => ddlLock.ConfirmHeldAsync();
+
+    /// <summary>
+    /// Refuses a step that the transaction is about to stage on a shared table when Kahuna does not confirm
+    /// that the transaction holds the DDL lock. The schema log calls it before every delta of the staging
+    /// flow, and the statement calls it before the first one.
+    ///
+    /// <para>A staged element is in the shared schema before its owner commits, and the next holder of the
+    /// lock removes the staged elements of earlier owners once, when it takes the lock
+    /// (<see cref="SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync"/>). An element staged after that by
+    /// a transaction whose lease lapsed would stay in force under the holder, and a later step would name
+    /// an element that the holder removed or staged again. The confirmation extends the lease, so the lock
+    /// is this transaction's for one lease after it.</para>
+    /// </summary>
+    internal async Task RequireDdlLockForStagedStepAsync()
+    {
+        if (await ddlLock.ConfirmHeldAsync().ConfigureAwait(false))
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.TransactionConflict,
+            $"The transaction no longer holds the DDL lock of database '{Database.Name}', so it cannot stage a schema change " +
+            "on a table that other transactions use; roll back and retry it from BEGIN");
     }
 
     /// <summary>Test-only: frees the DDL lock while the overlay stays open, as a lapsed lease does.</summary>

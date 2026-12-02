@@ -103,6 +103,15 @@ internal sealed class StatementDdlLock
         }
     }
 
+    /// <summary>
+    /// True when Kahuna confirms that the statements hold the DDL lock now, on this node or on another one.
+    /// A statement can join the statements of its node up to one renewal interval after a DDL transaction
+    /// took the lock from them; such a statement runs beside that transaction and must not act as the
+    /// holder. See <see cref="TransactionalDdlLock.ConfirmHeldAsync"/>.
+    /// </summary>
+    private async Task<bool> ConfirmHeldAsync() =>
+        Volatile.Read(ref held) is { } current && await current.ConfirmHeldAsync().ConfigureAwait(false);
+
     /// <summary>The share of one statement. Disposing it twice is harmless.</summary>
     internal sealed class Share : IAsyncDisposable
     {
@@ -111,6 +120,9 @@ internal sealed class StatementDdlLock
         private int left;
 
         internal Share(StatementDdlLock owner) => this.owner = owner;
+
+        /// <summary>True when the statements hold the DDL lock now; see <see cref="StatementDdlLock.ConfirmHeldAsync"/>.</summary>
+        internal Task<bool> ConfirmHeldAsync() => owner.ConfirmHeldAsync();
 
         public ValueTask DisposeAsync() =>
             Interlocked.Exchange(ref left, 1) == 0 ? new(owner.LeaveAsync()) : ValueTask.CompletedTask;

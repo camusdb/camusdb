@@ -405,7 +405,7 @@ internal sealed class NonQueryStatementDispatcher
         if (UpdatableViewRewriter.TargetsView(database.Schema, ast))
         {
             (ast, ViewWriteContext.Current) = await UpdatableViewRewriter.RewriteAsync(
-                database, ast, sql => SQLParserProcessor.Parse(sql, sqlParserCache), executor.OwnerPrincipalResolver).ConfigureAwait(false);
+                database, ast, sql => SQLParserProcessor.Parse(sql, sqlParserCache), executor.OwnerPrincipalResolver, ticket.TxnState).ConfigureAwait(false);
 
             // The rewrite puts a computed view column's expression wherever the statement names the
             // column, and that expression can hold a subquery, so the rewritten write can read more

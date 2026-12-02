@@ -1466,6 +1466,30 @@ transaction changed after it read the table.
 The first schema statement of a transaction runs the same check right after it got the DDL lock
 (§9.2), so a change that committed while the statement waited for the lock refuses it.
 
+**Views.** A view expands into a derived table before the statement binds, so the table pins cover
+the tables under the view and none of them covers the view. With `transactional_ddl_enabled` on, a
+statement also pins each view it expands, the views named inside view bodies included, and each
+view a write goes through (`SelectStatementExecutor.PinViewDefinition`). The pin holds the view's id
+and `ViewSchema.Generation`, which every change of the view advances: `CREATE OR REPLACE VIEW`,
+`ALTER VIEW ... RENAME TO`, a change of owner and `COMMENT ON VIEW`. A dropped view, and a view
+dropped and created again under its name, fail the pin by id. The refusal is the same `CADB0502`,
+at the commit, at the first schema statement of the transaction, or at a later statement of the
+transaction that reads the view again.
+
+Take a transaction that reads a list from a view and replaces the view with the list plus one entry.
+Two such transactions that read the same list cannot both commit: the second one's first schema
+statement is refused, and its retry from `BEGIN` reads the list the first one committed.
+
+Two cases take no view pin:
+
+- A transaction that has already changed the schema. It holds the DDL lock, and its statements and
+  its commit are refused when the shared schema moved from the base of its private copy (§9.2).
+- A schema statement that reads a view in its own source (`CREATE VIEW`, `CREATE TABLE ... AS
+  SELECT`, `REFRESH MATERIALIZED VIEW`). It holds the DDL lock while it runs.
+
+A sequence or a function that a statement resolves is not pinned. A transaction that reads one and
+then changes it must send a schema statement first, which takes the DDL lock, and read after it.
+
 Read queries capture the visibility version at **plan time** (`QueryPlan.TableSchemaVersion`,
 and per-alias `TableSchemaVersionByAlias` for joins) and decode against it, so a long scan
 sees a consistent schema snapshot even if an `ALTER` lands mid-stream. Read-only autocommit
@@ -1716,7 +1740,7 @@ with the private schema out of the flow. The coordinator job carries the change 
    the DDL lock (`SchemaChangeCoordinator.RemoveOwnedElementsOfAsync`): foreign keys first, then CHECK
    and NOT NULL constraints, columns and indexes. A column goes down its states and releases its owned
    sequence, and an index leaves the schema before its key space is purged. An index that a live foreign
-   key still uses stays for a later run.
+   key still uses stays for a later run. A transaction that lost the lock follows the rule below.
 
 `ADD CHECK`, `SET NOT NULL` and `ADD FOREIGN KEY` on a shared table take the same form, with two
 differences. Each statement checks the rows of the table outside the transaction, with no row lock, and
@@ -1759,6 +1783,51 @@ key's lock, and reads the job record again under it (`PendingChangeSetResolver.A
 A removal deletes the record only while it names the same owner, so it never takes the record of a later
 statement on an element of the same name. After the last record of an owner, the resume deletes the
 decision key it wrote. A late commit of that owner is still refused: its commit needs every record it owns.
+
+**A transaction that lost the DDL lock.** The lease of the lock lapses when the node of its holder stops
+for longer than the lease, and the transaction can still be open when the node runs again. Its staged
+elements are in the shared schema, and a staged CHECK, NOT NULL or foreign key is in force. Nothing in the
+schema tells them from committed ones. Three rules keep another statement from building on them:
+
+- **The next holder removes them before it reads the schema.** The first schema statement of a DDL
+  transaction, and every schema statement outside one, reads the job records that name an owner right
+  after it took the DDL lock (`SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync`). Every open owner
+  holds the lock, so the owner of each record it finds ended or lost it. The holder decides each record
+  as the resume does: it writes `aborted` under the owner's decision key and removes the element. A
+  transaction reads the records after it copied the schema and copies again when a removal moved it; the
+  record of a staged element is written before the element reaches the schema, so the last copy holds no
+  element of an owner without a commit. A statement that cannot remove such an element yet (the owner's
+  change set is pending, or a removal failed) is refused with the retryable `CADB0504`. The read is one
+  bounded scan of the job keys (`CatalogsManager.LoadOwnedCoordinatorJobsAsync`). A statement outside a
+  transaction shares the lock with the statements of its node and can join them shortly after a DDL
+  transaction took it. When it finds a record, it first asks Kahuna whether the statements hold the lock,
+  and leaves the record alone when they do not: the transaction that holds the lock is open.
+- **The transaction removes its own elements only under the lock.** A removal names its element by table
+  and name, so a removal that runs beside the next holder could take away an element of the same name
+  that the holder staged or committed. At its rollback the transaction asks Kahuna whether the lock is
+  still its own (`TransactionalDdlLock.ConfirmHeldAsync`; the renewer notices a loss only at its next
+  interval). Without the lock it takes the lock again when it is free and removes its elements. When
+  another holder has the lock, it removes nothing: that holder removed the elements when it took the lock.
+- **The transaction stages only under the lock.** The next holder looks for leftovers once, when it takes
+  the lock. A transaction whose node stopped in the middle of a staging statement would otherwise go on
+  after the stop and put its element into the shared schema under that holder, where it stays in force
+  until the next holder or the resume removes it. So the statement asks Kahuna for the lock before it
+  writes the job record, and the schema log asks again before each delta that the staging flow proposes
+  (`TransactionSchemaOverlay.RequireDdlLockForStagedStepAsync`; the flow names its transaction through
+  `TransactionSchemaScope.EnterStagedSteps`). A transaction that lost the lock is refused with `CADB0502`
+  and stages nothing more. Each confirmation extends the lease, so the lock is the transaction's for one
+  lease after it. A node that stops between a confirmation and the delta it guards, for longer than the
+  lease, can still stage that one delta; the next holder or the resume then removes the element.
+
+Example: transaction A stages `SET NOT NULL` on column `w`, and its node stops for 40 s. Transaction B
+then runs `SET NOT NULL` on `w` on another node. B takes the lock, finds A's record, aborts A and makes `w`
+nullable again, and then stages its own NOT NULL and commits. A's COMMIT is refused with `CADB0502`, and
+its rollback finds no record of its own. Before these rules B found `w` already NOT NULL, committed
+nothing of its own, and the late removal of A's element took the constraint away.
+
+A commit of the transaction that lost the lock is refused once the next holder decided one of its
+records. A transaction that lost the lock and whose records nobody touched can still commit; its
+base-version check and its own records decide.
 
 The online build is refused with `CADB0538` when the transaction wrote rows to the table or holds locks
 on its rows (the build locks each row, and would wait for the transaction), and when the change set
@@ -2078,14 +2147,18 @@ which costs serialization only.
 
 Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. A lost lock costs
 serialization only: the base-version check of the pending entry still refuses a change set whose base
-moved, with `CADB0502`.
+moved, with `CADB0502`, and the next holder of the lock removes the elements that the transaction staged
+on shared tables (see "A transaction that lost the DDL lock" under the staged changes).
 
 Tests: `TestTransactionalDdl` (single node: commit, rollback, reopen, the resolver, the class table,
 the cache isolation, the data removal after the publish, staged changes and constraints on created and
 on shared tables, a unique violation in a staged backfill, a migration whose last statement fails, and the
 removal of an owned element whose transaction vanished), `TestTransactionalDdlRaces` (single node: a sweep
 that works on a job it read before the owner's commit, a branch during a commit, a finalize that is cut
-off, a removal slower than the commit, and the sharing of unchanged tables), `TestTransactionalDdlObjects`
+off, a removal slower than the commit, and the sharing of unchanged tables),
+`TestStagedElementsAfterALostDdlLock` (single node: an element staged by a transaction that lost the DDL
+lock, the same element added by another transaction or by a statement outside one, and a staging
+statement or step of a transaction without the lock), `TestTransactionalDdlObjects`
 (single node: each kind of object with commit and rollback, the isolation of functions and compiled code,
 the counters of sequences, the recovery of pending objects, what a dump reads, and the refusals of
 autocommit inside a transaction) and
@@ -2103,7 +2176,9 @@ beside each other, beside schema statements outside a transaction, and beside tr
 same table, and compare the result with a model. `TestSchemaPinsAcrossChangeSets` (one node) and two
 cases of `TestClusterTransactionalDdl` (the reader and the changer on different nodes) cover the pin of
 a read against a change set: a first schema statement that waited for the DDL lock while the holder
-changed a table it read, and a commit after such a change.
+changed a table it read, and a commit after such a change. `TestViewDefinitionPins` and two more cases
+of `TestClusterTransactionalDdl` cover the pin of a view: a read and a write through a view against
+each kind of change of it, a view under the view that was read, and the transaction's own changes.
 
 ---
 

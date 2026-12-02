@@ -1710,11 +1710,16 @@ internal sealed partial class SchemaDdlService
     /// <item>Record the removal of every element the transaction stages, once per transaction
     /// (<see cref="SchemaChangeCoordinator.RemoveOwnedElementsOfAsync"/>). It runs at a rollback or an abort,
     /// while the transaction still holds the DDL lock, and reads the job records, so it also finds what a
-    /// failure in the next step left behind. Once the lock is free, the coordinator's resume removes an
-    /// element whose owner ended without a commit (<see cref="SchemaChangeCoordinator.ResumeOwnedJobAsync"/>).</item>
+    /// failure in the next step left behind. A transaction that lost the lock removes nothing unless it gets
+    /// the lock again: the next holder of the lock removes its elements
+    /// (<see cref="SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync"/>), and so does the coordinator's
+    /// resume (<see cref="SchemaChangeCoordinator.ResumeOwnedJobAsync"/>).</item>
     /// <item>Run the staged steps on the shared schema, with the private schema out of the flow
     /// (<paramref name="stageOnShared"/>). Every job carries the change set id as its owner, so it stops
-    /// before <c>Public</c> and no resume drives it. Null means the statement had nothing to do.</item>
+    /// before <c>Public</c> and no resume drives it. Null means the statement had nothing to do. The
+    /// transaction must hold the DDL lock for each step: Kahuna is asked before the first one and before
+    /// every delta, and a transaction that lost the lock is refused with
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/>.</item>
     /// <item>Record the job records for the commit, which deletes them in the transaction's own KV commit
     /// (<see cref="TransactionSchemaOverlay.AddOwnedJob"/>).</item>
     /// <item>Take the shared table over into the private schema
@@ -1740,11 +1745,14 @@ internal sealed partial class SchemaDdlService
         {
             string changeSetId = overlay.ChangeSetId;
             SchemaChangeCoordinator remover = context.DatabaseOpener.ResumeCoordinator;
-            overlay.AddOnRollback(() => remover.RemoveOwnedElementsOfAsync(database, changeSetId));
+            overlay.AddOnRollback(() => remover.RemoveOwnedElementsOfAsync(database, changeSetId, overlay.ConfirmDdlLockAsync));
             overlay.OwnedRemovalRecorded = true;
         }
 
-        OwnedStagedElement? staged = await RunOnSharedSchemaAsync(stageOnShared).ConfigureAwait(false);
+        // Before the job record and the first step. Every step is checked again when it is proposed.
+        await overlay.RequireDdlLockForStagedStepAsync().ConfigureAwait(false);
+
+        OwnedStagedElement? staged = await RunOnSharedSchemaAsync(overlay, stageOnShared).ConfigureAwait(false);
         if (staged is null)
             return false;
 
@@ -1769,11 +1777,13 @@ internal sealed partial class SchemaDdlService
     /// <summary>
     /// Runs <paramref name="steps"/> against the shared schema: the flow's private schema is cleared for
     /// the length of this call only, because an async method restores the caller's flow value when it
-    /// returns.
+    /// returns. The flow names <paramref name="owner"/> as the transaction that stages, so each delta the
+    /// steps propose is refused when the transaction lost the DDL lock
+    /// (<see cref="TransactionSchemaOverlay.RequireDdlLockForStagedStepAsync"/>).
     /// </summary>
-    private static async Task<T> RunOnSharedSchemaAsync<T>(Func<Task<T>> steps)
+    private static async Task<T> RunOnSharedSchemaAsync<T>(TransactionSchemaOverlay owner, Func<Task<T>> steps)
     {
-        TransactionSchemaScope.Suppress();
+        TransactionSchemaScope.EnterStagedSteps(owner);
         return await steps().ConfigureAwait(false);
     }
 
