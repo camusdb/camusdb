@@ -69,6 +69,8 @@ internal sealed class TestCorrelatedValueSubqueries : BaseTest
         ColumnType.Integer64 => value.LongValue.ToString(CultureInfo.InvariantCulture),
         ColumnType.Float64 => value.FloatValue.ToString("R", CultureInfo.InvariantCulture),
         ColumnType.Bool => value.BoolValue ? "t" : "f",
+        ColumnType.DateTime => new DateTime(value.LongValue, DateTimeKind.Utc).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+        ColumnType.Numeric => value.NumericValue!,
         _ => value.StrValue ?? "",
     };
 
@@ -362,6 +364,118 @@ internal sealed class TestCorrelatedValueSubqueries : BaseTest
         await Commit(database, executor, dbname, "REFRESH MATERIALIZED VIEW c1");
 
         Assert.AreEqual("1|10 ; 2|30 ; 3|40", await Query(database, executor, dbname, "SELECT id, w FROM c1"));
+    }
+
+    /// <summary>
+    /// The tables of the aggregate tests: <c>p(id, name)</c> = (1, 'ada'), (2, 'bob'), (3, 'cy'), and
+    /// <c>o(id, player_id, created_at, amount, qty, ok)</c> = (1, 1, 2026-01-02 10:00, 1.5, 3, true),
+    /// (2, 1, 2026-03-04 10:00, 2.25, 4, false), (3, 2, 2026-05-06 00:00, 7, 1, true). Player 3 has no row in o.
+    /// </summary>
+    private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> CreateOrderTables()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+
+        await Commit(database, executor, dbname, "CREATE TABLE p (id INT64 PRIMARY KEY, name STRING)", ddl: true);
+        await Commit(database, executor, dbname, "INSERT INTO p (id, name) VALUES (1, 'ada'), (2, 'bob'), (3, 'cy')");
+        await Commit(database, executor, dbname,
+            "CREATE TABLE o (id INT64 PRIMARY KEY, player_id INT64, created_at DATETIME, amount NUMERIC, qty INT64, ok BOOL)", ddl: true);
+        await Commit(database, executor, dbname,
+            "INSERT INTO o (id, player_id, created_at, amount, qty, ok) VALUES " +
+            "(1, 1, '2026-01-02T10:00:00Z', 1.5, 3, true), (2, 1, '2026-03-04T10:00:00Z', 2.25, 4, false), " +
+            "(3, 2, '2026-05-06T00:00:00Z', 7, 1, true)");
+
+        return (dbname, database, executor);
+    }
+
+    /// <summary>The type that the result schema of <paramref name="sql"/> gives the column <paramref name="column"/>.</summary>
+    private static async Task<ColumnType> ResultColumnType(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql, string column)
+    {
+        KvTransaction tx = await database.Transactions.BeginAsync();
+
+        try
+        {
+            QuerySchemaHolder schema = new();
+            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null), null, schema);
+            _ = await cursor.ToListAsync();
+
+            return schema.Schema.Single(c => c.Name == column).Type;
+        }
+        finally
+        {
+            await database.Transactions.RollbackAsync(tx);
+        }
+    }
+
+    /// <summary>
+    /// A correlated scalar subquery with an aggregate gets the column type of its uncorrelated form in the result
+    /// schema, which a REST client reads to render a cell. Before, the static rules gave no type for an aggregate,
+    /// the correlated path recorded none, and the column fell back to String: a client showed a DATETIME as its
+    /// ticks. PostgreSQL gives timestamp, numeric, bigint, boolean and bigint for these columns.
+    /// </summary>
+    [TestCase("MAX(o.created_at)", ColumnType.DateTime)]
+    [TestCase("MIN(o.created_at)", ColumnType.DateTime)]
+    [TestCase("SUM(o.amount)", ColumnType.Numeric)]
+    [TestCase("SUM(o.qty)", ColumnType.Integer64)]
+    [TestCase("MAX(o.ok)", ColumnType.Bool)]
+    [TestCase("COUNT(*)", ColumnType.Integer64)]
+    public async Task AnAggregateBody_HasTheResultTypeOfItsUncorrelatedForm(string aggregate, ColumnType expected)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrderTables();
+
+        ColumnType correlated = await ResultColumnType(database, executor, dbname,
+            $"SELECT p.id, (SELECT {aggregate} FROM o WHERE o.player_id = p.id) AS x FROM p", "x");
+        ColumnType uncorrelated = await ResultColumnType(database, executor, dbname,
+            $"SELECT p.id, (SELECT {aggregate} FROM o) AS x FROM p", "x");
+
+        Assert.AreEqual(expected, uncorrelated);
+        Assert.AreEqual(expected, correlated);
+    }
+
+    /// <summary>
+    /// <c>AVG</c> has no fixed expected type here: the test pins that the correlated form and the uncorrelated
+    /// form agree, whatever type the schema builder gives the aggregate.
+    /// </summary>
+    [TestCase("AVG(o.qty)")]
+    [TestCase("AVG(o.amount)")]
+    public async Task AnAverageBody_HasTheResultTypeOfItsUncorrelatedForm(string aggregate)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrderTables();
+
+        ColumnType correlated = await ResultColumnType(database, executor, dbname,
+            $"SELECT p.id, (SELECT {aggregate} FROM o WHERE o.player_id = p.id) AS x FROM p", "x");
+        ColumnType uncorrelated = await ResultColumnType(database, executor, dbname,
+            $"SELECT p.id, (SELECT {aggregate} FROM o) AS x FROM p", "x");
+
+        Assert.AreNotEqual(ColumnType.String, correlated);
+        Assert.AreEqual(uncorrelated, correlated);
+    }
+
+    /// <summary>
+    /// <c>CREATE TABLE … AS SELECT</c> and <c>CREATE MATERIALIZED VIEW</c> accept a correlated aggregate in the
+    /// select list and declare the column with the aggregate's type. Before, the column was String, and the
+    /// statement failed with <c>CADB0401</c> on the first DATETIME value. PostgreSQL gives the same rows, with
+    /// the columns timestamp, numeric and bigint, and NULL for the player with no row.
+    /// </summary>
+    [TestCase("CREATE TABLE c2 AS")]
+    [TestCase("CREATE MATERIALIZED VIEW c2 AS")]
+    public async Task ACreatedRelation_DeclaresTheTypeOfACorrelatedAggregate(string create)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrderTables();
+
+        await Commit(database, executor, dbname,
+            create + " SELECT p.id, " +
+            "(SELECT MAX(o.created_at) FROM o WHERE o.player_id = p.id) AS last_at, " +
+            "(SELECT SUM(o.amount) FROM o WHERE o.player_id = p.id) AS total, " +
+            "(SELECT SUM(o.qty) FROM o WHERE o.player_id = p.id) AS qty FROM p", ddl: true);
+
+        TableSchema schema = (await executor.OpenDatabase(dbname)).Schema.Tables["c2"];
+        Assert.AreEqual(ColumnType.DateTime, schema.Columns!.Single(c => c.Name == "last_at").Type);
+        Assert.AreEqual(ColumnType.Numeric, schema.Columns!.Single(c => c.Name == "total").Type);
+        Assert.AreEqual(ColumnType.Integer64, schema.Columns!.Single(c => c.Name == "qty").Type);
+
+        Assert.AreEqual(
+            "1|2026-03-04 10:00:00|3.75|7 ; 2|2026-05-06 00:00:00|7|1 ; 3|||",
+            await Query(database, executor, dbname, "SELECT id, last_at, total, qty FROM c2"));
     }
 
     /// <summary>

@@ -1152,8 +1152,10 @@ internal static class DerivedTableSchemaBuilder
     /// <item>The NULL that replaces an uncorrelated scalar subquery with no value. A stored definition binds
     /// every uncorrelated scalar subquery to such a NULL.</item>
     /// <item>The <see cref="NodeType.ExprScalarSubquery"/> that stays in the tree for a correlated subquery,
-    /// which runs for each outer row. Without it, <c>CREATE TABLE … AS SELECT</c> and a materialized view
-    /// declared a String column for an Int64 value and then refused to store the value.</item>
+    /// which runs for each outer row. Its declared type comes from the schema builder when the static rules
+    /// give none, as for an aggregate body such as <c>MAX(v)</c>. Without it, <c>CREATE TABLE … AS SELECT</c>
+    /// and a materialized view declared a String column for an Int64 value and then refused to store the
+    /// value.</item>
     /// </list>
     /// </summary>
     private static ExpressionType? RecordedSubqueryType(NodeAst target) =>
