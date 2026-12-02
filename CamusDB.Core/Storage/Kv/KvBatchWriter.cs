@@ -1012,12 +1012,11 @@ internal sealed class KvBatchWriter
     ///
     /// <para><b>Why a batch must upgrade.</b> A Serializable read-write transaction holds a Shared point
     /// lock on each key it read, until commit. Shared locks are compatible, so two transactions can both
-    /// read the same row. Kahuna refuses a set into a key under a foreign range lock of any mode, and the
-    /// refusal is <c>MustRetry</c> with no holder. If both transactions sent their sets without an
-    /// upgrade, each set would wait for the other's Shared lock, and that lock stays until its owner
-    /// ends. Neither can go first, so both wait out the whole lock-wait deadline. An optimistic
-    /// transaction takes no exclusive key lock that could break the tie, so for it every such conflict
-    /// cost the full deadline.</para>
+    /// read the same row. Kahuna refuses a set into a key under a foreign range lock of any mode with
+    /// <c>MustRetry</c>. If both transactions sent their sets without an upgrade, each set would wait for
+    /// the other's Shared lock, and that lock stays until its owner ends. The set path orders the two by
+    /// wait-die too (<see cref="SetManyWithRetry"/>), but only after the set reached Kahuna. The upgrade
+    /// takes the Exclusive lock first, so the key is held against new readers before the write.</para>
     ///
     /// <para><b>How the upgrade breaks the tie.</b> The upgrade is an Exclusive range-lock acquire. Kahuna
     /// refuses it with <c>AlreadyLocked</c> and names the holder, so
@@ -1331,6 +1330,18 @@ internal sealed class KvBatchWriter
     /// <para><paramref name="refused"/> receives each key whose <c>NotSet</c> was accepted, for a caller
     /// that must look at what the key already holds (see <see cref="PutIndexEntriesBatch"/>).</para>
     ///
+    /// <para><b>A held-back key waits under wait-die.</b> Kahuna answers <c>MustRetry</c> for a key
+    /// that another transaction's range, point or prefix lock covers, or that carries its live write
+    /// intent, and names that transaction as the holder. The rule is the one of
+    /// <see cref="AcquireManyWithRetry"/>: the batch waits, until
+    /// <see cref="CamusDBOptions.LockWaitDeadlineMs"/>, when the transaction is older than every holder
+    /// the round named or holds nothing. Otherwise it ends at once with
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/>. Without the rule, two Serializable
+    /// transactions that each scan a range and then write into the range of the other wait for each
+    /// other, and the first to reach the deadline fails whatever its age. A <c>MustRetry</c> that names
+    /// no holder (the partition turned the proposal away) and a <c>WaitingForReplication</c> answer
+    /// wait as before, because no transaction that could wait for this one is behind them.</para>
+    ///
     /// <para>Returns false only when <paramref name="aborts"/> is given and a retryable abort was
     /// recorded in it instead of thrown; the caller must stop.</para>
     /// </summary>
@@ -1392,6 +1403,11 @@ internal sealed class KvBatchWriter
             TransientAnswers transients = default;
             string? duplicateKey = null;
 
+            // The first key another transaction's lock or live write intent held back, and whether this
+            // transaction is older than every holder the round named (the wait-die rule below).
+            string? heldKey = null;
+            bool olderThanEveryHolder = true;
+
             if (responses is null)
                 retryBatch.AddRange(pending);
 
@@ -1427,6 +1443,16 @@ internal sealed class KvBatchWriter
                         byKey ??= pending.ToDictionary(i => i.Key!, i => i);
                         if (byKey.TryGetValue(key, out KahunaSetKeyValueRequestItem? item))
                             retryBatch.Add(item);
+
+                        // A MustRetry that names a holder is a live lock conflict: another transaction's
+                        // range, point or prefix lock covers the key, or its live write intent is on it.
+                        // A WaitingForReplication holder is a transaction that is finishing its commit and
+                        // waits for nothing, so a wait for it cannot close a cycle and is not ordered here.
+                        if (resp.Type == KeyValueResponseType.MustRetry && resp.HolderTransactionId != HLCTimestamp.Zero)
+                        {
+                            heldKey ??= key;
+                            olderThanEveryHolder &= KvRangeLockManager.RequesterIsOlder(tx, resp.HolderTransactionId);
+                        }
                         break;
 
                     case KeyValueResponseType.Aborted:
@@ -1457,6 +1483,20 @@ internal sealed class KvBatchWriter
                     tx.TrackModifiedRange(staged, KeyValueDurability.Persistent);
 
                 throw new CamusDBException(CamusDBErrorCodes.DuplicateUniqueKeyValue, $"Duplicate entry for key '{keys.IndexNameFromKvKey(duplicateKey)}'");
+            }
+
+            // Wait-die, as for a held key lock (see AcquireManyWithRetry): a transaction that is not older
+            // than every holder and holds something gives way at once. Keys this call staged in an earlier
+            // round count as holdings, because the caller records them only after the call returns.
+            if (heldKey is not null && !olderThanEveryHolder && (staged is not null || !tx.HoldsNoLocksOrWrites))
+            {
+                if (staged is not null)
+                    tx.TrackModifiedRange(staged, KeyValueDurability.Persistent);
+
+                RetryableAbortSink.Raise(aborts,
+                    new CamusDBException(CamusDBErrorCodes.TransactionConflict, messages.HeldKeyLockMessage(tx, heldKey, waited: false)),
+                    ServerDiagnostics.Tags.AbortSite.SetMany);
+                return false;
             }
 
             if (retryBatch.Count == 0)

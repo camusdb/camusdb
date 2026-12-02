@@ -31,8 +31,8 @@ namespace CamusDB.Core.Storage.Kv;
 /// once, so in a healthy, fully replicated cluster the first interval usually never elapses and no
 /// probe is sent at all.</para>
 ///
-/// <para><b>What an answer means.</b> A version is recorded through
-/// <see cref="SchemaAckTracker.RecordApplied"/>, the same call a pushed ack makes, so the two paths
+/// <para><b>What an answer means.</b> A report (the applied version and the fences that wait) is recorded through
+/// <see cref="SchemaAckTracker.RecordApplied(string, string, SchemaAckReport)"/>, the same call a pushed ack makes, so the two paths
 /// cannot disagree. "Not open" drops the member's record (<see cref="SchemaAckTracker.RecordClosed"/>):
 /// a node that closed or evicted the database cannot be behind on it, and the stale record would
 /// otherwise hold the gate to its backstop. No answer changes nothing; the member keeps whatever
@@ -49,6 +49,8 @@ internal sealed class SchemaAckProber
     private readonly string database;
 
     private readonly long schemaVersion;
+
+    private readonly SchemaAckScope scope;
 
     private readonly string localEndpoint;
 
@@ -67,6 +69,7 @@ internal sealed class SchemaAckProber
     /// <param name="getRosterPeers">Every configured peer except the local node.</param>
     /// <param name="getRaftActivePeers">The peers Raft activity on this node shows as live.</param>
     /// <param name="probeTimeout">How long one probe may take before the peer counts as unreachable for that round.</param>
+    /// <param name="scope">What the gate asks of each member; a member that lacks it is asked again.</param>
     public SchemaAckProber(
         ISchemaAckSender sender,
         SchemaAckTracker tracker,
@@ -75,7 +78,8 @@ internal sealed class SchemaAckProber
         string localEndpoint,
         Func<IReadOnlyList<string>> getRosterPeers,
         Func<IReadOnlyCollection<string>> getRaftActivePeers,
-        TimeSpan probeTimeout)
+        TimeSpan probeTimeout,
+        SchemaAckScope scope = default)
     {
         this.sender = sender;
         this.tracker = tracker;
@@ -85,6 +89,7 @@ internal sealed class SchemaAckProber
         this.getRosterPeers = getRosterPeers;
         this.getRaftActivePeers = getRaftActivePeers;
         this.probeTimeout = probeTimeout;
+        this.scope = scope;
     }
 
     /// <summary>
@@ -147,7 +152,7 @@ internal sealed class SchemaAckProber
             {
                 await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
 
-                IReadOnlyList<string> lagging = tracker.GetLaggingNodes(database, schemaVersion, getLiveMembers());
+                IReadOnlyList<string> lagging = tracker.GetLaggingNodes(database, schemaVersion, getLiveMembers(), scope);
 
                 foreach (string node in lagging)
                 {
@@ -187,7 +192,7 @@ internal sealed class SchemaAckProber
                 case SchemaAppliedProbeOutcome.Open:
                     lock (sync)
                         reached.Add(node);
-                    tracker.RecordApplied(database, node, answer.Version);
+                    tracker.RecordApplied(database, node, answer.Report);
                     Diagnostics.SchemaDiag.Log($"PROBE-OPEN node={localEndpoint} peer={node} db={database} ver={answer.Version} gateVer={schemaVersion}");
                     break;
 

@@ -5,7 +5,6 @@
  * file that was distributed with this source code.
  */
 
-using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core;
 using CamusDB.Core.Auth;
@@ -70,8 +69,7 @@ public sealed class DashboardAuthController : CommandsController
                     CamusDBErrorCodes.InvalidInput,
                     "Authentication is disabled on this node; the dashboard is served to loopback without signing in");
 
-            LoginRequest? request = await JsonSerializer
-                .DeserializeAsync<LoginRequest>(Request.Body, jsonOptions).ConfigureAwait(false);
+            LoginRequest? request = await ReadBodyAsync<LoginRequest>(CancellationToken.None).ConfigureAwait(false);
 
             attemptedAccount = request?.User;
 

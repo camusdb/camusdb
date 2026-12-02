@@ -91,6 +91,9 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Information, Message = "Table {TableName} opened")]
     public static partial void LogTableOpened(ILogger logger, string tableName);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Table {TableName} stored index {RemovedIndex} ({Columns}) next to index {KeptIndex}, whose name differs only in letter case. An earlier version accepted both and maintained only {KeptIndex}, so {RemovedIndex} is removed from the schema. Create it again under another name")]
+    public static partial void LogIndexNameCollisionRemoved(ILogger logger, string tableName, string removedIndex, string columns, string keptIndex);
+
     // Query execution
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Executing step {Type}")]

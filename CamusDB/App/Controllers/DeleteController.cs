@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.Transactions;
@@ -32,7 +31,7 @@ public sealed class DeleteController : CommandsController
     {
         try
         {
-            DeleteRequest? request = await JsonSerializer.DeserializeAsync<DeleteRequest>(Request.Body, jsonOptions, HttpContext.RequestAborted).ConfigureAwait(false);
+            DeleteRequest? request = await ReadBodyAsync<DeleteRequest>(HttpContext.RequestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Delete request is not valid");
 

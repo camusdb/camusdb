@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.CommandsExecutor;
@@ -46,7 +45,7 @@ public sealed class QueryController : CommandsController
 
         try
         {
-            QueryRequest? request = await JsonSerializer.DeserializeAsync<QueryRequest>(Request.Body, jsonOptions, requestAborted).ConfigureAwait(false);
+            QueryRequest? request = await ReadBodyAsync<QueryRequest>(requestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Query request is not valid");
 
@@ -149,7 +148,7 @@ public sealed class QueryController : CommandsController
     {
         try
         {
-            QueryByIdRequest? request = await JsonSerializer.DeserializeAsync<QueryByIdRequest>(Request.Body, jsonOptions, HttpContext.RequestAborted).ConfigureAwait(false);
+            QueryByIdRequest? request = await ReadBodyAsync<QueryByIdRequest>(HttpContext.RequestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "QueryById request is not valid");
 

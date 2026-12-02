@@ -68,10 +68,10 @@ internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckS
         killed ? Task.FromResult<long?>(null) : inner.ForwardSchemaDeltaAsync(leader, delta, operationId, cancellationToken);
 
     Task<SchemaAckDelivery> ISchemaAckSender.SendSchemaAckAsync(
-        string leaderEndpoint, string database, string nodeEndpoint, long schemaVersion, CancellationToken cancellationToken) =>
+        string leaderEndpoint, string database, string nodeEndpoint, SchemaAckReport report, CancellationToken cancellationToken) =>
         killed
             ? Task.FromResult(SchemaAckDelivery.Failed)
-            : ((ISchemaAckSender)inner).SendSchemaAckAsync(leaderEndpoint, database, nodeEndpoint, schemaVersion, cancellationToken);
+            : ((ISchemaAckSender)inner).SendSchemaAckAsync(leaderEndpoint, database, nodeEndpoint, report, cancellationToken);
 
     Task<SchemaAppliedProbe> ISchemaAckSender.ProbeSchemaAppliedAsync(
         string nodeEndpoint, string database, CancellationToken cancellationToken) =>

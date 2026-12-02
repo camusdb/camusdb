@@ -91,10 +91,6 @@ gRPC `INVALID_ARGUMENT`).
 | `date_trunc('day', ts, 'America/New_York')` | a time zone argument: the result depends on the build |
 | `doc->'a'`, an array, an interval | no ordered key encoding |
 | `json_value(doc, '$.a')` | the type is known only from the value |
-| `CAST(email AS string(10))` | a sized cast target |
-
-A sized cast is refused because the size of the target type is not saved in the stored text of the
-expression. Cast to the unsized type, or index the column.
 
 ## Result type
 

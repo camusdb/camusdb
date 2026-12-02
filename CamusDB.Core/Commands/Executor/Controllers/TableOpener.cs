@@ -312,6 +312,8 @@ internal sealed class TableOpener
                     ix => new TableIndexSchema(ix.Id, ix.Name, ix.ColumnIds, ix.Type, ix.State, ix.StartOffset)
                 ).ToList();
 
+        LogRemovedIndexNameCollisions(tableSchema, indexSource);
+
         foreach (TableIndexSchema entry in indexSource)
         {
             string[] columnNames;
@@ -398,6 +400,10 @@ internal sealed class TableOpener
     /// (<see cref="CamusDB.Core.Config.RoutingModeStartupCheck"/>) refuses that on the server host, and
     /// this is the last line for hosts and joins it cannot see. The range map is node-local and only
     /// ever lags, so it can hide a descriptor but never invent one: there are no false refusals.
+    ///
+    /// <para>The refusal is <see cref="CamusDBErrorCodes.InvalidInternalOperation"/>, which maps to HTTP
+    /// 500. The configuration of this node is wrong and the caller cannot fix it, so the operator must
+    /// see an error, and a load balancer can take the node out of service.</para>
     /// </summary>
     private static void RefuseKeyRangeSpaceUnderHashRouting(DatabaseDescriptor database, string rowKeySpace, string? tableName)
     {
@@ -407,7 +413,7 @@ internal sealed class TableOpener
                 continue;
 
             throw new CamusDBException(
-                CamusDBErrorCodes.InvalidConfig,
+                CamusDBErrorCodes.InvalidInternalOperation,
                 $"Table '{tableName}' is stored under key-range routing, but key_range_sharding is off on this node. " +
                 "A cluster's routing mode is fixed when it is created: set key_range_sharding to true on every node, " +
                 "or remove it so the node follows the cluster's recorded mode.");
@@ -453,6 +459,35 @@ internal sealed class TableOpener
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Logs each index definition that <see cref="TableSchema.Indexes"/> removed on load because a later
+    /// definition has the same name with letter case ignored, so the operator can create the index again
+    /// under another name. The record is cleared when it is taken, so a table logs it one time per load.
+    /// A column that no longer exists is shown by its id.
+    /// </summary>
+    private void LogRemovedIndexNameCollisions(TableSchema tableSchema, IReadOnlyList<TableIndexSchema> kept)
+    {
+        if (tableSchema.TakeRemovedIndexNameCollisions() is not { } removed)
+            return;
+
+        foreach (TableIndexSchema index in removed)
+        {
+            string keptName = index.Name;
+            foreach (TableIndexSchema candidate in kept)
+            {
+                if (string.Equals(candidate.Name, index.Name, StringComparison.OrdinalIgnoreCase))
+                    keptName = candidate.Name;
+            }
+
+            string columns = index.KeyExpressions is { Length: > 0 }
+                ? "expression key"
+                : string.Join(", ", (index.ColumnIds ?? index.Columns ?? []).Select(id =>
+                    tableSchema.Columns?.Find(c => string.Equals(c.Id, id, StringComparison.Ordinal))?.Name ?? id));
+
+            Log.LogIndexNameCollisionRemoved(logger, tableSchema.Name ?? "", index.Name, columns, keptName);
+        }
     }
 
     private static string[] MapColumnsIdsToNames(List<TableColumnSchema>? columns, string[] columnIds)

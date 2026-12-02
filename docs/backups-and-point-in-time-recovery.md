@@ -38,8 +38,9 @@ previews what would be reclaimed; `dryRun=false` starts it on demand.
 
 When authentication is enabled, all backup and restore endpoints require a **superuser** bearer token
 (the same bar as user administration). Present it as `Authorization: Bearer <token>`, and use HTTPS —
-a token over plaintext is refused when TLS is required. When authentication is disabled, the endpoints
-are open (consistent with the rest of the engine).
+a token over plaintext is refused when TLS is required. When authentication is disabled, only loopback
+callers can use the endpoints. A request from another address returns `CADB0517 InsufficientPrivilege`
+(`BackupController.EnsureBackupTransportAllowed`).
 
 ## HTTP API
 

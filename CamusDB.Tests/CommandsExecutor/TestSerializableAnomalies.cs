@@ -42,6 +42,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 ///     6. Write skew prevented — S→X upgrade conflict aborts one of two concurrent RW txns.
 ///     7. Lost update prevented — same S→X upgrade conflict, only one write succeeds.
 ///     8. Contention resolves quickly — no TTL stall; range lock conflict is immediate.
+///     9. Two writers of one row — the younger aborts at once, the older commits.
+///    10. Write skew after two scans — the younger aborts at once, the older commits, in both orders.
 ///
 /// The cluster equivalents (N = 3) are in CamusDB.Cluster.Tests/TestSerializableAnomaliesCluster.cs.
 /// Together they satisfy the single-node ≡ cluster invariant.
@@ -160,6 +162,20 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
             parameters:   null
         ));
     }
+
+    /// <summary>
+    /// The error of a write that a younger transaction sends into a key an older transaction's read
+    /// lock covers, when the younger one is a separate writer that read nothing before. Kahuna holds
+    /// the write back and names the reader, and the writer applies wait-die. A pessimistic writer has
+    /// taken the exclusive lock of the key before its set, so it is a holder and gives way at once
+    /// with <see cref="CamusDBErrorCodes.TransactionConflict"/>. An optimistic writer holds nothing, so
+    /// it may wait, and it fails with <see cref="CamusDBErrorCodes.TransactionMustRetry"/> at the
+    /// lock-wait deadline because the reader stays open.
+    /// </summary>
+    private string ExpectedCodeForYoungerWriter()
+        => locking == KeyValueTransactionLocking.Pessimistic
+            ? CamusDBErrorCodes.TransactionConflict
+            : CamusDBErrorCodes.TransactionMustRetry;
 
     // Full-table scan — acquires shared range lock on rows when tx is Serializable+RW.
     private static async Task<List<QueryResultRow>> ScanAllAsync(
@@ -296,8 +312,8 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
     //
     // TxA (Serializable+RW) reads alice — acquires a shared point lock on her row.
     // A concurrent writer (ReadCommitted) tries to update alice — the write-path
-    // fence detects TxA's shared lock and returns MustRetry repeatedly until the
-    // deadline, ultimately throwing TransactionMustRetry.
+    // fence detects TxA's shared lock and holds the write back, naming TxA. The writer
+    // is younger than TxA, so wait-die decides (see ExpectedCodeForYoungerWriter).
     // TxA reads alice again — still 100 (the write never committed).
     // TxA commits → the writer can then proceed (when retried by the caller).
     // -----------------------------------------------------------------------
@@ -319,8 +335,8 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
         KvTransaction writer = await db.Transactions.BeginAsync(CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite);
         CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
             () => UpdateBalanceAsync(dbname, executor, writer, aliceId, 999L));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
-            "Write to a key locked by a Serializable+RW reader must fail with TransactionMustRetry");
+        Assert.AreEqual(ExpectedCodeForYoungerWriter(), ex?.Code,
+            "Write to a key locked by a Serializable+RW reader must fail with a retryable serialization error");
 
         await db.Transactions.RollbackAsync(writer);
 
@@ -338,7 +354,8 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
     // TxA (Serializable+RW) scans the full table — acquires a shared range lock
     // on the row key space [−∞, +∞].
     // A concurrent writer tries to insert a new row — the write-path phantom
-    // fence detects the shared range lock and returns MustRetry (TransactionMustRetry).
+    // fence detects the shared range lock and holds the insert back, naming TxA. The
+    // inserter is younger than TxA, so wait-die decides (see ExpectedCodeForYoungerWriter).
     // TxA scans again — still 2 rows (no phantom).
     // TxA commits → the insert can then retry successfully.
     // -----------------------------------------------------------------------
@@ -365,8 +382,8 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
                     { "name",    new(ColumnType.String,    "carol") },
                     { "balance", new(ColumnType.Integer64, 50L) },
                 }})));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
-            "Phantom insert into a Serializable+RW scan range must fail with TransactionMustRetry");
+        Assert.AreEqual(ExpectedCodeForYoungerWriter(), ex?.Code,
+            "Phantom insert into a Serializable+RW scan range must fail with a retryable serialization error");
 
         await db.Transactions.RollbackAsync(inserter);
 
@@ -620,4 +637,141 @@ public sealed class TestSerializableAnomalies : SharedNodeBaseTest
 
         Assert.AreEqual(111L, final, "the older writer's value must persist and the aborted one's must not");
     }
+
+    // -----------------------------------------------------------------------
+    // 10. Write skew after two scans resolves at once — no lock-wait deadline
+    //
+    // TxA and TxB both scan the whole table, so both hold a Shared range lock over every row. A
+    // read of one row by key is then covered by the transaction's own range lock and takes no point
+    // lock, so the UPDATE that follows has nothing to upgrade and goes straight to its set. Each set
+    // is held back by the other transaction's range lock. Kahuna names that transaction as the
+    // holder, and wait-die decides: TxB, the younger, fails at once with TransactionConflict, and
+    // TxA, the older, waits until TxB rolls back and then writes. Both orders of the two writes
+    // must end the same way.
+    // -----------------------------------------------------------------------
+
+    [Test]
+    public Task SerializableRW_WriteSkewAfterScans_OlderWritesFirst_YoungerAbortsAtOnce()
+        => AssertScanWriteSkewResolvesByAge(olderWritesFirst: true);
+
+    [Test]
+    public Task SerializableRW_WriteSkewAfterScans_YoungerWritesFirst_YoungerAbortsAtOnce()
+        => AssertScanWriteSkewResolvesByAge(olderWritesFirst: false);
+
+    private async Task AssertScanWriteSkewResolvesByAge(bool olderWritesFirst)
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor executor, string aliceId, string bobId) =
+            await SetupAccountsAsync();
+
+        KvTransaction txA = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadWrite);
+        KvTransaction txB = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadWrite);
+
+        // TxA scans first, so its session, and its wait-die age, starts first: TxA is older.
+        Assert.AreEqual(2, (await ScanAllAsync(dbname, executor, txA)).Count);
+        Assert.AreEqual(2, (await ScanAllAsync(dbname, executor, txB)).Count);
+        Assert.Less(txA.TransactionId.CompareTo(txB.TransactionId), 0, "TxA must be the older transaction");
+
+        // TxA's write of bob is held back by TxB's range lock, and TxA waits for it (older waits).
+        Task<UpdateResult>? writeA = olderWritesFirst
+            ? UpdateBalanceAsync(dbname, executor, txA, bobId, -50L)
+            : null;
+
+        // TxB's write of alice is held back by TxA's range lock, and TxB gives way (younger dies).
+        CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
+            () => UpdateBalanceAsync(dbname, executor, txB, aliceId, -50L));
+
+        // TransactionMustRetry here would mean the write waited out the lock-wait deadline.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
+            "the younger writer must fail at once by wait-die, not after the lock-wait deadline");
+
+        // In the other order TxA writes now, while TxB still holds its range lock, so it waits too.
+        writeA ??= UpdateBalanceAsync(dbname, executor, txA, bobId, -50L);
+
+        await db.Transactions.RollbackAsync(txB);
+
+        UpdateResult resultA = await writeA;
+        Assert.AreEqual(1, resultA.UpdatedRows, "the older writer must update the row once the younger one rolled back");
+        await db.Transactions.CommitAsync(txA);
+
+        KvTransaction verify = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadOnly);
+        long finalAlice = await ReadBalanceAsync(dbname, executor, verify, aliceId);
+        long finalBob   = await ReadBalanceAsync(dbname, executor, verify, bobId);
+        await db.Transactions.CommitAsync(verify);
+
+        Assert.AreEqual(100L, finalAlice, "the younger writer's value must not persist");
+        Assert.AreEqual(-50L, finalBob, "the older writer's value must persist");
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. The same write skew through SQL, on a STRING primary key
+    //
+    // Both transactions count the on-call rows with a full scan, and then each takes a different
+    // row off call. A string key reaches its row through a primary-key index entry, so the UPDATE
+    // reads and writes other keys than the accounts tests do. The younger writer must fail at
+    // once, and the older one must commit, in both orders.
+    // -----------------------------------------------------------------------
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task SerializableRW_WriteSkewAfterCountScans_StringKeySql_YoungerAbortsAtOnce(bool olderWritesFirst)
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
+
+        KvTransaction ddl = await db.Transactions.BeginAsync();
+        await executor.ExecuteDDLSQL(new ExecuteSQLTicket(txnState: ddl, database: dbname,
+            sql: "CREATE TABLE gm (handle STRING PRIMARY KEY, on_call BOOL)", parameters: null));
+        await db.Transactions.CommitAsync(ddl);
+
+        KvTransaction setup = await db.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(txnState: setup, database: dbname,
+            sql: "INSERT INTO gm (handle, on_call) VALUES ('alan', true), ('grace', true)", parameters: null));
+        await db.Transactions.CommitAsync(setup);
+
+        KvTransaction txA = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadWrite);
+        KvTransaction txB = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadWrite);
+
+        // TxA runs its first statement first, so TxA is older.
+        Assert.AreEqual(2L, await CountOnCallAsync(executor, dbname, txA));
+        Assert.AreEqual(2L, await CountOnCallAsync(executor, dbname, txB));
+        Assert.Less(txA.TransactionId.CompareTo(txB.TransactionId), 0, "TxA must be the older transaction");
+
+        Task<ExecuteNonSQLResult>? writeA = olderWritesFirst
+            ? TakeOffCallAsync(executor, dbname, txA, "grace")
+            : null;
+
+        CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
+            () => TakeOffCallAsync(executor, dbname, txB, "alan"));
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
+            "the younger writer must fail at once by wait-die, not after the lock-wait deadline");
+
+        writeA ??= TakeOffCallAsync(executor, dbname, txA, "grace");
+
+        await db.Transactions.RollbackAsync(txB);
+
+        Assert.AreEqual(1, (await writeA).ModifiedRows, "the older writer must update its row once the younger one rolled back");
+        await db.Transactions.CommitAsync(txA);
+
+        KvTransaction verify = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadOnly);
+        Assert.AreEqual(1L, await CountOnCallAsync(executor, dbname, verify),
+            "only the older writer's change must persist, so one row stays on call");
+        await db.Transactions.CommitAsync(verify);
+    }
+
+    private static async Task<long> CountOnCallAsync(CommandExecutor executor, string dbname, KvTransaction tx)
+    {
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(
+            txnState: tx, database: dbname, sql: "SELECT COUNT(*) AS n FROM gm WHERE on_call = true", parameters: null));
+        List<QueryResultRow> rows = await cursor.ToListAsync();
+        return rows[0].Row["n"].LongValue;
+    }
+
+    private static Task<ExecuteNonSQLResult> TakeOffCallAsync(CommandExecutor executor, string dbname, KvTransaction tx, string handle)
+        => executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+            txnState: tx, database: dbname, sql: $"UPDATE gm SET on_call = false WHERE handle = '{handle}'", parameters: null));
 }

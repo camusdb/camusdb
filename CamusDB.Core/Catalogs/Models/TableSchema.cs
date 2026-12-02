@@ -192,14 +192,88 @@ public sealed class TableSchema : IWriteShapeSource
     /// lock, and other table schemas may share it. A schema change never edits a published list: it
     /// publishes a new one through <see cref="ChangeIndexes"/> or one of the helpers built on it. A
     /// reader that took the list keeps a list that no longer changes.</para>
+    ///
+    /// <para>The list holds each index name one time, with letter case ignored, because every lookup of
+    /// an index by name ignores letter case. The schema changes keep that rule. A list that an earlier
+    /// version stored can break it: CREATE TABLE accepted two inline keys whose names differ only in
+    /// letter case. The table descriptor kept only the later definition, so writes maintained only that
+    /// one, and the earlier one has no entries for the rows of the table. The setter, which every
+    /// checkpoint load, every checkpoint write and every replay of a CREATE TABLE delta goes through,
+    /// removes the earlier definition. Each node reads the same stored list, so each node removes the
+    /// same definition, and the next checkpoint write of the table stores the list without it.
+    /// <see cref="TakeRemovedIndexNameCollisions"/> returns what was removed, for a warning.</para>
     /// </summary>
     public List<TableIndexSchema>? Indexes
     {
         get => Volatile.Read(ref indexes);
-        set => Volatile.Write(ref indexes, value);
+        set
+        {
+            List<TableIndexSchema>? kept = WithoutIndexNameCollisions(value, out List<TableIndexSchema>? removed);
+
+            if (removed is not null)
+                Volatile.Write(ref removedIndexNameCollisions, removed);
+
+            Volatile.Write(ref indexes, kept);
+        }
     }
 
     private List<TableIndexSchema>? indexes;
+
+    private List<TableIndexSchema>? removedIndexNameCollisions;
+
+    /// <summary>
+    /// The index definitions that the <see cref="Indexes"/> setter removed because a later definition in
+    /// the same list has the same name with letter case ignored, or null. Clears the record, so the caller
+    /// that logs it logs it one time. Not stored.
+    /// </summary>
+    internal List<TableIndexSchema>? TakeRemovedIndexNameCollisions() =>
+        Interlocked.Exchange(ref removedIndexNameCollisions, null);
+
+    /// <summary>
+    /// <paramref name="list"/> without each definition whose name, with letter case ignored, occurs again
+    /// later in the list. Returns <paramref name="list"/> itself, with no allocation, when no name occurs
+    /// twice. The quadratic scan has no allocation, and an index list is short.
+    /// </summary>
+    private static List<TableIndexSchema>? WithoutIndexNameCollisions(List<TableIndexSchema>? list, out List<TableIndexSchema>? removed)
+    {
+        removed = null;
+
+        if (list is null || list.Count < 2)
+            return list;
+
+        List<TableIndexSchema>? kept = null;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            bool hiddenByLater = false;
+
+            for (int j = i + 1; j < list.Count; j++)
+            {
+                if (string.Equals(list[i].Name, list[j].Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    hiddenByLater = true;
+                    break;
+                }
+            }
+
+            if (!hiddenByLater)
+            {
+                kept?.Add(list[i]);
+                continue;
+            }
+
+            if (kept is null)
+            {
+                kept = new List<TableIndexSchema>(list.Count - 1);
+                for (int k = 0; k < i; k++)
+                    kept.Add(list[k]);
+            }
+
+            (removed ??= []).Add(list[i]);
+        }
+
+        return kept ?? list;
+    }
 
     /// <summary>
     /// Publishes the index list that <paramref name="change"/> builds from the current one.

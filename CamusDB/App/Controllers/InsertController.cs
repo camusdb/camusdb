@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.Transactions;
@@ -38,7 +37,7 @@ public sealed class InsertController : CommandsController
 
             Log.LogRequestBody(logger, body);
 
-            InsertRequest? request = JsonSerializer.Deserialize<InsertRequest>(body, jsonOptions);
+            InsertRequest? request = ParseBody<InsertRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Insert request is not valid");
 

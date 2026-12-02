@@ -221,6 +221,25 @@ correct. A write that commits during the scan was checked by the statement that 
 that no violating row can appear behind the scan. A transaction that wrote the table before the
 `ALTER` started gets the retryable `CADB0502` at commit.
 
+### Renaming and dropping a checked column
+
+`ALTER TABLE … RENAME COLUMN a TO b` rewrites every CHECK that reads `a`, in the same schema change.
+The constraint keeps its name and stays enforced, and `SHOW CREATE TABLE` prints the new condition:
+
+```sql
+CREATE TABLE t (id INT64 PRIMARY KEY NOT NULL, a INT64 NOT NULL CHECK (a > 0));
+ALTER TABLE t RENAME COLUMN a TO b;
+INSERT INTO t (id, b) VALUES (1, -5);   -- CADB0303
+SHOW CREATE TABLE t;                    -- ... CONSTRAINT `t_a_check` CHECK (b > 0)
+```
+
+A new name that is a keyword is written in backquotes in the condition (``CHECK (`order` > 0)``).
+The auto-generated constraint name (`t_a_check`) does not change.
+
+`ALTER TABLE … DROP COLUMN` refuses a column that a CHECK reads, with `CADB0530` and the name of the
+constraint. Drop the constraint first. This matches the rule for a column of an index or a foreign
+key. PostgreSQL drops the constraint together with the column instead.
+
 ### Error code
 
 | Condition                              | Code       | HTTP |
@@ -228,6 +247,7 @@ that no violating row can appear behind the scan. A transaction that wrote the t
 | Row violates a CHECK                   | `CADB0303` | 400  |
 | Incompatible types in a CHECK          | `CADB0303` | 400  |
 | Invalid check at DDL (subquery/…)      | `CADB0400` | —    |
+| DROP COLUMN of a column a CHECK reads  | `CADB0530` | 409  |
 
 The message names the violated constraint: `new row violates check constraint "positive_price"`.
 
@@ -476,6 +496,7 @@ and doesn't parse them would silently disable enforcement.
 | `Catalogs/Models/CheckConstraintSchema.cs`, `TableSchema.cs`, `TableColumnSchema.cs` | schema model |
 | `Catalogs/Models/SchemaChangePayloads.cs`, `SchemaOp.cs`, `Catalogs/MetaJsonContext.cs` | replicated payloads + ops |
 | `Catalogs/CatalogsManager.cs` | fold/apply/persist, load-time AST re-parse |
+| `Catalogs/Apply/CheckConstraintColumnRules.cs` | rewrite on RENAME COLUMN, refusal and apply-time removal on DROP COLUMN |
 | `Commands/Executor/Models/SchemaDdlForwardRequests.cs`, `HttpSchemaDdlForwarder.cs`, `App/Controllers/SchemaDdlForwardController.cs` | follower→leader forwarding wire form |
 | `Commands/Executor/Controllers/RowInserter.cs`, `RowUpdater.cs` | enforcement call sites |
 | `Commands/Executor/Controllers/SchemaQuerier.cs` | `SHOW CREATE TABLE` rendering |
@@ -508,6 +529,7 @@ and doesn't parse them would silently disable enforcement.
 | Enforce-before-scan order, writes during the scan, removal on violation, job resume | `CommandsExecutor/TestRowConstraintValidationOrder.cs` |
 | Named / droppable NOT NULL | `CommandsExecutor/TestNotNullConstraints.cs` |
 | `SHOW CREATE TABLE` rendering | `CommandsExecutor/TestShowCreateTableRoundTrip.cs` |
+| RENAME / DROP COLUMN of a checked column, standalone and cluster | `CommandsExecutor/TestCheckConstraintColumnChanges.cs` |
 | NOT NULL reopen, date/type coercion, precedence & IN-list fidelity, per-operator NULL end-to-end, ALTER-reject-leaves-unchanged, forwarding-DTO round-trip | `CommandsExecutor/TestCheckConstraintsFixes.cs` |
 
 Changes to NULL semantics or to the condition renderer have a broad blast radius. The same applies to

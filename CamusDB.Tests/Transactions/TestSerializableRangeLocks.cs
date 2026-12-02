@@ -147,8 +147,10 @@ public sealed class TestSerializableRangeLocks
         CompositeColumnValue indexKey = new(new ColumnValue(ColumnType.Integer64, 10L));
         CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
             () => store.PutIndexEntry(inserter, IndexName, indexKey, rowId, unique: true));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
-            "PutIndexEntry into a bucket covered by a foreign shared range lock must fail with TransactionMustRetry");
+        // Kahuna holds the entry back and names the scanner. The inserter is younger and already wrote
+        // its row, so wait-die makes it give way at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
+            "PutIndexEntry into a bucket covered by an older transaction's shared range lock must fail at once with TransactionConflict");
 
         await mgr.RollbackAsync(inserter);
         await mgr.CommitAsync(scanner);
@@ -178,7 +180,8 @@ public sealed class TestSerializableRangeLocks
         CompositeColumnValue inKey = new(new ColumnValue(ColumnType.Integer64, 15L));
         CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
             () => store.PutIndexEntry(inserterIn, IndexName, inKey, rowIdIn, unique: true));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
+        // The inserter is younger than the scanner and already wrote its row, so it gives way at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
             "Insert within the bounded range must be blocked");
 
         await mgr.RollbackAsync(inserterIn);

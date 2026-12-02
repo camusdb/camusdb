@@ -945,7 +945,8 @@ internal sealed class QueryExecutor
     {
         TableDescriptor table = plan.Table;
         DatabaseDescriptor database = plan.Database;
-        HLCTimestamp readTs = plan.Ticket.TxnState.ReadTimestamp;
+        // The timestamp of the statement, so a remote span reads the view a local span reads.
+        HLCTimestamp readTs = plan.Ticket.TxnState.RemoteReadTimestamp;
         PartialAggregatePlan partialPlan = aggregateNode.PartialPlan!;
         NodeAst? filter = plan.ExecutionFilter;
 

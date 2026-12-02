@@ -188,7 +188,7 @@ internal sealed class TestTruncateCheckpointReplay : BaseTest
 
         // Retention expires and the collector reclaims the generation, record and all.
         KvTransaction tx = await db.Transactions.BeginAsync();
-        await catalogs.DeleteTableOrphanAsync(db, tableId, tx);
+        await catalogs.DeleteTableOrphanAsync(db, OrphanTableRecord.RetiredContentsId(tableId), tx);
         await db.Transactions.CommitAsync(tx);
 
         Assert.IsEmpty(await catalogs.LoadTableOrphansAsync(db));

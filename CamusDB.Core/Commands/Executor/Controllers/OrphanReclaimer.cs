@@ -303,26 +303,30 @@ internal sealed class OrphanReclaimer : IAsyncDisposable
             if (ct.IsCancellationRequested)
                 break;
 
-            foreach (OrphanTableRecord orphan in await ScanTableOrphansAsync(db.Id, ct).ConfigureAwait(false))
+            foreach (OrphanTableRecord scanned in await ScanTableOrphansAsync(db.Id, ct).ConfigureAwait(false))
             {
                 if (ct.IsCancellationRequested)
                     break;
                 
-                if (!IsExpired(orphan.DroppedAt, now))
+                if (!IsExpired(scanned.DroppedAt, now))
                     continue;
 
                 if (!await sharedNode.AmILeaderForKeyAsync(registry.RegistryBucket, ct).ConfigureAwait(false))
                     return reclaimed; // leadership lost mid-sweep
 
-                string fenceId = RegistryDropMarkers.TableFenceId(db.Id, orphan.TableId);
+                string fenceId = RegistryDropMarkers.TableFenceId(db.Id, scanned.TableId);
                 if (!await registry.DropMarkers.AcquireDropIntentAsync(fenceId).ConfigureAwait(false))
                     continue; // a relink or another reclaimer holds the fence
 
                 try
                 {
-                    // Re-confirm the orphan record still exists under the fence.
-                    if (!await TableOrphanExistsAsync(db.Id, orphan.TableId, ct).ConfigureAwait(false))
-                        continue; // reclaimed meanwhile
+                    // Read the record again under the fence and act on that copy. It is gone when a relink
+                    // or another reclaimer finished it, and it carries a relink target that a recovery wrote
+                    // after the scan. A deferred drop can also move a record of retired contents with an
+                    // old key and write its own, newer record at that key; the next sweep takes each one.
+                    OrphanTableRecord? orphan = await ReadTableOrphanAsync(db.Id, scanned.TableId, ct).ConfigureAwait(false);
+                    if (orphan is null || orphan.Kind != scanned.Kind || !IsExpired(orphan.DroppedAt, now))
+                        continue;
 
                     if (orphan.Kind == OrphanKind.RetiredContents)
                     {
@@ -361,7 +365,7 @@ internal sealed class OrphanReclaimer : IAsyncDisposable
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    logger.LogWarning(ex, "Failed to reclaim orphaned table id {TableId} in database {DbId}", orphan.TableId, db.Id);
+                    logger.LogWarning(ex, "Failed to reclaim orphaned table id {TableId} in database {DbId}", scanned.TableId, db.Id);
                 }
                 finally
                 {
@@ -404,11 +408,11 @@ internal sealed class OrphanReclaimer : IAsyncDisposable
             && await RelationReadsStorageAsync(dbId, target, retiredStorageId, ct).ConfigureAwait(false))
         {
             // Recovered: the storage belongs to a live relation now, so only the record is stale.
-            await DeleteTableOrphanRecordAsync(dbId, orphan.TableId, ct).ConfigureAwait(false);
+            await databaseDropper.DeleteRetiredContentsRecordAsync(sharedNode.Kahuna, dbId, orphan, ct).ConfigureAwait(false);
             return false;
         }
 
-        if (await databaseDropper.PurgeRetiredContentsAsync(sharedNode.Kahuna, dbId, retiredStorageId, ct).ConfigureAwait(false))
+        if (await databaseDropper.PurgeRetiredContentsAsync(sharedNode.Kahuna, dbId, orphan, ct).ConfigureAwait(false))
         {
             if (logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation(
@@ -468,8 +472,18 @@ internal sealed class OrphanReclaimer : IAsyncDisposable
         return orphans;
     }
 
-    private async Task<bool> TableOrphanExistsAsync(string dbId, string tableId, CancellationToken ct) =>
-        await KeyExistsAsync($"{dbId}/meta/orphan:{tableId}", ct).ConfigureAwait(false);
+    private async Task<OrphanTableRecord?> ReadTableOrphanAsync(string dbId, string tableId, CancellationToken ct)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await sharedNode.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, $"{dbId}/meta/orphan:{tableId}", -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, ct).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(type);
+
+        if (type != KeyValueResponseType.Get || entry?.Value is not { Length: > 0 } bytes)
+            return null;
+
+        return MetaJsonSerializer.Deserialize(bytes, MetaJsonContext.Default.OrphanTableRecord);
+    }
 
     private async Task<bool> MetaTableExistsAsync(string dbId, string tableId, CancellationToken ct) =>
         await KeyExistsAsync($"{dbId}/meta/table:{tableId}", ct).ConfigureAwait(false);

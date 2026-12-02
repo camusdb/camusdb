@@ -233,11 +233,13 @@ internal sealed class TableIndexAdder
         if (ticket.IncludeColumns.Length == 0)
             return;
 
-        HashSet<string> keyColumns = new(StringComparer.Ordinal);
+        // Column names ignore letter case, as the lookup below does, so INCLUDE (V) on a key column v
+        // is refused and does not store the column twice.
+        HashSet<string> keyColumns = new(StringComparer.OrdinalIgnoreCase);
         foreach (ColumnIndexInfo keyColumn in ticket.Columns)
             keyColumns.Add(keyColumn.Name);
 
-        HashSet<string> seenIncludes = new(StringComparer.Ordinal);
+        HashSet<string> seenIncludes = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (string includeName in ticket.IncludeColumns)
         {

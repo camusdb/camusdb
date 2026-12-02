@@ -92,8 +92,9 @@ says. To move data to the other mode, dump it and reimport it into a new cluster
 the inference reads the node's local copy of the range map. A node restores this copy from its WAL
 when it starts. A node that joins such a cluster with an empty data directory, before any existing
 node has started the new version, does not have a copy yet and would record hash. If that happens, a
-node with the flag off returns an error when a statement opens a table that is stored under key-range
-routing. This means that the mismatch shows at the first statement and no wrong answer is served.
+node with the flag off returns `CADB0099` (`InvalidInternalOperation`, HTTP 500) when a statement opens
+a table that is stored under key-range routing. This means that the mismatch shows at the first
+statement and no wrong answer is served.
 
 ### Partition count
 
@@ -238,8 +239,10 @@ the shape of the key space, and the splitter's decisions are not visible there.
 - **It does not delete the old copy.** The source's rows for `[K, E)` are left on disk, unreachable
   through routing. Compaction reclaims them later.
 - **It carries live range locks with it.** A lock held over a range that divides is clamped to each
-  child and re-confirmed there. A transaction that held a lock before the split is protected in both
-  children afterwards. It does not have to re-acquire anything or notice that the split happened.
+  child and re-confirmed there. Other transactions still conflict with it in both children. The
+  holder cannot commit on a lock that moved: the coordinator refuses the commit when a key that the
+  transaction locked now routes to another partition. The client gets `CADB0502` with the reason
+  `LostLock` (`... its key now routes to partition N`) and replays the transaction from `BEGIN`.
 - **It does not stop for a lock holder.** A range divides underneath a foreign range lock and does not
   wait for it.
 
@@ -253,8 +256,9 @@ to the wrong owner. Two distinct refusals can occur, and both are safe to replay
 - **`CADB0504` (must retry)** — the routing generation changed under the write, or the range was
   quiesced. No data was written. The store absorbs most of these internally.
 - **`CADB0502` (conflict)** — the transaction's writes fall in a range another transaction has
-  locked. This includes the exclusive lock a split takes over the half it is moving. The transaction
-  is aborted and none of its writes were applied. Replay it from `BEGIN`.
+  locked. This includes the exclusive lock a split takes over the half it is moving. A transaction
+  whose own lock moved with the split gets it at `COMMIT`. The transaction is aborted and none of its
+  writes were applied. Replay it from `BEGIN`.
 
 Single-statement (autocommit) work replays both automatically, up to a bound — see
 [serializable-retry-contract.md](serializable-retry-contract.md). An explicit multi-statement

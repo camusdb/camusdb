@@ -7,7 +7,6 @@
  */
 
 using CamusDB.Core;
-using System.Text.Json;
 using CamusDB.App.Models;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core.CommandsExecutor;
@@ -33,7 +32,7 @@ public sealed class DropDatabaseController : CommandsController
             using StreamReader reader = new(Request.Body);
             string body = await reader.ReadToEndAsync(HttpContext.RequestAborted);
 
-            DropDatabaseRequest? request = JsonSerializer.Deserialize<DropDatabaseRequest>(body, jsonOptions);
+            DropDatabaseRequest? request = ParseBody<DropDatabaseRequest>(body);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "DropDatabase request is not valid");
 
@@ -49,12 +48,10 @@ public sealed class DropDatabaseController : CommandsController
         {
             LogCommandFailure(e);
 
-            return new JsonResult(new DropDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = 500 };
+            return new JsonResult(new DropDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = CamusDBErrorCodes.GetHttpStatus(e.Code) };
         }
         catch (Exception e)
         {
-            Console.WriteLine("{0}: {1}\n{2}", e.GetType().Name, e.Message, e.StackTrace);
-
             return new JsonResult(new DropDatabaseResponse("failed", UnclassifiedErrorCode, LogUnclassifiedFailure(e))) { StatusCode = 500 };
         }
     }

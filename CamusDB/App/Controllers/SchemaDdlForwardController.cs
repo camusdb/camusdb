@@ -288,7 +288,8 @@ public sealed class SchemaDdlForwardController : CommandsController
         if (clusterNode is null)
             return NotLeaderDdl();
 
-        clusterNode.RecordRemoteSchemaAck(req.Database, req.NodeEndpoint, req.AppliedSchemaVersion);
+        clusterNode.RecordRemoteSchemaAck(
+            req.Database, req.NodeEndpoint, SchemaAckWire.Read(req.AppliedSchemaVersion, req.AppliedVersion, req.UnsettledFences));
 
         try
         {
@@ -333,13 +334,15 @@ public sealed class SchemaDdlForwardController : CommandsController
         if (clusterNode is null)
             return new JsonResult(new SchemaAppliedProbeResponse { Status = "failed" }) { StatusCode = (int)HttpStatusCode.ServiceUnavailable };
 
-        long? applied = clusterNode.GetLocalSchemaApplied(req.Database);
+        SchemaAckReport? applied = clusterNode.GetLocalSchemaReport(req.Database);
 
         return new JsonResult(new SchemaAppliedProbeResponse
         {
             Status = "ok",
             Open = applied is not null,
-            AppliedSchemaVersion = applied ?? 0,
+            AppliedSchemaVersion = applied?.SettledVersion ?? 0,
+            AppliedVersion = applied?.AppliedVersion,
+            UnsettledFences = applied is { } report ? SchemaAckWire.ToMessages(report.UnsettledFences) : null,
         });
     }
 

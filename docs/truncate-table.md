@@ -23,11 +23,11 @@ TRUNCATE TABLE orders;
 
 -- The previous contents are retained and recoverable for the retention window.
 SHOW ORPHAN TABLES;
--- id | kind             | former_name | dropped_at | expires_at
--- A0 | retired contents | orders      | …          | …
+-- id         | kind             | former_name | dropped_at | expires_at
+-- A0~retired | retired contents | orders      | …          | …
 
 -- Bring the previous contents back as a separate table.
-CREATE TABLE orders_before_truncate RELINK TO 'A0';
+CREATE TABLE orders_before_truncate RELINK TO 'A0~retired';
 ```
 
 ---
@@ -149,7 +149,7 @@ SHOW ORPHAN TABLES;
 
 | Column | Meaning |
 |--------|---------|
-| `id` | The retired key-space's id — the value `RELINK TO` takes. |
+| `id` | The retired key-space's id followed by `~retired` — the value `RELINK TO` takes. |
 | `kind` | `retired contents` for a truncate, `dropped table` for a drop. |
 | `former_name` | The table the contents belonged to. For retired contents, that table is the **live table** that was truncated. |
 | `dropped_at` | When the contents were retired. |
@@ -158,7 +158,7 @@ SHOW ORPHAN TABLES;
 Recovering publishes the retained rows as a **separate, new table**.
 
 ```sql
-CREATE TABLE orders_before_truncate RELINK TO 'A0';
+CREATE TABLE orders_before_truncate RELINK TO 'A0~retired';
 ```
 
 The recovered table gets a **fresh relation id** and reads the retired key-space. It needs a fresh id. On a
@@ -167,6 +167,11 @@ Reusing that id would create a second name for a live relation.
 
 The original table is untouched by the recovery. Its id and name are the same, and it contains
 whatever was written into it after the truncate.
+
+A `DROP TABLE` of the truncated table keeps both sets of rows. `SHOW ORPHAN TABLES` then lists the
+dropped table under its own id (`A0`, kind `dropped table`) and the retired contents under
+`A0~retired`. Each one is recovered with its own id. Retired contents that an earlier version of CamusDB
+recorded are listed with no suffix: pass the id exactly as the listing shows it.
 
 Once the retention window (`orphan_retention_ms`) elapses, the background collector purges the
 retired rows together with their index entries and metadata. After that, recovery is no longer possible.

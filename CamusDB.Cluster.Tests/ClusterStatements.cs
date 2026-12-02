@@ -75,6 +75,33 @@ internal static class ClusterStatements
         }
     }
 
+    /// <summary>
+    /// Gives each node the row count <paramref name="rows"/> for <paramref name="table"/>, so the join
+    /// planner picks the same build side on every node.
+    ///
+    /// <para>A node loads the row count of a table in the background, at its first plan of the table.
+    /// A node that did not write the rows, and loads before the writer stores its count, then holds a
+    /// count of zero. The planner of that node builds the hash table on the table and probes the other
+    /// input, and such a join cannot run as a broadcast probe.</para>
+    ///
+    /// <para>One query opens the table on each node and starts the load of its row count. The seed
+    /// waits for that load, because a load that ends after the seed replaces it.</para>
+    /// </summary>
+    internal static async Task SeedRowCountOnAllNodesAsync(InProcessSchemaCluster cluster, string db, string table, long rows)
+    {
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            await QueryAsync(node, db, $"SELECT * FROM {table} LIMIT 1");
+
+            TableDescriptor descriptor = await node.Database!.TableDescriptors[table];
+
+            for (int attempt = 0; attempt < 100 && node.Executor.Statistics.GetRowCountEstimate(node.Database, descriptor) is null; attempt++)
+                await Task.Delay(50);
+
+            node.Executor.Statistics.SeedRowCountForTesting(node.Database, descriptor, rows);
+        }
+    }
+
     /// <summary>Counts the stored keys under <paramref name="prefix"/> in one key space, with a plain read of the latest committed keys.</summary>
     internal static async Task<int> CountKeysAsync(DatabaseDescriptor database, string keySpace, string prefix)
     {

@@ -271,6 +271,22 @@ public sealed class TestCompiledRowCodec
         }));
     }
 
+    /// <summary>An object id element is stored in the 12 bytes of a scalar id, and reads back in its canonical text.</summary>
+    [Test]
+    public void RoundTrip_IdArray_WithNullElementAndEmpty()
+    {
+        CompiledRowCodec codec = CodecFor(0, Col("arr", ColumnType.Array, ColumnType.Id));
+
+        AssertRoundTrip(codec, ValueSlot.FromArray(ColumnType.Id, System.Array.Empty<ValueSlot>()));
+        AssertRoundTrip(codec, ValueSlot.FromArray(ColumnType.Id, new[]
+        {
+            ValueSlot.FromId("507f1f77bcf86cd799439011"),
+            ValueSlot.Null,
+            ValueSlot.FromId("000000000000000000000000"),
+            ValueSlot.FromId("ffffffffffffffffffffffff"),
+        }));
+    }
+
     [Test]
     public void RoundTrip_BoolArray()
     {

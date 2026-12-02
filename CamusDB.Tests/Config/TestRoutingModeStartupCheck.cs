@@ -217,7 +217,8 @@ public sealed class TestRoutingModeStartupCheck : BaseTest
             await foreach (QueryResultRow _ in cursor) { }
         })!;
 
-        Assert.That(e.Code, Is.EqualTo(CamusDBErrorCodes.InvalidConfig));
+        // A server fault, not a caller error: the request cannot fix this node's configuration.
+        Assert.That(e.Code, Is.EqualTo(CamusDBErrorCodes.InvalidInternalOperation));
         Assert.That(e.Message, Does.Contain("'items' is stored under key-range routing"));
 
         await hashEngine.CloseDatabase(new CloseDatabaseTicket(dbname));

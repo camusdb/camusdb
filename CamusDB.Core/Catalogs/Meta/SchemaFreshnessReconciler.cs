@@ -51,10 +51,13 @@ internal static class SchemaFreshnessReconciler
     /// fresh checkpoint snapshot when memory is behind. Returns true only when a newer snapshot was
     /// installed. Safe to call concurrently: a per-descriptor gate makes the check single-flight,
     /// and <paramref name="cooldownMs"/> additionally rate-limits repeated probes (0 disables the
-    /// cooldown but keeps the single-flight gate).
+    /// cooldown but keeps the single-flight gate). <paramref name="cancellationToken"/> ends the
+    /// probe and the snapshot load, which wait for a partition leader; the install under the schema
+    /// lock does not observe it, so a cancelled call never leaves a half-installed schema.
     /// </summary>
     internal static async Task<bool> TryReconcileAsync(
-        DatabaseDescriptor database, long cooldownMs, ILogger<ICamusDB> logger)
+        DatabaseDescriptor database, long cooldownMs, ILogger<ICamusDB> logger,
+        CancellationToken cancellationToken = default)
     {
         // The reload replaces the shared schema. A statement of a transaction with a private schema can
         // reach this after a name miss, and the reload must not land on that private copy.
@@ -65,7 +68,7 @@ internal static class SchemaFreshnessReconciler
 
         try
         {
-            long? persisted = await SchemaLoader.TryReadPersistedVersionAsync(database).ConfigureAwait(false);
+            long? persisted = await SchemaLoader.TryReadPersistedVersionAsync(database, cancellationToken).ConfigureAwait(false);
             if (persisted is null || persisted.Value <= database.Schema.SchemaVersion)
                 return false;
 
@@ -77,7 +80,7 @@ internal static class SchemaFreshnessReconciler
             // and holding it across KV reads stalls the schema partition. The price is that a live
             // apply can advance memory while the snapshot loads; the re-check under the lock below
             // resolves that race monotonically.
-            SchemaSnapshot snapshot = await SchemaLoader.LoadSnapshotAsync(database).ConfigureAwait(false);
+            SchemaSnapshot snapshot = await SchemaLoader.LoadSnapshotAsync(database, cancellationToken).ConfigureAwait(false);
 
             List<string>? invalidatedTableIds = null;
             long staleVersion;
@@ -142,6 +145,12 @@ internal static class SchemaFreshnessReconciler
             // have acked were never delivered here.
             database.ObserveSchemaEntryHead(snapshot.SchemaVersion);
             database.PublishSchemaApplied(snapshot.SchemaVersion);
+
+            // The reload can hold the schema changes of transactions whose publish this node missed. Their
+            // commit timestamps are not in the checkpoint, so the local clock stands in for them, and a
+            // read statement that runs across the reload starts again.
+            database.RaiseSchemaSnapshotFloor(Kommander.Time.HLCTimestamp.Zero);
+            database.NoteChangeSetActivity(relationNames: null);
 
             logger.LogWarning(
                 "Schema for database '{Db}' was stale on this node (memory at {OldVersion}, checkpoint at {NewVersion}); " +

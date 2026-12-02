@@ -562,14 +562,39 @@ stack a third version onto a cluster where some node is still on version N-1.
 > two-version bound for bounded DDL latency — paired with a **catch-up fence** so a lagging minority
 > node never serves results against a stale schema. The full contract is **§6.3**.
 
-Implemented by `SchemaAckTracker` (per-db `{node → NodeAck{Version, LastSeen}}`):
+Implemented by `SchemaAckTracker` (per-db `{node → NodeAck{Report, LastSeen}}`):
 
-- `RecordApplied(db, node, version)` is called by the apply path on every node and takes the
-  `Math.Max` of the existing and new version. **It also refreshes `LastSeen` on every call**,
-  even an idempotent re-apply of the same version — so an apply is itself the interim liveness
-  signal.
-- `WaitForAllLiveAsync(db, version, timeout, getLiveMembers, liveNodeLease, ct)` polls until
-  every endpoint returned by `getLiveMembers()` has acked `version`, or throws on timeout.
+- `RecordApplied(db, node, report)` is called by the apply path on every node. A report
+  (`SchemaAckReport`) holds the version the node applied and the node's write-shape fences that still
+  wait for commits in flight (§9.1). Reports of one node merge in any order: the higher applied
+  version is the newer report, and of two reports with the same applied version the fences that both
+  name are the ones that still wait. **It also refreshes `LastSeen` on every call**, even an
+  idempotent re-apply of the same version — so an apply is itself the interim liveness signal.
+- `WaitForAllLiveAsync(db, version, timeout, getLiveMembers, liveNodeLease, ct, scope)` waits until
+  every endpoint returned by `getLiveMembers()` has acked `version` in the scope the caller names, or
+  returns a timeout.
+
+**A node reports the applied version at once, and a gate names what else it needs.** A node that
+applied a version uses it for every new statement, and that is all the proposal barrier asks for
+(`SchemaAckScope.Applied`). A commit in flight that was planned before the version concerns only a
+reader of the tables it wrote, and that reader asks for the fences:
+
+| Scope | Asks of each live node | Used by |
+| --- | --- | --- |
+| `Applied` | the version is applied | the proposal barrier above; the last step of an index drop; the confirmation of a publish that another party proposed |
+| `FenceOfVersion` | applied, and the fence of that same version ended | the post-commit gate of an entry |
+| `ForTables(ids)` | applied, and no fence at or below the version covers one of the tables | the wait before a backfill, a fill or a validation pass; the purge of dropped data; the post-commit gate of a `PendingChangeSet` (§9.2) |
+| `EveryFence` | applied, and no fence at or below the version waits | the default of `WaitForSchemaAcksAsync`; a purge record that names no table |
+
+The applied version is never held back for a fence. A commit whose coordinator died, and whose client
+does not ask again, has no outcome until its session can no longer be alive (§9.1). A node that held
+back the applied version for that time acknowledged no later version either, so the barrier refused
+every schema change of the database, the abort of a pending change set included, and the tables of
+that change set stayed closed to every statement.
+
+In a cluster with nodes of an older build, a node sends the old ack field with the highest version it
+applied with no fence at or below it, which is what the older build reads, and a message without the
+new fields is read as a report with no fence.
 
 **Live membership comes from Raft.**
 `EmbeddedKahuna.GetLiveSchemaNodes()` supplies the live set, and the lease controls which Raft
@@ -870,6 +895,17 @@ To scale to databases with many tables, metadata is stored per object, not as on
 {db}/meta/purge:sequence~{sequenceId}   → DeferredPurgeRecord — the Kahuna counter of a
                                           sequence that a drop outside a transaction
                                           removed (§9.2)
+{db}/meta/orphan:{tableId}              → OrphanTableRecord — a table that a deferred DROP
+                                          TABLE kept for RELINK until the orphan collector
+                                          reclaims it, or the contents that a REFRESH of a
+                                          materialized view replaced, under their storage id
+{db}/meta/orphan:{storageId}~retired    → OrphanTableRecord — the contents that a TRUNCATE
+                                          retired, or that a REFRESH replaced in the storage
+                                          whose id is the view's own id (a view created WITH
+                                          NO DATA, or one that a RELINK brought back). There
+                                          the storage id is the live relation's id, so the
+                                          suffix keeps the record apart from the relation
+                                          and from the record of a later deferred drop
 {db}/meta/system                        → SystemSchema — LEGACY index storage, read-only;
                                           only migrated from on load (see §7.3)
 ```
@@ -1491,9 +1527,10 @@ somebody decides it adds nothing.
 
 The drop of a table stamps it too. The version pin refuses a commit that reaches its gate after the
 apply, but a commit that passed the gate before the apply can still land in the dropped table's key
-spaces, and a drop without retention purges those key spaces. The stamp makes the node's ack wait for
-such commits, and the purge waits for every live node's ack (§9.2, data removal), so no commit lands
-after the purge verified the key spaces empty. A refused drop removes nothing and stamps nothing.
+spaces, and a drop without retention purges those key spaces. The stamp makes the node report a fence
+on the table until such commits ended, and the purge waits until every live node reports the drop
+applied with no fence on the table (§9.2, data removal), so no commit lands after the purge verified
+the key spaces empty. A refused drop removes nothing and stamps nothing.
 
 **A validation scan must come after the enforcement.** The fence only refuses
 writes that were planned before the stamp. A write planned and committed between a scan and a later
@@ -1513,20 +1550,32 @@ Limits of the fence:
   waited for. If that node is alive, cut off from the schema leader only, and still able to commit to
   data partitions, a write it planned before the change can land after the backfill. The strict lease
   (`schema_ack_live_node_lease_ms: -1`) closes this at the price of DDL that stalls on a dead node.
-- **A commit with an unknown outcome blocks DDL on its table, for a bounded time.** A commit that
-  returned the non-terminal `CADB0509` stays in flight until the client resumes it. The node withholds
-  its ack, and the DDL fails at the gate timeout rather than read the table too early. The node stops
-  waiting when the transaction is older than the session ceiling plus the coordinator's reclaim grace
-  (`KahunaSessionLifetime`, 330 s by default): past that age nothing the session started can still
-  arrive. Acks leave in version order, so until then the node acknowledges no later schema version
-  either.
+- **A commit with an unknown outcome blocks the schema changes that read its table, for a bounded
+  time.** A commit that returned the non-terminal `CADB0509` stays in flight until the client resumes
+  it. This is the usual state of a commit whose coordinator node died or was cut off during the commit.
+  The node reports the schema version as applied and reports the commit as a fence on the tables it
+  wrote (§6.2). A change that must read one of those tables fails at the gate timeout rather than read
+  too early: an index build, a column fill, a constraint validation, the purge of dropped data, and the
+  `COMMIT` of a transaction whose schema changes touch the table, which is refused with a retryable
+  code and whose change set is aborted. Every other schema change of the database runs, and so does
+  every statement on the table.
+  The node drops the fence when the commit has an outcome, or when the transaction is older than the
+  session ceiling plus the coordinator's reclaim grace (`KahunaSessionLifetime`): past that age nothing
+  the session started can still arrive. The ceiling is the larger of `kahuna.max_transaction_timeout_ms`
+  (300 s) and `max_serializable_transaction_lifetime_ms` (1 hour by default), and the grace is 30 s, so
+  the bound is 3,630 s with the default settings and 330 s when the serializable lifetime is 300 s or
+  less. A positive `abandoned_transaction_release_after_ms` replaces the derived age. Kahuna answers a
+  commit whose session is lost and whose transaction record does not exist as unresolved for as long as
+  it is asked, so no retry of the commit shortens this wait.
 - **A freshness reload (§6.4) retires every `TableSchema` instance**, so each transaction that wrote
   a table before the reload is refused at commit. The node missed deltas, and nothing says what the
   transaction lacks.
 
-Tests: `TestSchemaChangeSpanningTransactions` (single node and shared node) and
+Tests: `TestSchemaChangeSpanningTransactions` (single node and shared node),
 `CamusDB.Cluster.Tests/TestClusterSchemaChangeSpanningTransactions` (the transaction on a follower,
-the change on the leader).
+the change on the leader), `CamusDB.Cluster.Tests/TestClusterSchemaChangeBesideUnsettledCommit` (a
+commit with no outcome on one node, and the schema changes that run and do not run beside it) and
+`TestSchemaAckScopes` (the report, its merge, and each scope of the gate).
 
 ### 9.2 Schema changes inside an explicit transaction
 
@@ -1750,13 +1799,16 @@ needs `ALTER` on the child and `SELECT` on the parent, and the `SELECT` was chec
    delta changes, and every table that a foreign key of a created table references. While a change set
    is pending, the apply refuses every other schema change of the database with the retryable `CADB0504`.
 4. The pending apply fences the affected tables on every node. It stamps their write shape, so a writer
-   that planned against the old shape is refused at its commit, and its acknowledgement waits for the
-   commits in flight that wrote one of them. A new statement that opens an affected table waits in
-   `TableOpener` until the change set is published or aborted, then resolves the name again. The commit
-   goes on only when **every live node** acknowledged the pending entry, with no quorum backstop (§6.3).
-   A node that does not answer within the gate timeout refuses the commit with the retryable `CADB0504`, and
-   so does a schema log with no leader. The KV commit never starts after that, so a replay is safe also when
-   the pending entry still lands in the log: the resolver aborts it.
+   that planned against the old shape is refused at its commit, and the node reports the commits in
+   flight that wrote one of them as a fence on those tables until they ended (§6.2). A new statement that
+   opens an affected table waits in `TableOpener` until the change set is published or aborted, then
+   resolves the name again. The commit goes on only when **every live node** reported the pending entry
+   applied and no fence on an affected table, with no quorum backstop (§6.3). A node that does not answer
+   within the gate timeout, or whose fence still waits then, refuses the commit with the retryable
+   `CADB0504`, and so does a schema log with no leader. The KV commit never starts after that, so a replay
+   is safe also when the pending entry still lands in the log: the resolver aborts it. The abort and the
+   publish are proposed once every live node applied the pending entry, whatever fence waits, so a commit
+   with no outcome on an affected table refuses the transaction and cannot keep the change set pending.
 5. Drop the transaction's write-shape pins (the check before step 3 and the base-version check cover
    them) and commit the transaction in KV. The rows, the decision key and the layouts land together.
 6. After a commit, propose `PublishChangeSet` and wait for every live node to acknowledge it, also with no
@@ -1776,6 +1828,43 @@ new foreign key is not in the shared foreign-key graph, and a read could use an 
 drops. A row of the transaction that a statement which started before the fence meets decodes through
 its history key, which committed with the row. `TableOpener` gives every table a history loader, also a
 table created in this process.
+
+**A read sees the transaction as a whole or not at all.** The KV commit has a timestamp `C`, and a
+SELECT reads rows at its snapshot `T`. It must bind the schema from before the transaction when
+`T < C`, and the published schema when `T ≥ C`. Waiting at the fence is not enough for that: a SELECT
+that took `T` before the KV commit, waited and went on read the published schema over the old rows (a
+renamed table with its old row, a recreated table with no rows), and one that took `T` after the KV
+commit read the new rows through a view body from before it. Three things keep a SELECT on one side:
+
+- The publish entry carries `C`. Before a node installs the published schema it raises the snapshot
+  floor of the database to `C` and moves its clock past it
+  (`DatabaseDescriptor.RaiseSchemaSnapshotFloor`), so every snapshot the node takes afterwards shows the
+  transaction's rows. A publish that the resolver proposes does not know `C`; a node then uses the
+  reading of its own clock.
+- A pending change set names the views it changes (`PendingSchemaChangeSet.AffectedViewNames`), since
+  no table open meets a view. A SELECT that expanded one of them waits for the change set to end.
+- A SELECT runs as attempts (`ConsistentSelectCursor`). An attempt reads a counter that moves when the
+  node applies a pending entry, a publish or an abort, takes its snapshot at or above the floor, expands
+  its views, binds and plans. It reads the counter again after the plan and after the first row. When
+  the counter moved for a change set of a relation the statement reads, or the attempt waited for a
+  view, the attempt is dropped and made again with a new snapshot. The node keeps the relation names of
+  its last 1,024 such entries (`ChangeSetActivityLog`; a pending change set lists them in
+  `PendingSchemaChangeSet.AffectedRelationNames`), and the statement compares them with the names in
+  its tree after view expansion. A change set of other relations leaves the attempt alone, so a long
+  scan finishes while transactions change the schema of other tables. A dropped attempt leaves nothing
+  in the transaction: its statement snapshot ends and the schema versions it pinned are removed
+  (`KvTransaction.RemoveSchemaPinsSince`). With no change set in sight this
+  costs two reads of the counter. A statement that is made again 8 times ends with the retryable
+  `CADB0504`.
+
+This covers a SELECT whose snapshot the server picks: an autocommit SELECT and a statement of a Read
+Committed transaction. Limits: a transaction pinned to one snapshot and `AS OF SYSTEM TIME` keep their
+snapshot and behave as before; a statement is not checked after its first row; a function that a change
+set replaces is not covered; a statement is made again for each change set of a relation it reads that
+lands before its first row, so a long scan of a table whose schema transactions change every few
+hundred milliseconds can end with `CADB0504`; and the argument needs that the clock of the reading node is not ahead of
+the clock that stamps the commit by more than the time between the announcement and the KV commit.
+Tests: `CamusDB.Cluster.Tests/TestClusterReadsBesideCommittingSchemaChange`.
 
 **The publish is one step.** The deltas apply to a copy of the schema in which only the affected tables
 are copied; the copy's table, view and sequence maps are then installed into the live schema
@@ -1882,15 +1971,18 @@ are these:
   after the delta applied is logged, and the drop is reported, because the table is gone from the schema.
   A refusal of the delta is reported as the refusal.
 - **No commit lands behind the purge.** The apply of a `DropTable` delta stamps the write shape of the
-  dropped table (§9.1), so a node acknowledges the drop only after its commits that passed their gate
+  dropped table (§9.1), so a node reports a fence on the table until its commits that passed their gate
   before the apply ended, and a commit planned before it is refused. A node that has not applied the drop
-  still commits into the table. So a run removes the data of a record only after every live node
-  acknowledged its version, and leaves the record for a later sweep otherwise.
+  still commits into the table. So a run removes the data of a record only after every live node reported
+  its version applied with no fence on the record's table, and leaves the record for a later sweep
+  otherwise.
 - **The purge removes one storage generation.** It deletes the key spaces, the key-space catalog and the
-  rewrite cursor of the record's storage id, and the statistics and the meta key of the relation. An
-  orphan record or a key-space catalog filed under the relation id is left when the storage id differs:
-  after a first `TRUNCATE` it belongs to the retired generation, or, after a `RELINK` of that generation,
-  to another relation. The orphan collector reclaims a retired generation as usual.
+  rewrite cursor of the record's storage id, and the statistics and the meta key of the relation. A
+  key-space catalog filed under the relation id is left when the storage id differs: after a first
+  `TRUNCATE` it belongs to the retired generation, or, after a `RELINK` of that generation, to another
+  relation. The orphan record of the retired generation has its own id (`{storageId}~retired`), and the
+  orphan collector reclaims that generation as usual. A record of retired contents that an older version
+  wrote at the relation id is also left.
 - **`DROP DATABASE` reads the pending records.** In a branch database a dropped inherited table has no
   key-space catalog of its own, so the purge record is the only thing that names its branch-local rows.
   The database purge collects the key spaces and counters that pending records name, and deletes the meta
@@ -2221,8 +2313,9 @@ on an older layout decode with their own version and read `age` with current vis
 - **Auto-retry on schema-version conflict.** A DML/read transaction whose pin is invalidated by a
   concurrent `ALTER` is refused with the retryable `CADB0502` (§9); the client replays it. The
   server does not yet replay it transparently against the new version.
-- **Staged `DROP INDEX`.** Drops are a single delta; an online-safe
-  `Public → WriteOnly → DeleteOnly → Absent` drop is a possible future refinement.
+- ~~**Staged `DROP INDEX`.**~~ **Implemented.** A drop outside a transaction takes the index
+  `Public → WriteOnly → DeleteOnly → Absent`, one acknowledged step at a time, and purges its entries
+  in the background (§7.3).
 - **Backfill cost under load.** A staged backfill writes the entries of a batch in two round trips
   (§7.3). `BenchIndexBackfill` (`CamusDB.Cluster.Tests`, explicit) measures it in process, on three
   nodes, for 20,000 rows and twelve writers that run two-row transfers. Against two round trips per

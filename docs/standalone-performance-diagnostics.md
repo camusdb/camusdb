@@ -1,14 +1,14 @@
 # Standalone performance diagnostics
 
 CamusDB can emit low-overhead, **opt-in** OpenTelemetry metrics and sampled traces from a standalone
-node. With them, a workload run can be attributed to real server stages (request handler, SQL execution,
+node or a cluster node. With them, a workload run can be attributed to real server stages (request handler, SQL execution,
 commit/WAL) and correlated with Kahuna, Kommander-WAL, and .NET runtime signals. This document is the
 reference for what is emitted and how to collect it.
 
-Diagnostics are **off by default** and are wired only for a standalone node (`!IsClusterMode`) with
-`diagnostics.enabled: true`. When diagnostics are disabled, the server does not register a diagnostics
-exporter or endpoint. It does not create a collector or emit any data. This means that an unconfigured
-or cluster node pays no diagnostics cost.
+Diagnostics are **off by default**. They are wired in standalone and cluster mode when
+`diagnostics.enabled: true`, and each node exports its own data. When diagnostics are disabled, the
+server does not register a diagnostics exporter or endpoint. It does not create a collector or emit any
+data. This means that an unconfigured node pays no diagnostics cost.
 
 ## Enabling
 

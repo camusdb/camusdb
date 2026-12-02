@@ -2456,9 +2456,9 @@ internal sealed partial class SchemaDdlService
 
             if (liveWithId is not null)
             {
-                // The first contents of a materialized view live under the view's own id, so the
-                // contents a refresh replaced can have the id the live view still uses. Nothing can
-                // reattach them under a second name.
+                // An older version filed the contents that a refresh replaced at the storage id, and that
+                // id can be the id the live view still uses. Nothing can reattach them under a second
+                // name. A current refresh files them as retired contents with the suffixed id.
                 if (record is { ReplacedMaterializedViewContents: true })
                     throw new CamusDBException(
                         CamusDBErrorCodes.OrphanNotFound,
@@ -2541,7 +2541,7 @@ internal sealed partial class SchemaDdlService
                     CamusDBErrorCodes.TableAlreadyExists,
                     $"The retired contents of table id '{ticket.OrphanTableId}' were already recovered as '{existingTarget.Name}'");
 
-            await DeleteTableOrphanRecordAsync(database, record.RetiredStorageId).ConfigureAwait(false);
+            await DeleteRetiredContentsRecordAsync(database, record).ConfigureAwait(false);
             return true;
         }
 
@@ -2574,6 +2574,27 @@ internal sealed partial class SchemaDdlService
         ).ConfigureAwait(false);
 
         return true;
+    }
+
+    /// <summary>
+    /// Deletes the record of retired contents that a finished recovery left, in its own committed
+    /// transaction, when its key still holds those contents (see
+    /// <see cref="CatalogsManager.DeleteRetiredContentsRecordAsync"/>).
+    /// </summary>
+    private async Task DeleteRetiredContentsRecordAsync(DatabaseDescriptor database, OrphanTableRecord record)
+    {
+        KvTransaction tx = await database.Transactions.BeginAsync(
+            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
+        ).ConfigureAwait(false);
+        try
+        {
+            await catalogs.DeleteRetiredContentsRecordAsync(database, record, tx).ConfigureAwait(false);
+            await database.Transactions.CommitAsync(tx).ConfigureAwait(false);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Deletes a stale table orphan record in its own committed transaction (idempotent cleanup).</summary>

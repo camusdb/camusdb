@@ -454,7 +454,7 @@ internal sealed partial class TestImmediateTableDrop : BaseTest
         string tableId = database.Schema.Tables["robots"].Id!;
 
         await Ddl(executor, dbname, "TRUNCATE TABLE robots");
-        await Ddl(executor, dbname, $"CREATE TABLE robots_before RELINK TO '{tableId}'");
+        await Ddl(executor, dbname, $"CREATE TABLE robots_before RELINK TO '{OrphanTableRecord.RetiredContentsId(tableId)}'");
         Assert.AreEqual(tableId, database.Schema.Tables["robots_before"].EffectiveStorageId);
 
         await Ddl(executor, dbname, "DROP TABLE robots FORCE");

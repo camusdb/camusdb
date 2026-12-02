@@ -74,8 +74,8 @@ internal sealed class BroadcastHashProbeExecutor
     {
         TableDescriptor table = broadcast.ProbeTable;
         DatabaseDescriptor database = plan.Database;
-        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
-        HLCTimestamp readTs = plan.Ticket.TxnState.ReadTimestamp;
+        // The timestamp of the statement, so a remote span reads the view a local span reads.
+        HLCTimestamp readTs = plan.Ticket.TxnState.RemoteReadTimestamp;
         CamusDBOptions options = database.Options;
         QueryTicket ticket = plan.Ticket;
         string rightAlias = joinNode.BuildSource.Alias;
@@ -84,6 +84,9 @@ internal sealed class BroadcastHashProbeExecutor
 
         // The session must exist before workers read tx.TransactionId concurrently.
         await plan.Ticket.TxnState.EnsureSessionStartedAsync(CancellationToken.None, table.Store.PlacementGroup).ConfigureAwait(false);
+
+        // Read after the session start: the identity of a deferred transaction is Zero before it.
+        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
 
         // The phantom fence of a Serializable read-write transaction over the probe table, taken once
         // before any span is read, local or shipped. A shipped span reads under a snapshot transaction

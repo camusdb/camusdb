@@ -240,6 +240,9 @@ public sealed class KvTransaction
 
     private Dictionary<string, SchemaVersionPin>? schemaPins;
 
+    // The number of the current group of schema pins; see BeginSchemaPinGroup.
+    private int schemaPinGroup;
+
     // Write-shape fence state, guarded by trackSync. See PinWriteShape and TryEnterCommit. The first
     // pin is held inline, because most transactions write one table and then need no list at all.
     private WriteShapePin firstWriteShapePin;
@@ -348,6 +351,66 @@ public sealed class KvTransaction
     /// handled the <c>BEGIN</c>, before any statement runs against it.
     /// </summary>
     public void MarkSessionOwned() => IsSessionOwned = true;
+
+    /// <summary>
+    /// True when the last statement of this transaction was a schema statement that committed its work
+    /// in DDL transactions of its own, and no statement has started since. Only the server-side
+    /// transaction a transport wraps around one autocommit statement is marked
+    /// (<see cref="MarkStatementCommittedApart"/>); a session-owned transaction never is.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="KvTransactionsManager.CommitAsync"/> releases a marked transaction that holds no lock
+    /// and no write instead of committing it, and skips the lifetime check. The statement's outcome is
+    /// already decided, so a wrapper that ran past
+    /// <see cref="CamusDBOptions.MaxSerializableTransactionLifetimeMs"/>, or whose Kahuna session was
+    /// reclaimed meanwhile, must not turn a completed DROP TABLE into an error that a client or a
+    /// retry loop would replay. <see cref="MarkStatementExecuted"/> clears the mark, so a transaction
+    /// reused for another statement commits as usual.
+    /// </remarks>
+    public bool StatementCommittedApart => Volatile.Read(ref statementCommittedApart);
+
+    private bool statementCommittedApart;
+
+    /// <summary>
+    /// Marks this transaction as the wrapper of an autocommit schema statement whose work committed in
+    /// transactions of its own. See <see cref="StatementCommittedApart"/>.
+    /// </summary>
+    internal void MarkStatementCommittedApart() => Volatile.Write(ref statementCommittedApart, true);
+
+    /// <summary>
+    /// Undoes the part of a statement that committed apart from this transaction, when this transaction
+    /// ends without committing. Null when there is nothing to undo.
+    /// </summary>
+    /// <remarks>
+    /// <para><c>CREATE TABLE … AS SELECT</c> in an autocommit wrapper creates its table in a DDL
+    /// transaction of its own, then loads the rows through this one. When this commit is refused or
+    /// aborted, the rows are gone but the table stays, and the client gets a retryable code that a retry
+    /// loop replays into "table already exists". The action drops the empty table, so the statement
+    /// leaves nothing and the retryable code is true.</para>
+    ///
+    /// <para><see cref="KvTransactionsManager"/> runs it at most once (<see cref="TakeAbortCompensation"/>),
+    /// and only after a definite non-commit: a commit refused before any commit request, a commit the
+    /// coordinator aborted, or a rollback that is the transaction's first finalize. It never runs after an
+    /// unknown outcome, because the rows can be committed. It runs after the transaction is terminal and
+    /// untracked, so a schema change that waits for commits in flight does not wait on this one.</para>
+    /// </remarks>
+    private Func<Task>? abortCompensation;
+
+    /// <summary>
+    /// Sets the action that <see cref="KvTransactionsManager"/> runs when this transaction ends without
+    /// committing. See <see cref="abortCompensation"/>. A second call replaces the first.
+    /// </summary>
+    internal void SetAbortCompensation(Func<Task> compensation)
+    {
+        ArgumentNullException.ThrowIfNull(compensation);
+        Volatile.Write(ref abortCompensation, compensation);
+    }
+
+    /// <summary>
+    /// Removes and returns the action set by <see cref="SetAbortCompensation"/>, or null. Atomic, so two
+    /// finalize paths that race can never both run it.
+    /// </summary>
+    internal Func<Task>? TakeAbortCompensation() => Interlocked.Exchange(ref abortCompensation, null);
 
     /// <summary>
     /// The schema changes this transaction's DDL statements made, or null. Set by the first DDL
@@ -532,6 +595,26 @@ public sealed class KvTransaction
     public ReadValidation ReadValidation { get; }
 
     /// <summary>
+    /// True when the commit of this transaction checks the keys it read: optimistic locking, or a
+    /// <see cref="ReadValidation.TrackAndValidate"/> request, on a transaction that reads the latest
+    /// version and has a coordinator session or can open one. A fixed <see cref="ReadTimestamp"/>
+    /// carries no live read dependency, and a zero-identity transaction with no
+    /// <see cref="SessionStarter"/> has no session to check its reads.
+    ///
+    /// <para>The value is the same before and after the session of a deferred transaction opens,
+    /// because <c>SET TRANSACTION</c> can change the locking and the read snapshot only before the
+    /// first statement. A decision made before the first read of a statement uses this property: the
+    /// plan shape, and whether a read can run on another node. Such a read runs outside the
+    /// coordinator session, so the commit does not check the rows it returns.
+    /// <see cref="FoldReads"/> is false until the session opens, and gives the wrong answer there.</para>
+    /// </summary>
+    public bool ValidatesReads =>
+        ReadTimestamp.IsNull() &&
+        (TransactionId != HLCTimestamp.Zero || SessionStarter is not null) &&
+        (Locking == KeyValueTransactionLocking.Optimistic ||
+         ReadValidation == ReadValidation.TrackAndValidate);
+
+    /// <summary>
     /// Whether each read this transaction performs should be registered with the coordinator so its
     /// existence/base-revision observation folds into the server-owned working set and is validated
     /// at commit. True only when the transaction actually wants read-set validation — optimistic
@@ -540,6 +623,11 @@ public sealed class KvTransaction
     /// transaction reading the latest version (a <see cref="HLCTimestamp.Zero"/> identity has no
     /// coordinator session to fold into, and a fixed <see cref="ReadTimestamp"/> snapshot carries no
     /// live read dependency).
+    ///
+    /// <para><b>Read it after <see cref="EnsureSessionStartedAsync"/>.</b> A deferred transaction has
+    /// a Zero identity until its session opens, so this is false before the first read even when the
+    /// transaction validates its reads. A read path opens the session and then reads this flag. A
+    /// decision made before that point uses <see cref="ValidatesReads"/>.</para>
     ///
     /// <para><b>Consumed by every read path</b> — point reads, batch reads, and both scan families
     /// pass the coordinator key when this is set, so an optimistic transaction detects read-write
@@ -552,11 +640,7 @@ public sealed class KvTransaction
     /// checks, so a single-key read needs no lock to be proved (see
     /// <see cref="CamusDBOptions.SerializableOptimisticPointLocks"/>).</para>
     /// </summary>
-    public bool FoldReads =>
-        TransactionId != HLCTimestamp.Zero &&
-        ReadTimestamp.IsNull() &&
-        (Locking == KeyValueTransactionLocking.Optimistic ||
-         ReadValidation == ReadValidation.TrackAndValidate);
+    public bool FoldReads => TransactionId != HLCTimestamp.Zero && ValidatesReads;
 
     /// <summary>
     /// The Kahuna identity a <b>range scan</b> of <paramref name="bucketPrefix"/> issued by this
@@ -753,6 +837,23 @@ public sealed class KvTransaction
     /// See <see cref="QueryReadView"/>.
     /// </summary>
     public KvReadView LatestReadView => new(ReadTimestamp, KeyValueReadMode.Default);
+
+    /// <summary>
+    /// The timestamp that a query read of this transaction carries when another node runs it: the
+    /// timestamp of <see cref="QueryReadView"/>. Zero means the latest committed value.
+    ///
+    /// <para>A read on another node has no transaction identity, so Kahuna serves it the committed
+    /// state at this timestamp. <see cref="QueryReadView"/> serves the same state on this node for
+    /// every key the transaction did not write. The spans of one statement therefore read one view
+    /// on every node. With <see cref="ReadTimestamp"/> in its place, a remote span of a Read Committed
+    /// statement reads the latest value while a local span reads at the statement timestamp, and a
+    /// commit between the two reads is visible in one span only.</para>
+    ///
+    /// <para>A read on another node does not show the staged writes of this transaction. The planner
+    /// sends no read to another node while <see cref="HasPendingWrites"/> is true. Read this property
+    /// while the statement runs: the statement snapshot is closed between statements.</para>
+    /// </summary>
+    public HLCTimestamp RemoteReadTimestamp => QueryReadView.Timestamp;
 
     /// <summary>
     /// Monotonic elapsed-time counter started when the Kahuna coordinator session begins. Used to
@@ -1303,6 +1404,40 @@ public sealed class KvTransaction
             serverChosenSnapshot: !declaredReadOnly);
 
     /// <summary>
+    /// True for the snapshot transaction of one autocommit read
+    /// (<see cref="KvTransactionsManager.BeginReadOnly"/>): the server picked <see cref="ReadTimestamp"/>
+    /// for that one statement, so the statement may move it forward before it returns a row
+    /// (<see cref="MoveStatementLocalSnapshot"/>). False for a snapshot a client or a clause named, and
+    /// for one that several statements share.
+    /// </summary>
+    internal bool SnapshotIsStatementLocal { get; private set; }
+
+    /// <summary>Marks <see cref="ReadTimestamp"/> as picked by the server for one statement. Called once, before the transaction is returned.</summary>
+    internal KvTransaction WithStatementLocalSnapshot()
+    {
+        SnapshotIsStatementLocal = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Moves the snapshot of an autocommit read to <paramref name="snapshot"/>, which must not be older
+    /// than the one it has. The statement calls it before it reads at the new snapshot and after it
+    /// dropped everything it read or bound at the old one, when it found that a transaction with schema
+    /// changes committed after the old snapshot (<c>ConsistentSelectCursor</c>).
+    /// </summary>
+    internal void MoveStatementLocalSnapshot(HLCTimestamp snapshot)
+    {
+        if (!SnapshotIsStatementLocal)
+            throw new InvalidOperationException("Only the snapshot of an autocommit read can move");
+
+        if (snapshot > ReadTimestamp)
+            ReadTimestamp = snapshot;
+    }
+
+    /// <summary>True once a statement other than <c>SET TRANSACTION</c> started in this transaction.</summary>
+    internal bool HasExecutedStatement => statementExecuted;
+
+    /// <summary>
     /// Whether any statement (SELECT, INSERT, UPDATE, DELETE, SHOW, EXPLAIN …) has executed
     /// in this transaction. Set to <c>true</c> by <see cref="MarkStatementExecuted"/> before
     /// the first non-<c>SET TRANSACTION</c> statement runs. Used by <see cref="ApplyIsolationLevel"/>
@@ -1320,6 +1455,9 @@ public sealed class KvTransaction
         // No lock needed: a bool write is atomic on all .NET-supported architectures, and the
         // flag only transitions false→true (never back), so a torn read is harmless.
         statementExecuted = true;
+
+        // The work of a new statement belongs to this transaction, so its commit is a real one again.
+        Volatile.Write(ref statementCommittedApart, false);
 
         // A new statement starts: the statement snapshot of an earlier SELECT no longer applies. A
         // SELECT opens its own after this call.
@@ -1942,7 +2080,43 @@ public sealed class KvTransaction
             return;
         }
 
-        schemaPins[resource] = new(schemaVersion, currentVersion, isStillValid);
+        schemaPins[resource] = new(schemaVersion, currentVersion, isStillValid, schemaPinGroup);
+    }
+
+    /// <summary>
+    /// Starts a group of schema pins and returns its number: every pin taken from now on belongs to it,
+    /// until the next call. A read statement that can be planned again calls this before each attempt,
+    /// so the pins of a dropped attempt can be removed (<see cref="RemoveSchemaPinsSince"/>). Costs one
+    /// increment and allocates nothing.
+    /// </summary>
+    internal int BeginSchemaPinGroup() => ++schemaPinGroup;
+
+    /// <summary>
+    /// Removes every schema pin taken since <see cref="BeginSchemaPinGroup"/> returned
+    /// <paramref name="group"/>, the pins of later groups included: a statement nested in the attempt
+    /// starts groups of its own. Called when a read statement drops an attempt and plans again. The
+    /// pins described the schema the dropped attempt planned against; kept, they would refuse the next
+    /// attempt at a table whose layout a committed schema change moved in between, although nothing of
+    /// the dropped attempt reached the caller. The pins of earlier statements of the transaction stay.
+    /// </summary>
+    internal void RemoveSchemaPinsSince(int group)
+    {
+        if (schemaPins is null)
+            return;
+
+        List<string>? dropped = null;
+
+        foreach ((string resource, SchemaVersionPin pin) in schemaPins)
+        {
+            if (pin.Group >= group)
+                (dropped ??= []).Add(resource);
+        }
+
+        if (dropped is null)
+            return;
+
+        foreach (string resource in dropped)
+            schemaPins.Remove(resource);
     }
 
     /// <summary>
@@ -2192,6 +2366,11 @@ public sealed class KvTransaction
     /// a snapshot read blocks on a foreign live intent whose commit timestamp is undetermined, and
     /// these intents can only be resolved by the very caller that is waiting for the read — a
     /// self-deadlock that resolves only when the session reaper eventually aborts the transaction.
+    ///
+    /// <para>A read with no transaction identity returns committed rows only, so it does not show
+    /// these writes. A range scan carries the identity while this is true
+    /// (<see cref="RangeScanIdentityFor"/>), and no scan of the transaction runs on another node,
+    /// where it has no identity (see <see cref="RemoteReadTimestamp"/>).</para>
     /// </summary>
     public bool HasPendingWrites
     {
@@ -2211,9 +2390,11 @@ public sealed class KvTransaction
         return [.. modifiedKeys];
     }
 
+    /// <param name="Group">The group the pin was taken in; see <see cref="BeginSchemaPinGroup"/>.</param>
     private readonly record struct SchemaVersionPin(
         long SchemaVersion,
         Func<long> CurrentVersion,
-        Func<bool>? IsStillValid
+        Func<bool>? IsStillValid,
+        int Group
     );
 }

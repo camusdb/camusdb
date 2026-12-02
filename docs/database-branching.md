@@ -161,6 +161,20 @@ for autocommit); ancestor level *i* reads as of `ancestor[i].ForkTimestamp`. Anc
 `HLCTimestamp.Zero` as the *transaction* id (no live txn) and the fork timestamp as the *read*
 timestamp — the same MVCC snapshot pattern used everywhere ancestor data is touched.
 
+**A snapshot older than the fork is refused.** A read at a fixed snapshot (`AS OF SYSTEM TIME` on a
+`SELECT`, or on the source of an `INSERT … SELECT` or `CREATE TABLE … AS SELECT` copy) reads level 0
+at that snapshot. The branch holds no key from before `forkT`, and each ancestor level reads at its
+fork timestamp. A snapshot before `forkT` would therefore return the rows of the source as of
+`forkT`, which is a later point than the one the statement named. The engine refuses the statement
+with `CADB0850` (`SnapshotPrecedesBranchFork`, HTTP 400) before it reads a row. A snapshot at or
+after `forkT` is allowed. The rule uses the branch's own fork (`Ancestors[0]`), which is the newest
+fork of the chain. To read the earlier state, run the statement in the source database
+(`SHOW ANCESTORS FROM <branch>` lists it). The check is
+`SelectStatementExecutor.RequireSnapshotAtOrAfterFork`, on the binding path that every read shape
+uses. `DatabaseOpener` moves the clock of the node past `forkT` when it loads a branch. The
+snapshot that the server picks for an ordinary read is therefore never older than the fork, also on
+a node whose clock was behind the node that created the branch.
+
 **Point reads / unique lookups** probe the lineage nearest-first: a `Value` returns the bytes, a
 `Tombstone` stops the walk and returns not-found, a miss descends to the next level.
 
@@ -518,6 +532,16 @@ stalled renewer has to recover (§6).
 **Drop order matters.** You cannot drop a database that has live descendant branches
 (`CADB0508`). Drop descendants first, leaf to root. A dropped id is never reused.
 
+**Time-travel reads start at the fork.** `AS OF SYSTEM TIME` in a branch accepts a time at or after
+the fork of the branch. `SHOW BRANCHES` and `SHOW ANCESTORS` print the fork in `fork_timestamp`. An
+earlier time returns `CADB0850`. Run the statement in the source database to read that time (§4).
+
+**A new branch has no database or table grants.** A grant is keyed by the database id
+(`GrantScope.ScopeKey`), and a branch gets a new id. Global grants (`*.*`) and superusers apply as
+usual. Grant access to the branch after you create it. The branch copies the inline triggers of the
+source with their owners. Until an owner has a grant on the branch, a write that fires its trigger
+returns `CADB0010` for the branch.
+
 **Deep chains cost reads, and are observable.** Read cost is proportional to lineage depth (one
 ancestor probe per level on a point-read miss, one extra scan iterator per level). There is no
 depth cap, but the read path is instrumented via always-on process-wide counters in
@@ -627,6 +651,7 @@ Unknown database name → database-not-found error.
 | Ancestry model | `DatabaseRegistryEntry`, `DatabaseBranchAncestor`, `DatabaseRegistry` |
 | Branch-aware reads/writes | `KvTableStore` (`ancestorStores[]`), `BranchKvCodec`, `TableOpener` |
 | Union uniqueness | `KvBranchReader.ResolveBranchUniqueFlagsAsync`, `RowUpdater`, `RowInserter` |
+| Snapshot older than the fork | `SelectStatementExecutor.RequireSnapshotAtOrAfterFork` (the refusal), `DatabaseOpener.LoadDatabase` (the clock step) |
 | Create / drop / rename | `DatabaseLifecycleService` (`CreateBranchDatabaseAsync`, `DropDatabase`, `RelinkDatabase`), `DatabaseDropper` (keyspace and meta purges). `CommandExecutor` is a facade that delegates to them. |
 | Metadata copy | `BranchMetaCopier.CopyMetaForBranchAsync`, reached through `CatalogsManager.CopyMetaForBranchAsync` |
 | Durability | `SnapshotHoldRenewer`, `EmbeddedKahuna.AmILeaderForKeyAsync`, `IKahuna` snapshot-floor API |

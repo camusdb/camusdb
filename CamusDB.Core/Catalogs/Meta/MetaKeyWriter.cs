@@ -89,6 +89,22 @@ internal static class MetaKeyWriter
         tx.TrackModified(key, KeyValueDurability.Persistent);
     }
 
+    /// <summary>
+    /// Takes the exclusive lock of <paramref name="key"/> in <paramref name="tx"/> with no write. A caller
+    /// that reads the key after this call sees the value its own write or delete replaces, because a
+    /// transaction that changes the key holds the lock until its commit has an outcome. Returns false, and
+    /// takes no lock, where the writes of <paramref name="tx"/> are skipped (see
+    /// <see cref="SkipsCatalogWrite"/>).
+    /// </summary>
+    internal static async Task<bool> LockMetaKey(IKahuna kahuna, KvTransaction tx, string key)
+    {
+        if (SkipsCatalogWrite(tx))
+            return false;
+
+        await CatalogKeyLock.AcquireExclusiveAsync(kahuna, tx, key, MetaKeyMaxRetries, "meta").ConfigureAwait(false);
+        return true;
+    }
+
     /// <param name="lockLeaseMs">The lease of the key's lock; zero ties it to the transaction (<see cref="CatalogKeyLock"/>).</param>
     internal static async Task DeleteMetaKey(IKahuna kahuna, KvTransaction tx, string key, int lockLeaseMs = 0)
     {

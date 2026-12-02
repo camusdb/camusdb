@@ -7,6 +7,7 @@
  */
 
 using CamusDB.Core.Catalogs;
+using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.Diagnostics;
@@ -367,7 +368,15 @@ internal sealed class DdlStatementDispatcher
             // A schema statement that changed nothing (CREATE TABLE IF NOT EXISTS on a table that exists)
             // leaves no private schema behind; see DiscardIfEmptyAsync.
             if (tx is not null)
+            {
                 await TransactionSchemaOverlay.DiscardIfEmptyAsync(tx).ConfigureAwait(false);
+
+                // Outside a client's transaction the statement committed its work in DDL transactions of
+                // its own, so the wrapper the transport commits next carries none of it. Marked so that
+                // commit cannot report a completed change as failed; see StatementCommittedApart.
+                if (tx is { IsSessionOwned: false, SchemaChanges: null })
+                    tx.MarkStatementCommittedApart();
+            }
 
             return result;
         }
@@ -628,7 +637,7 @@ internal sealed class DdlStatementDispatcher
                     // Delegate to the executor method so fencing, forwarding, and orphan-load live in one place.
                     bool relinked = await schemaDdl.RelinkTable(relinkTicket).ConfigureAwait(false);
 
-                    return new ExecuteDDLSQLResult(database, relinked, 0, relinked ? DroppedForeignKeysWarning(relinkRecord, relinkTicket.NewTableName) : null);
+                    return new ExecuteDDLSQLResult(database, relinked, 0, relinked ? DroppedForeignKeysWarning(database, relinkRecord, relinkTicket.NewTableName) : null);
                 }
 
             case NodeType.AlterTableAddColumn:
@@ -994,15 +1003,37 @@ internal sealed class DdlStatementDispatcher
     /// The warning a RELINK returns when the restored table had foreign keys. They are not restored:
     /// while the table was detached, no parent-side check could see its rows, so the parents they
     /// reference may be gone. ALTER TABLE … ADD CONSTRAINT adds each one again and validates the rows.
+    /// The indexes the engine created for them stay as ordinary indexes under new names, which the
+    /// warning lists, matched by index id against the restored table.
     /// </summary>
-    private static string? DroppedForeignKeysWarning(OrphanTableRecord? record, string tableName)
+    private static string? DroppedForeignKeysWarning(DatabaseDescriptor database, OrphanTableRecord? record, string tableName)
     {
         if (record?.Schema.ForeignKeys is not { Count: > 0 } foreignKeys)
             return null;
 
         string names = string.Join(", ", foreignKeys.Select(fk => fk.Name));
 
-        return $"Table '{tableName}' was restored without its foreign keys ({names}). " +
-               "Add each one again with ALTER TABLE ... ADD CONSTRAINT, which validates the restored rows.";
+        string warning = $"Table '{tableName}' was restored without its foreign keys ({names}). " +
+                         "Add each one again with ALTER TABLE ... ADD CONSTRAINT, which validates the restored rows.";
+
+        if (record.Schema.Indexes is not { Count: > 0 } formerIndexes
+            || !database.Schema.Tables.TryGetValue(tableName, out TableSchema? restored)
+            || restored.Indexes is not { Count: > 0 } restoredIndexes)
+            return warning;
+
+        List<string> renamed = new(formerIndexes.Count);
+        foreach (TableIndexSchema former in formerIndexes)
+        {
+            if (former.Id is null || !former.Name.StartsWith(ForeignKeyDefinitionBuilder.OwnedIndexPrefix, StringComparison.Ordinal))
+                continue;
+
+            TableIndexSchema? kept = restoredIndexes.Find(ix => string.Equals(ix.Id, former.Id, StringComparison.Ordinal));
+            if (kept is not null)
+                renamed.Add(kept.Name);
+        }
+
+        return renamed.Count == 0
+            ? warning
+            : warning + $" The indexes created for them are kept as ordinary indexes: {string.Join(", ", renamed)}.";
     }
 }

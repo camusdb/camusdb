@@ -44,7 +44,7 @@ shows how to find what it lines up with.
 | column | meaning |
 |---|---|
 | `node` | the local Raft endpoint this row came from |
-| `source` | which meter published it: `kommander` or `kahuna`; `camusdb` for a count maintained by CamusDB |
+| `source` | which meter published it: `kommander` or `kahuna`; `camusdb` for a count maintained by CamusDB; `camusdb.server` for the `CamusDB.Server` meter, which records only while performance diagnostics are on |
 | `metric` | instrument name as the library publishes it |
 | `tags` | canonical `k=v` pairs, comma-separated and key-sorted; empty when the metric is untagged |
 | `kind` | `counter`, `histogram`, or `gauge` |

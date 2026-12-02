@@ -144,7 +144,7 @@ reuse.
 
 | Transport | Encoding |
 | --- | --- |
-| SQL text | `0x`-prefixed hex |
+| SQL text | a hex literal, `X'0000803F…'` |
 | REST (JSON) | base64, under `bytesValue` |
 | gRPC | raw bytes, in `Value.bytes_value` |
 

@@ -327,8 +327,8 @@ internal sealed class RelationCatalog
             await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.HistoryKey(database.Id, newTableId, history.Version), historyBytes).ConfigureAwait(false);
         }
 
-        // Addressed by the key-space it protected, not by the relation that now owns it.
-        await OrphanTableStore.DeleteTableOrphanAsync(database, orphan.RetiredStorageId, tx).ConfigureAwait(false);
+        // Addressed by the record's own id, not by the relation that now owns the storage.
+        await OrphanTableStore.DeleteRetiredContentsRecordAsync(database, orphan, tx).ConfigureAwait(false);
 
         return reattached;
     }
@@ -341,19 +341,29 @@ internal sealed class RelationCatalog
     /// Written <b>before</b> the relation is published, so a crash between the two leaves evidence.
     /// Without it the collector cannot tell a recovery that half-finished from one that never started,
     /// and would purge the storage the half-finished recovery is about to hand back.
+    ///
+    /// <para>The key is locked and read again first. A record with an old key can have been moved by a
+    /// deferred drop of its source relation after the caller read it, and the key then holds the dropped
+    /// table's record. The relink stops with <see cref="CamusDBErrorCodes.ConcurrentSchemaChange"/> in that
+    /// case, and the user relinks the moved record by its new id.</para>
     /// </remarks>
     internal async Task RecordRelinkTargetAsync(DatabaseDescriptor database, OrphanTableRecord orphan, string targetId)
     {
-        orphan.RelinkTargetId = targetId;
-
-        byte[] bytes = MetaJsonSerializer.Serialize(orphan, MetaJsonContext.Default.OrphanTableRecord);
-
         KvTransaction tx = await database.Transactions.BeginAsync(
             CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
         ).ConfigureAwait(false);
         try
         {
-            await MetaKeyWriter.WriteMetaKey(database.Kahuna.Kahuna, tx, MetaKeys.OrphanKey(database.Id, orphan.RetiredStorageId), bytes).ConfigureAwait(false);
+            if (!await OrphanTableStore.LockSameRetiredContentsAsync(database, orphan, tx).ConfigureAwait(false))
+                throw new CamusDBException(
+                    CamusDBErrorCodes.ConcurrentSchemaChange,
+                    $"The retired contents with id '{orphan.TableId}' moved or were reclaimed while the relink ran; " +
+                    "run SHOW ORPHAN TABLES for their current id");
+
+            orphan.RelinkTargetId = targetId;
+            byte[] bytes = MetaJsonSerializer.Serialize(orphan, MetaJsonContext.Default.OrphanTableRecord);
+
+            await MetaKeyWriter.WriteMetaKey(database.Kahuna.Kahuna, tx, MetaKeys.OrphanKey(database.Id, orphan.TableId), bytes).ConfigureAwait(false);
             await database.Transactions.CommitAsync(tx).ConfigureAwait(false);
         }
         finally

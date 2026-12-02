@@ -208,13 +208,20 @@ They serialize **conflicting writes to the same key**. They are *not* taken by r
 once and names the holder. CamusDB then applies the rule the range locks use (§9.3), at every
 isolation level:
 
-- A transaction that started before the holder waits for it. It asks again with a short back-off
+- A transaction that is older than the holder waits for it. It asks again with a short back-off
   (1, 2, 4 … up to 50 ms) until the holder commits or rolls back, for at most `lock_wait_deadline_ms`
   (500 ms by default).
 - A transaction that holds no lock and has staged no write yet also waits, whatever its age. No
   transaction can be waiting for it, so its wait cannot close a cycle.
-- A transaction that started after the holder and already holds a lock or a write fails at once.
+- A transaction that is younger than the holder and already holds a lock or a write fails at once.
 - A wait that reaches the deadline fails.
+
+A transaction's age is its Kahuna transaction id. The id is minted when the deferred session opens, at
+the first read or write (`KvTransaction.EnsureSessionStartedAsync`). `BEGIN` does not open the session,
+so a transaction that ran `BEGIN` first can be the younger one. At Serializable, an `UPDATE` takes the
+shared point lock of its read before it asks for the exclusive lock. It is then a holder, so it fails at
+once against an older transaction's read lock on the row, also as the first statement of its
+transaction.
 
 Each failure is `CADB0502` (`TransactionConflict`), retryable from `BEGIN`. A wait always points from
 an older transaction to a younger one, or starts from a transaction that holds nothing. So two
@@ -249,6 +256,12 @@ Two things keep range locks from becoming a bottleneck:
   transaction tries to insert/update/delete a key that falls inside a range another transaction has
   locked, that write is held back (it retries). This is what stops a phantom row from
   appearing mid-scan — including a *brand-new* key that didn't exist when the scan started.
+  Kahuna names the transaction that holds the range lock, and the write applies the age rule of
+  §9.3. A writer that is younger than the holder and already holds a lock or a write fails at once
+  with `CADB0502` (`TransactionConflict`). Any other writer waits, and fails with `CADB0504`
+  (`TransactionMustRetry`) if it is still held back at `lock_wait_deadline_ms`. The batched writes of
+  `INSERT`, `UPDATE` and `DELETE` apply this rule. A few single-key writes, such as a unique index
+  entry in a branch database, get no holder from Kahuna and wait to the deadline whatever their age.
 
 Range locks are acquired by every scan path in the query executor: the full-table scan, the index
 scan, the bounded index range scan and the `IN`-list scan of a single-table `SELECT`, and the same four
@@ -728,7 +741,10 @@ Conflicts are detected and resolved **promptly** — a blocked writer or a deadl
 rather than stalling on a lock timeout. Deadlocks have a **deterministic winner**: when two transactions
 contend, the older one waits and commits while the younger aborts and retries (a *wait-die* ordering), so
 two transactions can never both abort each other. The per-key locks of every pessimistic write and of
-`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). One requester is exempt from the age rule: a transaction
+`SELECT … FOR UPDATE` follow the same rule, at every isolation level (§6.1). So does a write held back
+by another transaction's scan range lock (§6.2). In a write-skew pair (both transactions scan, then
+each writes a row of the other's scan), the younger writer fails at once with `CADB0502`, and the older
+one waits until the younger rolls back and then commits. One requester is exempt from the age rule: a transaction
 that holds no lock and has staged no write yet is nobody's holder, so its wait can never close a cycle, and
 it waits out the lock-wait deadline whatever its age. That is what lets a fresh `SELECT`, or a DDL fence such
 as `TRUNCATE`, ride out a short in-flight writer instead of failing on its first lock. A staged write counts
@@ -905,7 +921,10 @@ later `ROLLBACK` does not undo it. `TRUNCATE`, `ALTER TABLE … REWRITE STORAGE`
   dropped index.
 - Other transactions, on every node, see nothing of the change until `COMMIT`.
 - `COMMIT` makes the change visible together with the rows the transaction wrote. When `COMMIT`
-  returns, every live node has the change.
+  returns, every live node has the change. An autocommit `SELECT`, and a `SELECT` of a Read Committed
+  transaction, that runs while the `COMMIT` is in progress returns the schema and the rows from before
+  the transaction, or both from after it. A transaction that reads at one fixed snapshot, and a query
+  with `AS OF SYSTEM TIME`, read the current schema over the rows of their snapshot.
 - `ROLLBACK`, a failed statement (§9.4) and a refused commit undo the change and the rows together.
 
 Inside a transaction, these statements run with the setting on:

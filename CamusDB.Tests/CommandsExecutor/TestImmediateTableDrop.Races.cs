@@ -480,7 +480,7 @@ internal sealed partial class TestImmediateTableDrop
             await Ddl(executor, dbname, "DROP TABLE robots FORCE");
             await purge.Reached.Task.WaitAsync(Soon);
 
-            await Ddl(executor, dbname, $"CREATE TABLE robots_before RELINK TO '{tableId}'");
+            await Ddl(executor, dbname, $"CREATE TABLE robots_before RELINK TO '{OrphanTableRecord.RetiredContentsId(tableId)}'");
         }
         finally
         {

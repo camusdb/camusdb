@@ -297,7 +297,29 @@ public sealed class SchemaAckRequest
 {
     public string Database { get; set; } = "";
     public string NodeEndpoint { get; set; } = "";
+
+    /// <summary>
+    /// The highest version the node applied with no write-shape fence at or below it that still waits.
+    /// A node that predates <see cref="AppliedVersion"/> sends and reads only this field, with this
+    /// meaning, so it stays the conservative value.
+    /// </summary>
     public long AppliedSchemaVersion { get; set; }
+
+    /// <summary>The version the node applied. Null from a node that predates the field.</summary>
+    public long? AppliedVersion { get; set; }
+
+    /// <summary>The write-shape fences of the node that still wait for commits in flight.</summary>
+    public List<SchemaWriteFenceMessage>? UnsettledFences { get; set; }
+}
+
+/// <summary>
+/// One write-shape fence that still waits, as the ack and the probe answer carry it: the schema
+/// version that stamped the tables, and their ids. Null <see cref="TableIds"/> means every table.
+/// </summary>
+public sealed class SchemaWriteFenceMessage
+{
+    public long Version { get; set; }
+    public List<string>? TableIds { get; set; }
 }
 
 /// <summary>
@@ -320,7 +342,15 @@ public sealed class SchemaAppliedProbeResponse
 {
     public string Status { get; set; } = "";
     public bool Open { get; set; }
+
+    /// <summary>As <see cref="SchemaAckRequest.AppliedSchemaVersion"/>.</summary>
     public long AppliedSchemaVersion { get; set; }
+
+    /// <summary>The version the node applied. Null from a node that predates the field.</summary>
+    public long? AppliedVersion { get; set; }
+
+    /// <summary>The write-shape fences of the node that still wait for commits in flight.</summary>
+    public List<SchemaWriteFenceMessage>? UnsettledFences { get; set; }
 }
 
 /// <summary>

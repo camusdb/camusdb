@@ -6,7 +6,6 @@
  */
 
 using System.Net;
-using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using CamusDB.Core;
 using CamusDB.Core.CommandsExecutor;
@@ -52,7 +51,7 @@ public sealed class BackupController : CommandsController
 
             TakeBackupRequest? request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<TakeBackupRequest>(body, jsonOptions);
+                : ParseBody<TakeBackupRequest>(body);
 
             Guid parent = ParseGuid(request?.ParentBackupId, "parentBackupId");
             return await TakeBackup(BackupKind.Incremental, parent).ConfigureAwait(false);
@@ -175,7 +174,7 @@ public sealed class BackupController : CommandsController
 
             RestoreRequest? request = string.IsNullOrWhiteSpace(body)
                 ? null
-                : JsonSerializer.Deserialize<RestoreRequest>(body, jsonOptions);
+                : ParseBody<RestoreRequest>(body);
             if (request is null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Restore request is not valid");
 

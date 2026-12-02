@@ -441,6 +441,9 @@ CREATE TABLE t (id oid, tags array(int64), labels array(string), PRIMARY KEY (id
 The current version (v1) has some limitations.
 
 - **Element type must be scalar.** Nested arrays (`array(array(...))`) are rejected.
+- **Element types.** `T` is one of `int64` (or `smallint` / `int`), `float64`, `float32`, `bool`, `string`,
+  `bytes`, `date`, `datetime`, `uuid` or `oid`. `array(numeric)` returns `CADB0533`. `array(jsonb)` is
+  refused: a `jsonb` array holds several documents.
 - **Arrays are not indexable.** An `array` column cannot be a key column of a `PRIMARY KEY`, a unique
   constraint or an index. `CREATE TABLE`, `CREATE [UNIQUE] INDEX` and `ALTER TABLE ... ADD INDEX`,
   `ADD UNIQUE INDEX` or `ADD PRIMARY KEY` refuse it with `CADB0400`, on an empty table and on a table
@@ -503,8 +506,10 @@ How a value is written depends on the path. **The SQL literal form and the JSON 
 
 Numeric literals are parsed with the invariant culture (`.` is always the decimal separator,
 independent of server locale). Date/datetime strings are parsed as UTC. If a value does not include a timezone,
-it is assumed to be UTC. A `datetime` string can also be a bare date, `'2026-03-15'`, which is midnight UTC
-of that day. Unparseable date/datetime/bytes literals raise `InvalidInput`. When date or datetime
+it is assumed to be UTC. A value with an offset in the form `+hh:mm` or `+hhmm`, such as `-05:00`, is converted
+to UTC. An hour-only offset, such as `+00` (the form that pg_dump writes), raises `InvalidInput`. Fractional
+seconds (up to seven digits) are accepted only before `Z`. A `datetime` string can also be a bare date,
+`'2026-03-15'`, which is midnight UTC of that day. Unparseable date/datetime/bytes literals raise `InvalidInput`. When date or datetime
 text contains a character outside ASCII, the error names the first one, its code point and its position.
 For a character that stands for an ASCII one, such as an en dash (U+2013) in place of `-`, the error
 also names the ASCII character to type. Text copied from a word processor or a web page often has
@@ -962,7 +967,9 @@ PostgreSQL. Both functions follow these rules.
 - All arguments are evaluated, because each one can be the result.
 
 To declare `string(N)` / `array(T)` over HTTP, the create-table column carries `maxLength` and
-`arrayElementType` fields alongside `type`.
+`arrayElementType` fields alongside `type`. An array column without `arrayElementType`, or with an element
+type that is not in the list under [Arrays](#arrays), is refused when the table is created: `CADB0400` for a
+missing element type or `array`, `CADB0533` for `numeric` or `jsonb`.
 
 ---
 

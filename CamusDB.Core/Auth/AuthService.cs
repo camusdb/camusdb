@@ -103,8 +103,9 @@ public sealed class AuthService
         // an empty one means the engine was built without that path — a test harness, or a host that
         // skipped bootstrap. Kept as a guard rather than removed: minting a token under an empty HMAC
         // key would produce a forgeable session, and failing here is cheaper than discovering that.
+        // The code is a server fault: the caller of a login cannot fix the node's configuration.
         if (string.IsNullOrEmpty(options.AccessTokenServerKey))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidConfig, "Access token server key is not configured");
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "Access token server key is not configured");
 
         string normalized = Normalize(user);
         RegisterAttempt(normalized, source);

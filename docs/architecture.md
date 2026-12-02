@@ -54,6 +54,12 @@ identifiers are restricted to ASCII (`[A-Za-z_][A-Za-z0-9_]*`), `OrdinalIgnoreCa
 exact, culture-independent fold. Database names are also case-insensitive-unique
 (`MyDb` and `mydb` are the same database) but stored and displayed in their original case.
 
+Index names follow the same rule: a table has at most one index with a given name, with letter case
+ignored. An earlier version accepted two inline keys of `CREATE TABLE` whose names differed only in
+letter case, such as `KEY k (v), KEY K (w)`, and maintained only the later one. When a node loads
+such a table, it removes the earlier definition from the schema and logs a warning that names the
+index and its columns. The removed index has no entries. Create it again under another name.
+
 ### Binder
 
 The binder resolves three kinds of names and scopes so that downstream stages do not have

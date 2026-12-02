@@ -577,7 +577,10 @@ the items to its left in the same `FROM` (see [LATERAL](./joins.md#lateral)).
   information, see [differences from PostgreSQL](postgresql-differences.md#correlated-subqueries).
 
 Two positions do not take a subquery at all: a subquery in `ORDER BY` or `GROUP BY` is an error
-(`CADB0400`).
+(`CADB0400`). In a `SELECT` without grouping, an `ORDER BY` position that names a scalar-subquery
+column of the select list is the same error. So is the alias of a correlated scalar-subquery column.
+The alias of an uncorrelated one works. To sort by a correlated one, select from a derived table and
+sort by the alias there.
 
 A scalar subquery in a select list names its output column after its single inner column, as in
 PostgreSQL. That name is the alias or the column name. It can also be the name of a nested scalar

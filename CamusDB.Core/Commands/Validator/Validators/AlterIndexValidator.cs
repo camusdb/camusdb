@@ -60,6 +60,8 @@ internal sealed class AlterIndexValidator : ValidatorBase
                         "Column name is required"
                     );
             }
+
+            ValidateNoRepeatedKeyColumn(ticket.Columns, ticket.IndexName, ticket.Operation == AlterIndexOperation.AddPrimaryKey);
         }
 
         if (ticket.Operation is AlterIndexOperation.AddIndex or AlterIndexOperation.AddUniqueIndex or AlterIndexOperation.AddInvertedIndex)

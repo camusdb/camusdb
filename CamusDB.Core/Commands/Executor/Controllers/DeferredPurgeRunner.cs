@@ -356,9 +356,10 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
     }
 
     /// <summary>
-    /// True once every live node acknowledged the schema change of <paramref name="record"/>. A node
-    /// acknowledges a version only after the commits on it that passed their gate before it ended (the
-    /// write-shape fence), and a node that has not applied it still lets a commit into the key spaces. So
+    /// True once every live node applied the schema change of <paramref name="record"/> and reported no
+    /// write-shape fence that covers the record's table. A node reports such a fence until the commits on
+    /// it that passed their gate before the change ended, and a node that has not applied the change
+    /// still lets a commit into the key spaces. So
     /// a purge that removed the data before this would race such a commit, verify an empty key space, and
     /// delete its record while a row lands behind it, with nothing left that names it.
     /// </summary>
@@ -369,12 +370,18 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
 
         TimeSpan wait = database.Kahuna.SchemaAckWaitTimeout < MaxConvergenceWait ? database.Kahuna.SchemaAckWaitTimeout : MaxConvergenceWait;
 
+        // The commits that matter wrote this table, so the fences that cover it are asked for. A record
+        // that names no table keeps the strictest scope.
+        SchemaAckScope scope = record.TableId.Length > 0 ? SchemaAckScope.ForTables([record.TableId]) : SchemaAckScope.EveryFence;
+
         return database.Kahuna.WaitForSchemaAcksAsync(
             database.Id,
             version,
             wait,
+            liveNodeLease: null,
             enforceFullConvergence: true,
-            cancellationToken: ct);
+            cancellationToken: ct,
+            scope: scope);
     }
 
     private static string ObjectOf(DeferredPurgeRecord record) =>

@@ -1225,6 +1225,8 @@ internal abstract class SQLExecutorBaseCreator
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
                     "A column DEFAULT cannot contain an aggregate function");
 
+            RequireDefaultExpressionShape(defaultExpr);
+
             if (TryReadNextValDefault(defaultExpr, out string? defaultSequenceName))
             {
                 constraintTypes.Add((ColumnConstraintType.DefaultSequence,
@@ -1256,7 +1258,9 @@ internal abstract class SQLExecutorBaseCreator
                 else
                 {
                     throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
-                        "A volatile function default must be a zero-argument function call, e.g. DEFAULT(gen_uuid_v7())");
+                        "A volatile function default must be one zero-argument function call and nothing else, " +
+                        "e.g. DEFAULT(gen_uuid_v7()) or DEFAULT(nextval('seq')). " +
+                        "An operator or another function around a volatile call is not supported");
                 }
             }
             else
@@ -1389,6 +1393,87 @@ internal abstract class SQLExecutorBaseCreator
     }
 
     /// <summary>
+    /// Refuses a column default that holds something only a statement can supply. A default is
+    /// evaluated with no row and no statement around it: once when the DDL runs, or once for each
+    /// inserted row for a volatile call. So it cannot read a column, run a subquery or a window
+    /// function, take a parameter, or use the DEFAULT keyword or <c>*</c>. Without this check the
+    /// evaluator would report an unknown column or an internal node type instead of the rule.
+    /// </summary>
+    /// <remarks>
+    /// The walk skips a function name and a CAST target type: both are identifier nodes that name no
+    /// column. A subquery is refused at its own node, so the walk never enters a nested SELECT. The
+    /// walk is iterative because the grammar admits any expression here, and its depth is bounded only
+    /// by the statement depth limit.
+    /// </remarks>
+    private static void RequireDefaultExpressionShape(NodeAst defaultExpr)
+    {
+        Stack<NodeAst> pending = new();
+        pending.Push(defaultExpr);
+
+        while (pending.TryPop(out NodeAst? node))
+        {
+            switch (node.nodeType)
+            {
+                case NodeType.Identifier:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        $"A column DEFAULT cannot reference a column ('{node.yytext}'). " +
+                        "A default is built from literals and function calls, e.g. DEFAULT (0) or DEFAULT (1 + 2)");
+
+                case NodeType.ExprScalarSubquery:
+                case NodeType.ExprInSubquery:
+                case NodeType.ExprNotInSubquery:
+                case NodeType.ExprExistsSubquery:
+                case NodeType.ExprExistsCorrelated:
+                case NodeType.Select:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        "A column DEFAULT cannot contain a subquery");
+
+                case NodeType.ExprWindowCall:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        "A column DEFAULT cannot contain a window function");
+
+                case NodeType.Placeholder:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        $"A column DEFAULT cannot contain a parameter ({node.yytext})");
+
+                case NodeType.ExprDefault:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        "A column DEFAULT cannot contain the DEFAULT keyword");
+
+                case NodeType.ExprAllFields:
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                        "A column DEFAULT cannot contain *");
+
+                case NodeType.ExprFuncCall:
+                    if (node.rightAst is not null)
+                        pending.Push(node.rightAst);
+                    continue;
+
+                case NodeType.ExprCast:
+                    if (node.leftAst is not null)
+                        pending.Push(node.leftAst);
+                    continue;
+            }
+
+            PushIfPresent(pending, node.leftAst);
+            PushIfPresent(pending, node.rightAst);
+            PushIfPresent(pending, node.extendedOne);
+            PushIfPresent(pending, node.extendedTwo);
+            PushIfPresent(pending, node.extendedThree);
+            PushIfPresent(pending, node.extendedFour);
+            PushIfPresent(pending, node.extendedFive);
+            PushIfPresent(pending, node.extendedSix);
+            PushIfPresent(pending, node.extendedSeven);
+        }
+
+        static void PushIfPresent(Stack<NodeAst> pending, NodeAst? child)
+        {
+            if (child is not null)
+                pending.Push(child);
+        }
+    }
+
+    /// <summary>
     /// Returns the name of the sequence a <c>DEFAULT nextval('…')</c> column default draws from,
     /// or null when the default is not a sequence.
     /// </summary>
@@ -1501,6 +1586,32 @@ internal abstract class SQLExecutorBaseCreator
     /// Throws <c>InvalidInput</c> otherwise. Called at DDL time so a bad default fails at CREATE/ALTER,
     /// not at insert.
     /// </summary>
+    /// <summary>
+    /// Converts a constant <c>DEFAULT</c> to its column type, as an <c>INSERT</c> converts a value, so
+    /// the column stores the default in its own type. A read of a row written before the column was
+    /// added returns the stored default without converting it. An array default converts element by
+    /// element, so <c>ARRAY['2026-01-01']</c> on an <c>array(date)</c> column is stored as dates.
+    ///
+    /// <para>An array whose elements have no implicit conversion to the element type is returned
+    /// unchanged. <c>ValidatorBase.ValidateColumnDefault</c> then refuses it with a message that names
+    /// the column, and that check also covers the HTTP and gRPC paths, which do not come through
+    /// here.</para>
+    /// </summary>
+    protected static ColumnValue CoerceDefaultToColumnType(ColumnValue value, ColumnType columnType, ColumnType? arrayElementType)
+    {
+        if (columnType == ColumnType.Array && arrayElementType is { } target && value.Type == ColumnType.Array)
+        {
+            foreach (ColumnValue element in value.ArrayValues ?? [])
+            {
+                if (element.Type != ColumnType.Null && element.Type != target
+                    && !CastScalarFunctions.HasImplicitConversion(element.Type, target))
+                    return value;
+            }
+        }
+
+        return CastScalarFunctions.CoerceToColumnType(value, columnType, arrayElementType);
+    }
+
     protected static void ValidateDefaultFunctionType(string functionName, ColumnType columnType, string columnName)
     {
         if (!ScalarFunctionEvaluator.TryResolveVolatileNullary(functionName, out ColumnType returnType))

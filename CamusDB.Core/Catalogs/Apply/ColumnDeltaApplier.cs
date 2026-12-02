@@ -25,9 +25,11 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// it makes every older row undecodable — the data is intact and unreadable, which is worse than
 /// an error.</para>
 ///
-/// <para>A column is addressed by its immutable id wherever a stored reference points at it, so a
-/// rename updates the name and leaves every index, check constraint and view body pointing at the
-/// same column.</para>
+/// <para>Indexes and view bodies address a column by its immutable id, so a rename updates only the
+/// name and they keep pointing at the same column. A CHECK constraint names its columns in SQL text,
+/// so a rename rewrites every constraint that reads the column, and a drop removes them
+/// (<see cref="CheckConstraintColumnRules"/>). The row-level TTL setting also stores a name and is
+/// carried across a rename.</para>
 /// </summary>
 internal static class ColumnDeltaApplier
 {
@@ -46,6 +48,14 @@ internal static class ColumnDeltaApplier
             SchemaOp.DropColumn => WithColumnDropped(tableSchema.Columns!, payload.Column.Name),
             _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Unknown alter table operation '{op}'"),
         };
+
+        // The DDL service refuses to drop a column that a CHECK reads. An entry that reached the log
+        // without that check drops the constraint with the column, so no constraint names a missing
+        // column. Published before the new version, so a statement that sees the new layout also sees
+        // the constraints that match it.
+        if (op == SchemaOp.DropColumn &&
+            CheckConstraintColumnRules.WithoutChecksReading(tableSchema.CheckConstraints, payload.Column.Name) is { } keptChecks)
+            tableSchema.CheckConstraints = keptChecks;
 
         // The new version and its columns appear together: a statement that runs without the schema
         // lock must never read the new version with the old columns.
@@ -101,8 +111,18 @@ internal static class ColumnDeltaApplier
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
                 $"Cannot rename column '{payload.ElementName}': it has an in-flight schema change (state: {current.State}). Wait for it to reach Public before renaming.");
 
+        // Built before anything changes: a condition that cannot be rendered refuses the rename with
+        // the table untouched.
+        List<CheckConstraintSchema>? renamedChecks =
+            CheckConstraintColumnRules.WithColumnRenamed(tableSchema.CheckConstraints, current.Name, payload.NewName);
+
         List<TableColumnSchema> columns = [.. tableSchema.Columns];
         columns[idx] = current.WithName(payload.NewName);
+
+        // Published before the new version, so a statement that sees the new name also sees the
+        // constraints that read it.
+        if (renamedChecks is not null)
+            tableSchema.CheckConstraints = renamedChecks;
 
         TakeNameInPastLayouts(tableSchema, current.Id, payload.NewName);
 

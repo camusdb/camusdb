@@ -269,6 +269,19 @@ after that column. Write `AS` to give a column a name. `d` has the rows `(1, 10)
 | `SELECT id, (SELECT MAX(v) FROM d) FROM d ORDER BY max, id` | `CADB0404` | Both rows |
 | `SELECT v FROM (SELECT (SELECT * FROM (SELECT v FROM d WHERE id = 1) s)) q` | `CADB0404` | `10` |
 
+## Indexes
+
+An index key names each column one time, and an `INCLUDE` column cannot also be a key column. Column
+names ignore letter case, so `v` and `V` are the same column. PostgreSQL refuses a repeated column in a
+`PRIMARY KEY` or `UNIQUE` constraint, as CamusDB does. CamusDB refuses it in every index, also in the
+inline `KEY` and `UNIQUE KEY` of `CREATE TABLE`.
+
+| Statement | CamusDB | PostgreSQL | Why |
+|---|---|---|---|
+| `CREATE INDEX k ON d (v, v)` | `CADB0400` | `CREATE INDEX` | A repeated column copies the same value into every index entry and adds no order and no uniqueness. The statement most likely has a wrong column name. |
+| `CREATE UNIQUE INDEX k ON d (v, V)` | `CADB0400` | `CREATE INDEX` | The same reason. |
+| `CREATE INDEX k ON d (v) INCLUDE (v)` | `CADB0400` | `CREATE INDEX` | Each entry would store the column two times, in the key and in the `INCLUDE` payload, and an index-only read would have two places for one output column. The key already holds the value, so `INCLUDE` adds nothing. |
+
 ## Forms that CamusDB does not have yet
 
 These forms return a clear error. This means that no answer is wrong. `d` has the rows `(1, 10)` and `(2, 20)`, and `em` is empty.
@@ -286,7 +299,8 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT d.* FROM d` | `CADB0406` | Both rows |
 | `SELECT * FROM d a JOIN d b USING (id)` | `CADB0406` | Both rows, with one `id` column |
 | `SELECT * FROM d a NATURAL JOIN d b` | `CADB0406` | Both rows, with one column for each common name |
-| `SELECT * FROM d a FULL JOIN d b ON a.id = b.id` | `CADB0533`; use `LEFT JOIN` or `RIGHT JOIN` | Both rows |
+| `SELECT * FROM d FULL JOIN d AS b ON d.id = b.id` | `CADB0533`; use `LEFT JOIN` or `RIGHT JOIN` | Both rows |
+| `SELECT * FROM d a FULL JOIN d b ON a.id = b.id` | `CADB0406`: a syntax error at `FULL`, because the left table has an alias | Both rows |
 | `WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SEARCH DEPTH FIRST BY n SET ord SELECT n FROM r ORDER BY ord`, and `CYCLE` | `CADB0406` | `1`, `2`, `3` |
 | `SELECT NULL IS UNKNOWN`, and `IS NOT UNKNOWN` | `CADB0406` | `true` |
 | `SELECT 1 IS DISTINCT FROM 2`, and `IS NOT DISTINCT FROM` | `CADB0406` | `true` |
@@ -294,6 +308,7 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT COUNT(*) FILTER (WHERE v > 10) FROM d` | `CADB0406` | `1` |
 | `SELECT POSITION('a' IN 'x' \|\| 'a')` | `CADB0406` | `2` |
 | `CREATE TABLE dd (id INT64 PRIMARY KEY, v INT64 DEFAULT 1)` | `CADB0406`; write `DEFAULT (1)` | Accepted |
+| `CREATE TABLE dv (id INT64 PRIMARY KEY, v FLOAT64 DEFAULT (random() * 10))` | `CADB0400`; a volatile default is one call on its own, such as `DEFAULT (random())`. See [Column defaults](column-defaults.md) | Accepted, with a value for each row |
 | `SELECT generate_series(1, 2) FROM d` | `CADB0533`; use `generate_series` in `FROM` | 4 rows |
 | `CREATE VIEW vv AS SELECT 1` | `CADB0400`; name the column with `AS` | Accepted, with the column `?column?` |
 | `SELECT x FROM (SELECT 5 AS x) d FOR UPDATE` | `CADB0400` | `5` |

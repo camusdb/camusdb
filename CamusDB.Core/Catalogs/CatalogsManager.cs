@@ -180,9 +180,12 @@ public sealed class CatalogsManager
     /// ahead of memory — the repair for committed schema deltas that were never delivered to this
     /// node. Returns true only when a newer snapshot was installed. See
     /// <see cref="SchemaFreshnessReconciler"/> for the delivery gap this closes.
+    /// <paramref name="cancellationToken"/> reaches the transaction start and the KV reads, which wait
+    /// for a partition leader.
     /// </summary>
-    public async Task<bool> ReconcileSchemaFreshnessAsync(DatabaseDescriptor database, long cooldownMs = 0)
-        => await SchemaFreshnessReconciler.TryReconcileAsync(database, cooldownMs, logger).ConfigureAwait(false);
+    public async Task<bool> ReconcileSchemaFreshnessAsync(
+        DatabaseDescriptor database, long cooldownMs = 0, CancellationToken cancellationToken = default)
+        => await SchemaFreshnessReconciler.TryReconcileAsync(database, cooldownMs, logger, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Copies the source database's metadata namespace into the branch's namespace, as-of
@@ -668,6 +671,9 @@ public sealed class CatalogsManager
     public async Task DeleteTableOrphanAsync(DatabaseDescriptor database, string tableId, KvTransaction tx)
         => await OrphanTableStore.DeleteTableOrphanAsync(database, tableId, tx).ConfigureAwait(false);
 
+    internal async Task DeleteRetiredContentsRecordAsync(DatabaseDescriptor database, OrphanTableRecord record, KvTransaction tx)
+        => await OrphanTableStore.DeleteRetiredContentsRecordAsync(database, record, tx).ConfigureAwait(false);
+
     public async Task<OrphanTableRecord?> TryGetTableOrphanAsync(DatabaseDescriptor database, string tableId)
         => await OrphanTableStore.TryGetTableOrphanAsync(database, tableId).ConfigureAwait(false);
 
@@ -699,8 +705,10 @@ public sealed class CatalogsManager
         TableSchema? droppedTable = null)
         => await CoordinatorJobStore.DeleteCoordinatorJobsForTableAsync(database, tableId, tx, droppedTable).ConfigureAwait(false);
 
-    public async Task<List<PersistedCoordinatorJob>> LoadCoordinatorJobsAsync(DatabaseDescriptor database)
-        => await CoordinatorJobStore.LoadCoordinatorJobsAsync(database).ConfigureAwait(false);
+    /// <inheritdoc cref="CoordinatorJobStore.LoadCoordinatorJobsAsync"/>
+    public async Task<List<PersistedCoordinatorJob>> LoadCoordinatorJobsAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
+        => await CoordinatorJobStore.LoadCoordinatorJobsAsync(database, cancellationToken).ConfigureAwait(false);
 
     public async Task PersistRefreshJobAsync(DatabaseDescriptor database, MaterializedViewRefreshJob job)
         => await MaterializedViewRefreshJobStore.PersistRefreshJobAsync(database, job).ConfigureAwait(false);

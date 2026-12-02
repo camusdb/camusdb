@@ -88,6 +88,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.ExtensionCaughtSqlError => StatusCode.InvalidArgument,
         CamusDBErrorCodes.ExtensionNotAvailable => StatusCode.InvalidArgument,
         CamusDBErrorCodes.ExtensionRequirementMissing => StatusCode.InvalidArgument,
+        CamusDBErrorCodes.DatabaseNameReserved => StatusCode.InvalidArgument,
 
         // A NUMERIC, Integer64 or float value outside the type's range, as Spanner reports it.
         CamusDBErrorCodes.NumericValueOutOfRange => StatusCode.OutOfRange,
@@ -123,6 +124,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.AnalyzeRequiresNoPendingWrites => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.StatementNotAllowedInTransaction => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesContentsGeneration => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.SnapshotPrecedesBranchFork => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.QueryNotCancellable => StatusCode.FailedPrecondition,
 
         // CANCEL QUERY stopped the statement. CANCELLED is what gRPC names this, and the trailer code
@@ -171,6 +173,10 @@ public static class GrpcErrorMapper
 
         // The statement is valid, but the transaction it ran in is read-only.
         CamusDBErrorCodes.ReadOnlyTransaction      => StatusCode.FailedPrecondition,
+
+        // The configuration that a SET CLUSTER SETTING value would produce is not valid. The check runs
+        // on the result, so a rule between two settings depends on the current value of the other one.
+        CamusDBErrorCodes.InvalidConfig            => StatusCode.FailedPrecondition,
 
         // Retryable transaction conflicts → ABORTED (trailer code disambiguates)
         CamusDBErrorCodes.TransactionConflict        => StatusCode.Aborted,

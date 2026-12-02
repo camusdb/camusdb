@@ -23,7 +23,7 @@ and one time as a normal query, for the result.
 | Statement rows read | The rows the statement read in total, from the slow query log (`rows_read` in `SHOW SLOW QUERIES`). | **Gate.** It also counts reads that are on no plan node, such as a subquery that the bind folds into a literal, or a derived table in a set operation or a subquery. The query of a view or a derived table in `FROM` has separate plan nodes. This means that its reads are in the work too. |
 | Join steps costed | `join-steps-costed=` on the `plan-info` row of `EXPLAIN (ANALYZE)`. | **Gate.** It shows the work of the join-order search. |
 | Plan fingerprint | One line for each plan node: the node name and its detail. Estimates, costs and the time of a `LATERAL` body (`lateral-ms=`) are left out. | Report. It shows what changed. |
-| Join order | `join-order=` on the `plan-info` row: `cost-based`, `heuristic` or `cached`. | Report. |
+| Join order | `join-order=` on the `plan-info` row: `cost-based`, `greedy` or `heuristic`. | Report. |
 | Q-error | For each node, the larger of estimated/actual and actual/estimated (both values at least 1). A value of 1 is a perfect estimate. | Report: the median and the maximum for each query. |
 | Planning time, execution time | `planning-ms=` and the root node's `actual_time_ms`. | Report only. They are not written to a baseline. |
 
