@@ -1378,9 +1378,16 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// ack transport endpoint when a follower posts its applied version to the leader.
     /// </summary>
     public void RecordRemoteSchemaAck(string db, string nodeEndpoint, long version)
+        => RecordRemoteSchemaAck(db, nodeEndpoint, SchemaAckReport.Settled(version));
+
+    /// <summary>
+    /// Records the report a remote node pushed: its applied version and its fences that still wait.
+    /// </summary>
+    internal void RecordRemoteSchemaAck(string db, string nodeEndpoint, SchemaAckReport report)
     {
-        Diagnostics.SchemaDiag.Log($"REMOTE-ACK leader={Raft.GetLocalEndpoint()} from={nodeEndpoint} db={db} ver={version}");
-        schemaAcks.RecordApplied(db, nodeEndpoint, version);
+        Diagnostics.SchemaDiag.Log(
+            $"REMOTE-ACK leader={Raft.GetLocalEndpoint()} from={nodeEndpoint} db={db} ver={report.AppliedVersion} unsettled={report.UnsettledFences.Count}");
+        schemaAcks.RecordApplied(db, nodeEndpoint, report);
     }
 
     /// <summary>
@@ -1396,15 +1403,22 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// follower's progress. The send is fire-and-forget; the gate's timeout is the backstop.
     /// </summary>
     internal void RecordAndPublishSchemaApplied(string db, long schemaVersion)
+        => RecordAndPublishSchemaApplied(db, SchemaAckReport.Settled(schemaVersion));
+
+    /// <summary>
+    /// As <see cref="RecordAndPublishSchemaApplied(string, long)"/>, for a report that can name fences
+    /// that still wait. The local record is what a peer's pull probe reads, so it is written first.
+    /// </summary>
+    internal void RecordAndPublishSchemaApplied(string db, SchemaAckReport report)
     {
         string localEndpoint = Raft.GetLocalEndpoint();
-        schemaAcks.RecordApplied(db, localEndpoint, schemaVersion);
+        schemaAcks.RecordApplied(db, localEndpoint, report);
 
         ISchemaAckSender? sender = schemaAckSender;
         if (sender is null)
             return;
 
-        _ = Task.Run(() => PublishSchemaAckWithRetryAsync(sender, db, localEndpoint, schemaVersion));
+        _ = Task.Run(() => PublishSchemaAckWithRetryAsync(sender, db, localEndpoint, report));
     }
 
     /// <summary>
@@ -1428,8 +1442,10 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// node, and its gate skipped the node for every later DDL.</para>
     /// </summary>
     private async Task PublishSchemaAckWithRetryAsync(
-        ISchemaAckSender sender, string db, string localEndpoint, long schemaVersion)
+        ISchemaAckSender sender, string db, string localEndpoint, SchemaAckReport report)
     {
+        long schemaVersion = report.AppliedVersion;
+
         long deadline = Environment.TickCount64 + 25_000;
         int attempt = 0;
         HashSet<string>? refuted = null;
@@ -1475,7 +1491,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
                 }
                 else
                 {
-                    SchemaAckDelivery outcome = await sender.SendSchemaAckAsync(leader, db, localEndpoint, schemaVersion, cts.Token).ConfigureAwait(false);
+                    SchemaAckDelivery outcome = await sender.SendSchemaAckAsync(leader, db, localEndpoint, report, cts.Token).ConfigureAwait(false);
 
                     switch (outcome)
                     {
@@ -1541,6 +1557,12 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     internal long? GetRecordedSchemaAck(string db, string nodeEndpoint) => schemaAcks.TryGetAckedVersion(db, nodeEndpoint);
 
     /// <summary>
+    /// As <see cref="GetRecordedSchemaAck"/>, with the write-shape fences the node reported as waiting.
+    /// A test seam.
+    /// </summary>
+    internal SchemaAckReport? GetRecordedSchemaReport(string db, string nodeEndpoint) => schemaAcks.TryGetReport(db, nodeEndpoint);
+
+    /// <summary>
     /// The schema version this node has applied for <paramref name="db"/>, or null when this node does
     /// not hold the database open. This is what a peer's pull probe
     /// (<see cref="ISchemaAckSender.ProbeSchemaAppliedAsync"/>) answers with. The local record is
@@ -1549,6 +1571,12 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// "not open" answer rather than a gap.
     /// </summary>
     internal long? GetLocalSchemaApplied(string db) => schemaAcks.TryGetAckedVersion(db, Raft.GetLocalEndpoint());
+
+    /// <summary>
+    /// As <see cref="GetLocalSchemaApplied"/>, with the fences of this node that still wait for commits
+    /// in flight. The full answer to a peer's pull probe.
+    /// </summary>
+    internal SchemaAckReport? GetLocalSchemaReport(string db) => schemaAcks.TryGetReport(db, Raft.GetLocalEndpoint());
 
     /// <summary>
     /// The set of nodes the schema ack gate must wait on. Always includes the local node.
@@ -1675,13 +1703,38 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// post-commit gates of a transaction's change set are the exception: the commit of its rows, and
     /// the success it reports, depend on every live node (see <c>SchemaChangePublisher</c>).
     /// </param>
-    public async Task<bool> WaitForSchemaAcksAsync(
+    /// <remarks>
+    /// This overload waits for every write-shape fence at or below the version, the strictest scope.
+    /// </remarks>
+    public Task<bool> WaitForSchemaAcksAsync(
         string db,
         long schemaVersion,
         TimeSpan timeout,
         TimeSpan? liveNodeLease = null,
         bool enforceFullConvergence = false,
         CancellationToken cancellationToken = default
+    ) => WaitForSchemaAcksAsync(db, schemaVersion, timeout, liveNodeLease, enforceFullConvergence, cancellationToken, SchemaAckScope.EveryFence);
+
+    /// <summary>
+    /// As <see cref="WaitForSchemaAcksAsync(string, long, TimeSpan, TimeSpan?, bool, CancellationToken)"/>,
+    /// with the scope of the acknowledgement named by the caller.
+    /// </summary>
+    /// <param name="scope">
+    /// What counts as an ack beside the applied version (<see cref="SchemaAckScope"/>). A node always
+    /// reports the version it applied; a commit in flight that was planned before it is reported as a
+    /// fence on the tables it wrote, for as long as it has no outcome. Pass the narrowest scope that
+    /// covers what follows the gate. <see cref="SchemaAckScope.EveryFence"/> waits for every fence at or
+    /// below the version, so one commit without an outcome on one table fails the gate until its session
+    /// can no longer be alive.
+    /// </param>
+    internal async Task<bool> WaitForSchemaAcksAsync(
+        string db,
+        long schemaVersion,
+        TimeSpan timeout,
+        TimeSpan? liveNodeLease,
+        bool enforceFullConvergence,
+        CancellationToken cancellationToken,
+        SchemaAckScope scope
     )
     {
         TimeSpan backstopDelay = enforceFullConvergence
@@ -1697,7 +1750,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
             ? null
             : new SchemaAckProber(
                 sender, schemaAcks, db, schemaVersion, Raft.GetLocalEndpoint(),
-                GetRosterPeers, GetRaftActivePeers, SchemaAckProbeTimeout);
+                GetRosterPeers, GetRaftActivePeers, SchemaAckProbeTimeout, scope);
 
         if (prober is not null)
             await prober.DiscoverAsync(cancellationToken).ConfigureAwait(false);
@@ -1708,7 +1761,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
 
         if (Diagnostics.SchemaDiag.Enabled)
             Diagnostics.SchemaDiag.Log(
-                $"GATE-WAIT leader={Raft.GetLocalEndpoint()} db={db} ver={schemaVersion} " +
+                $"GATE-WAIT leader={Raft.GetLocalEndpoint()} db={db} ver={schemaVersion} scope={scope.Kind} " +
                 $"timeoutMs={(long)timeout.TotalMilliseconds} " +
                 $"backstopMs={(backstopDelay == Timeout.InfiniteTimeSpan ? "∞" : ((long)backstopDelay.TotalMilliseconds).ToString())} " +
                 $"liveMembers=[{string.Join(",", liveMembers)}]");
@@ -1734,7 +1787,8 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
                 // hatch (post-commit gate only).
                 Timeout.InfiniteTimeSpan,
                 backstopDelay,
-                cancellationToken
+                cancellationToken,
+                scope
             ).ConfigureAwait(false);
         }
         finally
@@ -1758,7 +1812,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         }
         else
         {
-            LastGateLaggards = schemaAcks.GetLaggingNodes(db, schemaVersion, LiveMembers());
+            LastGateLaggards = schemaAcks.GetLaggingNodes(db, schemaVersion, LiveMembers(), scope);
 
             if (outcome == SchemaAckOutcome.QuorumBackstop)
                 Diagnostics.SchemaMetrics.RecordQuorumBackstop();

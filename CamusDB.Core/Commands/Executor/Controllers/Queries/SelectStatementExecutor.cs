@@ -462,18 +462,43 @@ internal sealed class SelectStatementExecutor
         // A statement with a CTE that it computes once keeps that CTE's rows until its cursor ends.
         ComputedOnceScope? computedOnce = ComputedOnceRows.Begin(ticket.TxnState, ast);
         if (computedOnce is null)
-            return await ExecuteParsedQueryAsync(ast, ticket, metaOut, schemaOut, recording, activity).ConfigureAwait(false);
+            return await ExecuteParsedQueryAsync(ast, ticket, metaOut, schemaOut, recording, activity, beforeStartAgain: null).ConfigureAwait(false);
+
+        // A SELECT that starts again read the kept rows at the snapshot of the attempt it drops, so it
+        // ends them and opens the entries again. The scope that is open when the cursor ends is the one
+        // to end then.
+        ComputedOnceScope current = computedOnce;
+
+        async ValueTask OpenAgainAsync()
+        {
+            await current.DisposeAsync().ConfigureAwait(false);
+            current = ComputedOnceRows.Begin(ticket.TxnState, ast)!;
+        }
+
+        async IAsyncEnumerable<QueryResultRow> EndCurrentWhenDone(
+            IAsyncEnumerable<QueryResultRow> rows, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            try
+            {
+                await foreach (QueryResultRow row in rows.WithCancellation(ct).ConfigureAwait(false))
+                    yield return row;
+            }
+            finally
+            {
+                await current.DisposeAsync().ConfigureAwait(false);
+            }
+        }
 
         try
         {
             (DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor) =
-                await ExecuteParsedQueryAsync(ast, ticket, metaOut, schemaOut, recording, activity).ConfigureAwait(false);
+                await ExecuteParsedQueryAsync(ast, ticket, metaOut, schemaOut, recording, activity, OpenAgainAsync).ConfigureAwait(false);
 
-            return (database, computedOnce.EndWhenDone(cursor));
+            return (database, EndCurrentWhenDone(cursor));
         }
         catch
         {
-            await computedOnce.DisposeAsync().ConfigureAwait(false);
+            await current.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -482,9 +507,13 @@ internal sealed class SelectStatementExecutor
     /// Runs a parsed row-returning statement; the rest of <see cref="ExecuteSQLQueryInternal"/>, after
     /// the parse.
     /// </summary>
+    /// <param name="beforeStartAgain">
+    /// Drops the state that the statement keeps for its whole run, for a SELECT that starts again
+    /// (<see cref="ConsistentSelectCursor"/>); null when it keeps none.
+    /// </param>
     private async Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteParsedQueryAsync(
         NodeAst ast, ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut, QuerySchemaHolder? schemaOut, StatementRecording? recording,
-        QueryActivityEntry? activity)
+        QueryActivityEntry? activity, Func<ValueTask>? beforeStartAgain)
     {
 
         // An INSERT, UPDATE or DELETE with a RETURNING list is a write that returns rows. The no-rows
@@ -802,6 +831,22 @@ internal sealed class SelectStatementExecutor
         {
             lockingClause = lockedQuery.rightAst;
             ast = new NodeAst(ast.nodeType, lockedQuery.leftAst, null, null, null, null, null, null, null);
+        }
+
+        // A SELECT whose snapshot the server picks sees a transaction that commits schema changes with
+        // rows as a whole or not at all; see ConsistentSelectCursor. It takes its snapshot, expands its
+        // views and binds as one attempt, and makes the attempt again when such a commit ran across it.
+        if (ast.nodeType == NodeType.Select
+            && ConsistentSelectCursor.AppliesTo(
+                database, ticket.TxnState, firstStatement: !ticket.TxnState.HasExecutedStatement, timeTravel: ast.extendedSeven is not null))
+        {
+            ticket.TxnState.MarkStatementExecuted();
+
+            IAsyncEnumerable<QueryResultRow> consistent = await ConsistentSelectCursor.RunAsync(
+                this, database, ticket.TxnState, beforeStartAgain,
+                new SelectAttempt(ast, ticket, metaOut, schemaOut, lockingClause)).ConfigureAwait(false);
+
+            return (database, consistent);
         }
 
         ast = ExpandViews(database, ast);
@@ -1265,6 +1310,13 @@ internal sealed class SelectStatementExecutor
     /// the next expansion is simply a different cache key.</para>
     /// </summary>
     internal NodeAst ExpandViews(DatabaseDescriptor database, NodeAst ast)
+        => ExpandViews(database, ast, expanded: null);
+
+    /// <summary>
+    /// As <see cref="ExpandViews(DatabaseDescriptor, NodeAst)"/>, and tells <paramref name="expanded"/>
+    /// the name of each view it expands, the views inside view bodies included.
+    /// </summary>
+    private NodeAst ExpandViews(DatabaseDescriptor database, NodeAst ast, ConsistentSelectCursor? expanded)
         => ViewExpander.Expand(
             database.Schema,
             ast,
@@ -1274,10 +1326,41 @@ internal sealed class SelectStatementExecutor
             // checked against the view object here or nowhere. Select regardless of the statement's own
             // requirement: reading through a view is a read of the view, whatever the outer statement
             // goes on to do with the rows.
-            (viewName, view) => ViewAuthorization.Require(
-                database, viewName, view, Privilege.Select),
+            (viewName, view) =>
+            {
+                expanded?.NoteExpandedView(viewName);
+                ViewAuthorization.Require(database, viewName, view, Privilege.Select);
+            },
             options.MaxViewExpandedNodes,
             options.MaxViewExpandedRelations);
+
+    /// <summary>What every attempt of one SELECT starts from: the parsed statement before its views are expanded, and its ticket.</summary>
+    internal readonly record struct SelectAttempt(
+        NodeAst Statement, ExecuteSQLTicket Ticket, CacheMetadataHolder? MetaOut, QuerySchemaHolder? SchemaOut, NodeAst? LockingClause);
+
+    /// <summary>
+    /// One attempt of a SELECT that <see cref="ConsistentSelectCursor"/> runs: expands the views of the
+    /// statement, telling <paramref name="cursor"/> each one, and binds and plans the statement up to its
+    /// lazy cursor. The caller took the snapshot before, and closes it.
+    /// </summary>
+    internal async ValueTask<IAsyncEnumerable<QueryResultRow>> PlanSelectAttemptAsync(
+        DatabaseDescriptor database, SelectAttempt attempt, ConsistentSelectCursor cursor)
+    {
+        NodeAst ast = ExpandViews(database, attempt.Statement, cursor);
+
+        cursor.NoteExpandedStatement(ast);
+
+        EnforceTableLimit(ast);
+
+        ExecuteSQLTicket ticket = StatementScopedValues.Attach(attempt.Ticket, ast);
+
+        NestedAsOfSystemTime.RequireOnlyOnTheOuterQuery(ast);
+
+        (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> rows) =
+            await ExecuteSelectAsync(database, ast, ticket, attempt.MetaOut, attempt.SchemaOut, attempt.LockingClause).ConfigureAwait(false);
+
+        return rows;
+    }
 
     /// <summary>
     /// Refuses <paramref name="ast"/> with <see cref="CamusDBErrorCodes.TooManyTablesInStatement"/>

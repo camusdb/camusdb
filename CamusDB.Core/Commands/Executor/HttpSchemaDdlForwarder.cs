@@ -233,14 +233,16 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
         string leaderEndpoint,
         string database,
         string nodeEndpoint,
-        long schemaVersion,
+        SchemaAckReport report,
         CancellationToken cancellationToken)
     {
         SchemaAckRequest request = new()
         {
             Database = database,
             NodeEndpoint = nodeEndpoint,
-            AppliedSchemaVersion = schemaVersion,
+            AppliedSchemaVersion = report.SettledVersion,
+            AppliedVersion = report.AppliedVersion,
+            UnsettledFences = SchemaAckWire.ToMessages(report.UnsettledFences),
         };
 
         Uri baseUri = endpointResolver(leaderEndpoint);
@@ -324,7 +326,9 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
                 return SchemaAppliedProbe.Unreachable;
             }
 
-            return body.Open ? SchemaAppliedProbe.OpenAt(body.AppliedSchemaVersion) : SchemaAppliedProbe.NotOpen;
+            return body.Open
+                ? SchemaAppliedProbe.OpenAt(SchemaAckWire.Read(body.AppliedSchemaVersion, body.AppliedVersion, body.UnsettledFences))
+                : SchemaAppliedProbe.NotOpen;
         }
         catch (HttpRequestException ex)
         {

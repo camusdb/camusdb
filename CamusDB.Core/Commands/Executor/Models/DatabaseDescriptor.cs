@@ -325,77 +325,199 @@ public sealed record DatabaseDescriptor : IDisposable
     internal Catalogs.WriteShapeClock WriteShape { get; } = new();
 
     /// <summary>
-    /// Stamps every table of <paramref name="tables"/> with a new write-shape epoch, and returns a
-    /// task that completes when every commit in flight on this node that wrote one of them under an
-    /// earlier epoch has a terminal outcome. Returns null when there is no such commit.
+    /// Stamps every table of <paramref name="tables"/> with a new write-shape epoch, and returns the
+    /// fence of the commits in flight on this node that wrote one of them under an earlier epoch: a
+    /// task that completes when each of them has a terminal outcome, and the ids of the tables.
+    /// Returns null when there is no such commit.
     ///
     /// <para>Call it after the new index or constraint is fully visible to new statements on this
     /// node, and before anything reads the table to backfill or validate. After the task completes,
     /// each write planned without the new obligation is either committed, and so visible to that
     /// read, or can never commit.</para>
     /// </summary>
-    internal Task? FenceWritersPlannedBefore(IReadOnlyList<Catalogs.Models.TableSchema> tables)
+    internal PendingWriteFence? FenceWritersPlannedBefore(IReadOnlyList<Catalogs.Models.TableSchema> tables)
     {
         long epoch = WriteShape.Advance(tables);
 
-        return Transactions.WaitForCommitsPlannedBeforeAsync(tables, epoch);
-    }
+        Task? settled = Transactions.WaitForCommitsPlannedBeforeAsync(tables, epoch);
+        if (settled is null)
+            return null;
 
-    private readonly Lock appliedAckSync = new();
+        // A table without an id cannot be named to a gate that asks about tables, so the fence then
+        // counts for every table.
+        List<string>? tableIds = new(tables.Count);
 
-    // The last deferred acknowledgement, or a completed task. Guarded by appliedAckSync.
-    private Task appliedAckTail = Task.CompletedTask;
-
-    /// <summary>
-    /// Tells the schema ack gate that this node applied <paramref name="version"/>. When
-    /// <paramref name="settled"/> is given, the acknowledgement waits for it: it is the task of
-    /// <see cref="FenceWritersPlannedBefore"/>, and an acknowledgement sent earlier would let the
-    /// schema leader start a backfill or a validation pass while a commit planned under the older
-    /// schema can still land on this node.
-    ///
-    /// <para><b>Acknowledgements leave in version order.</b> The gate keeps the highest version a
-    /// node reported, so an acknowledgement of a later version also vouches for every earlier one. A
-    /// later version must therefore not overtake an earlier one that still waits, and every caller,
-    /// including a repeated acknowledgement of a version already applied, goes through this method.
-    /// </para>
-    ///
-    /// <para><b>It never blocks.</b> The schema apply calls it from inside the commit pipeline of the
-    /// schema partition, where a wait for a commit could wait on that same partition. The deferred
-    /// part runs as a continuation that this descriptor owns. It sends nothing when the wait is
-    /// cancelled, which happens when the database is closed; the leader's gate then decides by its
-    /// own timeout.</para>
-    /// </summary>
-    internal void PublishSchemaApplied(long version, Task? settled = null)
-    {
-        lock (appliedAckSync)
+        for (int i = 0; i < tables.Count; i++)
         {
-            if (settled is null && appliedAckTail.IsCompleted)
+            if (tables[i].Id is not { Length: > 0 } tableId)
             {
-                Kahuna.RecordAndPublishSchemaApplied(Id, version);
-                return;
+                tableIds = null;
+                break;
             }
 
-            appliedAckTail = PublishSchemaAppliedAfterAsync(appliedAckTail, settled, version);
+            tableIds.Add(tableId);
+        }
+
+        return new PendingWriteFence(settled, tableIds);
+    }
+
+    /// <summary>Holds <see cref="SchemaSnapshotFloor"/> as one object, so a reader with no lock never sees half of a timestamp.</summary>
+    private sealed class SnapshotFloor(Kommander.Time.HLCTimestamp value)
+    {
+        public Kommander.Time.HLCTimestamp Value { get; } = value;
+    }
+
+    private SnapshotFloor? schemaSnapshotFloor;
+
+    /// <summary>
+    /// The commit timestamp of the last transaction whose schema changes this node published, or Zero
+    /// when it published none since it opened the database. The published schema describes rows that
+    /// are visible from this timestamp on, so a read statement whose snapshot the server picks reads at
+    /// or above it (<c>ConsistentSelectCursor</c>). In memory only: a statement cannot be older than
+    /// the process.
+    /// </summary>
+    internal Kommander.Time.HLCTimestamp SchemaSnapshotFloor =>
+        Volatile.Read(ref schemaSnapshotFloor)?.Value ?? Kommander.Time.HLCTimestamp.Zero;
+
+    /// <summary>
+    /// Raises <see cref="SchemaSnapshotFloor"/> for a change set that this node is about to publish, and
+    /// moves the local clock past the commit, so every snapshot this node mints from now on shows the
+    /// transaction's rows. <paramref name="commitTimestamp"/> is the commit timestamp of the transaction;
+    /// when the publish entry does not carry it (Zero), the reading of the local clock stands in, which
+    /// is above the commit unless this node's clock is behind the clock that stamped it.
+    ///
+    /// <para><b>Call it before the published schema is installed.</b> A statement that waited for the
+    /// change set wakes when the pending change set is cleared, and takes its new snapshot from this
+    /// floor at once.</para>
+    /// </summary>
+    internal void RaiseSchemaSnapshotFloor(Kommander.Time.HLCTimestamp commitTimestamp)
+    {
+        Kommander.Time.HybridLogicalClock clock = Kahuna.Raft.HybridLogicalClock;
+        int node = Kahuna.Raft.GetLocalNodeId();
+
+        Kommander.Time.HLCTimestamp floor = commitTimestamp.IsNull()
+            ? clock.SendOrLocalEvent(node)
+            : commitTimestamp;
+
+        if (!commitTimestamp.IsNull())
+            clock.ReceiveEvent(node, commitTimestamp);
+
+        while (true)
+        {
+            SnapshotFloor? current = Volatile.Read(ref schemaSnapshotFloor);
+
+            if (current is not null && current.Value >= floor)
+                return;
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref schemaSnapshotFloor, new SnapshotFloor(floor), current), current))
+                return;
         }
     }
 
-    private async Task PublishSchemaAppliedAfterAsync(Task previous, Task? settled, long version)
+    private readonly Catalogs.Transactional.ChangeSetActivityLog changeSetActivityLog = new();
+
+    /// <summary>
+    /// A counter that moves each time this node applies the announcement, the publish or the abort of a
+    /// transaction's schema changes, and each time it reloads the schema from the checkpoint. A read
+    /// statement compares two readings to learn whether the schema it bound, and the rows it read,
+    /// straddle such a commit (<c>ConsistentSelectCursor</c>).
+    /// </summary>
+    internal long ChangeSetActivity => changeSetActivityLog.Sequence;
+
+    /// <summary>
+    /// Moves <see cref="ChangeSetActivity"/> and records which relations the change set changes:
+    /// <paramref name="relationNames"/>, or every relation when it is null. See
+    /// <see cref="Catalogs.Transactional.ChangeSetActivityLog.Add"/> for when to call it.
+    /// </summary>
+    internal void NoteChangeSetActivity(IReadOnlySet<string>? relationNames) => changeSetActivityLog.Add(relationNames);
+
+    /// <summary>
+    /// Adds to <paramref name="into"/> the names of the relations changed by the change sets this node
+    /// applied since the reading <paramref name="since"/> of <see cref="ChangeSetActivity"/>. False when
+    /// every relation may have changed; see
+    /// <see cref="Catalogs.Transactional.ChangeSetActivityLog.TryCollectSince"/>.
+    /// </summary>
+    internal bool TryCollectChangeSetRelationsSince(long since, HashSet<string> into) => changeSetActivityLog.TryCollectSince(since, into);
+
+    private readonly Lock appliedAckSync = new();
+
+    // The highest version this node reported as applied. Guarded by appliedAckSync.
+    private long appliedAckVersion = -1;
+
+    // The fences that still wait for commits in flight, in version order. Guarded by appliedAckSync.
+    // Replaced, never changed in place: a report holds the list it was built with.
+    private List<SchemaWriteFence> unsettledFences = [];
+
+    /// <summary>
+    /// Tells the schema ack gate that this node applied <paramref name="version"/>, at once. When
+    /// <paramref name="fence"/> is given, the report also names it as a fence that waits, and a second
+    /// report follows when its commits in flight ended.
+    ///
+    /// <para><b>The applied version never waits for a commit.</b> The proposal of the next schema
+    /// version needs only that every live node uses this one. A commit in flight that was planned
+    /// before it concerns the readers of the tables it wrote: a backfill, a validation pass, a purge,
+    /// the commit of a transaction's schema changes. Those ask the gate for the fence
+    /// (<see cref="SchemaAckScope"/>). A commit whose coordinator died, and whose client never asks
+    /// again, has no outcome until its session can no longer be alive
+    /// (<see cref="KvTransactionsManager.WaitForCommitsPlannedBeforeAsync"/>). Holding the
+    /// applied version back for that time stopped every schema change of the database, the abort of
+    /// a pending change set included, so its tables stayed closed to every statement.</para>
+    ///
+    /// <para><b>It never blocks.</b> The schema apply calls it from inside the commit pipeline of the
+    /// schema partition, where a wait for a commit could wait on that same partition. The second
+    /// report is sent by a task that this descriptor owns. It is not sent when the wait is cancelled,
+    /// which happens when the database is closed; the fence then stays in the last report, and a gate
+    /// that asks for it decides by its own timeout.</para>
+    /// </summary>
+    internal void PublishSchemaApplied(long version, PendingWriteFence? fence = null)
     {
-        // Never faults: the next acknowledgement awaits this task, and a fault here would break the
-        // chain for the rest of the database's life.
+        lock (appliedAckSync)
+        {
+            if (version > appliedAckVersion)
+                appliedAckVersion = version;
+
+            if (fence is { } created)
+                unsettledFences = [.. unsettledFences, new SchemaWriteFence(version, created.TableIds)];
+
+            // Under the lock, so the local record, which answers a peer's probe, never moves back to a
+            // report that an earlier call built.
+            Kahuna.RecordAndPublishSchemaApplied(Id, new SchemaAckReport(appliedAckVersion, unsettledFences));
+        }
+
+        if (fence is { } pending)
+            _ = PublishFenceSettledAsync(version, pending.Settled);
+    }
+
+    /// <summary>
+    /// The fences of this node that still wait for commits in flight, as of this call. For diagnostics and tests.
+    /// </summary>
+    internal IReadOnlyList<SchemaWriteFence> UnsettledWriteFences
+    {
+        get
+        {
+            lock (appliedAckSync)
+                return unsettledFences;
+        }
+    }
+
+    private async Task PublishFenceSettledAsync(long version, Task settled)
+    {
+        // Never faults: nothing observes this task.
         try
         {
-            await previous.ConfigureAwait(false);
+            await settled.ConfigureAwait(false);
 
-            if (settled is not null)
-                await settled.ConfigureAwait(false);
+            lock (appliedAckSync)
+            {
+                unsettledFences = unsettledFences.FindAll(fence => fence.Version != version);
 
-            Kahuna.RecordAndPublishSchemaApplied(Id, version);
+                Kahuna.RecordAndPublishSchemaApplied(Id, new SchemaAckReport(appliedAckVersion, unsettledFences));
+            }
         }
         catch (Exception ex)
         {
             Diagnostics.SchemaDiag.Log(
-                $"ACK-WITHHELD node={Kahuna.Raft.GetLocalEndpoint()} db={Name} ver={version} ex={ex.GetType().Name}:{ex.Message}");
+                $"FENCE-KEPT node={Kahuna.Raft.GetLocalEndpoint()} db={Name} ver={version} ex={ex.GetType().Name}:{ex.Message}");
         }
     }
 

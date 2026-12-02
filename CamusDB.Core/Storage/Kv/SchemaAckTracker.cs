@@ -42,10 +42,17 @@ internal enum SchemaAckOutcome
 /// is infinite, so production blocks on every member until a real heartbeat is supplied.
 ///
 /// <para>
+/// <b>A record holds two facts.</b> The version the node applied, and the write-shape fences of the
+/// node that still wait for commits in flight (<see cref="SchemaAckReport"/>). A gate names what it
+/// needs with a <see cref="SchemaAckScope"/>: the proposal of the next version needs the applied
+/// version only, and a reader of a table needs the fences that cover that table to have ended.
+/// </para>
+///
+/// <para>
 /// <b>Records arrive on two paths.</b> A node pushes its applied version after every apply
-/// (<see cref="RecordApplied"/> through the ack transport), and the proposer pulls it from any
+/// (<see cref="RecordApplied(string, string, SchemaAckReport)"/> through the ack transport), and the proposer pulls it from any
 /// member it has no fresh record for while the gate waits (<c>SchemaAckProber</c>, which also
-/// calls <see cref="RecordApplied"/>, or <see cref="RecordClosed"/> when the member answers that
+/// calls <see cref="RecordApplied(string, string, SchemaAckReport)"/>, or <see cref="RecordClosed"/> when the member answers that
 /// it does not hold the database open). The tracker itself does not know which path a record came
 /// from; the pull exists because the push alone leaves two holes the gate cannot see: a member
 /// whose ack was lost or sent to a previous leader looks exactly like a member that never opened
@@ -68,23 +75,35 @@ internal sealed class SchemaAckTracker
     // cluster takes to converge, so that contention is measured in round-trips, not instructions.
     private readonly ConcurrentDictionary<string, DatabaseAcks> databases = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Records that <paramref name="node"/> applied <paramref name="schemaVersion"/> with no fence that
+    /// waits. This is the whole report of a node that predates <see cref="SchemaAckReport"/>.
+    /// </summary>
     public void RecordApplied(string database, string node, long schemaVersion)
+        => RecordApplied(database, node, SchemaAckReport.Settled(schemaVersion));
+
+    /// <summary>
+    /// Records a report of <paramref name="node"/>, merged with the one already held so that an older
+    /// report arriving late changes nothing (<see cref="SchemaAckReport.Merge"/>).
+    /// </summary>
+    public void RecordApplied(string database, string node, SchemaAckReport report)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(database);
         ArgumentException.ThrowIfNullOrWhiteSpace(node);
+        ArgumentNullException.ThrowIfNull(report.UnsettledFences);
 
         DatabaseAcks acks = databases.GetOrAdd(database, _ => new DatabaseAcks());
 
         lock (acks.Sync)
         {
-            long version = acks.Nodes.TryGetValue(node, out NodeAck existing)
-                ? Math.Max(existing.Version, schemaVersion)
-                : schemaVersion;
+            SchemaAckReport merged = acks.Nodes.TryGetValue(node, out NodeAck existing)
+                ? SchemaAckReport.Merge(existing.Report, report)
+                : report;
 
             // Always refresh LastSeen — every RecordApplied (even an idempotent re-apply of the
             // same version) is a liveness signal for the interim lease. A real heartbeat replaces
             // this apply-derived signal when one is available.
-            acks.Nodes[node] = new NodeAck(version, DateTime.UtcNow);
+            acks.Nodes[node] = new NodeAck(merged, DateTime.UtcNow);
         }
 
         // Outside the lock: waking a waiter must not run continuations while this database's lock is
@@ -131,6 +150,10 @@ internal sealed class SchemaAckTracker
     /// <see cref="Timeout.InfiniteTimeSpan"/> to keep the original strict behaviour (every node
     /// must ack; no quorum shortcut).
     /// </param>
+    /// <param name="scope">
+    /// What counts as an ack of <paramref name="schemaVersion"/>. The default is the strictest scope:
+    /// the node applied the version and none of its fences at or below it waits.
+    /// </param>
     public async Task<SchemaAckOutcome> WaitForAllLiveAsync(
         string database,
         long schemaVersion,
@@ -138,7 +161,8 @@ internal sealed class SchemaAckTracker
         Func<IReadOnlyCollection<string>> getLiveMembers,
         TimeSpan liveNodeLease,
         TimeSpan quorumBackstopDelay,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        SchemaAckScope scope = default
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(database);
@@ -167,22 +191,22 @@ internal sealed class SchemaAckTracker
 
             if (acks is null)
             {
-                if (HasEveryLiveNodeAcked(null, schemaVersion, liveMembers, liveNodeLease, now))
+                if (HasEveryLiveNodeAcked(null, schemaVersion, scope, liveMembers, liveNodeLease, now))
                     return SchemaAckOutcome.FullConvergence;
 
                 if (backstopEnabled && now >= backstopDeadline &&
-                    HasQuorumAcked(null, schemaVersion, liveMembers, liveNodeLease, now))
+                    HasQuorumAcked(null, schemaVersion, scope, liveMembers, liveNodeLease, now))
                     return SchemaAckOutcome.QuorumBackstop;
             }
             else
             {
                 lock (acks.Sync)
                 {
-                    if (HasEveryLiveNodeAcked(acks, schemaVersion, liveMembers, liveNodeLease, now))
+                    if (HasEveryLiveNodeAcked(acks, schemaVersion, scope, liveMembers, liveNodeLease, now))
                         return SchemaAckOutcome.FullConvergence;
 
                     if (backstopEnabled && now >= backstopDeadline &&
-                        HasQuorumAcked(acks, schemaVersion, liveMembers, liveNodeLease, now))
+                        HasQuorumAcked(acks, schemaVersion, scope, liveMembers, liveNodeLease, now))
                         return SchemaAckOutcome.QuorumBackstop;
                 }
             }
@@ -271,6 +295,7 @@ internal sealed class SchemaAckTracker
     private static bool HasEveryLiveNodeAcked(
         DatabaseAcks? acks,
         long schemaVersion,
+        SchemaAckScope scope,
         IReadOnlyCollection<string> liveMembers,
         TimeSpan liveNodeLease,
         DateTime now)
@@ -310,8 +335,8 @@ internal sealed class SchemaAckTracker
                 return false;
             }
 
-            if (ack.Version >= schemaVersion)
-                continue; // acked the target version.
+            if (ack.Report.Satisfies(schemaVersion, scope))
+                continue; // acked the target version in the scope asked for.
 
             // Behind: keep blocking while the member still looks alive (acked within the lease).
             // If it has been silent longer than the lease, presume it down and don't block on it.
@@ -334,6 +359,7 @@ internal sealed class SchemaAckTracker
     private static bool HasQuorumAcked(
         DatabaseAcks? acks,
         long schemaVersion,
+        SchemaAckScope scope,
         IReadOnlyCollection<string> liveMembers,
         TimeSpan liveNodeLease,
         DateTime now)
@@ -359,7 +385,7 @@ internal sealed class SchemaAckTracker
             if (leaseFinite && now - ack.LastSeen > liveNodeLease)
                 continue; // lease expired → treat as not acked for quorum
 
-            if (ack.Version >= schemaVersion)
+            if (ack.Report.Satisfies(schemaVersion, scope))
                 ackedCount++;
         }
 
@@ -368,8 +394,8 @@ internal sealed class SchemaAckTracker
 
     /// <summary>
     /// Returns the endpoints in <paramref name="liveMembers"/> that have <b>not</b> acked
-    /// <paramref name="schemaVersion"/> — i.e. no ack record at all, or a recorded version still
-    /// behind the target. Used to name the laggards in the quorum-backstop / timeout warnings.
+    /// <paramref name="schemaVersion"/> in <paramref name="scope"/> — i.e. no ack record at all, a
+    /// recorded version still behind the target, or a fence in the scope that still waits. Used to name the laggards in the quorum-backstop / timeout warnings.
     /// Lease expiry is intentionally ignored here: this answers "who is behind?", which
     /// is exactly the set an operator wants named, independent of whether they are also presumed
     /// dead. A best-effort snapshot — a node may catch up between this call and the log line.
@@ -377,7 +403,8 @@ internal sealed class SchemaAckTracker
     public IReadOnlyList<string> GetLaggingNodes(
         string database,
         long schemaVersion,
-        IReadOnlyCollection<string> liveMembers)
+        IReadOnlyCollection<string> liveMembers,
+        SchemaAckScope scope = default)
     {
         List<string> lagging = [];
 
@@ -388,7 +415,7 @@ internal sealed class SchemaAckTracker
         {
             foreach (string node in liveMembers)
             {
-                if (acks.Nodes.TryGetValue(node, out NodeAck ack) && ack.Version >= schemaVersion)
+                if (acks.Nodes.TryGetValue(node, out NodeAck ack) && ack.Report.Satisfies(schemaVersion, scope))
                     continue; // acked the target version or newer
 
                 lagging.Add(node);
@@ -399,8 +426,8 @@ internal sealed class SchemaAckTracker
     }
 
     /// <summary>
-    /// The highest schema version <paramref name="node"/> acknowledged for <paramref name="database"/>
-    /// on this tracker, or null when it never acknowledged anything here. Read for the local node it
+    /// The highest schema version <paramref name="node"/> reported as applied for <paramref name="database"/>
+    /// on this tracker, or null when it never reported anything here. Read for the local node it
     /// answers a peer's pull probe: the local record is written when the database is registered for
     /// schema apply and dropped when it is closed or evicted, so "no record" means "not open here".
     /// Read for a remote node it is a test seam: the gate alone cannot show that an ack from a node
@@ -412,10 +439,23 @@ internal sealed class SchemaAckTracker
             return null;
 
         lock (acks.Sync)
-            return acks.Nodes.TryGetValue(node, out NodeAck ack) ? ack.Version : null;
+            return acks.Nodes.TryGetValue(node, out NodeAck ack) ? ack.Report.AppliedVersion : null;
     }
 
-    private readonly record struct NodeAck(long Version, DateTime LastSeen);
+    /// <summary>
+    /// The report this tracker holds for <paramref name="node"/>, or null when it holds none. Read for
+    /// the local node it is the answer to a peer's pull probe, fences included.
+    /// </summary>
+    public SchemaAckReport? TryGetReport(string database, string node)
+    {
+        if (!databases.TryGetValue(database, out DatabaseAcks? acks))
+            return null;
+
+        lock (acks.Sync)
+            return acks.Nodes.TryGetValue(node, out NodeAck ack) ? ack.Report : null;
+    }
+
+    private readonly record struct NodeAck(SchemaAckReport Report, DateTime LastSeen);
 
     /// <summary>
     /// One database's ack records, the lock that guards them, and the signal that wakes its waiters.

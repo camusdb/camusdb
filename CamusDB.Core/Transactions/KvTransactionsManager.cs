@@ -768,9 +768,24 @@ public sealed class KvTransactionsManager : IDisposable
     public KvTransaction BeginReadOnly(Kommander.Time.HLCTimestamp? causalToken = null, bool declaredReadOnly = false)
     {
         if (mintLocalT is not null)
-            return KvTransaction.CreateSnapshotReadOnly(mintLocalT(causalToken), options.DefaultIsolationLevel, declaredReadOnly);
+            return KvTransaction.CreateSnapshotReadOnly(mintLocalT(causalToken), options.DefaultIsolationLevel, declaredReadOnly)
+                .WithStatementLocalSnapshot();
 
         return KvTransaction.CreateReadOnly(declaredReadOnly);
+    }
+
+    /// <summary>
+    /// Moves the snapshot of the autocommit read <paramref name="tx"/> to a new local HLC reading at or
+    /// above <paramref name="floor"/>, and returns it. The mint moves the local clock to
+    /// <paramref name="floor"/> first, so the new snapshot shows every commit up to it.
+    /// </summary>
+    internal Kommander.Time.HLCTimestamp RefreshStatementLocalSnapshot(KvTransaction tx, Kommander.Time.HLCTimestamp floor)
+    {
+        if (mintLocalT is null)
+            return tx.ReadTimestamp;
+
+        tx.MoveStatementLocalSnapshot(mintLocalT(floor.IsNull() ? null : floor));
+        return tx.ReadTimestamp;
     }
 
     /// <summary>
@@ -783,6 +798,14 @@ public sealed class KvTransactionsManager : IDisposable
     /// <para>The mint is a local clock event, with no Kahuna round trip.</para>
     /// </summary>
     public bool TryMintStatementTimestamp(KvTransaction tx, out Kommander.Time.HLCTimestamp timestamp)
+        => TryMintStatementTimestamp(tx, out timestamp, Kommander.Time.HLCTimestamp.Zero);
+
+    /// <summary>
+    /// As <see cref="TryMintStatementTimestamp(KvTransaction, out Kommander.Time.HLCTimestamp)"/>, with a
+    /// second lower bound: the timestamp is also at least <paramref name="floor"/>, the commit of the last
+    /// transaction whose schema changes this node published (<c>DatabaseDescriptor.SchemaSnapshotFloor</c>).
+    /// </summary>
+    internal bool TryMintStatementTimestamp(KvTransaction tx, out Kommander.Time.HLCTimestamp timestamp, Kommander.Time.HLCTimestamp floor)
     {
         if (mintLocalT is null || !tx.TakesStatementSnapshot)
         {
@@ -790,7 +813,9 @@ public sealed class KvTransactionsManager : IDisposable
             return false;
         }
 
-        timestamp = mintLocalT(tx.CausalFloor.IsNull() ? null : tx.CausalFloor);
+        Kommander.Time.HLCTimestamp atLeast = floor > tx.CausalFloor ? floor : tx.CausalFloor;
+
+        timestamp = mintLocalT(atLeast.IsNull() ? null : atLeast);
         return true;
     }
 
@@ -1444,9 +1469,12 @@ public sealed class KvTransactionsManager : IDisposable
     /// client can leave for good. Past the session ceiling plus the coordinator's reclaim grace
     /// (<see cref="Config.KahunaSessionLifetime"/>) nothing that the session started can still
     /// arrive, so the commit is counted as settled although it has no outcome here. Without the
-    /// bound, one abandoned commit would hold back every later schema acknowledgement of this node,
-    /// and with them every schema change of the database. A caller that cannot wait that long bounds
-    /// the wait itself. The task ends early, as cancelled, when this manager is disposed.</para>
+    /// bound, one abandoned commit would hold back for good every schema change that reads a table it
+    /// wrote. With the default settings the bound is over an hour
+    /// (<see cref="CommitSettledAgeMs"/>), so the caller must not hold back anything else behind this
+    /// task: the node reports it as a fence on <paramref name="tables"/> and reports its applied schema
+    /// version at once. A caller that cannot wait that long bounds the wait itself. The task ends
+    /// early, as cancelled, when this manager is disposed.</para>
     /// </summary>
     internal Task? WaitForCommitsPlannedBeforeAsync(IReadOnlyList<IWriteShapeSource> tables, long epoch)
     {
@@ -1463,7 +1491,9 @@ public sealed class KvTransactionsManager : IDisposable
 
     /// <summary>
     /// The transaction age past which a commit in flight can no longer land anything: the session
-    /// ceiling plus the coordinator's reclaim grace. The operator's
+    /// ceiling plus the coordinator's reclaim grace. The ceiling is the larger of the node's session
+    /// clamp (300 s) and <see cref="CamusDBOptions.MaxSerializableTransactionLifetimeMs"/> (1 hour by
+    /// default), so the age is 3,630 s with the default settings. The operator's
     /// <see cref="CamusDBOptions.AbandonedTransactionReleaseAfterMs"/> is used when it is positive,
     /// which is how a test compresses the timeline. When that setting disables the release of
     /// abandoned holdings, the derived age still applies here: the bound is a fact about sessions,

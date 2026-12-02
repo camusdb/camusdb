@@ -917,7 +917,10 @@ later `ROLLBACK` does not undo it. `TRUNCATE`, `ALTER TABLE … REWRITE STORAGE`
   dropped index.
 - Other transactions, on every node, see nothing of the change until `COMMIT`.
 - `COMMIT` makes the change visible together with the rows the transaction wrote. When `COMMIT`
-  returns, every live node has the change.
+  returns, every live node has the change. An autocommit `SELECT`, and a `SELECT` of a Read Committed
+  transaction, that runs while the `COMMIT` is in progress returns the schema and the rows from before
+  the transaction, or both from after it. A transaction that reads at one fixed snapshot, and a query
+  with `AS OF SYSTEM TIME`, read the current schema over the rows of their snapshot.
 - `ROLLBACK`, a failed statement (§9.4) and a refused commit undo the change and the rows together.
 
 Inside a transaction, these statements run with the setting on:

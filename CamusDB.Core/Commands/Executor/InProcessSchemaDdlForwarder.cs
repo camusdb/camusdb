@@ -33,7 +33,7 @@ public delegate ValueTask<CommandExecutor> InProcessDdlLeaderResolver(
 /// <see cref="EmbeddedKahuna.SetSchemaAckForwarder"/> takes the forwarder and casts it. The ack is
 /// delivered by calling the leader's <see cref="EmbeddedKahuna.RecordRemoteSchemaAck"/> before this
 /// method returns, so the leader's tracker is already updated when its next ack poll runs. The pull
-/// probe reads the asked node's <see cref="EmbeddedKahuna.GetLocalSchemaApplied"/> the same way.</para>
+/// probe reads the asked node's <see cref="EmbeddedKahuna.GetLocalSchemaReport"/> the same way.</para>
 ///
 /// <para>There is no operation-id de-duplication here, because nothing retries: the call never
 /// crosses a wire, so it cannot be delivered twice. The leader executor's own schema-leader check
@@ -143,13 +143,13 @@ public sealed class InProcessSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAc
         string leaderEndpoint,
         string database,
         string nodeEndpoint,
-        long schemaVersion,
+        SchemaAckReport report,
         CancellationToken cancellationToken)
     {
         if (!nodes.TryGet(leaderEndpoint, out InProcessClusterNode? target))
             return SchemaAckDelivery.Failed;
 
-        target.Node.RecordRemoteSchemaAck(database, nodeEndpoint, schemaVersion);
+        target.Node.RecordRemoteSchemaAck(database, nodeEndpoint, report);
 
         return await target.Node.AmISchemaLeaderAsync(database, cancellationToken).ConfigureAwait(false)
             ? SchemaAckDelivery.Accepted
@@ -168,7 +168,7 @@ public sealed class InProcessSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAc
         if (!nodes.TryGet(nodeEndpoint, out InProcessClusterNode? target))
             return Task.FromResult(SchemaAppliedProbe.Unreachable);
 
-        long? applied = target.Node.GetLocalSchemaApplied(database);
+        SchemaAckReport? applied = target.Node.GetLocalSchemaReport(database);
 
         return Task.FromResult(applied is null ? SchemaAppliedProbe.NotOpen : SchemaAppliedProbe.OpenAt(applied.Value));
     }

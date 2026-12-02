@@ -21,11 +21,12 @@ namespace CamusDB.Core.Catalogs.Replication;
 /// this order for reasons that are not interchangeable:
 ///
 /// <list type="number">
-/// <item>Wait for the previous version's acks, so two versions are never in flight at once.</item>
+/// <item>Wait until every live node applied the previous version, so two versions are never in flight at once.</item>
 /// <item>Replicate the entry and require a Committed outcome.</item>
 /// <item>Wait for the local apply, checked structurally rather than by version alone.</item>
 /// <item>Persist the KV checkpoint, from here and never from the apply callback.</item>
-/// <item>Wait for the post-commit ack gate across live nodes.</item>
+/// <item>Wait for the post-commit ack gate across live nodes: the entry applied, and its own
+/// write-shape fence ended.</item>
 /// </list>
 ///
 /// <para><b>The caller must not hold the schema lock.</b> Replication re-enters the schema
@@ -193,8 +194,10 @@ internal sealed class SchemaChangePublisher
             database.Id,
             entry.ToVersion,
             database.Kahuna.SchemaAckWaitTimeout,
+            liveNodeLease: null,
             enforceFullConvergence: RequiresEveryLiveNode(entry.Op),
-            cancellationToken: CancellationToken.None
+            cancellationToken: CancellationToken.None,
+            scope: PostCommitScope(database, entry)
         ).ConfigureAwait(false);
 
         if (!acked)
@@ -206,7 +209,8 @@ internal sealed class SchemaChangePublisher
             throw new CamusDBException(
                 entry.Op == SchemaOp.PendingChangeSet ? CamusDBErrorCodes.TransactionMustRetry : CamusDBErrorCodes.InvalidInternalOperation,
                 $"Timed out waiting for live schema apply acknowledgements for database '{database.Name}' " +
-                $"version {entry.ToVersion}; nodes that never acked: {timedOutLaggards}"
+                $"version {entry.ToVersion}; nodes that have not applied it, or that hold a commit that began " +
+                $"before it and has no outcome yet: {timedOutLaggards}"
             );
         }
 
@@ -214,8 +218,9 @@ internal sealed class SchemaChangePublisher
             logger.LogWarning(
                 "Schema ack post-commit gate for database '{Database}' version {Version} " +
                 "completed via QuorumBackstop — these live nodes did not ack within the " +
-                "backstop window ({BackstopMs}ms) and are lagging (will be fenced until they apply " +
-                "the committed schema entry): {Laggards}",
+                "backstop window ({BackstopMs}ms): each is lagging (fenced until it applies " +
+                "the committed schema entry) or holds a commit that began before the entry and " +
+                "has no outcome yet: {Laggards}",
                 database.Name, entry.ToVersion,
                 (long)database.Kahuna.SchemaAckQuorumBackstopDelay.TotalMilliseconds,
                 FormatLaggards(database.Kahuna.LastGateLaggards)
@@ -228,7 +233,9 @@ internal sealed class SchemaChangePublisher
     /// <list type="bullet">
     /// <item><see cref="SchemaOp.PendingChangeSet"/>: the KV commit of the transaction follows the gate. A
     /// node that did not apply the entry does not fence the tables of the change set, and would read the
-    /// committed rows with the schema from before it, or use an index the change set drops.</item>
+    /// committed rows with the schema from before it, or use an index the change set drops. A node whose
+    /// fence of the entry still waits holds a commit that was planned against the old shape of those
+    /// tables and can still land.</item>
     /// <item><see cref="SchemaOp.PublishChangeSet"/>: the success of <c>COMMIT</c> says that the schema
     /// changes are visible on every live node.</item>
     /// </list>
@@ -237,6 +244,32 @@ internal sealed class SchemaChangePublisher
     private static bool RequiresEveryLiveNode(SchemaOp op) =>
         op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet;
 
+    /// <summary>
+    /// What the post-commit gate of <paramref name="entry"/> asks of each node beside the applied version.
+    ///
+    /// <para>A pending change set asks for every write-shape fence that covers one of its tables, of its
+    /// own version and of earlier ones: the KV commit of the transaction follows, and its rows must not be
+    /// followed by a commit that was planned against the old shape of those tables. An earlier fence
+    /// counts because a later one finds a commit only through the table object the commit pinned, and a
+    /// publish gives a table a new object.</para>
+    ///
+    /// <para>Every other entry asks for its own fence. Whoever reads a table after such an entry (a
+    /// backfill, a validation pass, a purge) waits for the fences of that table itself. A fence of an
+    /// earlier entry on another table belongs to other work, and a commit with no outcome can keep one
+    /// waiting for as long as its session can live.</para>
+    /// </summary>
+    private static SchemaAckScope PostCommitScope(DatabaseDescriptor database, SchemaChangeLogEntry entry)
+    {
+        if (entry.Op != SchemaOp.PendingChangeSet)
+            return SchemaAckScope.FenceOfVersion;
+
+        // Read after the local apply recorded the change set. When it is no longer there, it ended
+        // already, and the strictest scope decides.
+        return database.Schema.PendingChangeSet is { } pending && pending.AffectedTableIds.Count > 0
+            ? SchemaAckScope.ForTables(pending.AffectedTableIds)
+            : SchemaAckScope.EveryFence;
+    }
+
     private static async Task WaitForPreviousVersionAcksAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry)
     {
         // Safety: this is the PRE-PROPOSAL gate that enforces the two-version invariant.
@@ -244,12 +277,20 @@ internal sealed class SchemaChangePublisher
         // would let the proposer advance N→N+1 while a minority sits at N−1, breaking the
         // invariant and exposing those nodes to mis-decode. enforceFullConvergence=true disables
         // the backstop for this call while keeping it active for the post-commit gate below.
+        //
+        // The invariant is about the version each node uses for new statements, so the gate asks for
+        // the applied version and for no fence. A commit in flight that was planned before the
+        // previous version is the concern of whoever reads its table next, and that reader asks for
+        // the fence itself. Asking for it here stopped every schema change of the database, the abort
+        // of a pending change set included, while one commit on one node had no outcome.
         bool acked = await database.Kahuna.WaitForSchemaAcksAsync(
             database.Id,
             entry.FromVersion,
             database.Kahuna.SchemaAckWaitTimeout,
+            liveNodeLease: null,
             enforceFullConvergence: true,
-            cancellationToken: CancellationToken.None
+            cancellationToken: CancellationToken.None,
+            scope: SchemaAckScope.Applied
         ).ConfigureAwait(false);
 
         if (acked)
