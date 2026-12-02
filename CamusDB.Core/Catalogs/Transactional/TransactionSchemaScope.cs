@@ -89,6 +89,47 @@ internal static class TransactionSchemaScope
     /// <summary>The transaction named for the current flow, or null.</summary>
     internal static KvTransaction? CurrentTransaction => current.Value;
 
+    // The transaction whose statement is staging a change on a shared table in the current flow.
+    private static readonly AsyncLocal<TransactionSchemaOverlay?> stagingOwner = new();
+
+    /// <summary>
+    /// Clears the name for the current flow, as <see cref="Suppress"/> does, and names
+    /// <paramref name="owner"/> as the transaction that stages a change on a shared table in it. The schema
+    /// log then proposes a delta of this flow only after the owner confirmed that it holds the DDL lock
+    /// (<see cref="StagingOwnerFor"/>). Same placement rule as <see cref="EnterStatement"/>: call it at the
+    /// top of the async method that runs the staged steps.
+    /// </summary>
+    internal static void EnterStagedSteps(TransactionSchemaOverlay owner)
+    {
+        Suppress();
+        stagingOwner.Value = owner;
+    }
+
+    /// <summary>
+    /// Clears the staging owner of the current flow, for a method that proposes with a lock of its own,
+    /// such as the removal of staged elements at a rollback. Same placement rule as <see cref="Suppress"/>.
+    /// </summary>
+    internal static void LeaveStagedSteps()
+    {
+        if (stagingOwner.Value is not null)
+            stagingOwner.Value = null;
+    }
+
+    /// <summary>
+    /// The transaction that stages a change on a shared table of <paramref name="database"/> in the current
+    /// flow, or null. A flow that outlives the statement, such as a background task forked from it, still
+    /// names the owner; once the transaction ended its overlay is closed and this answers null.
+    /// </summary>
+    internal static TransactionSchemaOverlay? StagingOwnerFor(DatabaseDescriptor database)
+    {
+        if (Volatile.Read(ref openOverlays) == 0)
+            return null;
+
+        return stagingOwner.Value is { IsOpen: true } owner && string.Equals(owner.DatabaseId, database.Id, StringComparison.Ordinal)
+            ? owner
+            : null;
+    }
+
     /// <summary>
     /// Sets the name and returns the previous one, for a synchronous caller that must restore it before
     /// it returns (<see cref="TransactionSchemaScopedCursor"/>, the pin check at commit).

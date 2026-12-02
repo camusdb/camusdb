@@ -57,8 +57,8 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// <para><b>Elements staged on shared tables.</b> The prepare also deletes, in the transaction, the
 /// coordinator job record of every element the transaction staged on a shared table
 /// (<see cref="TransactionSchemaOverlay.OwnedJobs"/>), after it read the record under its lock. A record that
-/// is gone means that the coordinator's resume removed the element, because the transaction lost the DDL
-/// lock, and the commit is refused. The KV commit makes the delete permanent together
+/// is gone means that the next holder of the DDL lock or the coordinator's resume removed the element,
+/// because the transaction lost the DDL lock, and the commit is refused. The KV commit makes the delete permanent together
 /// with the rows, so a record that names the change set as its owner always means that the transaction
 /// did not commit, and the coordinator's resume removes the element. A transaction whose only schema
 /// changes are staged CHECK or NOT NULL constraints has no delta: those constraints are in the shared
@@ -294,8 +294,8 @@ internal sealed class ChangeSetCommitter
                 await AtStepAsync(ChangeSetStep.Aborted).ConfigureAwait(false);
 
                 // Before the DDL lock is freed: the rollback work removes the elements the transaction
-                // staged on shared tables, and the coordinator's resume removes them too once the lock is
-                // free. With the lock held, the two never run at once.
+                // staged on shared tables, and the next holder of the lock and the coordinator's resume
+                // remove them too. With the lock held, they never run at once.
                 await overlay.RunOnRollbackAsync().ConfigureAwait(false);
             }
             catch (Exception ex)

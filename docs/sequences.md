@@ -141,6 +141,14 @@ SELECT setval('order_no', 5000, false);   -- next nextval returns 5000
 
 `setval` returns the value it was given. It does not return the value that comes next.
 
+**A NULL value or `is_called` does nothing and returns NULL**, as in PostgreSQL. The counter does not
+move, and `currval` and `lastval` keep the values they had. So
+`SELECT setval('s', (SELECT MAX(id) FROM t))` returns NULL on an empty table and leaves `s` as it was,
+and a script can run it for every table after a load. Such a call is allowed in a read-only
+transaction, because it changes nothing. A value of another type, such as a string or a float,
+returns `CADB0400`. The sequence name must be a string literal, so `setval(NULL, 5)` returns
+`CADB0400`. See [Differences from PostgreSQL](postgresql-differences.md#sequences).
+
 **It is allowed only in that shape**: by itself, as the complete projection of a `SELECT` that has no
 `FROM` clause, and at most once per statement. Any other use returns `CADB0547`. For example, `setval`
 cannot be nested in a larger expression or a `CASE`, and it cannot appear twice in one statement or

@@ -308,7 +308,8 @@ internal static class UpdatableViewRewriter
         DatabaseDescriptor database,
         NodeAst ast,
         Func<string, NodeAst> parse,
-        Func<string, string, Task<Principal?>>? resolveOwner)
+        Func<string, string, Task<Principal?>>? resolveOwner,
+        Transactions.KvTransaction? tx = null)
     {
         Schema schema = database.Schema;
 
@@ -342,6 +343,11 @@ internal static class UpdatableViewRewriter
                 throw new CamusDBException(
                     CamusDBErrorCodes.ViewRecursionDetected,
                     $"Writing through view '{target}' exceeded the maximum nesting depth of {maxDepth}");
+
+            // The write goes through this view's definition, so a change of the view by another
+            // transaction refuses this one, as it does for a read through the view.
+            if (tx is not null)
+                Queries.SelectStatementExecutor.PinViewDefinition(database, view, tx);
 
             UpdatableViewLevel level = ViewUpdatability.Analyze(schema, target, view, parse);
 

@@ -849,7 +849,7 @@ internal sealed class SelectStatementExecutor
             return (database, consistent);
         }
 
-        ast = ExpandViews(database, ast);
+        ast = ExpandViews(database, ast, ticket.TxnState, expanded: null);
 
         // On the expanded tree, so the relations of every view body count, and before any binding or
         // planning work.
@@ -1310,14 +1310,20 @@ internal sealed class SelectStatementExecutor
     /// the next expansion is simply a different cache key.</para>
     /// </summary>
     internal NodeAst ExpandViews(DatabaseDescriptor database, NodeAst ast)
-        => ExpandViews(database, ast, expanded: null);
+        => ExpandViews(database, ast, tx: null, expanded: null);
 
     /// <summary>
-    /// As <see cref="ExpandViews(DatabaseDescriptor, NodeAst)"/>, and tells <paramref name="expanded"/>
-    /// the name of each view it expands, the views inside view bodies included.
+    /// As <see cref="ExpandViews(DatabaseDescriptor, NodeAst)"/>, and for each view it expands, the
+    /// views inside view bodies included, tells <paramref name="expanded"/> its name and pins its
+    /// definition in <paramref name="tx"/> (<see cref="PinViewDefinition"/>).
     /// </summary>
-    private NodeAst ExpandViews(DatabaseDescriptor database, NodeAst ast, ConsistentSelectCursor? expanded)
-        => ViewExpander.Expand(
+    private NodeAst ExpandViews(DatabaseDescriptor database, NodeAst ast, KvTransaction? tx, ConsistentSelectCursor? expanded)
+    {
+        // Before the callbacks below are allocated: most statements run in a database with no view.
+        if (database.Schema.Views.Count == 0)
+            return ast;
+
+        return ViewExpander.Expand(
             database.Schema,
             ast,
             options.MaxViewExpansionDepth,
@@ -1326,13 +1332,17 @@ internal sealed class SelectStatementExecutor
             // checked against the view object here or nowhere. Select regardless of the statement's own
             // requirement: reading through a view is a read of the view, whatever the outer statement
             // goes on to do with the rows.
+            (viewName, view) => ViewAuthorization.Require(database, viewName, view, Privilege.Select),
+            options.MaxViewExpandedNodes,
+            options.MaxViewExpandedRelations,
             (viewName, view) =>
             {
                 expanded?.NoteExpandedView(viewName);
-                ViewAuthorization.Require(database, viewName, view, Privilege.Select);
-            },
-            options.MaxViewExpandedNodes,
-            options.MaxViewExpandedRelations);
+
+                if (tx is not null)
+                    PinViewDefinition(database, view, tx);
+            });
+    }
 
     /// <summary>What every attempt of one SELECT starts from: the parsed statement before its views are expanded, and its ticket.</summary>
     internal readonly record struct SelectAttempt(
@@ -1346,7 +1356,7 @@ internal sealed class SelectStatementExecutor
     internal async ValueTask<IAsyncEnumerable<QueryResultRow>> PlanSelectAttemptAsync(
         DatabaseDescriptor database, SelectAttempt attempt, ConsistentSelectCursor cursor)
     {
-        NodeAst ast = ExpandViews(database, attempt.Statement, cursor);
+        NodeAst ast = ExpandViews(database, attempt.Statement, attempt.Ticket.TxnState, cursor);
 
         cursor.NoteExpandedStatement(ast);
 
@@ -1778,15 +1788,21 @@ internal sealed class SelectStatementExecutor
     /// as the SELECT path does. A view that reached the binder would resolve against the table map, where
     /// a view is not, and the table-open path answers that with "is a view and cannot be written to",
     /// although the statement only reads the view.</para>
+    ///
+    /// <para><paramref name="pinViews"/> is true for a statement that writes rows of a user's
+    /// transaction, which pins each view it reads (<see cref="PinViewDefinition"/>). A schema statement
+    /// passes false: it holds the DDL lock while it runs, so no view changes under it, and it can change
+    /// a view that its own source reads.</para>
     /// </summary>
     internal async Task<SelectRowSource> BuildSelectSourceAsync(
         DatabaseDescriptor database,
         NodeAst sourceAst,
         ExecuteSQLTicket ticket,
         string statementName,
-        HLCTimestamp? explicitSnapshot = null)
+        HLCTimestamp? explicitSnapshot = null,
+        bool pinViews = true)
     {
-        sourceAst = ExpandViews(database, sourceAst);
+        sourceAst = ExpandViews(database, sourceAst, pinViews ? ticket.TxnState : null, expanded: null);
 
         // A CREATE TABLE … AS, a view body and a materialized-view refresh reach this method without
         // passing a statement entry point's check, and the entry points cannot count a view's body.
@@ -1894,7 +1910,7 @@ internal sealed class SelectStatementExecutor
             bodyAst = SelectQueryCreator.WithOneRowSource(bodyAst);
 
         using (StoredDefinitionBind.Enter())
-            return await BuildSelectSourceAsync(database, bodyAst, ticket, "CREATE VIEW").ConfigureAwait(false);
+            return await BuildSelectSourceAsync(database, bodyAst, ticket, "CREATE VIEW", pinViews: false).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1909,7 +1925,7 @@ internal sealed class SelectStatementExecutor
     /// </summary>
     internal Task<SelectRowSource> BuildMaterializedViewSourceAsync(
         DatabaseDescriptor database, NodeAst bodyAst, ExecuteSQLTicket ticket, HLCTimestamp snapshot)
-        => BuildSelectSourceAsync(database, bodyAst, ticket, "REFRESH MATERIALIZED VIEW", snapshot);
+        => BuildSelectSourceAsync(database, bodyAst, ticket, "REFRESH MATERIALIZED VIEW", snapshot, pinViews: false);
 
     /// <summary>
     /// Resolves an <c>AS OF SYSTEM TIME</c> source clause into a read-only snapshot transaction the
@@ -2286,7 +2302,7 @@ internal sealed class SelectStatementExecutor
         tx.PinSchemaVersion(
             resource,
             table.Schema.Version,
-            () => table.Schema.Version,
+            () => CatalogSchemaOf(database, table).Version,
             () => database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current)
                   && current.Id == table.Id
         );
@@ -2298,10 +2314,77 @@ internal sealed class SelectStatementExecutor
         tx.PinSchemaVersion(
             $"{resource}#contents",
             table.Schema.ContentsGeneration,
-            () => table.Schema.ContentsGeneration,
-            () => string.Equals(table.Schema.EffectiveStorageId, pinnedStorageId, StringComparison.Ordinal)
+            () => CatalogSchemaOf(database, table).ContentsGeneration,
+            () => string.Equals(CatalogSchemaOf(database, table).EffectiveStorageId, pinnedStorageId, StringComparison.Ordinal)
         );
     }
+
+    /// <summary>
+    /// Pins the definition of a view that a statement of <paramref name="tx"/> read: the first schema
+    /// statement of the transaction, and its commit, are refused with
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/> when the view was replaced, renamed, dropped
+    /// or otherwise changed since (<see cref="ViewSchema.Generation"/> moved, or the name holds another
+    /// view). A view expands into a derived table before the statement binds, so the table pins of the
+    /// statement cover the tables under the view and nothing covers the view itself. Without this pin a
+    /// transaction that reads a view and then replaces it writes its new body over a change that
+    /// another transaction committed in between.
+    ///
+    /// <para>The pin reads the shared schema, where a change shows only once it is committed. It is not
+    /// taken by a transaction that has already changed the schema: such a transaction holds the DDL
+    /// lock, its statements and its commit are refused when the shared schema moved from the base of
+    /// its private copy, and its own changes of a view must not refuse it. A pin taken before the
+    /// first schema statement stays valid across the transaction's own change of the view for the
+    /// same reason: the shared schema shows that change only after the commit.</para>
+    ///
+    /// <para>Taken only with transactional DDL on. With it off a schema statement inside a transaction
+    /// commits apart from it, and the pin would refuse the transaction for its own change.</para>
+    ///
+    /// <para>A sequence or a function that a statement resolves is not pinned.</para>
+    /// </summary>
+    internal static void PinViewDefinition(DatabaseDescriptor database, ViewSchema view, KvTransaction tx)
+    {
+        if (!database.Options.TransactionalDdlEnabled || tx.SchemaChanges is not null)
+            return;
+
+        if (view.Id is not { } viewId || view.Name is not { } viewName)
+            return;
+
+        tx.PinSchemaVersion(
+            $"{database.Id}/view:{viewId}",
+            view.Generation,
+            () => SharedViewOf(database, viewName, viewId)?.Generation ?? -1,
+            () => SharedViewOf(database, viewName, viewId) is not null
+        );
+    }
+
+    /// <summary>The view of this name and id in the shared schema, or null when the name holds none or another one.</summary>
+    private static ViewSchema? SharedViewOf(DatabaseDescriptor database, string viewName, string viewId) =>
+        database.SharedSchema.Views.TryGetValue(viewName, out ViewSchema? current)
+        && string.Equals(current.Id, viewId, StringComparison.Ordinal)
+            ? current
+            : null;
+
+    /// <summary>
+    /// The schema object the catalog holds now for the relation <paramref name="table"/> was opened on:
+    /// the table of the same name and id. A pin reads its current values from this object, never from
+    /// the one the descriptor captured.
+    ///
+    /// <para>A single schema statement changes the captured object in place, so both objects are the
+    /// same one. The publish of a change set installs a new object for each table it changes
+    /// (<see cref="Catalogs.Apply.ChangeSetDeltaApplier.ApplyPublish"/>), and the captured object keeps
+    /// the version it had: a pin that read it would let a transaction commit, or open its private
+    /// schema, on a layout that another transaction changed after it read the table.</para>
+    ///
+    /// <para>Inside a statement or a commit of a transaction that changed the schema,
+    /// <see cref="DatabaseDescriptor.Schema"/> is its private schema, so a pin taken on a table that the
+    /// transaction created or changed reads the private object. Returns the captured object when the
+    /// catalog holds no such relation under that name; the validity check of the version pin reports
+    /// that case.</para>
+    /// </summary>
+    private static TableSchema CatalogSchemaOf(DatabaseDescriptor database, TableDescriptor table) =>
+        database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current) && current.Id == table.Id
+            ? current
+            : table.Schema;
 
     /// <summary>
     /// Refuses a read pinned to a point in time before the table's current contents generation began.

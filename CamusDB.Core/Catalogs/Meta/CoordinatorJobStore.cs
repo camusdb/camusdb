@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Runtime.CompilerServices;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Transactions;
@@ -359,24 +360,76 @@ internal static class CoordinatorJobStore
         DatabaseDescriptor database, CancellationToken cancellationToken = default)
     {
         List<PersistedCoordinatorJob> jobs = [];
-        IKahuna kahuna = database.Kahuna.Kahuna;
-        string keyPrefix = MetaKeys.CoordinatorKeyPrefix(database.Id);
 
-        await foreach ((string key, ReadOnlyKeyValueEntry entry) in kahuna.LocateAndScanRange(
-            HLCTimestamp.Zero,
-            MetaKeys.MetaBucketPrefix(database.Id),
-            null, true,
-            null, true,
-            128,
-            HLCTimestamp.Zero,
-            KeyValueDurability.Persistent,
+        await foreach (PersistedCoordinatorJob job in ScanJobRecordsAsync(
+            database.Kahuna.Kahuna, database.Id, database.Name, null, null, cancellationToken).ConfigureAwait(false))
+            jobs.Add(job);
+
+        return jobs;
+    }
+
+    /// <summary>
+    /// Scans the meta bucket of a database between two keys (null for an open end) and yields the job
+    /// records in it. Both job listings read through it, so both fail the same way: a page Kahuna gives
+    /// up on, or whose forward the leader's stopped process refused, raises
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/> (<see cref="KvScanFailure"/>). The scan
+    /// writes nothing, so the statement that ran it can be retried. Without the translation the raw
+    /// Kahuna exception reached the client as an internal error while a node was stopped.
+    /// <para>Takes the Kahuna node as a parameter so a test can pass one whose scan fails.</para>
+    /// </summary>
+    internal static async IAsyncEnumerable<PersistedCoordinatorJob> ScanJobRecordsAsync(
+        IKahuna kahuna,
+        string databaseId,
+        string databaseName,
+        string? firstKey,
+        string? endKeyExclusive,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        string keyPrefix = MetaKeys.CoordinatorKeyPrefix(databaseId);
+
+        await foreach ((string key, ReadOnlyKeyValueEntry entry) in KvScanFailure.Translate(
+            kahuna.LocateAndScanRange(
+                HLCTimestamp.Zero,
+                MetaKeys.MetaBucketPrefix(databaseId),
+                firstKey, true,
+                endKeyExclusive, endKeyExclusive is null,
+                128,
+                HLCTimestamp.Zero,
+                KeyValueDurability.Persistent,
+                cancellationToken),
+            $"scan of the schema change jobs of database '{databaseName}'",
             cancellationToken).ConfigureAwait(false))
         {
             if (!key.StartsWith(keyPrefix, StringComparison.Ordinal) || entry.Value is null)
                 continue;
 
-            PersistedCoordinatorJob job = MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.PersistedCoordinatorJob);
-            jobs.Add(job);
+            yield return MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.PersistedCoordinatorJob);
+        }
+    }
+
+    /// <summary>
+    /// Lists the job records that name a change set as their owner
+    /// (<see cref="PersistedCoordinatorJob.OwnerChangeSetId"/>): the elements that open or abandoned DDL
+    /// transactions staged on shared tables. A holder of the DDL lock calls it before it reads the schema,
+    /// so the scan is bounded to the job keys of the meta bucket and costs one page when there is no job,
+    /// whatever the number of tables. Reads the latest committed values with no session, for the reason
+    /// <see cref="LoadCoordinatorJobsAsync"/> gives.
+    /// </summary>
+    internal static async Task<List<PersistedCoordinatorJob>> LoadOwnedCoordinatorJobsAsync(
+        DatabaseDescriptor database, CancellationToken cancellationToken = default)
+    {
+        List<PersistedCoordinatorJob> jobs = [];
+        string first = MetaKeys.CoordinatorKeyPrefix(database.Id);
+
+        // Every job key starts with the prefix, so the key range ends before the prefix with its last
+        // character raised by one.
+        string afterLast = first[..^1] + (char)(first[^1] + 1);
+
+        await foreach (PersistedCoordinatorJob job in ScanJobRecordsAsync(
+            database.Kahuna.Kahuna, database.Id, database.Name, first, afterLast, cancellationToken).ConfigureAwait(false))
+        {
+            if (job.OwnerChangeSetId is not null)
+                jobs.Add(job);
         }
 
         return jobs;

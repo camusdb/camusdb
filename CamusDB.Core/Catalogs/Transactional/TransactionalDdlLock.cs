@@ -43,6 +43,16 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// transaction whose base moved fails at its commit with the retryable
 /// <see cref="CamusDBErrorCodes.TransactionConflict"/>.</para>
 ///
+/// <para><b>What the next holder does for a transaction that lost it.</b> A constraint, an index or a column
+/// that a DDL transaction staged on a shared table is in the shared schema before the transaction commits,
+/// and the base-version check does not tell it from a committed one. So every holder removes the staged
+/// elements of the transactions that no longer hold the lock, before it reads the schema
+/// (<see cref="SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync"/>), and a transaction removes its own
+/// staged elements at its rollback only while it holds the lock (<see cref="ConfirmHeldAsync"/>). For the
+/// same reason a transaction stages a step on a shared table only after Kahuna confirmed the lock
+/// (<see cref="TransactionSchemaOverlay.RequireDdlLockForStagedStepAsync"/>): the next holder looks for
+/// leftovers once, when it takes the lock.</para>
+///
 /// <para>The lease is short and a renewer extends it while the holder is alive, so a crashed holder
 /// blocks DDL for at most one lease.</para>
 /// </summary>
@@ -218,6 +228,49 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
             }
 
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Asks Kahuna whether the lock still belongs to this holder, and extends its lease when it does. For a
+    /// DDL transaction that is about to do work that only the holder may do, such as the removal of the
+    /// elements it staged: the renewer notices a lost lock only at its next interval, so
+    /// <see cref="IsLost"/> can still be false after the lease lapsed while the node was stopped. False when
+    /// the lock was released, was lost, or when Kahuna gave no answer; the caller then acts as a transaction
+    /// without the lock.
+    /// </summary>
+    internal async Task<bool> ConfirmHeldAsync()
+    {
+        if (Volatile.Read(ref released) != 0 || IsLost)
+            return false;
+
+        try
+        {
+            for (int transient = 1; ; transient++)
+            {
+                (LockResponseType type, _) = await kahuna.LocateAndTryExtendLock(
+                    resource, owner, LeaseMs, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+
+                if (type == LockResponseType.Extended)
+                    return true;
+
+                if (type is LockResponseType.MustRetry or LockResponseType.WaitingForReplication && transient < MaxTransientRetries)
+                {
+                    await Task.Delay(transient * 10).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (type is LockResponseType.InvalidOwner or LockResponseType.LockDoesNotExist or LockResponseType.Busy
+                    && Interlocked.Exchange(ref lost, 1) == 0)
+                    logger?.LogWarning("The DDL lock {Resource} was lost before its holder ended; its commit checks the schema base instead", resource);
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "The DDL lock {Resource} could not be confirmed", resource);
+            return false;
         }
     }
 

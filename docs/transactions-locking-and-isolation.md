@@ -1036,9 +1036,14 @@ What the transaction meets:
   schema leader while the build runs on the leader node fails the statement with the retryable
   `CADB0504`. In both cases the failure aborts the transaction (§9.4). Roll back, which removes the column
   or index and every index entry the build wrote. After a `CADB0504`, run the transaction again.
-- **An online build of a transaction that disappears is removed.** When the node of the transaction
-  fails before `COMMIT`, a background sweep on the schema leader removes the column or index once the
-  transaction's DDL lock lapses. After that, the transaction cannot commit.
+- **A staged change of a transaction that disappears is removed.** When the node of the transaction
+  fails or stops before `COMMIT`, the transaction's DDL lock lapses after 30 seconds. The next schema
+  statement of any session then removes the column, index or constraint before it runs, and a background
+  sweep on the schema leader removes it when no schema statement comes. After that, the transaction
+  cannot commit: its `COMMIT` fails with `CADB0502`. A constraint that another transaction adds afterwards
+  is its own and stays. A transaction that lost the lock also cannot stage a new column, index or
+  constraint on a table that other transactions use: the statement fails with `CADB0502`. Roll back and
+  run the transaction again.
 - **A node that dies during `COMMIT` holds the changed tables for up to a minute.** Its change set is then
   ended as its KV commit decided: the whole of it becomes visible, or none of it. Until then a statement
   on a changed table waits, and other schema changes get the retryable `CADB0504`.

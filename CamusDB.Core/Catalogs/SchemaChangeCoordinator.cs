@@ -755,18 +755,36 @@ public sealed class SchemaChangeCoordinator
     {
         TransactionSchemaScope.Suppress();
 
-        string owner = persisted.OwnerChangeSetId!;
-
-        if (OwnerIsPending(database, owner))
+        if (OwnerIsPending(database, persisted.OwnerChangeSetId!))
             return;
 
         await using TransactionalDdlLock? ddlLock = await TransactionalDdlLock.TryAcquireAsync(database, logger).ConfigureAwait(false);
         if (ddlLock is null)
             return;
 
-        // Read again with the lock: the owner can have announced its change set meanwhile.
+        await SettleOwnedJobAsync(database, persisted, tableName).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Decides one owned job for a caller that holds the DDL lock of the database: the coordinator's resume
+    /// (<see cref="ResumeOwnedJobAsync"/>), and a DDL transaction or schema statement that just took the lock
+    /// (<see cref="SettleAbandonedOwnedJobsAsync"/>). The holder knows that the owner ended or lost the lock.
+    /// The steps are the ones <see cref="ResumeOwnedJobAsync"/> lists: wait for a pending owner, read the
+    /// record again under the owner's decision key, write <c>aborted</c> and remove the element.
+    /// <para>Returns true when no element that this job staged for an owner without a commit is left in the
+    /// schema: the owner committed, the record is gone or names another owner, or the element was removed.
+    /// False when the owner's change set is pending, when its decision could not be read, or when the
+    /// removal failed; the record stays for a later run. Never throws.</para>
+    /// </summary>
+    internal async Task<bool> SettleOwnedJobAsync(DatabaseDescriptor database, PersistedCoordinatorJob persisted, string tableName)
+    {
+        TransactionSchemaScope.Suppress();
+
+        string owner = persisted.OwnerChangeSetId!;
+
+        // Read with the lock held: the owner can have announced its change set meanwhile.
         if (OwnerIsPending(database, owner))
-            return;
+            return false;
 
         PersistedCoordinatorJob? abandoned;
         try
@@ -778,21 +796,95 @@ public sealed class SchemaChangeCoordinator
             logger?.LogWarning(ex,
                 "Could not read the decision of change set {ChangeSetId}, which owns the {Kind} {Element} of table {Table} in database {Database}; a later resume tries again",
                 owner, persisted.ElementKind, persisted.ElementName, tableName, database.Name);
-            return;
+            return false;
         }
 
         if (abandoned is null)
         {
             ClearBackoff(database, persisted);
-            return;
+            return true;
         }
 
         logger?.LogWarning(
             "Removing the {Kind} {Element} of table {Table} in database {Database}: change set {ChangeSetId}, which staged it, ended without a commit",
             abandoned.ElementKind, abandoned.ElementName, tableName, database.Name, owner);
 
-        await RemoveOwnedElementAsync(database, abandoned).ConfigureAwait(false);
+        bool removed = await RemoveOwnedElementAsync(database, abandoned).ConfigureAwait(false);
         await DeleteDecisionOfRemovedOwnerAsync(database, owner).ConfigureAwait(false);
+
+        return removed;
+    }
+
+    /// <summary>
+    /// Removes the elements that DDL transactions staged on shared tables and did not commit, for a caller
+    /// that just took the DDL lock of the database and is about to read its schema: the first schema
+    /// statement of a DDL transaction (<see cref="TransactionSchemaOverlay.OpenAsync"/>) and a schema
+    /// statement outside one.
+    ///
+    /// <para><b>Why the holder does it.</b> A staged CHECK, NOT NULL or foreign key is in the shared schema
+    /// and in force before its owner commits, and a staged index or column is there in <c>WriteOnly</c>.
+    /// The owner removes them at its rollback while it holds the lock. An owner that lost the lock (its node
+    /// stopped for longer than the lease) leaves them behind until the coordinator's resume comes. A
+    /// statement that reads the schema in between would take such an element for a committed one: a
+    /// <c>SET NOT NULL</c> on that column would answer success with nothing of its own, and the late
+    /// removal would then take the constraint away from under it. Every open owner holds the DDL lock, so
+    /// the holder knows that the owner of any record it finds ended or lost the lock, and can decide it
+    /// with <see cref="SettleOwnedJobAsync"/>, foreign keys first as in <see cref="RemoveOwnedElementsOfAsync"/>.</para>
+    ///
+    /// <para>Returns false when an element of an owner without a commit can still be in the schema; the
+    /// caller then refuses its statement with a retryable code. A read of the records that fails throws the
+    /// same retryable code. A record whose target is <c>Absent</c> is a
+    /// removal that the resume finishes, and is left to it. The read costs one bounded scan
+    /// (<see cref="CatalogsManager.LoadOwnedCoordinatorJobsAsync"/>).</para>
+    ///
+    /// <para><paramref name="holdsDdlLock"/> is for a caller that cannot be sure of the lock: a schema
+    /// statement outside a transaction shares it with the statements of its node, and can join them shortly
+    /// after a DDL transaction took it (<see cref="StatementDdlLock"/>). It is asked only when a record was
+    /// found, so the usual statement pays for no lock round trip. When it answers false, a DDL transaction
+    /// holds the lock, the records are that transaction's or were decided by it, and nothing is done.</para>
+    ///
+    /// <para>The caller must not hold the DDL gate: a removal takes it for its proposals.</para>
+    /// </summary>
+    internal async Task<bool> SettleAbandonedOwnedJobsAsync(
+        DatabaseDescriptor database, Func<Task<bool>>? holdsDdlLock = null, CancellationToken cancellationToken = default)
+    {
+        TransactionSchemaScope.Suppress();
+
+        List<PersistedCoordinatorJob> jobs;
+        try
+        {
+            jobs = await catalogs.LoadOwnedCoordinatorJobsAsync(database, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not CamusDBException)
+        {
+            // The read waits for the leader of the partition that holds the meta bucket. The statement did
+            // nothing yet, so a read that fails during a leader change is a retryable refusal.
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The schema changes that transactions staged in database '{database.Name}' could not be read; retry the statement", ex);
+        }
+
+        jobs.RemoveAll(static job => job.TargetState == SchemaElementState.Absent);
+
+        if (jobs.Count == 0)
+            return true;
+
+        if (holdsDdlLock is not null && !await holdsDdlLock().ConfigureAwait(false))
+            return true;
+
+        jobs.Sort((a, b) => RemovalOrder(a.ElementKind).CompareTo(RemovalOrder(b.ElementKind)));
+
+        bool settled = true;
+
+        foreach (PersistedCoordinatorJob job in jobs)
+        {
+            string tableName = FindTableById(database.Schema, job.TableId)?.Name ?? job.TableName;
+
+            if (!await SettleOwnedJobAsync(database, job, tableName).ConfigureAwait(false))
+                settled = false;
+        }
+
+        return settled;
     }
 
     /// <summary>
@@ -822,34 +914,68 @@ public sealed class SchemaChangeCoordinator
 
     /// <summary>
     /// Removes every element whose job record names <paramref name="changeSetId"/> as its owner, one at a
-    /// time with <see cref="RemoveOwnedElementAsync"/>. The owner's rollback calls it while the owner holds
-    /// the DDL lock, so no resume removes the same elements at the same time. A foreign key goes first, so
-    /// its backing index is free when its own record comes; then the CHECK and NOT NULL constraints, the
-    /// columns and the indexes. Never throws: a removal that fails leaves its record for the resume, which
-    /// finds the owner gone and removes the element.
+    /// time with <see cref="RemoveOwnedElementAsync"/>. The owner's rollback calls it. A foreign key goes
+    /// first, so its backing index is free when its own record comes; then the CHECK and NOT NULL
+    /// constraints, the columns and the indexes. Never throws: a removal that fails leaves its record for
+    /// the resume, which finds the owner gone and removes the element.
+    ///
+    /// <para><b>Only under the DDL lock.</b> A removal names its element by table and name. The lock keeps
+    /// every other remover out and keeps another transaction from staging an element of the same name
+    /// between the read of the records and the removal. So the owner first asks whether it still holds the
+    /// lock (<paramref name="ownerHoldsDdlLock"/>, <see cref="TransactionalDdlLock.ConfirmHeldAsync"/>). An
+    /// owner that lost it takes the lock again for the removal when it is free. When another holder has
+    /// it, nothing is removed here: that holder removed the elements when it took the lock
+    /// (<see cref="SettleAbandonedOwnedJobsAsync"/>), and the resume removes what was staged after that.</para>
     /// </summary>
-    internal async Task RemoveOwnedElementsOfAsync(DatabaseDescriptor database, string changeSetId)
+    internal async Task RemoveOwnedElementsOfAsync(DatabaseDescriptor database, string changeSetId, Func<Task<bool>> ownerHoldsDdlLock)
     {
         TransactionSchemaScope.Suppress();
 
-        List<PersistedCoordinatorJob> jobs;
+        // The removal proposes under the lock it checks or takes below, also when the rollback runs in
+        // the flow of the statement that staged.
+        TransactionSchemaScope.LeaveStagedSteps();
+
+        TransactionalDdlLock? retaken = null;
+
         try
         {
-            jobs = await catalogs.LoadCoordinatorJobsAsync(database).ConfigureAwait(false);
+            if (!await ownerHoldsDdlLock().ConfigureAwait(false))
+            {
+                retaken = await TransactionalDdlLock.TryAcquireAsync(database, logger).ConfigureAwait(false);
+
+                if (retaken is null)
+                {
+                    logger?.LogWarning(
+                        "Change set {ChangeSetId} of database {Database} ended without the DDL lock, which another holder has; the elements it staged are removed by that holder or by the coordinator's resume",
+                        changeSetId, database.Name);
+                    return;
+                }
+            }
+
+            List<PersistedCoordinatorJob> jobs;
+            try
+            {
+                jobs = await catalogs.LoadOwnedCoordinatorJobsAsync(database).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex,
+                    "Could not read the job records of change set {ChangeSetId} in database {Database}; the coordinator's resume removes its elements",
+                    changeSetId, database.Name);
+                return;
+            }
+
+            jobs.RemoveAll(job => !string.Equals(job.OwnerChangeSetId, changeSetId, StringComparison.Ordinal));
+            jobs.Sort((a, b) => RemovalOrder(a.ElementKind).CompareTo(RemovalOrder(b.ElementKind)));
+
+            foreach (PersistedCoordinatorJob job in jobs)
+                await RemoveOwnedElementAsync(database, job).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        finally
         {
-            logger?.LogWarning(ex,
-                "Could not read the job records of change set {ChangeSetId} in database {Database}; the coordinator's resume removes its elements",
-                changeSetId, database.Name);
-            return;
+            if (retaken is not null)
+                await retaken.ReleaseAsync().ConfigureAwait(false);
         }
-
-        jobs.RemoveAll(job => !string.Equals(job.OwnerChangeSetId, changeSetId, StringComparison.Ordinal));
-        jobs.Sort((a, b) => RemovalOrder(a.ElementKind).CompareTo(RemovalOrder(b.ElementKind)));
-
-        foreach (PersistedCoordinatorJob job in jobs)
-            await RemoveOwnedElementAsync(database, job).ConfigureAwait(false);
     }
 
     private static int RemovalOrder(SchemaElementKind kind) => kind switch
@@ -863,9 +989,10 @@ public sealed class SchemaChangeCoordinator
     /// <summary>
     /// Removes an element that an owned job staged and its owner never committed, then deletes the job.
     /// Runs at the owner's rollback or abort, on the owner's node (<see cref="RemoveOwnedElementsOfAsync"/>),
-    /// and from <see cref="ResumeOwnedJobAsync"/> on the schema leader. A record of an owned job exists only
-    /// while its owner did not commit, so the element is removed in any state. Each step checks the element
-    /// first, so a second run is safe. Never throws: a step that fails leaves the record for the next resume.
+    /// and from <see cref="SettleOwnedJobAsync"/> for the resume and for the next holder of the DDL lock. The
+    /// caller holds the DDL lock. A record of an owned job exists only while its owner did not commit, so
+    /// the element is removed in any state. Each step checks the element first, so a second run is safe.
+    /// Never throws: a step that fails leaves the record for the next resume.
     /// <list type="bullet">
     /// <item>A column goes down its staged states, and the sequence it owned is released
     /// (<see cref="RemoveColumnAsync"/>, which deletes the record).</item>
@@ -877,8 +1004,11 @@ public sealed class SchemaChangeCoordinator
     /// foreign key still uses is left until that constraint is removed.</item>
     /// </list>
     /// The caller must not hold the DDL gate: this method takes it for its proposals.
+    /// <para>Returns true when the element is out of the schema, also when its entries or its record could
+    /// not be removed yet. False when a step on the schema failed, and for an index that a foreign key still
+    /// uses.</para>
     /// </summary>
-    internal async Task RemoveOwnedElementAsync(DatabaseDescriptor database, PersistedCoordinatorJob persisted)
+    internal async Task<bool> RemoveOwnedElementAsync(DatabaseDescriptor database, PersistedCoordinatorJob persisted)
     {
         TransactionSchemaScope.Suppress();
 
@@ -902,7 +1032,10 @@ public sealed class SchemaChangeCoordinator
                             SchemaElementState.Absent, SchemaElementKind.Column, persisted.OwnerChangeSetId);
 
                         await RemoveColumnAsync(database, removal, persisted.ColumnDefaultSequenceId, term: 0).ConfigureAwait(false);
-                        return;
+
+                        // It never throws, and keeps the record while the column is still there.
+                        return FindTableById(database.Schema, persisted.TableId)?.Columns?.Exists(
+                            c => string.Equals(c.Name, persisted.ElementName, StringComparison.OrdinalIgnoreCase)) != true;
 
                     case SchemaElementKind.Check or SchemaElementKind.NotNull:
                         await RemoveRowConstraintAsync(database, new SchemaChangeJob(
@@ -932,7 +1065,7 @@ public sealed class SchemaChangeCoordinator
                                 logger.LogInformation(
                                     "The owned index {Element} of table {Table} in database {Database} backs a foreign key that is not removed yet; a later removal drops it",
                                     persisted.ElementName, tableName, database.Name);
-                            return;
+                            return false;
                         }
 
                         await catalogs.ReplicateDropIndexAsync(database, tableName, index.Name).ConfigureAwait(false);
@@ -944,7 +1077,7 @@ public sealed class SchemaChangeCoordinator
                 logger?.LogWarning(ex,
                     "Could not remove the owned {Kind} {Element} of table {Table} in database {Database}; a later resume tries again",
                     persisted.ElementKind, persisted.ElementName, tableName, database.Name);
-                return;
+                return false;
             }
             finally
             {
@@ -956,14 +1089,14 @@ public sealed class SchemaChangeCoordinator
                 try
                 {
                     if (!await purge(database, table.EffectiveStorageId, indexId).ConfigureAwait(false))
-                        return;
+                        return true;
                 }
                 catch (Exception ex)
                 {
                     logger?.LogWarning(ex,
                         "Could not purge the entries of the removed index {Element} of table {Table} in database {Database}; a later resume tries again",
                         persisted.ElementName, tableName, database.Name);
-                    return;
+                    return true;
                 }
             }
         }
@@ -979,6 +1112,8 @@ public sealed class SchemaChangeCoordinator
             logger?.LogWarning(ex, "Could not delete the record of the removed owned {Kind} {Element}; a later resume deletes it",
                 persisted.ElementKind, persisted.ElementName);
         }
+
+        return true;
     }
 
     private static TableSchema? FindTableById(Schema schema, string tableId) =>
