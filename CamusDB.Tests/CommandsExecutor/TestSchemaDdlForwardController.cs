@@ -174,6 +174,43 @@ public sealed class TestSchemaDdlForwardController
     }
 
     /// <summary>
+    /// An ack that names a write-shape fence records the applied version in full, and the fence beside
+    /// it. The old field carries the lower, settled version for a receiver that predates the fence.
+    /// </summary>
+    [Test]
+    public async Task ForwardSchemaAck_WithAFenceThatWaits_RecordsTheAppliedVersionAndTheFence()
+    {
+        string dbname = await CreateTestDatabaseAsync();
+        try
+        {
+            DatabaseDescriptor database = await executor!.OpenDatabase(dbname);
+            string body = JsonSerializer.Serialize(new SchemaAckRequest
+            {
+                Database = database.Id,
+                NodeEndpoint = "peer:1",
+                AppliedSchemaVersion = 2,
+                AppliedVersion = 3,
+                UnsettledFences = [new SchemaWriteFenceMessage { Version = 3, TableIds = ["t1"] }],
+            }, JsonOpts);
+
+            JsonResult result = await BuildController(body, clusterNode: node).ForwardSchemaAck();
+
+            Assert.AreEqual("ok", ExtractResponse(result)!.Status);
+
+            SchemaAckReport? recorded = node!.GetRecordedSchemaReport(database.Id, "peer:1");
+            Assert.IsNotNull(recorded);
+            Assert.AreEqual(3, recorded!.Value.AppliedVersion, "The applied version is not held back by the fence");
+            Assert.IsTrue(recorded.Value.Satisfies(3, SchemaAckScope.Applied));
+            Assert.IsFalse(recorded.Value.Satisfies(3, SchemaAckScope.ForTables(["t1"])), "The fence must reach the leader's gate");
+            Assert.IsTrue(recorded.Value.Satisfies(3, SchemaAckScope.ForTables(["t2"])));
+        }
+        finally
+        {
+            await DropTestDatabaseAsync(dbname);
+        }
+    }
+
+    /// <summary>
     /// A node that is not the schema leader answers not-leader so the sender walks on to the leader:
     /// an ack recorded in silence on the wrong node never reaches the leader's gate. Without a cluster
     /// node the endpoint cannot be the leader of anything.
@@ -215,6 +252,58 @@ public sealed class TestSchemaDdlForwardController
             Assert.AreEqual("ok", answer.Status);
             Assert.IsTrue(answer.Open, "An open database must be reported as open");
             Assert.AreEqual(database.Schema.SchemaVersion, answer.AppliedSchemaVersion);
+        }
+        finally
+        {
+            await DropTestDatabaseAsync(dbname);
+        }
+    }
+
+    /// <summary>
+    /// A node with a commit in flight that was planned before a version reports that version as applied
+    /// at once, and names the commit's tables as a fence that waits. When the commit has an outcome the
+    /// fence leaves the answer.
+    /// </summary>
+    [Test]
+    public async Task ProbeSchemaApplied_WithACommitInFlight_AnswersTheAppliedVersionAndTheFence()
+    {
+        string dbname = await CreateTestDatabaseAsync();
+        try
+        {
+            DatabaseDescriptor database = await executor!.OpenDatabase(dbname);
+            string body = JsonSerializer.Serialize(new SchemaAppliedProbeRequest { Database = database.Id }, JsonOpts);
+
+            long applied = database.Schema.SchemaVersion + 1;
+            TaskCompletionSource commitEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            database.PublishSchemaApplied(applied, new PendingWriteFence(commitEnded.Task, ["t1"]));
+
+            SchemaAppliedProbeResponse answer = (SchemaAppliedProbeResponse)(await BuildController(body, clusterNode: node).ProbeSchemaApplied()).Value!;
+
+            Assert.IsTrue(answer.Open);
+            Assert.AreEqual(applied, answer.AppliedVersion, "The applied version must not wait for the commit");
+            Assert.AreEqual(applied - 1, answer.AppliedSchemaVersion, "A receiver that reads only the old field must keep waiting");
+            Assert.AreEqual(1, answer.UnsettledFences!.Count);
+            Assert.AreEqual(applied, answer.UnsettledFences[0].Version);
+            CollectionAssert.AreEqual(new[] { "t1" }, answer.UnsettledFences[0].TableIds);
+
+            // A later version is reported while the fence of the earlier one still waits.
+            database.PublishSchemaApplied(applied + 1);
+            answer = (SchemaAppliedProbeResponse)(await BuildController(body, clusterNode: node).ProbeSchemaApplied()).Value!;
+
+            Assert.AreEqual(applied + 1, answer.AppliedVersion);
+            Assert.AreEqual(1, answer.UnsettledFences!.Count);
+
+            commitEnded.SetResult();
+
+            for (int attempt = 0; attempt < 200 && database.UnsettledWriteFences.Count != 0; attempt++)
+                await Task.Delay(10);
+
+            answer = (SchemaAppliedProbeResponse)(await BuildController(body, clusterNode: node).ProbeSchemaApplied()).Value!;
+
+            Assert.AreEqual(applied + 1, answer.AppliedVersion);
+            Assert.AreEqual(applied + 1, answer.AppliedSchemaVersion);
+            Assert.IsNull(answer.UnsettledFences, "The fence must leave the answer when its commit ended");
         }
         finally
         {

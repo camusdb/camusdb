@@ -960,4 +960,19 @@ public sealed class SchemaChangeSetDecisionPayload
 {
     /// <summary>The <see cref="SchemaChangeSetPayload.ChangeSetId"/> of the pending change set.</summary>
     public string ChangeSetId { get; set; } = "";
+
+    /// <summary>
+    /// For a publish: the commit timestamp of the transaction, as its three HLC parts, so that a node
+    /// which applies the publish knows from which snapshot on the transaction's rows are visible
+    /// (<c>DatabaseDescriptor.RaiseSchemaSnapshotFloor</c>). All zero when the proposer does not know
+    /// it: the resolver decides from the decision key, which does not carry the timestamp, and an entry
+    /// of a build that predates the field has none. A node then uses its own clock.
+    /// </summary>
+    public int CommitNode { get; set; }
+
+    /// <summary>See <see cref="CommitNode"/>.</summary>
+    public long CommitPhysical { get; set; }
+
+    /// <summary>See <see cref="CommitNode"/>.</summary>
+    public uint CommitCounter { get; set; }
 }

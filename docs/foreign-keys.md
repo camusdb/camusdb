@@ -485,8 +485,10 @@ nodes, at the price of a schema change that stalls while a node is down.
 the client resolves it. While it is in flight on a table, an `ADD CONSTRAINT` or `CREATE INDEX` on
 that table waits, and fails after `schema_ack_wait_timeout_ms`. Retry the COMMIT of that transaction
 until it gives an outcome, then run the schema change again. If the client is gone, the engine stops
-the wait by itself when the transaction is older than the longest life of a session (330 s by
-default); until then that node acknowledges no schema change of the database.
+the wait by itself when the transaction is older than the longest life of a session: the larger of 300 s
+and `max_serializable_transaction_lifetime_ms` (1 hour by default), plus 30 s. Until then the schema
+changes that must read that table fail in the same way. Schema changes of other tables, and every
+statement on the table, run (see `distributed-schema-architecture.md` §9.1).
 
 ---
 

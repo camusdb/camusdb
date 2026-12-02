@@ -146,6 +146,12 @@ internal static class SchemaFreshnessReconciler
             database.ObserveSchemaEntryHead(snapshot.SchemaVersion);
             database.PublishSchemaApplied(snapshot.SchemaVersion);
 
+            // The reload can hold the schema changes of transactions whose publish this node missed. Their
+            // commit timestamps are not in the checkpoint, so the local clock stands in for them, and a
+            // read statement that runs across the reload starts again.
+            database.RaiseSchemaSnapshotFloor(Kommander.Time.HLCTimestamp.Zero);
+            database.NoteChangeSetActivity(relationNames: null);
+
             logger.LogWarning(
                 "Schema for database '{Db}' was stale on this node (memory at {OldVersion}, checkpoint at {NewVersion}); " +
                 "reloaded from the durable checkpoint. This indicates committed schema changes were never delivered to this node",

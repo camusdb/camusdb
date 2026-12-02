@@ -42,9 +42,10 @@ namespace CamusDB.Core.Catalogs;
 /// reads the table.</para>
 ///
 /// <para><b>Node-local, in memory.</b> Every node runs the same protocol against its own
-/// transactions. A node tells the schema leader that it applied a version only after its own commits
-/// in flight have ended (<c>DatabaseDescriptor.PublishSchemaApplied</c>), which is how the leader
-/// learns that the whole cluster is past them.</para>
+/// transactions. A node tells the schema leader at once that it applied a version, and names its own
+/// commits in flight as a fence on the stamped tables until they have ended
+/// (<c>DatabaseDescriptor.PublishSchemaApplied</c>). A reader of those tables waits until no live node
+/// reports such a fence, which is how it learns that the whole cluster is past them.</para>
 /// </summary>
 internal sealed class WriteShapeClock
 {

@@ -99,9 +99,9 @@ internal static class ChangeSetDeltaApplier
         if (payload.Deltas.Count == 0)
             throw new SchemaDeltaRefusedException(CamusDBErrorCodes.InvalidInternalOperation, "A pending change set must carry at least one delta");
 
-        HashSet<string> affected = DryRun(schema, database, entry, payload, refuseOnFailure: true);
+        HashSet<string> affected = DryRun(schema, database, entry, payload, refuseOnFailure: true, out HashSet<string>? tableNames);
 
-        schema.PendingChangeSet = new PendingSchemaChangeSet(payload.ChangeSetId, entry, payload, Environment.TickCount64, affected);
+        schema.PendingChangeSet = Record(schema, entry, payload, affected, tableNames);
     }
 
     /// <summary>
@@ -113,9 +113,82 @@ internal static class ChangeSetDeltaApplier
     internal static void RecordPending(Schema schema, SchemaChangeLogEntry entry)
     {
         SchemaChangeSetPayload payload = entry.GetPayload<SchemaChangeSetPayload>();
-        HashSet<string> affected = DryRun(schema, database: null, entry, payload, refuseOnFailure: false);
+        HashSet<string> affected = DryRun(schema, database: null, entry, payload, refuseOnFailure: false, out HashSet<string>? tableNames);
 
-        schema.PendingChangeSet = new PendingSchemaChangeSet(payload.ChangeSetId, entry, payload, Environment.TickCount64, affected);
+        schema.PendingChangeSet = Record(schema, entry, payload, affected, tableNames);
+    }
+
+    /// <summary>
+    /// The record of a pending change set. <paramref name="tableNames"/> are the table names its deltas
+    /// name, from <see cref="DryRun"/>; the names of the affected tables that no delta names, such as the
+    /// parent of a new foreign key, and the view names are added here.
+    /// </summary>
+    private static PendingSchemaChangeSet Record(
+        Schema schema, SchemaChangeLogEntry entry, SchemaChangeSetPayload payload, HashSet<string> affected, HashSet<string>? tableNames)
+    {
+        HashSet<string> views = ViewNamesChangedBy(payload, entry);
+
+        if (tableNames is not null)
+        {
+            foreach (KeyValuePair<string, TableSchema> table in schema.Tables)
+            {
+                if (table.Value.Id is { } id && affected.Contains(id))
+                    tableNames.Add(table.Key);
+            }
+
+            tableNames.UnionWith(views);
+            tableNames.Remove("");
+        }
+
+        return new PendingSchemaChangeSet(payload.ChangeSetId, entry, payload, Environment.TickCount64, affected)
+        {
+            AffectedViewNames = views,
+            AffectedRelationNames = tableNames,
+        };
+    }
+
+    /// <summary>
+    /// The names of the views that the deltas of a change set change; see
+    /// <see cref="PendingSchemaChangeSet.AffectedViewNames"/>. Read from the payloads, with no schema: a
+    /// name is enough to make a reader wait.
+    /// </summary>
+    private static HashSet<string> ViewNamesChangedBy(SchemaChangeSetPayload payload, SchemaChangeLogEntry entry)
+    {
+        HashSet<string> views = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (SchemaChangeLogEntry delta in DecodeDeltas(payload, entry))
+        {
+            switch (delta.Op)
+            {
+                case SchemaOp.CreateView or SchemaOp.ReplaceView:
+                    views.Add(delta.GetPayload<SchemaViewPayload>().ViewName);
+                    break;
+
+                case SchemaOp.DropView:
+                    views.Add(delta.GetPayload<SchemaDropViewPayload>().ViewName);
+                    break;
+
+                case SchemaOp.SetViewDefinition:
+                    views.Add(delta.GetPayload<SchemaSetViewDefinitionPayload>().ViewName);
+                    break;
+
+                case SchemaOp.RenameView:
+                {
+                    SchemaRenamePayload rename = delta.GetPayload<SchemaRenamePayload>();
+                    views.Add(rename.TableName);
+                    views.Add(rename.NewName);
+                    break;
+                }
+
+                case SchemaOp.RenameTable or SchemaOp.RenameColumn or SchemaOp.RenameIndex:
+                    if (delta.GetPayload<SchemaRenamePayload>().DependentViewDefinitions is { } rewritten)
+                        views.UnionWith(rewritten.Keys);
+                    break;
+            }
+        }
+
+        views.Remove("");
+        return views;
     }
 
     /// <summary>
@@ -128,8 +201,12 @@ internal static class ChangeSetDeltaApplier
     /// it the delta is skipped, which only the load of an already checked record uses.
     /// </summary>
     private static HashSet<string> DryRun(
-        Schema schema, DatabaseDescriptor? database, SchemaChangeLogEntry entry, SchemaChangeSetPayload payload, bool refuseOnFailure)
+        Schema schema, DatabaseDescriptor? database, SchemaChangeLogEntry entry, SchemaChangeSetPayload payload, bool refuseOnFailure,
+        out HashSet<string>? tableNames)
     {
+        HashSet<string>? names = new(StringComparer.OrdinalIgnoreCase);
+        tableNames = null;
+
         HashSet<string> live = new(schema.Tables.Count, StringComparer.Ordinal);
         foreach (TableSchema table in schema.Tables.Values)
         {
@@ -157,6 +234,8 @@ internal static class ChangeSetDeltaApplier
             }
 
             CopyTableOnWrite(dryRun, delta, ownTables);
+
+            NoteTableNames(delta, ref names);
 
             if (TargetTableName(delta) is { } targetName
                 && dryRun.Tables.TryGetValue(targetName, out TableSchema? target)
@@ -203,11 +282,47 @@ internal static class ChangeSetDeltaApplier
             if (applied is not null)
                 ownTables.Add(applied);
 
+            // The name the table has after the delta: the name of a created table, the new name of a rename.
+            if (applied?.Name is { Length: > 0 } appliedName)
+                names?.Add(appliedName);
+
             if (applied?.Id is { } appliedId && live.Contains(appliedId))
                 affected.Add(appliedId);
         }
 
+        tableNames = names;
         return affected;
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="names"/> the table names that <paramref name="delta"/> carries: its target
+    /// and, for a rename or a create, the new name. Sets <paramref name="names"/> to null, which stands for
+    /// every relation, when the delta is an operation whose tables are not known here
+    /// (<see cref="TableChangedBy"/> answers null for it).
+    /// </summary>
+    private static void NoteTableNames(SchemaChangeLogEntry delta, ref HashSet<string>? names)
+    {
+        if (names is null)
+            return;
+
+        if (TargetTableName(delta) is { } target)
+        {
+            names.Add(target);
+
+            if (delta.Op == SchemaOp.RenameTable)
+                names.Add(delta.GetPayload<SchemaRenamePayload>().NewName);
+
+            return;
+        }
+
+        if (TableChangedBy(delta) is null)
+        {
+            names = null;
+            return;
+        }
+
+        if (delta.Op == SchemaOp.CreateTable)
+            names.Add(delta.GetPayload<SchemaCreateTablePayload>().TableName);
     }
 
     /// <summary>

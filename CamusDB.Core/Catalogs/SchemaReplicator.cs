@@ -10,6 +10,7 @@ using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using Microsoft.Extensions.Logging;
 
@@ -282,7 +283,12 @@ public sealed class SchemaReplicator
             // remains the source of truth; the KV checkpoint is a load-time optimization.
             // A publish runs every delta of its change set through the same steps a single entry takes
             // here, inside this one entry, under this one hold of the lock.
-            Task? writersSettled = entry.Op == SchemaOp.PublishChangeSet
+            // Read before the apply, which clears the change set that a publish or an abort ends.
+            PendingSchemaChangeSet? endedChangeSet = entry.Op is SchemaOp.PublishChangeSet or SchemaOp.AbortChangeSet
+                ? ChangeSetDeltaApplier.FindDecided(database.Schema, entry)
+                : null;
+
+            PendingWriteFence? writeFence = entry.Op == SchemaOp.PublishChangeSet
                 ? ApplyPublishedChangeSet(database, entry)
                 : ApplyLiveDelta(database, entry);
 
@@ -299,15 +305,21 @@ public sealed class SchemaReplicator
             if (entry.Op == SchemaOp.PendingChangeSet)
                 WatchPendingChangeSet(database);
 
+            // After the apply: a read statement that took its reading before this either met the change
+            // in the schema or sees the counter move.
+            if ((endedChangeSet ?? AnnouncedBy(database.Schema, entry)) is { } changeSet)
+                database.NoteChangeSetActivity(changeSet.AffectedRelationNames);
+
             // The change set may have made data unreachable; the next purge run on this node looks for
             // its records, in case the committing node does not finish them.
             if (entry.Op == SchemaOp.PublishChangeSet)
                 database.MarkDeferredPurgesDue();
 
-            // Not awaited here: this callback runs inside the schema partition's commit pipeline, and
-            // a commit in flight can need that same partition. The descriptor defers the
-            // acknowledgement instead, and keeps later versions behind it.
-            database.PublishSchemaApplied(entry.ToVersion, writersSettled);
+            // The fence is not awaited here: this callback runs inside the schema partition's commit
+            // pipeline, and a commit in flight can need that same partition. The descriptor reports
+            // the version as applied now, with the fence as one that waits, and reports again when
+            // the fence ended.
+            database.PublishSchemaApplied(entry.ToVersion, writeFence);
 
             return true;
         }
@@ -320,9 +332,9 @@ public sealed class SchemaReplicator
     /// <summary>
     /// The live apply of one delta, under the schema lock: record a contents retirement, apply, evict the
     /// descriptors the delta changed, and fence the writers that planned without a new write obligation.
-    /// Returns the task of those writers, or null.
+    /// Returns the fence of those writers, or null.
     /// </summary>
-    private static Task? ApplyLiveDelta(DatabaseDescriptor database, SchemaChangeLogEntry entry)
+    private static PendingWriteFence? ApplyLiveDelta(DatabaseDescriptor database, SchemaChangeLogEntry entry)
     {
         // Before the mutation, never after: the retired generation's column layout, index list and
         // schema version only exist in the pre-swap schema. Persisting is forbidden from here (this runs
@@ -345,20 +357,22 @@ public sealed class SchemaReplicator
 
         // After the mutation, the published foreign-key graph and the descriptor eviction, never
         // before: a write statement that reads the new write-shape epoch must be certain to plan
-        // with the new index or constraint. The returned task is the commits in flight that
-        // passed their gate before the stamp; the acknowledgement below waits for them.
+        // with the new index or constraint. The returned fence is the commits in flight that
+        // passed their gate before the stamp; the node reports it as waiting until they ended.
         return FenceEarlierWriters(database, writeShapeTargets, appliedTableSchema);
     }
 
     /// <summary>
     /// For a pending entry that recorded its change set: stamps the write shape of every live table the
-    /// change set touches and returns the task of the commits in flight that wrote one of them, or null.
-    /// The acknowledgement of the entry waits for that task, and the committing transaction commits in KV
-    /// only after the acknowledgements, so no commit planned against the old shape of those tables lands
-    /// after the transaction's rows. A writer that has not reached its commit yet is refused there by the
+    /// change set touches and returns the fence of the commits in flight that wrote one of them, or null.
+    /// The node reports the fence as waiting until those commits ended, and the committing transaction
+    /// commits in KV only after every live node reported the entry applied with its fence ended, so no
+    /// commit planned against the old shape of those tables lands after the transaction's rows. The
+    /// abort of the change set needs the entry applied only, so a commit with no outcome cannot keep the
+    /// change set pending. A writer that has not reached its commit yet is refused there by the
     /// stamp. New statements on the tables wait in <c>TableOpener</c> until the change set ends.
     /// </summary>
-    private static Task? FenceChangeSetTables(DatabaseDescriptor database, SchemaChangeLogEntry entry)
+    private static PendingWriteFence? FenceChangeSetTables(DatabaseDescriptor database, SchemaChangeLogEntry entry)
     {
         SchemaChangeSetPayload payload = entry.GetPayload<SchemaChangeSetPayload>();
 
@@ -378,14 +392,25 @@ public sealed class SchemaReplicator
     }
 
     /// <summary>
+    /// The pending change set that the applied <paramref name="entry"/> announced, or null when the entry
+    /// is no announcement or its change set was not recorded.
+    /// </summary>
+    private static PendingSchemaChangeSet? AnnouncedBy(Schema schema, SchemaChangeLogEntry entry) =>
+        entry.Op == SchemaOp.PendingChangeSet
+        && schema.PendingChangeSet is { } pending
+        && string.Equals(pending.ChangeSetId, entry.GetPayload<SchemaChangeSetPayload>().ChangeSetId, StringComparison.Ordinal)
+            ? pending
+            : null;
+
+    /// <summary>
     /// The live apply of a <see cref="SchemaOp.PublishChangeSet"/> entry. The change set applies to a copy
     /// and the copy is installed in one step (<see cref="ChangeSetDeltaApplier.ApplyPublish"/>). The tables
     /// it changes get new objects, so their cached descriptors are evicted under the old and the new names,
     /// their cached results are dropped on this node, and the writers that pinned the old objects are
-    /// fenced. Returns the task of the commits in flight that wrote one of those tables, or null. A publish
+    /// fenced. Returns the fence of the commits in flight that wrote one of those tables, or null. A publish
     /// for a change set that is no longer pending only consumes its version.
     /// </summary>
-    private static Task? ApplyPublishedChangeSet(DatabaseDescriptor database, SchemaChangeLogEntry entry)
+    private static PendingWriteFence? ApplyPublishedChangeSet(DatabaseDescriptor database, SchemaChangeLogEntry entry)
     {
         Schema live = database.Schema;
 
@@ -409,6 +434,11 @@ public sealed class SchemaReplicator
         // publish checkpoint of the proposer can fail every attempt, and the next checkpoint of this node then
         // deletes their table keys.
         IReadOnlyList<DroppedTableIntent>? droppedTables = DroppedTableStore.CaptureCandidates(database, entry);
+
+        // Before the published schema is installed: a statement that waits for this change set wakes when
+        // the pending change set is cleared, and must then take a snapshot that shows the transaction's rows.
+        SchemaChangeSetDecisionPayload decision = entry.GetPayload<SchemaChangeSetDecisionPayload>();
+        database.RaiseSchemaSnapshotFloor(new Kommander.Time.HLCTimestamp(decision.CommitNode, decision.CommitPhysical, decision.CommitCounter));
 
         SchemaDeltaApplier.ApplyOrRefuse(live, database, entry);
         DroppedTableStore.RecordIfDropped(database, droppedTables);
@@ -440,11 +470,11 @@ public sealed class SchemaReplicator
 
     /// <summary>
     /// Stamps the tables that <paramref name="targets"/> names with a new write-shape epoch and
-    /// returns the task of the commits in flight that were planned before it, or null when the delta
+    /// returns the fence of the commits in flight that were planned before it, or null when the delta
     /// adds no write obligation or no such commit exists. Runs under the schema lock, after the delta
     /// is fully visible on this node. See <see cref="WriteShapeClock"/>.
     /// </summary>
-    private static Task? FenceEarlierWriters(DatabaseDescriptor database, WriteShapeTargets targets, TableSchema? appliedTableSchema)
+    private static PendingWriteFence? FenceEarlierWriters(DatabaseDescriptor database, WriteShapeTargets targets, TableSchema? appliedTableSchema)
     {
         if (targets.UseAppliedTable)
             return appliedTableSchema is null ? null : database.FenceWritersPlannedBefore([appliedTableSchema]);

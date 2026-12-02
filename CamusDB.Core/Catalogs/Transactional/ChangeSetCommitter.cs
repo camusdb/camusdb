@@ -355,7 +355,7 @@ internal sealed class ChangeSetCommitter
         {
             await AtStepAsync(ChangeSetStep.RowsCommitted).ConfigureAwait(false);
 
-            confirmed = await PublishAndConfirmAsync(database, overlay.ChangeSetId).ConfigureAwait(false);
+            confirmed = await PublishAndConfirmAsync(database, overlay.ChangeSetId, overlay.Owner.CommitTimestamp).ConfigureAwait(false);
 
             if (confirmed)
                 await AtStepAsync(ChangeSetStep.Published).ConfigureAwait(false);
@@ -397,10 +397,10 @@ internal sealed class ChangeSetCommitter
     /// says committed, so nothing can abort it); the acknowledgement of the current schema version, which
     /// covers the publish, is then awaited.
     /// </summary>
-    private async Task<bool> PublishAndConfirmAsync(DatabaseDescriptor database, string changeSetId)
+    private async Task<bool> PublishAndConfirmAsync(DatabaseDescriptor database, string changeSetId, HLCTimestamp commitTimestamp)
     {
         if (IsPendingInLog(database, changeSetId)
-            && await DecideAsync(database, changeSetId, publish: true).ConfigureAwait(false))
+            && await DecideAsync(database, changeSetId, publish: true, commitTimestamp).ConfigureAwait(false))
             return true;
 
         // Every live node, as for the publish itself: a quorum would report a commit whose schema changes
@@ -409,8 +409,10 @@ internal sealed class ChangeSetCommitter
             database.Id,
             database.Schema.SchemaVersion,
             database.Kahuna.SchemaAckWaitTimeout,
+            liveNodeLease: null,
             enforceFullConvergence: true,
-            cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            cancellationToken: CancellationToken.None,
+            scope: SchemaAckScope.Applied).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -454,10 +456,13 @@ internal sealed class ChangeSetCommitter
     /// <summary>
     /// Proposes the publish or the abort of the pending change set <paramref name="changeSetId"/>. Returns
     /// false when it is no longer pending: the other party (the committing node or a resolver) already
-    /// decided it. Retries a transient refusal a few times, within <see cref="DecisionRetryBudgetMs"/>, then
+    /// decided it. A publish carries <paramref name="commitTimestamp"/>, the commit timestamp of the
+    /// transaction, when the caller knows it; every node then reads the published schema at or above it
+    /// (<c>DatabaseDescriptor.RaiseSchemaSnapshotFloor</c>). The resolver does not know it and passes none. Retries a transient refusal a few times, within <see cref="DecisionRetryBudgetMs"/>, then
     /// throws.
     /// </summary>
-    internal async Task<bool> DecideAsync(DatabaseDescriptor database, string changeSetId, bool publish)
+    internal async Task<bool> DecideAsync(
+        DatabaseDescriptor database, string changeSetId, bool publish, HLCTimestamp commitTimestamp = default)
     {
         TransactionSchemaScope.Suppress();
 
@@ -486,7 +491,13 @@ internal sealed class ChangeSetCommitter
                         FromVersion = database.Schema.SchemaVersion,
                         ToVersion = database.Schema.SchemaVersion + 1,
                         Op = publish ? SchemaOp.PublishChangeSet : SchemaOp.AbortChangeSet,
-                        Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaChangeSetDecisionPayload { ChangeSetId = changeSetId }),
+                        Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaChangeSetDecisionPayload
+                        {
+                            ChangeSetId = changeSetId,
+                            CommitNode = publish ? commitTimestamp.N : 0,
+                            CommitPhysical = publish ? commitTimestamp.L : 0,
+                            CommitCounter = publish ? commitTimestamp.C : 0,
+                        }),
                     };
                 }
                 finally

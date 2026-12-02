@@ -23,7 +23,7 @@ namespace CamusDB.Tests.Cluster;
 /// The write-shape fence across a three-node cluster, where the transaction and the schema change run
 /// on different nodes. The schema leader cannot see a follower's transactions, so two things must hold
 /// on the follower by itself: its apply of the change refuses the later commit of a write planned
-/// before it, and it withholds its acknowledgement while such a commit is in flight, which keeps the
+/// before it, and it reports a fence on the table while such a commit is in flight, which keeps the
 /// leader's backfill from reading the table too early.
 /// </summary>
 [TestFixture]
@@ -81,8 +81,8 @@ public sealed class TestClusterSchemaChangeSpanningTransactions
 
         Task build = DdlAsync(leader, db, LateIndex);
 
-        // The follower has applied the first step, but it must not acknowledge it. So the leader's
-        // full-convergence gates stay closed and the backfill does not read the table.
+        // The follower has applied the first step and reports the commit as a fence on the table. So the
+        // leader's wait for the earlier writers of the table stays closed and the backfill does not read it.
         Assert.AreNotSame(build, await Task.WhenAny(build, Task.Delay(TimeSpan.FromSeconds(2))),
             "The index build must not finish while a commit planned before it is in flight on a follower");
 

@@ -49,12 +49,12 @@ internal interface ISchemaAckSender
     /// <param name="leaderEndpoint">Raft endpoint of the node the sender believes leads the schema partition.</param>
     /// <param name="database">Database id whose schema log this ack belongs to.</param>
     /// <param name="nodeEndpoint">Raft endpoint of the node that applied the version.</param>
-    /// <param name="schemaVersion">Schema version that was applied.</param>
+    /// <param name="report">The applied version of that node and its fences that still wait.</param>
     Task<SchemaAckDelivery> SendSchemaAckAsync(
         string leaderEndpoint,
         string database,
         string nodeEndpoint,
-        long schemaVersion,
+        SchemaAckReport report,
         CancellationToken cancellationToken
     );
 
@@ -82,7 +82,7 @@ internal interface ISchemaAckSender
 /// </summary>
 internal enum SchemaAppliedProbeOutcome
 {
-    /// <summary>The node holds the database open; <see cref="SchemaAppliedProbe.Version"/> is the version it has applied.</summary>
+    /// <summary>The node holds the database open; <see cref="SchemaAppliedProbe.Report"/> is what it has applied.</summary>
     Open,
 
     /// <summary>
@@ -96,14 +96,20 @@ internal enum SchemaAppliedProbeOutcome
 }
 
 /// <summary>
-/// The answer to <see cref="ISchemaAckSender.ProbeSchemaAppliedAsync"/>. <see cref="Version"/> is
+/// The answer to <see cref="ISchemaAckSender.ProbeSchemaAppliedAsync"/>. <see cref="Report"/> is
 /// meaningful only when <see cref="Outcome"/> is <see cref="SchemaAppliedProbeOutcome.Open"/>.
 /// </summary>
-internal readonly record struct SchemaAppliedProbe(SchemaAppliedProbeOutcome Outcome, long Version)
+internal readonly record struct SchemaAppliedProbe(SchemaAppliedProbeOutcome Outcome, SchemaAckReport Report)
 {
-    public static SchemaAppliedProbe OpenAt(long version) => new(SchemaAppliedProbeOutcome.Open, version);
+    /// <summary>The applied version of <see cref="Report"/>.</summary>
+    public long Version => Report.AppliedVersion;
 
-    public static readonly SchemaAppliedProbe NotOpen = new(SchemaAppliedProbeOutcome.NotOpen, 0);
+    /// <summary>An open database at <paramref name="version"/> with no fence that waits.</summary>
+    public static SchemaAppliedProbe OpenAt(long version) => new(SchemaAppliedProbeOutcome.Open, SchemaAckReport.Settled(version));
 
-    public static readonly SchemaAppliedProbe Unreachable = new(SchemaAppliedProbeOutcome.Unreachable, 0);
+    public static SchemaAppliedProbe OpenAt(SchemaAckReport report) => new(SchemaAppliedProbeOutcome.Open, report);
+
+    public static readonly SchemaAppliedProbe NotOpen = new(SchemaAppliedProbeOutcome.NotOpen, SchemaAckReport.Settled(0));
+
+    public static readonly SchemaAppliedProbe Unreachable = new(SchemaAppliedProbeOutcome.Unreachable, SchemaAckReport.Settled(0));
 }

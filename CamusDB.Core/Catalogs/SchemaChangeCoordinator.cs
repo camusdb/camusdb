@@ -10,6 +10,7 @@ using System.Collections.Concurrent;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using Microsoft.Extensions.Logging;
 
@@ -999,19 +1000,23 @@ public sealed class SchemaChangeCoordinator
     /// Waits until every live node acknowledged the schema version that holds the element in
     /// <c>WriteOnly</c>, before the backfill or the validation pass reads the table.
     ///
-    /// <para><b>What the acknowledgement means here.</b> A node acknowledges a version only after the
-    /// commits that were in flight on it, and that wrote the table without the new element, have a
-    /// terminal outcome (<c>DatabaseDescriptor.PublishSchemaApplied</c>). Every later commit of such
-    /// a write is refused by the write-shape fence. So once every live node acknowledged, each write
-    /// planned without the element is either committed, and the read that follows sees it, or it can
-    /// never commit. Without this wait a commit could land after the backfill read its key range,
+    /// <para><b>What the acknowledgement means here.</b> A node reports the version as applied at once,
+    /// and reports the commits that were in flight on it, and that wrote the table without the new
+    /// element, as a fence on the table until each has a terminal outcome
+    /// (<c>DatabaseDescriptor.PublishSchemaApplied</c>). This wait asks for the version and for no
+    /// fence that covers the table. Every later commit of such a write is refused by the write-shape
+    /// fence. So once every live node answered, each write planned without the element is either
+    /// committed, and the read that follows sees it, or it can never commit. Without this wait a commit could land after the backfill read its key range,
     /// and leave a row with no index entry, or an orphan under a validated foreign key.</para>
     ///
     /// <para><b>Full convergence, not the quorum backstop.</b> The post-commit gate of the
     /// <c>WriteOnly</c> step may have returned on a majority. A node outside that majority can still
-    /// hold such a commit, so a majority is not enough to read. The proposal of <c>Public</c> requires
-    /// the same full convergence anyway (the two-version gate), so this adds no new way to stall: it
-    /// only moves that wait in front of the read.</para>
+    /// hold such a commit, so a majority is not enough to read.</para>
+    ///
+    /// <para><b>A commit with no outcome fails this wait, and only this one.</b> A commit whose
+    /// coordinator died, and whose client never asks again, keeps its fence until its session can no
+    /// longer be alive. Until then a change that must read this table times out here, while every
+    /// other schema change of the database goes on.</para>
     ///
     /// <para>On a timeout the element stays in <c>WriteOnly</c>, which is a safe resting state, and
     /// the job stays persisted for a resume or for the caller's compensation.</para>
@@ -1020,12 +1025,16 @@ public sealed class SchemaChangeCoordinator
     {
         long version = database.Schema.SchemaVersion;
 
+        // The fences that cover this table, of this version and of earlier ones: on a resume the step to
+        // WriteOnly is an earlier version than the one the node has now.
         bool settled = await database.Kahuna.WaitForSchemaAcksAsync(
             database.Id,
             version,
             database.Kahuna.SchemaAckWaitTimeout,
+            liveNodeLease: null,
             enforceFullConvergence: true,
-            cancellationToken: CancellationToken.None
+            cancellationToken: CancellationToken.None,
+            scope: SchemaAckScope.ForTables([job.TableId])
         ).ConfigureAwait(false);
 
         if (settled)
@@ -1739,8 +1748,10 @@ public sealed class SchemaChangeCoordinator
             database.Id,
             version,
             database.Kahuna.SchemaAckWaitTimeout,
+            liveNodeLease: null,
             enforceFullConvergence: true,
-            cancellationToken: CancellationToken.None
+            cancellationToken: CancellationToken.None,
+            scope: SchemaAckScope.Applied
         ).ConfigureAwait(false);
 
         if (!settled)

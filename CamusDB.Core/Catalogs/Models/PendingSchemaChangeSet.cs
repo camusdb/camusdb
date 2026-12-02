@@ -42,6 +42,31 @@ public sealed record PendingSchemaChangeSet(
     long RecordedAtTicks,
     IReadOnlySet<string> AffectedTableIds)
 {
+    private static readonly IReadOnlySet<string> NoViews = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The names of the views the change set creates, replaces, renames or drops, with the old and the new
+    /// name of a rename, and of the views whose stored body a rename of a relation rewrites. A view is no
+    /// table, so no table open meets it: a statement that reads one of these names waits for the change
+    /// set to end before it binds anything (<c>ConsistentSelectCursor</c>). Between the transaction's KV
+    /// commit and the publish, the view of the shared schema is the one from before the transaction while
+    /// the transaction's rows are visible.
+    /// </summary>
+    public IReadOnlySet<string> AffectedViewNames { get; init; } = NoViews;
+
+    /// <summary>
+    /// The names of the tables and views the change set changes, under every name they have before and
+    /// after it: a table it creates, drops or alters, each name of a rename, and
+    /// <see cref="AffectedViewNames"/>. Null when the change set holds an operation whose reach is not
+    /// known, which stands for every relation. A read statement that binds one of these names while the
+    /// change set is announced, published or aborted starts again (<c>ConsistentSelectCursor</c>); a
+    /// statement that reads other relations runs on.
+    /// </summary>
+    public IReadOnlySet<string>? AffectedRelationNames { get; init; } = NoViews;
+
     /// <summary>True when the change set touches the table <paramref name="tableId"/>; see <see cref="AffectedTableIds"/>.</summary>
     public bool Affects(string? tableId) => tableId is not null && AffectedTableIds.Contains(tableId);
+
+    /// <summary>True when the change set changes the view <paramref name="viewName"/>; see <see cref="AffectedViewNames"/>.</summary>
+    public bool AffectsView(string viewName) => AffectedViewNames.Contains(viewName);
 }

@@ -88,13 +88,65 @@ public sealed class TestHttpSchemaDdlForwarder
 
         FakeMessageHandler ack = new(OkResponse(true));
         await ((ISchemaAckSender)BuildForwarder(ack, nodeSecret: secret)).SendSchemaAckAsync(
-            "leader:7070", "mydb", "node2:7070", 3, CancellationToken.None);
+            "leader:7070", "mydb", "node2:7070", SchemaAckReport.Settled(3), CancellationToken.None);
         Assert.AreEqual(secret, SecretOf(ack.LastRequest));
 
         FakeMessageHandler probe = new(new StringContent("{\"status\":\"ok\",\"open\":true,\"appliedSchemaVersion\":3}", Encoding.UTF8, "application/json"));
         await ((ISchemaAckSender)BuildForwarder(probe, nodeSecret: secret)).ProbeSchemaAppliedAsync(
             "node2:7070", "mydb", CancellationToken.None);
         Assert.AreEqual(secret, SecretOf(probe.LastRequest));
+    }
+
+    /// <summary>
+    /// The ack carries the applied version and the fences that wait in the new fields, and the highest
+    /// version with no fence at or below it in the old field, which is all a node of an older build reads.
+    /// </summary>
+    [Test]
+    public async Task SchemaAck_WithAFenceThatWaits_CarriesBothVersionsAndTheFence()
+    {
+        FakeMessageHandler ack = new(OkResponse(true));
+        SchemaAckReport report = new(7, [new SchemaWriteFence(6, ["t1", "t2"])]);
+
+        SchemaAckDelivery delivery = await ((ISchemaAckSender)BuildForwarder(ack)).SendSchemaAckAsync(
+            "leader:7070", "mydb", "node2:7070", report, CancellationToken.None);
+
+        Assert.AreEqual(SchemaAckDelivery.Accepted, delivery);
+
+        SchemaAckRequest sent = JsonSerializer.Deserialize<SchemaAckRequest>(await ack.LastRequest!.Content!.ReadAsStringAsync(), JsonOptions)!;
+
+        Assert.AreEqual(5, sent.AppliedSchemaVersion);
+        Assert.AreEqual(7, sent.AppliedVersion);
+        Assert.AreEqual(1, sent.UnsettledFences!.Count);
+        Assert.AreEqual(6, sent.UnsettledFences[0].Version);
+        CollectionAssert.AreEqual(new[] { "t1", "t2" }, sent.UnsettledFences[0].TableIds);
+    }
+
+    /// <summary>
+    /// The probe answer of a node with a fence that waits is read in full. An answer of a node of an older
+    /// build has one version, read as applied with no fence.
+    /// </summary>
+    [Test]
+    public async Task SchemaAppliedProbe_ReadsTheFences_AndAnAnswerWithoutThem()
+    {
+        FakeMessageHandler withFence = new(new StringContent(
+            "{\"status\":\"ok\",\"open\":true,\"appliedSchemaVersion\":5,\"appliedVersion\":7,\"unsettledFences\":[{\"version\":6,\"tableIds\":[\"t1\"]}]}",
+            Encoding.UTF8, "application/json"));
+
+        SchemaAppliedProbe probe = await ((ISchemaAckSender)BuildForwarder(withFence)).ProbeSchemaAppliedAsync(
+            "node2:7070", "mydb", CancellationToken.None);
+
+        Assert.AreEqual(SchemaAppliedProbeOutcome.Open, probe.Outcome);
+        Assert.AreEqual(7, probe.Report.AppliedVersion);
+        Assert.IsFalse(probe.Report.Satisfies(7, SchemaAckScope.ForTables(["t1"])));
+        Assert.IsTrue(probe.Report.Satisfies(7, SchemaAckScope.Applied));
+
+        FakeMessageHandler older = new(new StringContent(
+            "{\"status\":\"ok\",\"open\":true,\"appliedSchemaVersion\":5}", Encoding.UTF8, "application/json"));
+
+        probe = await ((ISchemaAckSender)BuildForwarder(older)).ProbeSchemaAppliedAsync("node2:7070", "mydb", CancellationToken.None);
+
+        Assert.AreEqual(5, probe.Report.AppliedVersion);
+        Assert.IsTrue(probe.Report.Satisfies(5, SchemaAckScope.EveryFence));
     }
 
     [Test]

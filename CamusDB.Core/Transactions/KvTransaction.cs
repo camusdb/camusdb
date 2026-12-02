@@ -240,6 +240,9 @@ public sealed class KvTransaction
 
     private Dictionary<string, SchemaVersionPin>? schemaPins;
 
+    // The number of the current group of schema pins; see BeginSchemaPinGroup.
+    private int schemaPinGroup;
+
     // Write-shape fence state, guarded by trackSync. See PinWriteShape and TryEnterCommit. The first
     // pin is held inline, because most transactions write one table and then need no list at all.
     private WriteShapePin firstWriteShapePin;
@@ -1401,6 +1404,40 @@ public sealed class KvTransaction
             serverChosenSnapshot: !declaredReadOnly);
 
     /// <summary>
+    /// True for the snapshot transaction of one autocommit read
+    /// (<see cref="KvTransactionsManager.BeginReadOnly"/>): the server picked <see cref="ReadTimestamp"/>
+    /// for that one statement, so the statement may move it forward before it returns a row
+    /// (<see cref="MoveStatementLocalSnapshot"/>). False for a snapshot a client or a clause named, and
+    /// for one that several statements share.
+    /// </summary>
+    internal bool SnapshotIsStatementLocal { get; private set; }
+
+    /// <summary>Marks <see cref="ReadTimestamp"/> as picked by the server for one statement. Called once, before the transaction is returned.</summary>
+    internal KvTransaction WithStatementLocalSnapshot()
+    {
+        SnapshotIsStatementLocal = true;
+        return this;
+    }
+
+    /// <summary>
+    /// Moves the snapshot of an autocommit read to <paramref name="snapshot"/>, which must not be older
+    /// than the one it has. The statement calls it before it reads at the new snapshot and after it
+    /// dropped everything it read or bound at the old one, when it found that a transaction with schema
+    /// changes committed after the old snapshot (<c>ConsistentSelectCursor</c>).
+    /// </summary>
+    internal void MoveStatementLocalSnapshot(HLCTimestamp snapshot)
+    {
+        if (!SnapshotIsStatementLocal)
+            throw new InvalidOperationException("Only the snapshot of an autocommit read can move");
+
+        if (snapshot > ReadTimestamp)
+            ReadTimestamp = snapshot;
+    }
+
+    /// <summary>True once a statement other than <c>SET TRANSACTION</c> started in this transaction.</summary>
+    internal bool HasExecutedStatement => statementExecuted;
+
+    /// <summary>
     /// Whether any statement (SELECT, INSERT, UPDATE, DELETE, SHOW, EXPLAIN …) has executed
     /// in this transaction. Set to <c>true</c> by <see cref="MarkStatementExecuted"/> before
     /// the first non-<c>SET TRANSACTION</c> statement runs. Used by <see cref="ApplyIsolationLevel"/>
@@ -2043,7 +2080,43 @@ public sealed class KvTransaction
             return;
         }
 
-        schemaPins[resource] = new(schemaVersion, currentVersion, isStillValid);
+        schemaPins[resource] = new(schemaVersion, currentVersion, isStillValid, schemaPinGroup);
+    }
+
+    /// <summary>
+    /// Starts a group of schema pins and returns its number: every pin taken from now on belongs to it,
+    /// until the next call. A read statement that can be planned again calls this before each attempt,
+    /// so the pins of a dropped attempt can be removed (<see cref="RemoveSchemaPinsSince"/>). Costs one
+    /// increment and allocates nothing.
+    /// </summary>
+    internal int BeginSchemaPinGroup() => ++schemaPinGroup;
+
+    /// <summary>
+    /// Removes every schema pin taken since <see cref="BeginSchemaPinGroup"/> returned
+    /// <paramref name="group"/>, the pins of later groups included: a statement nested in the attempt
+    /// starts groups of its own. Called when a read statement drops an attempt and plans again. The
+    /// pins described the schema the dropped attempt planned against; kept, they would refuse the next
+    /// attempt at a table whose layout a committed schema change moved in between, although nothing of
+    /// the dropped attempt reached the caller. The pins of earlier statements of the transaction stay.
+    /// </summary>
+    internal void RemoveSchemaPinsSince(int group)
+    {
+        if (schemaPins is null)
+            return;
+
+        List<string>? dropped = null;
+
+        foreach ((string resource, SchemaVersionPin pin) in schemaPins)
+        {
+            if (pin.Group >= group)
+                (dropped ??= []).Add(resource);
+        }
+
+        if (dropped is null)
+            return;
+
+        foreach (string resource in dropped)
+            schemaPins.Remove(resource);
     }
 
     /// <summary>
@@ -2317,9 +2390,11 @@ public sealed class KvTransaction
         return [.. modifiedKeys];
     }
 
+    /// <param name="Group">The group the pin was taken in; see <see cref="BeginSchemaPinGroup"/>.</param>
     private readonly record struct SchemaVersionPin(
         long SchemaVersion,
         Func<long> CurrentVersion,
-        Func<bool>? IsStillValid
+        Func<bool>? IsStillValid,
+        int Group
     );
 }
