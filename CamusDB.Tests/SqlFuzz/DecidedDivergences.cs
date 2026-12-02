@@ -710,6 +710,11 @@ public static class DecidedDivergences
             CamusDBErrorCodes.SequenceCallNotAllowedHere, "1",
             "setval moves a counter, so it is allowed only as a whole projection of a FROM-less SELECT, where the statement applies it once before it evaluates."),
 
+        new("setval refuses a NULL sequence name", ["CREATE SEQUENCE sq"],
+            "SELECT setval(NULL, 5)",
+            CamusDBErrorCodes.InvalidInput, "NULL",
+            "The sequence name must be a string literal. The statement must know which sequence a call names before it runs, because it moves the counter then. A NULL value or is_called returns NULL, as in PostgreSQL."),
+
         new("A negative LIMIT in a view body is refused at CREATE VIEW", RowTable,
             "CREATE VIEW c AS SELECT id FROM d LIMIT -1",
             CamusDBErrorCodes.InvalidInput, "CREATE VIEW",
