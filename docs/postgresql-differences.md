@@ -295,6 +295,9 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT id, (SELECT 5) FROM d GROUP BY id` | `CADB0400` | Both rows |
 | `SELECT v FROM d GROUP BY v ORDER BY COUNT(*), v` | `CADB0400` | `10`, `20` |
 | `SELECT 1 FROM em HAVING COUNT(*) = 0` | `CADB0400` | `1` |
+| `SELECT v, COUNT(*) FROM d GROUP BY ROLLUP (v)`, and `CUBE (v)` | `CADB0533`: GROUP BY ROLLUP is not supported | `10, 1`, `20, 1` and `NULL, 2` |
+| `SELECT v, COUNT(*) FROM d GROUP BY GROUPING SETS ((v), ())` | `CADB0406` | `10, 1`, `20, 1` and `NULL, 2` |
+| `SELECT string_agg(CAST(v AS STRING), ',') FROM d`, and `array_agg(v)`, with or without `GROUP BY` | `CADB0407`: Function not found | `10,20`, and `{10,20}` |
 | `SELECT id FROM d LIMIT NULL` | `CADB0406` | Both rows |
 | `SELECT d.* FROM d` | `CADB0406` | Both rows |
 | `SELECT * FROM d a JOIN d b USING (id)` | `CADB0406` | Both rows, with one `id` column |

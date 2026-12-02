@@ -134,6 +134,8 @@ internal sealed class QueryBinder
             }
         }
 
+        RequireKnownFunctions(query);
+
         BoundSelectQuery bound = new(query, sources, rowNames, derivedSources);
 
         ValidateOrderBy(query, rowNames, ResolveOrderByPositions(bound));
@@ -1129,6 +1131,8 @@ internal sealed class QueryBinder
             }
         }
 
+        RequireKnownFunctions(query);
+
         ValidateOrderBy(query, rowNames, orderBy);
 
         if (query.Having is not null)
@@ -1383,6 +1387,129 @@ internal sealed class QueryBinder
 
     private static bool IsFullProjection(IReadOnlyList<ProjectionItem> projections) =>
         projections is [{ Expression.nodeType: NodeType.ExprAllFields }];
+
+    /// <summary>
+    /// Refuses a call to a function that does not exist, in the select list, WHERE, GROUP BY, HAVING or
+    /// ORDER BY, before the grouping rules run (<see cref="ValidateOrderBy"/>, <see cref="QueryPostAggregateScopeValidator"/>,
+    /// <see cref="ValidateProjectionAndGrouping"/>). A call to an unknown function is not an aggregate and is
+    /// not a group key, so the grouping rules refused it first, and the error told the user to fix a GROUP BY
+    /// that was correct. PostgreSQL also resolves each function name before it applies the grouping rule.
+    ///
+    /// <para><see cref="ConditionalResultTypes.CheckQuery"/> checks the same calls again with the same rule
+    /// (<see cref="ScalarFunctionEvaluator.RequireCallable"/>), so this check refuses no statement that the
+    /// statement checks accept. It changes only which error a statement with more than one fault gets.</para>
+    ///
+    /// <para>A group key <c>ROLLUP (k)</c> or <c>CUBE (k)</c> parses as a call. It is refused as a form that
+    /// is not supported, unless a function of that name exists.</para>
+    /// </summary>
+    private static void RequireKnownFunctions(SelectQuery query)
+    {
+        foreach (ProjectionItem projection in query.Projections)
+            RequireKnownFunctionsIn(projection.Expression);
+
+        RequireKnownFunctionsIn(query.Where?.Expression);
+
+        if (query.GroupBy is not null)
+        {
+            foreach (NodeAst key in query.GroupBy)
+            {
+                RefuseGroupingSetForm(key);
+                RequireKnownFunctionsIn(key);
+            }
+        }
+
+        RequireKnownFunctionsIn(query.Having?.Expression);
+
+        if (query.OrderBy is not null)
+        {
+            foreach (OrderByItem item in query.OrderBy)
+                RequireKnownFunctionsIn(item.Expression);
+        }
+    }
+
+    /// <summary>
+    /// Refuses <c>GROUP BY ROLLUP (k)</c> and <c>GROUP BY CUBE (k)</c>, which CamusDB does not support. The
+    /// parser reads each one as a call, so without this check the call failed as an unknown function, or the
+    /// grouping rules refused the select list. A function with the same name keeps its meaning.
+    /// </summary>
+    private static void RefuseGroupingSetForm(NodeAst key)
+    {
+        if (QueryExpressionClassifier.UnwrapAlias(key) is not { nodeType: NodeType.ExprFuncCall, leftAst.yytext: { } name })
+            return;
+
+        string form = name.ToUpperInvariant();
+
+        if (form is not ("ROLLUP" or "CUBE") || ScalarFunctionEvaluator.IsRegisteredScalarFunction(name.ToLowerInvariant()))
+            return;
+
+        throw new CamusDBException(CamusDBErrorCodes.FeatureNotSupported, $"GROUP BY {form} is not supported");
+    }
+
+    /// <summary>
+    /// Applies <see cref="ScalarFunctionEvaluator.RequireCallable"/> to each call of <paramref name="expression"/>,
+    /// in the order of the statement checks: the arguments of a call before the call, and the children of a node
+    /// from left to right. The walk does not enter a subquery, whose own bind checks its calls, or a window call,
+    /// which the statement checks refuse with their own error.
+    /// </summary>
+    private static void RequireKnownFunctionsIn(NodeAst? expression)
+    {
+        if (expression is null)
+            return;
+
+        // Each node goes on the stack two times: first to push its children, then to check it after them.
+        Stack<(NodeAst Node, bool ChildrenDone)> pending = new();
+        pending.Push((expression, false));
+
+        while (pending.TryPop(out (NodeAst Node, bool ChildrenDone) entry))
+        {
+            NodeAst node = entry.Node;
+
+            if (entry.ChildrenDone)
+            {
+                if (node.nodeType == NodeType.ExprFuncCall)
+                    ScalarFunctionEvaluator.RequireCallable(node, allowAggregates: true);
+
+                continue;
+            }
+
+            switch (node.nodeType)
+            {
+                // The tested value of an IN subquery is an expression of this query; the body is not.
+                case NodeType.ExprInSubquery or NodeType.ExprNotInSubquery:
+                    if (node.leftAst is not null)
+                        pending.Push((node.leftAst, false));
+                    continue;
+
+                case NodeType.Select or NodeType.ExprScalarSubquery or NodeType.ExprExistsSubquery
+                    or NodeType.ExprExistsCorrelated or NodeType.ExprWindowCall:
+                    continue;
+            }
+
+            pending.Push((node, true));
+
+            // Pushed from right to left, so they come off the stack from left to right. The left child of a
+            // call is its name, and the right child of a cast is its target type: neither is an expression.
+            PushChild(pending, node.extendedSeven);
+            PushChild(pending, node.extendedSix);
+            PushChild(pending, node.extendedFive);
+            PushChild(pending, node.extendedFour);
+            PushChild(pending, node.extendedThree);
+            PushChild(pending, node.extendedTwo);
+            PushChild(pending, node.extendedOne);
+
+            if (node.nodeType != NodeType.ExprCast)
+                PushChild(pending, node.rightAst);
+
+            if (node.nodeType != NodeType.ExprFuncCall)
+                PushChild(pending, node.leftAst);
+        }
+
+        static void PushChild(Stack<(NodeAst Node, bool ChildrenDone)> pending, NodeAst? child)
+        {
+            if (child is not null)
+                pending.Push((child, false));
+        }
+    }
 
     private static void ValidateProjectionAndGrouping(SelectQuery query)
     {
