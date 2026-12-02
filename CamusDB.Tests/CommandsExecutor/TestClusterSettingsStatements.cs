@@ -8,8 +8,23 @@
 using NUnit.Framework;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
+
+using Grpc.Core;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+
+using CamusDB.App.Controllers;
+using CamusDB.App.Grpc;
+using CamusDB.App.Models;
+using CamusDB.App.Services;
+using SqlRequest = CamusDB.Grpc.SqlRequest;
+using CamusDB.Tests.Grpc;
 
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Models;
@@ -259,6 +274,84 @@ internal sealed class TestClusterSettingsStatements : BaseTest
             QueryResultRow after = (await QueryAsync($"SHOW VARIABLES LIKE '{key}'")).Single();
             Assert.AreEqual(printed, Cell(after, "value"), key);
             Assert.AreEqual("cluster", Cell(after, "source"), key);
+        }
+    }
+
+    /// <summary>
+    /// The same refused value sent over HTTP. The caller sent the value and can fix it, so the answer is
+    /// HTTP 400, and the failure is one warning line with no stack trace. A server fault would be an
+    /// error line with the stack trace, which an operator must look at.
+    /// </summary>
+    [Test]
+    public async Task RefusedValueOverHttp_Is400_AndOneWarningWithoutAStackTrace()
+    {
+        RecordingLogger log = new();
+        byte[] body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(
+            new { databaseName = db, sql = "SET CLUSTER SETTING ttl_span_lease_renew_interval_ms = 999999999" },
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+
+        DefaultHttpContext http = new();
+        http.Request.Body = new MemoryStream(body);
+        http.Request.ContentLength = body.Length;
+        http.Request.IsHttps = true;
+        http.Response.Body = new MemoryStream();
+
+        ExecuteSQLController controller = new(executor, new HttpTransactionCoordinator(executor), new PreparedStatementRegistry(Options), log, Options)
+        {
+            ControllerContext = new ControllerContext { HttpContext = http },
+        };
+
+        JsonResult result = await controller.ExecuteSQLDDL();
+        ExecuteDDLSQLResponse response = (ExecuteDDLSQLResponse)result.Value!;
+
+        Assert.AreEqual("failed", response.Status, response.Message);
+        Assert.AreEqual(CamusDBErrorCodes.InvalidConfig, response.Code, response.Message);
+        Assert.AreEqual(400, result.StatusCode, response.Message);
+
+        List<(LogLevel Level, string Message)> logged = log.AtLeast(LogLevel.Warning);
+        Assert.That(logged, Has.Count.EqualTo(1), string.Join(Environment.NewLine, logged));
+        Assert.AreEqual(LogLevel.Warning, logged[0].Level, logged[0].Message);
+        StringAssert.Contains(CamusDBErrorCodes.InvalidConfig, logged[0].Message);
+        StringAssert.DoesNotContain("   at ", logged[0].Message, "a warning carries no stack trace");
+
+        Assert.IsEmpty(await QueryAsync("SHOW CLUSTER SETTINGS"), "the refused value left nothing behind");
+    }
+
+    /// <summary>The same refused value over gRPC: a caller status with the code in the trailer, not INTERNAL.</summary>
+    [Test]
+    public void RefusedValueOverGrpc_IsFailedPrecondition()
+    {
+        HttpTransactionCoordinator coordinator = new(executor);
+        CamusSqlService service = new(executor, coordinator, logger, TestHostApplicationLifetime.Instance, new ForegroundRequestGauge(), Options);
+
+        RpcException e = Assert.ThrowsAsync<RpcException>(async () => await service.ExecuteDdl(
+            new SqlRequest { Database = db, Sql = "SET CLUSTER SETTING ttl_span_lease_renew_interval_ms = 999999999" },
+            new TestServerCallContext()))!;
+
+        Assert.AreEqual(StatusCode.FailedPrecondition, e.StatusCode, e.Status.Detail);
+        Assert.AreEqual(CamusDBErrorCodes.InvalidConfig, e.Trailers.GetValue("camus-error-code"), e.Status.Detail);
+    }
+
+    /// <summary>Records each log entry with its level, so a test can assert what an operator would see.</summary>
+    private sealed class RecordingLogger : ILogger<ICamusDB>
+    {
+        private readonly List<(LogLevel Level, string Message)> entries = [];
+
+        public List<(LogLevel Level, string Message)> AtLeast(LogLevel level)
+        {
+            lock (entries)
+                return entries.Where(e => e.Level >= level).ToList();
+        }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            lock (entries)
+                entries.Add((logLevel, formatter(state, exception)));
         }
     }
 }

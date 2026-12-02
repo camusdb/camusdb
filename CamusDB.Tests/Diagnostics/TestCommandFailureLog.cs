@@ -37,6 +37,8 @@ public sealed class TestCommandFailureLog
     [TestCase(CamusDBErrorCodes.PreparedStatementLimitExceeded)]
     [TestCase(CamusDBErrorCodes.TransactionMutationLimitExceeded)]
     [TestCase(CamusDBErrorCodes.TooManyAuthAttempts)]
+    [TestCase(CamusDBErrorCodes.InvalidConfig)]
+    [TestCase(CamusDBErrorCodes.DatabaseNameReserved)]
     public void CallerMistakesAreNotServerErrors(string code)
     {
         Assert.That(CommandFailureLog.IsCallerError(code), Is.True, code);
@@ -61,6 +63,7 @@ public sealed class TestCommandFailureLog
     /// </summary>
     [TestCase(CamusDBErrorCodes.SpillStorageUnavailable)]
     [TestCase(CamusDBErrorCodes.BackupInsecureRoot)]
+    [TestCase(CamusDBErrorCodes.InvalidInternalOperation)]
     [TestCase("CADB9999")]
     public void ServerFaultsStayErrors(string code)
     {

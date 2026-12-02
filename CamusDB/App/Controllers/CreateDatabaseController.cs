@@ -50,12 +50,10 @@ public sealed class CreateDatabaseController : CommandsController
         {
             LogCommandFailure(e);
 
-            return new JsonResult(new CreateDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = 500 };
+            return new JsonResult(new CreateDatabaseResponse("failed", e.Code, e.Message)) { StatusCode = CamusDBErrorCodes.GetHttpStatus(e.Code) };
         }
         catch (Exception e)
         {
-            Console.WriteLine("{0}: {1}\n{2}", e.GetType().Name, e.Message, e.StackTrace);
-
             return new JsonResult(new CreateDatabaseResponse("failed", UnclassifiedErrorCode, LogUnclassifiedFailure(e))) { StatusCode = 500 };
         }
     }

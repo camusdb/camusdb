@@ -92,8 +92,9 @@ says. To move data to the other mode, dump it and reimport it into a new cluster
 the inference reads the node's local copy of the range map. A node restores this copy from its WAL
 when it starts. A node that joins such a cluster with an empty data directory, before any existing
 node has started the new version, does not have a copy yet and would record hash. If that happens, a
-node with the flag off returns an error when a statement opens a table that is stored under key-range
-routing. This means that the mismatch shows at the first statement and no wrong answer is served.
+node with the flag off returns `CADB0099` (`InvalidInternalOperation`, HTTP 500) when a statement opens
+a table that is stored under key-range routing. This means that the mismatch shows at the first
+statement and no wrong answer is served.
 
 ### Partition count
 

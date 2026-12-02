@@ -26,10 +26,11 @@ namespace CamusDB.App.Services;
 /// <para>The verdict reuses the two status mappings the transports already maintain rather than
 /// introducing a third table that would drift from them: a code is caller-attributable if it maps to
 /// a non-5xx HTTP status <em>or</em> to a gRPC status other than <c>Internal</c>. Both maps are
-/// partial and fall back to "server fault", but they are partial in different places — the HTTP map
-/// classifies the backup/view/quota codes, the gRPC map classifies the input, not-found, conflict and
-/// retryable-abort codes — so the union classifies far more of the surface than either alone, and an
-/// unmapped code keeps the conservative error level.</para>
+/// partial and fall back to "server fault", and they are partial in different places: only the HTTP
+/// map classifies the backup, view and quota codes, and only the gRPC map classifies codes such as
+/// <see cref="CamusDBErrorCodes.UnknownType"/> that some paths raise for an internal fault. The union
+/// classifies more of the surface than either map alone, and an unmapped code keeps the conservative
+/// error level.</para>
 /// </summary>
 public static class CommandFailureLog
 {
