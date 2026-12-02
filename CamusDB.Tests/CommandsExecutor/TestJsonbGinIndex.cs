@@ -493,7 +493,9 @@ internal sealed class TestJsonbGinIndex : BaseTest
         KvTransaction phantom = await db.Transactions.BeginAsync();
         CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(
             () => Exec(executor, db, "INSERT INTO docs (id, doc) VALUES (2, '{\"kind\": \"a\", \"x\": 1}')", tx: phantom));
-        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex!.Code);
+        // The inserter is younger than the scanner and holds the key locks of its insert, so wait-die
+        // refuses it at once.
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex!.Code);
         await db.Transactions.RollbackAsync(phantom);
 
         // A row with other entries does not touch the locked range.

@@ -305,7 +305,9 @@ internal sealed class TestDescendingIndexSeeks : SharedNodeBaseTest
                 KvTransaction inside = await db.Transactions.BeginAsync();
                 CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(() => executor.ExecuteNonSQLQuery(
                     new ExecuteSQLTicket(inside, dbname, $"INSERT INTO t (id, v, w) VALUES (gen_id(), {value}, 1000)", null)));
-                Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex?.Code,
+                // The inserter is younger than the scanner and holds the key locks of its insert, so
+                // wait-die refuses it at once.
+                Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, ex?.Code,
                     $"An insert of v = {value} must be refused while the Serializable scan holds its lock");
                 await db.Transactions.RollbackAsync(inside);
             }

@@ -40,6 +40,14 @@ namespace CamusDB.Core.Storage.Kv;
 /// <see cref="KvBatchWriter"/>), so every wait in either mechanism points older to younger or starts
 /// from a transaction that holds nothing.</para>
 ///
+/// <para><b>A write held back by a lock follows the rule too.</b> Kahuna refuses a set into a key that
+/// another transaction's range lock covers, or that carries its live write intent, with
+/// <c>MustRetry</c>, and names that transaction. The batched set of <see cref="KvBatchWriter"/> orders
+/// the wait by the same rule. This is what decides a write-skew pair, in which each of two transactions
+/// scans a range and then writes into the range of the other. A single-key set or delete and a batched
+/// physical delete get no holder from Kahuna, so they wait out the lock-wait deadline whatever their
+/// age.</para>
+///
 /// <para><b>A live write intent is a lock holder too.</b> Kahuna refuses a Shared or Exclusive
 /// range acquire while a covered key carries another transaction's live write intent, and names
 /// that writer as the holder. The rules above therefore also order a reader against an in-flight
