@@ -8,7 +8,10 @@
 
 using CamusDB.Core.CommandsExecutor.Models;
 using Kahuna;
+using Kahuna.Server.Locks.Data;
 using Kahuna.Shared.Locks;
+using Kommander;
+using Kommander.Time;
 using Microsoft.Extensions.Logging;
 
 namespace CamusDB.Core.Catalogs.Transactional;
@@ -25,8 +28,13 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// that all of them use on every node (<see cref="AcquireForStatementsAsync"/>), so they do not exclude each
 /// other; <see cref="SchemaDdlGate"/> serializes them as it does when transactional DDL is off, and a
 /// <c>CREATE TABLE</c> runs beside an index build that takes an hour. Kahuna frees a lock for its whole
-/// owner value, so the last statement of one node also frees it for a statement of another node, whose
-/// renewer takes it again within <see cref="StatementRenewIntervalMs"/>.</para>
+/// owner value, so an unlock by one node would free it under the statements of another node. Each node
+/// therefore shows a statement mark while its statements run (<see cref="StatementMarkOf"/>), and the last
+/// statement of a node unlocks only when no other node shows its mark. A node shows its mark before it
+/// asks for the lock. When a mark could not be taken or read, the lock can still be freed under running
+/// statements; their renewer takes it again within
+/// <see cref="StatementRenewIntervalMs"/>, and a transaction that took it in between is refused at its next
+/// statement or at its commit when the statements moved the schema.</para>
 ///
 /// <para><b>A Kahuna lock, so a transaction on any node can hold it.</b> The in-memory
 /// <see cref="SchemaDdlGate"/> serializes proposals on one node only, and an explicit transaction can
@@ -52,6 +60,26 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// same reason a transaction stages a step on a shared table only after Kahuna confirmed the lock
 /// (<see cref="TransactionSchemaOverlay.RequireDdlLockForStagedStepAsync"/>): the next holder looks for
 /// leftovers once, when it takes the lock.</para>
+///
+/// <para><b>Order of the waiters.</b> Kahuna gives a freed lock to whoever asks first and keeps no list of
+/// waiters, so the order is kept here: the waiters get the lock in the order in which they arrived, on
+/// whichever node. The acquisitions of one node stand in a line (<see cref="DdlLockQueue"/>). The first of
+/// each line takes the waiter slot of its node, a second Kahuna lock (<see cref="WaiterSlotOf"/>) whose
+/// owner value holds the time at which the waiter arrived, from the hybrid logical clock. A waiter reads
+/// the slots of the other nodes and asks for the DDL lock only while no slot holds an earlier arrival. An
+/// acquisition asks without waiting only when no acquisition of its node waits and every slot is free. So
+/// a transaction that begins while another one waits goes behind it, and a client that commits and begins
+/// again does not take the lock back from the waiters.</para>
+///
+/// <para>The slots order the waiters and exclude nobody. A waiter whose node stops loses its slot after
+/// <see cref="WaiterSlotLeaseMs"/>, a node reads only the slots of the nodes it knows, and two waiters can
+/// read each other's slots a moment apart. In each case two waiters ask for the DDL lock at once, and they
+/// lose the order between them and nothing else.</para>
+///
+/// <para>The schema statements outside a transaction keep sharing the lock: a statement joins the
+/// statements of another node that hold it, whoever waits, also when it stood in line before they got
+/// the lock. The first statement of a node waits in line like a transaction while a transaction holds the
+/// lock.</para>
 ///
 /// <para>The lease is short and a renewer extends it while the holder is alive, so a crashed holder
 /// blocks DDL for at most one lease.</para>
@@ -81,6 +109,26 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
 
     private const int MaxTransientRetries = 10;
 
+    /// <summary>How often the waiter that arrived first asks for the lock. It is the only one that asks.</summary>
+    private const int LockPollMs = 10;
+
+    /// <summary>How often a waiter that is not the first reads the slots of the other nodes.</summary>
+    private const int WaiterPollMs = 20;
+
+    /// <summary>
+    /// How long a waiter keeps the slot of its node without a renewal. The other nodes wait behind a slot
+    /// whose waiter arrived before theirs, also when its process died, so the lease is short.
+    /// </summary>
+    internal const int WaiterSlotLeaseMs = 3_000;
+
+    /// <summary>How often a waiter extends the lease of its slot.</summary>
+    private const int WaiterSlotExtendMs = 1_000;
+
+    /// <summary>How many times a release reads a statement mark that is changing hands.</summary>
+    private const int StatementMarkReadAttempts = 20;
+
+    private const int StatementMarkReadPauseMs = 25;
+
     private readonly IKahuna kahuna;
 
     private readonly string resource;
@@ -92,6 +140,15 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
     private readonly CancellationTokenSource renewal = new();
 
     private Task renewer = Task.CompletedTask;
+
+    /// <summary>The statement mark of this node, for the holder of the statements; see <see cref="MarkStatementsOfThisNodeAsync"/>.</summary>
+    private string? statementMark;
+
+    private byte[]? statementMarkOwner;
+
+    private IRaft? statementNode;
+
+    private string? databaseId;
 
     private int released;
 
@@ -115,6 +172,19 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
 
     /// <summary>The Kahuna lock resource of a database's DDL lock.</summary>
     internal static string ResourceOf(string databaseId) => $"{databaseId}/meta/ddllock";
+
+    /// <summary>
+    /// The Kahuna lock resource of the waiter slot that the node at <paramref name="nodeEndpoint"/> has for
+    /// a database's DDL lock. The first waiter of that node holds it, and its owner value says when the
+    /// waiter arrived.
+    /// </summary>
+    internal static string WaiterSlotOf(string databaseId, string nodeEndpoint) => $"{databaseId}/meta/ddllock-waiter:{nodeEndpoint}";
+
+    /// <summary>
+    /// The Kahuna lock resource of the statement mark that the node at <paramref name="nodeEndpoint"/> has
+    /// for a database's DDL lock. The node holds it while schema statements run on it outside a transaction.
+    /// </summary>
+    internal static string StatementMarkOf(string databaseId, string nodeEndpoint) => $"{databaseId}/meta/ddllock-statements:{nodeEndpoint}";
 
     /// <summary>
     /// Takes the DDL lock of <paramref name="database"/>, waiting up to <paramref name="waitTimeout"/> for
@@ -144,21 +214,354 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
         TransactionalDdlLock acquired = new(
             database.Kahuna.Kahuna, ResourceOf(database.Id), StatementOwner, logger);
 
-        await acquired.TakeAsync(database, waitTimeout, cancellationToken).ConfigureAwait(false);
+        // The mark shows before the lock is asked for, so that no other node frees the lock between the
+        // moment this node has it and the moment its mark shows.
+        await acquired.MarkStatementsOfThisNodeAsync(database).ConfigureAwait(false);
+
+        try
+        {
+            await acquired.TakeAsync(database, waitTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await acquired.FreeStatementMarkAsync().ConfigureAwait(false);
+            throw;
+        }
+
         acquired.StartRenewer();
 
         return acquired;
     }
 
+    /// <summary>
+    /// Takes the statement mark of this node: a Kahuna lock that says that schema statements run here outside
+    /// a transaction. The statements of every node hold the DDL lock with one owner value, so an unlock by
+    /// one node frees it for all of them. A node therefore unlocks only when no other node shows its mark
+    /// (<see cref="ReleaseAsync"/>); otherwise a waiting transaction would take the lock while the statements
+    /// of the other node still run. The owner value of the mark is fixed for the node, so a node that
+    /// restarts takes its own mark again. Best effort: without the mark, another node can free the lock
+    /// under these statements; see "Two kinds of holder" in the class summary.
+    /// </summary>
+    private async Task MarkStatementsOfThisNodeAsync(DatabaseDescriptor database)
+    {
+        IRaft node = database.Kahuna.Raft;
+        string local = node.GetLocalEndpoint();
+        string mark = StatementMarkOf(database.Id, local);
+        byte[] markOwner = System.Text.Encoding.UTF8.GetBytes($"ddl:statements:{local}");
+
+        try
+        {
+            for (int transient = 1; ; transient++)
+            {
+                (LockResponseType type, _) = await kahuna.LocateAndTryLock(
+                    mark, markOwner, LeaseMs, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+
+                if (type == LockResponseType.Locked)
+                {
+                    statementNode = node;
+                    databaseId = database.Id;
+                    statementMark = mark;
+                    statementMarkOwner = markOwner;
+                    return;
+                }
+
+                if (type is LockResponseType.MustRetry or LockResponseType.WaitingForReplication && transient < MaxTransientRetries)
+                {
+                    await Task.Delay(transient * 10).ConfigureAwait(false);
+                    continue;
+                }
+
+                logger?.LogWarning("The statement mark {Resource} of the DDL lock could not be taken ({Type})", mark, type);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "The statement mark {Resource} of the DDL lock could not be taken", mark);
+        }
+    }
+
+    /// <summary>
+    /// Extends the statement mark of this node, and takes it again when its lease lapsed. The second call is
+    /// not cancellable for the reason given in <see cref="RenewLoopAsync"/>: a release waits for the renewer
+    /// and then frees the mark, and a mark taken after that would stay for a whole lease.
+    /// </summary>
+    private async Task KeepStatementMarkAsync(CancellationToken cancellationToken)
+    {
+        if (statementMark is null || statementMarkOwner is null)
+            return;
+
+        (LockResponseType type, _) = await kahuna.LocateAndTryExtendLock(
+            statementMark, statementMarkOwner, LeaseMs, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
+
+        if (type is LockResponseType.InvalidOwner or LockResponseType.LockDoesNotExist)
+            await kahuna.LocateAndTryLock(
+                statementMark, statementMarkOwner, LeaseMs, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Frees the statement mark of this node and says whether another node shows its own, which means that
+    /// its statements still run and need the DDL lock. A mark that is changing hands is read again for a
+    /// short time. When no definite answer comes, the answer is false and the lock is freed, as it was before
+    /// the marks existed.
+    /// </summary>
+    private async Task<bool> LeaveStatementMarkAsync()
+    {
+        if (statementMark is null || statementMarkOwner is null || statementNode is null || databaseId is null)
+            return false;
+
+        await FreeStatementMarkAsync().ConfigureAwait(false);
+
+        try
+        {
+            string local = statementNode.GetLocalEndpoint();
+            IList<RaftNode> peers = statementNode.GetNodes();
+
+            for (int attempt = 0; attempt < StatementMarkReadAttempts; attempt++)
+            {
+                bool definite = true;
+
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    if (string.Equals(peers[i].Endpoint, local, StringComparison.Ordinal))
+                        continue;
+
+                    (LockResponseType type, _) = await kahuna.LocateAndGetLock(
+                        StatementMarkOf(databaseId, peers[i].Endpoint), LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+
+                    if (type == LockResponseType.Got)
+                        return true;
+
+                    if (type != LockResponseType.LockDoesNotExist)
+                        definite = false;
+                }
+
+                if (definite)
+                    return false;
+
+                await Task.Delay(StatementMarkReadPauseMs).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "The statement marks of the DDL lock {Resource} could not be read; the lock is freed", resource);
+        }
+
+        return false;
+    }
+
+    /// <summary>Frees the statement mark of this node. Best effort: a failed unlock leaves its lease to lapse.</summary>
+    private async Task FreeStatementMarkAsync()
+    {
+        if (statementMark is null || statementMarkOwner is null)
+            return;
+
+        try
+        {
+            await kahuna.LocateAndTryUnlock(statementMark, statementMarkOwner, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex, "Failed to free the statement mark {Resource} of the DDL lock; its lease lapses in {LeaseMs} ms", statementMark, LeaseMs);
+        }
+    }
+
     private static byte[] NewOwner() => System.Text.Encoding.UTF8.GetBytes($"ddl:{Guid.NewGuid():N}");
 
+    /// <summary>
+    /// Takes the lock for this holder, in the order described under "Order of the waiters" in the class
+    /// summary, and throws <see cref="Busy"/> when <paramref name="waitTimeout"/> ends first.
+    /// </summary>
     private async Task TakeAsync(DatabaseDescriptor database, TimeSpan waitTimeout, CancellationToken cancellationToken)
     {
         long deadline = Environment.TickCount64 + (long)waitTimeout.TotalMilliseconds;
-        int transient = 0;
-        int busyDelayMs = 10;
 
-        while (true)
+        IRaft raft = database.Kahuna.Raft;
+        HLCTimestamp arrived = raft.HybridLogicalClock.SendOrLocalEvent(raft.GetLocalNodeId());
+
+        DdlLockQueue queue = database.DdlLockQueue;
+        string[] slots = WaiterSlotsOf(database.Id, raft);
+
+        if (await MayTryAtOnceAsync(queue, slots, cancellationToken).ConfigureAwait(false)
+            && await TryAtOnceAsync(database, cancellationToken).ConfigureAwait(false))
+            return;
+
+        DdlLockQueue.Turn turn;
+
+        try
+        {
+            turn = await queue.EnterAsync(Left(deadline), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw Busy(database, waitTimeout);
+        }
+
+        using (turn)
+        {
+            // The slot of this node is free unless the waiter before this one is still leaving it, or a
+            // waiter of this node's earlier process left its lease behind.
+            string slot = slots[0];
+            byte[] waiter = WaiterOwner(arrived);
+
+            while (!await TryOnceAsync(database, slot, waiter, WaiterSlotLeaseMs, cancellationToken).ConfigureAwait(false))
+            {
+                if (Environment.TickCount64 >= deadline)
+                    throw Busy(database, waitTimeout);
+
+                await Task.Delay(WaiterPollMs, cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                long extendAt = Environment.TickCount64 + WaiterSlotExtendMs;
+
+                while (true)
+                {
+                    bool first = await IsFirstWaiterAsync(slots, waiter, cancellationToken).ConfigureAwait(false);
+
+                    // A statement joins the statements that hold the lock, whatever its place among the waiters.
+                    bool mayAsk = first || (IsStatementHolder && await StatementsHoldLockAsync(cancellationToken).ConfigureAwait(false));
+
+                    if (mayAsk && await TryOnceAsync(database, resource, owner, LeaseMs, cancellationToken).ConfigureAwait(false))
+                        return;
+
+                    long now = Environment.TickCount64;
+
+                    if (now >= deadline)
+                        throw Busy(database, waitTimeout);
+
+                    if (now >= extendAt)
+                    {
+                        await KeepWaiterSlotAsync(slot, waiter, cancellationToken).ConfigureAwait(false);
+                        extendAt = Environment.TickCount64 + WaiterSlotExtendMs;
+                    }
+
+                    await Task.Delay(first ? LockPollMs : WaiterPollMs, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                await LeaveWaiterSlotAsync(slot, waiter).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static TimeSpan Left(long deadline) =>
+        TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
+
+    /// <summary>
+    /// The waiter slots of a database, one per node that this node knows, with the slot of this node first.
+    /// A node that is not known here yet has a slot that is not read, which costs the order with its waiter.
+    /// </summary>
+    private static string[] WaiterSlotsOf(string databaseId, IRaft raft)
+    {
+        string local = raft.GetLocalEndpoint();
+        IList<RaftNode> peers = raft.GetNodes();
+
+        List<string> slots = new(peers.Count + 1) { WaiterSlotOf(databaseId, local) };
+
+        for (int i = 0; i < peers.Count; i++)
+        {
+            if (!string.Equals(peers[i].Endpoint, local, StringComparison.Ordinal))
+                slots.Add(WaiterSlotOf(databaseId, peers[i].Endpoint));
+        }
+
+        return slots.ToArray();
+    }
+
+    /// <summary>
+    /// The owner value that a waiter writes to the slot of its node: the time at which it arrived, in a form
+    /// whose byte order is the time order, then a unique part. The other nodes read it to see who came first.
+    /// </summary>
+    private static byte[] WaiterOwner(HLCTimestamp arrived) => System.Text.Encoding.UTF8.GetBytes(
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"ddlwait:{arrived.L:D19}{arrived.C:D10}{arrived.N:D10}:{Guid.NewGuid():N}"));
+
+    /// <summary>
+    /// True when this acquisition may ask for the lock without standing in line: no acquisition of this node
+    /// waits, and no slot of any node holds a waiter. An acquisition that asked at once while another one
+    /// waits would take the lock in the moment between its release and the waiter's next attempt, which is
+    /// how a waiter was passed by every transaction that arrived after it.
+    /// <para>A schema statement outside a transaction also asks at once while the statements of another node
+    /// hold the lock, whoever waits: the statements share the lock and never wait for each other.</para>
+    /// </summary>
+    private async Task<bool> MayTryAtOnceAsync(DdlLockQueue queue, string[] slots, CancellationToken cancellationToken)
+    {
+        if (queue.IsIdle && await NoWaiterAsync(slots, cancellationToken).ConfigureAwait(false))
+            return true;
+
+        return IsStatementHolder && await StatementsHoldLockAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>True when the schema statements outside a transaction hold the DDL lock now, on any node.</summary>
+    private async Task<bool> StatementsHoldLockAsync(CancellationToken cancellationToken)
+    {
+        (LockResponseType answer, ReadOnlyLockEntry? holder) = await kahuna.LocateAndGetLock(
+            resource, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
+
+        return answer == LockResponseType.Got && holder?.Owner is { } current && current.AsSpan().SequenceEqual(StatementOwner);
+    }
+
+    /// <summary>
+    /// Reads every slot. An answer that is neither "held" nor "free" (a slot that is changing hands, a
+    /// partition without a leader) comes back as it is, and each caller decides what it means.
+    /// </summary>
+    private async Task<(LockResponseType Type, ReadOnlyLockEntry? Entry)[]> ReadWaiterSlotsAsync(
+        string[] slots, int from, CancellationToken cancellationToken)
+    {
+        if (slots.Length - from <= 0)
+            return [];
+
+        Task<(LockResponseType, ReadOnlyLockEntry?)>[] reads = new Task<(LockResponseType, ReadOnlyLockEntry?)>[slots.Length - from];
+
+        for (int i = from; i < slots.Length; i++)
+            reads[i - from] = kahuna.LocateAndGetLock(slots[i], LockDurability.Persistent, cancellationToken);
+
+        return await Task.WhenAll(reads).ConfigureAwait(false);
+    }
+
+    /// <summary>True when Kahuna says of every slot that no waiter holds it.</summary>
+    private async Task<bool> NoWaiterAsync(string[] slots, CancellationToken cancellationToken)
+    {
+        foreach ((LockResponseType type, _) in await ReadWaiterSlotsAsync(slots, 0, cancellationToken).ConfigureAwait(false))
+        {
+            if (type != LockResponseType.LockDoesNotExist)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// True when no slot of another node holds a waiter that arrived before <paramref name="waiter"/>. A
+    /// slot whose answer is not definite counts as an earlier waiter for this round, because a waiter that
+    /// is taking its slot can be the earlier one; the caller reads again within
+    /// <see cref="WaiterPollMs"/>.
+    /// </summary>
+    private async Task<bool> IsFirstWaiterAsync(string[] slots, byte[] waiter, CancellationToken cancellationToken)
+    {
+        foreach ((LockResponseType type, ReadOnlyLockEntry? entry) in await ReadWaiterSlotsAsync(slots, 1, cancellationToken).ConfigureAwait(false))
+        {
+            if (type == LockResponseType.LockDoesNotExist)
+                continue;
+
+            if (type != LockResponseType.Got || entry?.Owner is not { } other)
+                return false;
+
+            if (other.AsSpan().SequenceCompareTo(waiter) < 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Asks for the lock without waiting for a holder. An answer that says the lock is between two states
+    /// (a release that is still replicating, a leader that is not known yet) is asked again a few times.
+    /// </summary>
+    private async Task<bool> TryAtOnceAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+    {
+        for (int transient = 1; ; transient++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -166,25 +569,72 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
                 resource, owner, LeaseMs, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
 
             if (type == LockResponseType.Locked)
-                return;
+                return true;
 
-            if (type is LockResponseType.MustRetry or LockResponseType.WaitingForReplication && ++transient < MaxTransientRetries)
+            if (type is LockResponseType.MustRetry or LockResponseType.WaitingForReplication && transient < MaxTransientRetries)
             {
                 await Task.Delay(transient * 10, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            if (type != LockResponseType.Busy && type is not (LockResponseType.MustRetry or LockResponseType.WaitingForReplication))
-                throw new CamusDBException(
-                    CamusDBErrorCodes.TransactionMustRetry,
-                    $"The DDL lock of database '{database.Name}' could not be taken ({type}); retry the statement");
+            RequireWaitable(database, type);
+            return false;
+        }
+    }
 
-            if (Environment.TickCount64 >= deadline)
-                throw Busy(database, waitTimeout);
+    /// <summary>One attempt at a lock of the database. False when another owner has it or the answer was transient.</summary>
+    private async Task<bool> TryOnceAsync(
+        DatabaseDescriptor database, string lockResource, byte[] lockOwner, int leaseMs, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
 
-            transient = 0;
-            await Task.Delay(busyDelayMs, cancellationToken).ConfigureAwait(false);
-            busyDelayMs = Math.Min(busyDelayMs * 2, 250);
+        (LockResponseType type, _) = await kahuna.LocateAndTryLock(
+            lockResource, lockOwner, leaseMs, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
+
+        if (type == LockResponseType.Locked)
+            return true;
+
+        RequireWaitable(database, type);
+        return false;
+    }
+
+    /// <summary>Throws the retryable refusal for an answer that a later attempt cannot change.</summary>
+    private static void RequireWaitable(DatabaseDescriptor database, LockResponseType type)
+    {
+        if (type is not (LockResponseType.Busy or LockResponseType.MustRetry or LockResponseType.WaitingForReplication))
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The DDL lock of database '{database.Name}' could not be taken ({type}); retry the statement");
+    }
+
+    /// <summary>
+    /// Extends the lease of the waiter's slot. Best effort: a slot that lapses hides this waiter from the
+    /// other nodes, which costs its place in the order and nothing else.
+    /// </summary>
+    private async Task KeepWaiterSlotAsync(string slot, byte[] waiter, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await kahuna.LocateAndTryExtendLock(
+                slot, waiter, WaiterSlotLeaseMs, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger?.LogWarning(ex, "The waiter slot {Resource} of the DDL lock could not be extended", slot);
+        }
+    }
+
+    /// <summary>Frees the slot for the next waiter of this node. Best effort: a failed unlock leaves its short lease to lapse.</summary>
+    private async Task LeaveWaiterSlotAsync(string slot, byte[] waiter)
+    {
+        try
+        {
+            await kahuna.LocateAndTryUnlock(slot, waiter, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogWarning(ex,
+                "Failed to leave the waiter slot {Resource} of the DDL lock; its lease lapses in {LeaseMs} ms", slot, WaiterSlotLeaseMs);
         }
     }
 
@@ -294,7 +744,13 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
         // The renewer of the statements can be about to take the lock again, and a lock that it takes after the
         // unlock would stay until its lease lapses. It never throws.
         if (IsStatementHolder)
+        {
             await renewer.ConfigureAwait(false);
+
+            // The statements of another node hold the lock with the same owner value. They keep it and free it.
+            if (await LeaveStatementMarkAsync().ConfigureAwait(false))
+                return;
+        }
 
         try
         {
@@ -329,6 +785,8 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
 
                 try
                 {
+                    await KeepStatementMarkAsync(cancellationToken).ConfigureAwait(false);
+
                     (LockResponseType type, _) = await kahuna.LocateAndTryExtendLock(
                         resource, owner, LeaseMs, LockDurability.Persistent, cancellationToken).ConfigureAwait(false);
 

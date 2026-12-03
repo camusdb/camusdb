@@ -7,6 +7,7 @@
  */
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -187,6 +188,74 @@ public sealed class TestCommitTransportFaultUnresolved
         Assert.AreEqual(KvTransactionStatus.Committed, tx.Status);
         Assert.AreEqual(kahuna.LostAnswer.CommitTimestamp, tx.CommitTimestamp,
             "the retry on the same handle reports the timestamp of the commit that landed");
+    }
+
+    /// <summary>
+    /// After an attempt returned unresolved, no attempt runs and the client has not asked again: the commit
+    /// counts as left without an outcome once the grace passed. A schema change that needs its table then
+    /// does not wait for it. A commit that resumes and ends is no longer in flight.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task ACommitThatReturnedUnresolvedCountsAsLeftWithoutOutcome_UntilItsClientAsksAgain()
+    {
+        (EmbeddedKahuna node, ThrowingCommitKahuna _, KvTransactionsManager mgr) = await CreateAsync("TF-05", failures: 1);
+        await using EmbeddedKahuna __ = node;
+
+        KvTransaction tx = await mgr.BeginAsync(CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite);
+
+        Assert.IsFalse(tx.IsCommitLeftWithoutOutcome(0), "an open transaction has no commit in flight");
+
+        CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(async () => await mgr.CommitAsync(tx));
+        Assert.AreEqual(CamusDBErrorCodes.TransactionFinalizeUnresolved, ex!.Code);
+
+        Assert.IsTrue(tx.IsCommitInFlight);
+        Assert.IsTrue(tx.IsCommitLeftWithoutOutcome(0));
+        Assert.IsFalse(tx.IsCommitLeftWithoutOutcome(60_000), "a client that asks again at once gets the time to do it");
+
+        await mgr.CommitAsync(tx);
+
+        Assert.AreEqual(KvTransactionStatus.Committed, tx.Status);
+        Assert.IsFalse(tx.IsCommitLeftWithoutOutcome(0), "a commit with an outcome is not in flight");
+    }
+
+    /// <summary>
+    /// While an attempt runs, the commit is being worked on, so it is not left: the gate of a schema
+    /// change waits for it. Checked from inside the commit call of the first attempt and of the resume.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task ACommitWhoseAttemptRunsIsNotLeftWithoutOutcome()
+    {
+        EmbeddedKahuna node = TestNodeDefaults.InMemoryNode();
+        await node.StartAsync(CancellationToken.None);
+        await node.WaitForLeaderAsync("TF-06/warmup", CancellationToken.None);
+        await using EmbeddedKahuna __ = node;
+
+        KvTransaction? committing = null;
+        List<bool> leftDuringAttempt = [];
+
+        ThrowingCommitKahuna kahuna = new(node.Kahuna, failures: 1, () =>
+        {
+            leftDuringAttempt.Add(committing!.IsCommitLeftWithoutOutcome(0));
+            return new InvalidOperationException("simulated internode transport failure");
+        });
+
+        KvTransactionsManager mgr = new(kahuna, CamusDBOptions.Default);
+        committing = await mgr.BeginAsync(CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite);
+
+        Assert.ThrowsAsync<CamusDBException>(async () => await mgr.CommitAsync(committing));
+
+        CollectionAssert.AreEqual(new[] { false }, leftDuringAttempt, "the first attempt was running");
+        Assert.IsTrue(committing.IsCommitLeftWithoutOutcome(0));
+
+        // The resume: marked as running again before its commit request leaves.
+        committing.NoteFinalizeAttemptStarted();
+        Assert.IsFalse(committing.IsCommitLeftWithoutOutcome(0));
+        committing.NoteFinalizeAttemptEnded();
+
+        await mgr.CommitAsync(committing);
+        Assert.AreEqual(KvTransactionStatus.Committed, committing.Status);
     }
 
     [Test]

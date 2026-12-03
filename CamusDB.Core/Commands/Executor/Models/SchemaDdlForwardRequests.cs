@@ -320,6 +320,12 @@ public sealed class SchemaWriteFenceMessage
 {
     public long Version { get; set; }
     public List<string>? TableIds { get; set; }
+
+    /// <summary>
+    /// True when every commit the fence waits for was left without an outcome and no attempt of it runs.
+    /// False from a node that predates the field, and the gate then waits for the fence as before.
+    /// </summary>
+    public bool Stalled { get; set; }
 }
 
 /// <summary>

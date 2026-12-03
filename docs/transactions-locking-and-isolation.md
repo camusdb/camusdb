@@ -967,6 +967,10 @@ What the transaction meets:
   takes the database's DDL lock and holds it until the transaction ends. Another transaction's first
   schema statement, and a schema statement outside a transaction, waits for it. After 30 seconds the
   waiter gets the retryable `CADB0504`.
+- **Waiters get the lock in the order in which they arrived.** A transaction that sends its first schema
+  statement while another one waits gets the lock after it, also when the two run on different nodes.
+  A client that commits one schema transaction and begins the next waits behind the transactions that
+  were already waiting.
 - **Schema statements outside a transaction run beside each other.** They share the DDL lock, so a
   `CREATE TABLE` does not wait for an index build on another table. A transaction waits for all of them:
   its first schema statement gets `CADB0504` when an index build or a `REFRESH MATERIALIZED VIEW` runs

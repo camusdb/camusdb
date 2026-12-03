@@ -1078,6 +1078,10 @@ public sealed class KvTransactionsManager : IDisposable
         // terminal value once Kahuna returns one.
         tx.Status = KvTransactionStatus.Finalizing;
 
+        // Also for a commit that resumes: a schema change that waits for this commit sees that an
+        // attempt works on it again.
+        tx.NoteFinalizeAttemptStarted();
+
         // Cache invalidation protocol — gate write path.
         // The keys to invalidate are sourced from the coordinator's FROZEN server-owned working set,
         // captured by closing the transaction to new registrations first (see CloseServerWorkingSetAsync).
@@ -1349,6 +1353,10 @@ public sealed class KvTransactionsManager : IDisposable
         }
         finally
         {
+            // First, before the awaits below: when this attempt leaves the commit without an outcome,
+            // the schema changes that wait for it must learn that nothing works on it any more.
+            tx.NoteFinalizeAttemptEnded();
+
             // Safety net: if an unexpected exception or a cancellation escaped the commit body before
             // the gate was resolved, release the in-flight mark so concurrent probes are not blocked
             // forever. Which release is correct depends on whether a commit request was ever issued:
@@ -1450,9 +1458,10 @@ public sealed class KvTransactionsManager : IDisposable
 
     /// <summary>
     /// Finds the commits in flight on this node that wrote one of <paramref name="tables"/> under a
-    /// write-shape epoch earlier than <paramref name="epoch"/>, and returns a task that completes
-    /// when each of them has a terminal outcome. Returns null when there
-    /// is none, which is the usual case, so the caller pays no task.
+    /// write-shape epoch earlier than <paramref name="epoch"/>, and returns the wait for them
+    /// (<see cref="CommitDrain"/>): <see cref="CommitDrain.Settled"/> completes when each of them has a
+    /// terminal outcome. Returns null when there is none, which is the usual case, so the caller pays
+    /// no task.
     ///
     /// <para><b>Call it after the tables were stamped with <paramref name="epoch"/>, never before.</b>
     /// The stamp refuses every commit that reaches its gate later
@@ -1475,8 +1484,13 @@ public sealed class KvTransactionsManager : IDisposable
     /// task: the node reports it as a fence on <paramref name="tables"/> and reports its applied schema
     /// version at once. A caller that cannot wait that long bounds the wait itself. The task ends
     /// early, as cancelled, when this manager is disposed.</para>
+    ///
+    /// <para><b>A commit that its client left is reported.</b> <see cref="CommitDrain.Stalled"/>
+    /// completes when every commit the wait still has returned to its client without an outcome and
+    /// no attempt of it runs. The wait can then end only when a client asks again or a session ends,
+    /// so a gate that needs it gives up at once and holds nothing for its whole timeout.</para>
     /// </summary>
-    internal Task? WaitForCommitsPlannedBeforeAsync(IReadOnlyList<IWriteShapeSource> tables, long epoch)
+    internal CommitDrain? WaitForCommitsPlannedBeforeAsync(IReadOnlyList<IWriteShapeSource> tables, long epoch)
     {
         List<KvTransaction>? pending = null;
 
@@ -1486,8 +1500,21 @@ public sealed class KvTransactionsManager : IDisposable
                 (pending ??= []).Add(tx);
         }
 
-        return pending is null ? null : WaitUntilFinalizedAsync(pending);
+        if (pending is null)
+            return null;
+
+        // No continuation runs on the thread that completes it: that thread is the wait loop below.
+        TaskCompletionSource stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        return new CommitDrain(WaitUntilFinalizedAsync(pending, stalled), stalled.Task);
     }
+
+    /// <summary>
+    /// How long a commit must have been without a running attempt before a schema change counts it as
+    /// left without an outcome (<see cref="KvTransaction.IsCommitLeftWithoutOutcome"/>). A client that
+    /// follows the retry contract sends <c>COMMIT</c> again well inside this time.
+    /// </summary>
+    internal const int CommitLeftWithoutOutcomeGraceMs = 1_000;
 
     /// <summary>
     /// The transaction age past which a commit in flight can no longer land anything: the session
@@ -1506,13 +1533,14 @@ public sealed class KvTransactionsManager : IDisposable
                options.MaxSerializableTransactionLifetimeMs)
            + Config.KahunaSessionLifetime.CoordinatorReclaimGraceMs;
 
-    private async Task WaitUntilFinalizedAsync(List<KvTransaction> pending)
+    private async Task WaitUntilFinalizedAsync(List<KvTransaction> pending, TaskCompletionSource stalled)
     {
         int delayMs = 1;
 
         while (true)
         {
             long settledAgeMs = CommitSettledAgeMs();
+            bool everyOneLeft = true;
 
             for (int i = pending.Count - 1; i >= 0; i--)
             {
@@ -1521,10 +1549,17 @@ public sealed class KvTransactionsManager : IDisposable
                 // No session clock means no session, and a transaction without one staged nothing.
                 if (!tx.IsCommitInFlight || tx.AgeMs is not { } ageMs || ageMs >= settledAgeMs)
                     pending.RemoveAt(i);
+                else if (!tx.IsCommitLeftWithoutOutcome(CommitLeftWithoutOutcomeGraceMs))
+                    everyOneLeft = false;
             }
 
             if (pending.Count == 0)
                 return;
+
+            // Every commit this wait still has was left by its client. Said once and never taken back:
+            // a commit that resumes ends the wait with its outcome.
+            if (everyOneLeft)
+                stalled.TrySetResult();
 
             if (Volatile.Read(ref disposed) != 0)
                 throw new OperationCanceledException("The transaction manager was disposed while a schema change waited for commits in flight");
@@ -1657,6 +1692,7 @@ public sealed class KvTransactionsManager : IDisposable
         // dropping the entry — the previous behaviour — reported success while intents could remain and
         // left the caller unable to retry the handle Kahuna still expects).
         tx.Status = KvTransactionStatus.Finalizing;
+        tx.NoteFinalizeAttemptStarted();
 
         ValueStopwatch rollbackTimer = ValueStopwatch.StartNew();
 
@@ -1671,6 +1707,8 @@ public sealed class KvTransactionsManager : IDisposable
         }
         finally
         {
+            tx.NoteFinalizeAttemptEnded();
+
             // A rollback with no outcome, or one that was cut off, can be the client's last word. The DDL
             // lock does not wait for a retry; the schema changes of the transaction can never commit from
             // here, and a retried ROLLBACK, the resolver or the coordinator's resume removes them.

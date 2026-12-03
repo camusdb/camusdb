@@ -16,8 +16,15 @@ namespace CamusDB.Core.Storage.Kv;
 ///
 /// <para><see cref="TableIds"/> is null when the node could not name the tables. Such a fence
 /// counts for every table.</para>
+///
+/// <para><see cref="Stalled"/> is true when every commit the fence still waits for was left without an
+/// outcome: its last attempt returned to the client unresolved, and no attempt runs. Such a commit
+/// ends when its client sends <c>COMMIT</c> or <c>ROLLBACK</c> again, or when its session can no
+/// longer be alive, which takes over an hour with the default settings. A gate that needs this fence
+/// gives up at once (<see cref="SchemaAckAnswer.Stalled"/>). The mark is never taken back: when the
+/// client resumes the commit, the fence ends with the outcome and leaves the report.</para>
 /// </summary>
-internal readonly record struct SchemaWriteFence(long Version, IReadOnlyList<string>? TableIds)
+internal readonly record struct SchemaWriteFence(long Version, IReadOnlyList<string>? TableIds, bool Stalled = false)
 {
     /// <summary>True when this fence covers one of <paramref name="tableIds"/>.</summary>
     public bool Covers(IReadOnlyCollection<string> tableIds)
@@ -40,9 +47,29 @@ internal readonly record struct SchemaWriteFence(long Version, IReadOnlyList<str
 
 /// <summary>
 /// A write-shape fence at the moment a schema apply creates it: the task that completes when the
-/// commits in flight it found have ended, and the tables it stamped (null when a table has no id).
+/// commits in flight it found have ended, the tables it stamped (null when a table has no id), and the
+/// task that completes when every commit it still waits for was left without an outcome
+/// (<see cref="SchemaWriteFence.Stalled"/>). <paramref name="Stalled"/> never completes for a fence
+/// whose commits all end.
 /// </summary>
-internal readonly record struct PendingWriteFence(Task Settled, IReadOnlyList<string>? TableIds);
+internal readonly record struct PendingWriteFence(Task Settled, IReadOnlyList<string>? TableIds, Task Stalled);
+
+/// <summary>What a node's report gives a gate on one version in one scope (<see cref="SchemaAckReport.Evaluate"/>).</summary>
+internal enum SchemaAckAnswer
+{
+    /// <summary>The node applied the version, and no fence the scope asks about waits.</summary>
+    Acked,
+
+    /// <summary>The node has not applied the version, or a fence the scope asks about waits for a commit that is running.</summary>
+    Waiting,
+
+    /// <summary>
+    /// The node applied the version, and every fence that keeps the scope waiting is
+    /// <see cref="SchemaWriteFence.Stalled"/>. Nothing the gate can wait for within its timeout
+    /// changes this answer, unless the client of such a commit asks again.
+    /// </summary>
+    Stalled,
+}
 
 /// <summary>
 /// What a node reports to the schema ack gate about one database: the schema version it applied, and
@@ -90,16 +117,24 @@ internal readonly record struct SchemaAckReport(long AppliedVersion, IReadOnlyLi
 
     /// <summary>
     /// True when this report gives a gate on <paramref name="version"/> what <paramref name="scope"/> asks for.
+    /// See <see cref="Evaluate"/>.
+    /// </summary>
+    public bool Satisfies(long version, SchemaAckScope scope) => Evaluate(version, scope) == SchemaAckAnswer.Acked;
+
+    /// <summary>
+    /// What this report gives a gate on <paramref name="version"/> in <paramref name="scope"/>.
     /// A fence of a later version never counts: the commits it waits for were planned with
     /// <paramref name="version"/> or later in force, unless an earlier fence still names them too.
     /// </summary>
-    public bool Satisfies(long version, SchemaAckScope scope)
+    public SchemaAckAnswer Evaluate(long version, SchemaAckScope scope)
     {
         if (AppliedVersion < version)
-            return false;
+            return SchemaAckAnswer.Waiting;
 
         if (scope.Kind == SchemaAckScopeKind.Applied)
-            return true;
+            return SchemaAckAnswer.Acked;
+
+        SchemaAckAnswer answer = SchemaAckAnswer.Acked;
 
         for (int i = 0; i < UnsettledFences.Count; i++)
         {
@@ -108,30 +143,29 @@ internal readonly record struct SchemaAckReport(long AppliedVersion, IReadOnlyLi
             if (fence.Version > version)
                 continue;
 
-            switch (scope.Kind)
+            bool asked = scope.Kind switch
             {
-                case SchemaAckScopeKind.FenceOfVersion:
-                    if (fence.Version == version)
-                        return false;
-                    break;
+                SchemaAckScopeKind.FenceOfVersion => fence.Version == version,
+                SchemaAckScopeKind.Tables => scope.TableIds is null || fence.Covers(scope.TableIds),
+                _ => true,
+            };
 
-                case SchemaAckScopeKind.Tables:
-                    if (scope.TableIds is null || fence.Covers(scope.TableIds))
-                        return false;
-                    break;
+            if (!asked)
+                continue;
 
-                default:
-                    return false;
-            }
+            if (!fence.Stalled)
+                return SchemaAckAnswer.Waiting;
+
+            answer = SchemaAckAnswer.Stalled;
         }
 
-        return true;
+        return answer;
     }
 
     /// <summary>
     /// The newer of two reports of one node, whatever order they arrived in. A pushed report is sent
     /// from a detached task with retries and a pulled one is an answer to a probe, so an older report
-    /// can arrive after a newer one.
+    /// can arrive after a newer one. A fence that both name is stalled when either says so.
     /// </summary>
     public static SchemaAckReport Merge(SchemaAckReport known, SchemaAckReport arrived)
     {
@@ -149,7 +183,8 @@ internal readonly record struct SchemaAckReport(long AppliedVersion, IReadOnlyLi
             {
                 if (known.UnsettledFences[i].Version == arrived.UnsettledFences[j].Version)
                 {
-                    still.Add(known.UnsettledFences[i]);
+                    // The stalled mark is never taken back, so either report may be the one that carries it.
+                    still.Add(known.UnsettledFences[i] with { Stalled = known.UnsettledFences[i].Stalled || arrived.UnsettledFences[j].Stalled });
                     break;
                 }
             }
@@ -223,7 +258,7 @@ internal static class SchemaAckWire
         List<SchemaWriteFenceMessage> messages = new(fences.Count);
 
         for (int i = 0; i < fences.Count; i++)
-            messages.Add(new() { Version = fences[i].Version, TableIds = fences[i].TableIds is { } ids ? [.. ids] : null });
+            messages.Add(new() { Version = fences[i].Version, TableIds = fences[i].TableIds is { } ids ? [.. ids] : null, Stalled = fences[i].Stalled });
 
         return messages;
     }
@@ -241,7 +276,7 @@ internal static class SchemaAckWire
         foreach (SchemaWriteFenceMessage fence in fences)
         {
             if (fence is not null)
-                unsettled.Add(new(fence.Version, fence.TableIds));
+                unsettled.Add(new(fence.Version, fence.TableIds, fence.Stalled));
         }
 
         return new(applied, unsettled);

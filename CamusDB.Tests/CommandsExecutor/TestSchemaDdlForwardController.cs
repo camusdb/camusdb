@@ -261,8 +261,9 @@ public sealed class TestSchemaDdlForwardController
 
     /// <summary>
     /// A node with a commit in flight that was planned before a version reports that version as applied
-    /// at once, and names the commit's tables as a fence that waits. When the commit has an outcome the
-    /// fence leaves the answer.
+    /// at once, and names the commit's tables as a fence that waits. When the client of the commit left it
+    /// without an outcome, the answer marks the fence as stalled. When the commit has an outcome the fence
+    /// leaves the answer.
     /// </summary>
     [Test]
     public async Task ProbeSchemaApplied_WithACommitInFlight_AnswersTheAppliedVersionAndTheFence()
@@ -275,8 +276,9 @@ public sealed class TestSchemaDdlForwardController
 
             long applied = database.Schema.SchemaVersion + 1;
             TaskCompletionSource commitEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource commitLeft = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            database.PublishSchemaApplied(applied, new PendingWriteFence(commitEnded.Task, ["t1"]));
+            database.PublishSchemaApplied(applied, new PendingWriteFence(commitEnded.Task, ["t1"], commitLeft.Task));
 
             SchemaAppliedProbeResponse answer = (SchemaAppliedProbeResponse)(await BuildController(body, clusterNode: node).ProbeSchemaApplied()).Value!;
 
@@ -286,6 +288,7 @@ public sealed class TestSchemaDdlForwardController
             Assert.AreEqual(1, answer.UnsettledFences!.Count);
             Assert.AreEqual(applied, answer.UnsettledFences[0].Version);
             CollectionAssert.AreEqual(new[] { "t1" }, answer.UnsettledFences[0].TableIds);
+            Assert.IsFalse(answer.UnsettledFences[0].Stalled, "The commit still runs");
 
             // A later version is reported while the fence of the earlier one still waits.
             database.PublishSchemaApplied(applied + 1);
@@ -293,6 +296,18 @@ public sealed class TestSchemaDdlForwardController
 
             Assert.AreEqual(applied + 1, answer.AppliedVersion);
             Assert.AreEqual(1, answer.UnsettledFences!.Count);
+
+            // The attempt returned to its client with no outcome, and the client does not ask again.
+            commitLeft.SetResult();
+
+            for (int attempt = 0; attempt < 200 && !database.UnsettledWriteFences[0].Stalled; attempt++)
+                await Task.Delay(10);
+
+            answer = (SchemaAppliedProbeResponse)(await BuildController(body, clusterNode: node).ProbeSchemaApplied()).Value!;
+
+            Assert.AreEqual(1, answer.UnsettledFences!.Count);
+            Assert.IsTrue(answer.UnsettledFences[0].Stalled, "A gate must learn that waiting for this fence is of no use");
+            Assert.AreEqual(applied - 1, answer.AppliedSchemaVersion, "A stalled fence is no acknowledgement");
 
             commitEnded.SetResult();
 

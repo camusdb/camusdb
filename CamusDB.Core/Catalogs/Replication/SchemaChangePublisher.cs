@@ -196,31 +196,43 @@ internal sealed class SchemaChangePublisher
         await checkpoints.PersistSchemaCheckpointWithRetryAsync(
             database, entry, droppedTableId, droppedViewId, droppedSequenceId, changeSetDeltas).ConfigureAwait(false);
 
-        bool acked = await database.Kahuna.WaitForSchemaAcksAsync(
+        SchemaGateResult gate = await database.Kahuna.WaitForSchemaGateAsync(
             database.Id,
             entry.ToVersion,
             database.Kahuna.SchemaAckWaitTimeout,
-            liveNodeLease: null,
             enforceFullConvergence: RequiresEveryLiveNode(entry.Op),
             cancellationToken: CancellationToken.None,
             scope: PostCommitScope(database, entry)
         ).ConfigureAwait(false);
 
-        if (!acked)
+        if (!gate.Passed)
         {
-            string timedOutLaggards = FormatLaggards(database.Kahuna.LastGateLaggards);
+            string timedOutLaggards = FormatLaggards(gate.Laggards);
 
             // A pending change set that not every node fences refuses the commit of its transaction, which
             // has committed nothing yet, so the client can run the transaction again.
+            string code = entry.Op == SchemaOp.PendingChangeSet ? CamusDBErrorCodes.TransactionMustRetry : CamusDBErrorCodes.InvalidInternalOperation;
+
+            // The gate did not wait: the commits it needs an outcome of were left by their clients, and
+            // the wait would only have held the DDL lock, and every schema change behind it, for nothing.
+            if (gate.Outcome == SchemaAckOutcome.Stalled)
+                throw new CamusDBException(
+                    code,
+                    $"Schema version {entry.ToVersion} of database '{database.Name}' cannot be acknowledged yet: a commit that " +
+                    "began before it on a table it changes was left without an outcome, and that commit must end first " +
+                    "(its client sends COMMIT or ROLLBACK again, or its session ends); nodes that hold such a commit: " +
+                    timedOutLaggards
+                );
+
             throw new CamusDBException(
-                entry.Op == SchemaOp.PendingChangeSet ? CamusDBErrorCodes.TransactionMustRetry : CamusDBErrorCodes.InvalidInternalOperation,
+                code,
                 $"Timed out waiting for live schema apply acknowledgements for database '{database.Name}' " +
                 $"version {entry.ToVersion}; nodes that have not applied it, or that hold a commit that began " +
                 $"before it and has no outcome yet: {timedOutLaggards}"
             );
         }
 
-        if (database.Kahuna.LastGateOutcome == SchemaAckOutcome.QuorumBackstop)
+        if (gate.Outcome == SchemaAckOutcome.QuorumBackstop)
             logger.LogWarning(
                 "Schema ack post-commit gate for database '{Database}' version {Version} " +
                 "completed via QuorumBackstop — these live nodes did not ack within the " +
@@ -229,7 +241,7 @@ internal sealed class SchemaChangePublisher
                 "has no outcome yet: {Laggards}",
                 database.Name, entry.ToVersion,
                 (long)database.Kahuna.SchemaAckQuorumBackstopDelay.TotalMilliseconds,
-                FormatLaggards(database.Kahuna.LastGateLaggards)
+                FormatLaggards(gate.Laggards)
             );
     }
 
@@ -259,6 +271,11 @@ internal sealed class SchemaChangePublisher
     /// counts because a later one finds a commit only through the table object the commit pinned, and a
     /// publish gives a table a new object.</para>
     ///
+    /// <para>A pending change set that changes no live table asks for the applied version only. It holds
+    /// views, sequences, functions, or tables the transaction created, and no commit of another
+    /// transaction wrote any of those, so no fence of the node concerns it. Asking for every fence here
+    /// refused the commit of a dropped view for as long as one commit on another table had no outcome.</para>
+    ///
     /// <para>Every other entry asks for its own fence. Whoever reads a table after such an entry (a
     /// backfill, a validation pass, a purge) waits for the fences of that table itself. A fence of an
     /// earlier entry on another table belongs to other work, and a commit with no outcome can keep one
@@ -269,11 +286,15 @@ internal sealed class SchemaChangePublisher
         if (entry.Op != SchemaOp.PendingChangeSet)
             return SchemaAckScope.FenceOfVersion;
 
-        // Read after the local apply recorded the change set. When it is no longer there, it ended
-        // already, and the strictest scope decides.
-        return database.Schema.PendingChangeSet is { } pending && pending.AffectedTableIds.Count > 0
+        // Read after the local apply recorded the change set. When it is no longer there, or another
+        // one is, it ended already, and the strictest scope decides.
+        if (database.Schema.PendingChangeSet is not { } pending
+            || !string.Equals(pending.ChangeSetId, entry.GetPayload<SchemaChangeSetPayload>().ChangeSetId, StringComparison.Ordinal))
+            return SchemaAckScope.EveryFence;
+
+        return pending.AffectedTableIds.Count > 0
             ? SchemaAckScope.ForTables(pending.AffectedTableIds)
-            : SchemaAckScope.EveryFence;
+            : SchemaAckScope.Applied;
     }
 
     private static async Task WaitForPreviousVersionAcksAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry)

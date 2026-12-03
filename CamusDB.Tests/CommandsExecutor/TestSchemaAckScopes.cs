@@ -39,6 +39,9 @@ public sealed class TestSchemaAckScopes
 
     private static SchemaWriteFence Fence(long version, params string[] tableIds) => new(version, tableIds);
 
+    /// <summary>A fence whose commits were all left without an outcome by their clients.</summary>
+    private static SchemaWriteFence Stalled(long version, params string[] tableIds) => new(version, tableIds, Stalled: true);
+
     // ── The report ───────────────────────────────────────────────────────────────────────────
 
     [Test]
@@ -224,6 +227,145 @@ public sealed class TestSchemaAckScopes
             SchemaAckScope.FenceOfVersion));
     }
 
+    // ── A fence whose commits were left by their clients ─────────────────────────────────────
+
+    [Test]
+    public void AStalledFenceAnswersStalledOnlyToTheScopesThatAskAboutIt()
+    {
+        SchemaAckReport report = Report(7, Stalled(5, "t1"), Fence(6, "t2"));
+
+        Assert.AreEqual(SchemaAckAnswer.Acked, report.Evaluate(7, SchemaAckScope.Applied));
+        Assert.AreEqual(SchemaAckAnswer.Stalled, report.Evaluate(7, SchemaAckScope.ForTables(["t1"])));
+        Assert.AreEqual(SchemaAckAnswer.Stalled, report.Evaluate(5, SchemaAckScope.FenceOfVersion));
+        Assert.AreEqual(SchemaAckAnswer.Stalled, report.Evaluate(5, SchemaAckScope.EveryFence));
+        Assert.AreEqual(SchemaAckAnswer.Acked, report.Evaluate(7, SchemaAckScope.ForTables(["t3"])));
+        Assert.AreEqual(SchemaAckAnswer.Acked, report.Evaluate(4, SchemaAckScope.EveryFence), "a fence of a later version says nothing about an earlier one");
+
+        Assert.AreEqual(SchemaAckAnswer.Waiting, report.Evaluate(7, SchemaAckScope.ForTables(["t2"])));
+        Assert.AreEqual(
+            SchemaAckAnswer.Waiting, report.Evaluate(7, SchemaAckScope.ForTables(["t1", "t2"])),
+            "a commit that still runs can end, so the gate waits for it");
+        Assert.AreEqual(SchemaAckAnswer.Waiting, report.Evaluate(7, SchemaAckScope.EveryFence));
+        Assert.AreEqual(SchemaAckAnswer.Waiting, report.Evaluate(8, SchemaAckScope.ForTables(["t1"])), "a node behind the version is waited for");
+
+        Assert.IsFalse(report.Satisfies(7, SchemaAckScope.ForTables(["t1"])), "a stalled fence is no acknowledgement");
+    }
+
+    [Test]
+    public void TheStalledMarkSurvivesAReportThatArrivesLate()
+    {
+        SchemaAckReport before = Report(6, Fence(5, "t1"));
+        SchemaAckReport after = Report(6, Stalled(5, "t1"));
+
+        Assert.IsTrue(SchemaAckReport.Merge(before, after).UnsettledFences[0].Stalled);
+        Assert.IsTrue(SchemaAckReport.Merge(after, before).UnsettledFences[0].Stalled, "the first report, sent again by a retry, takes no mark back");
+
+        Assert.AreEqual(0, SchemaAckReport.Merge(after, Report(6)).UnsettledFences.Count, "the fence ended: the client asked again");
+    }
+
+    /// <summary>
+    /// A gate that needs every live node gives up at once when a node's fence in its scope is stalled. It
+    /// used to wait out its timeout with the DDL lock of the database held.
+    /// </summary>
+    [Test]
+    public async Task AGateThatNeedsEveryNodeGivesUpAtOnceOnAStalledFence()
+    {
+        SchemaAckTracker tracker = new();
+        tracker.RecordApplied("db", "A", Report(8));
+        tracker.RecordApplied("db", "B", Report(8, Stalled(8, "busy")));
+
+        Func<IReadOnlyCollection<string>> members = Members("A", "B");
+        TimeSpan timeout = TimeSpan.FromSeconds(30);
+        TimeSpan atOnce = TimeSpan.FromSeconds(5);
+
+        Assert.AreEqual(SchemaAckOutcome.Stalled, await tracker.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.ForTables(["busy"])).WaitAsync(atOnce));
+
+        Assert.AreEqual(SchemaAckOutcome.Stalled, await tracker.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.FenceOfVersion).WaitAsync(atOnce));
+
+        Assert.AreEqual(SchemaAckOutcome.Stalled, await tracker.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, NoBackstop, CancellationToken.None).WaitAsync(atOnce));
+
+        Assert.AreEqual(SchemaAckOutcome.FullConvergence, await tracker.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.ForTables(["calm"])).WaitAsync(atOnce));
+
+        Assert.AreEqual(SchemaAckOutcome.FullConvergence, await tracker.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.Applied).WaitAsync(atOnce));
+
+        CollectionAssert.AreEqual(new[] { "B" }, tracker.GetLaggingNodes("db", 8, members(), SchemaAckScope.ForTables(["busy"])));
+    }
+
+    [Test]
+    public async Task AGateGivesUpWhenAFenceBecomesStalledWhileItWaits_AndPassesWhenTheFenceEnds()
+    {
+        SchemaAckTracker tracker = new();
+        tracker.RecordApplied("db", "A", Report(8));
+        tracker.RecordApplied("db", "B", Report(8, Fence(8, "busy")));
+
+        Func<IReadOnlyCollection<string>> members = Members("A", "B");
+
+        Task<SchemaAckOutcome> gate = tracker.WaitForAllLiveAsync(
+            "db", 8, TimeSpan.FromSeconds(30), members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.ForTables(["busy"]));
+
+        Assert.AreNotSame(gate, await Task.WhenAny(gate, Task.Delay(200)), "the commit still runs, so the gate waits");
+
+        tracker.RecordApplied("db", "B", Report(8, Stalled(8, "busy")));
+
+        Assert.AreEqual(SchemaAckOutcome.Stalled, await gate.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // The client asked again and the commit ended.
+        tracker.RecordApplied("db", "B", Report(8));
+
+        Assert.AreEqual(SchemaAckOutcome.FullConvergence, await tracker.WaitForAllLiveAsync(
+            "db", 8, TimeSpan.FromSeconds(30), members, NoLease, NoBackstop, CancellationToken.None, SchemaAckScope.ForTables(["busy"])).WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    /// <summary>
+    /// With the quorum backstop a gate can pass on a majority. Stalled nodes can neither join it nor be
+    /// waited for, so the gate decides as soon as the other nodes answered.
+    /// </summary>
+    [Test]
+    public async Task WithTheQuorumBackstop_StalledNodesDecideTheGateWithoutTheBackstopDelay()
+    {
+        Func<IReadOnlyCollection<string>> members = Members("A", "B", "C");
+        TimeSpan timeout = TimeSpan.FromSeconds(30);
+        TimeSpan backstop = TimeSpan.FromSeconds(20);
+        TimeSpan atOnce = TimeSpan.FromSeconds(5);
+
+        SchemaAckTracker minority = new();
+        minority.RecordApplied("db", "A", Report(8));
+        minority.RecordApplied("db", "B", Report(8));
+        minority.RecordApplied("db", "C", Report(8, Stalled(8, "busy")));
+
+        Assert.AreEqual(SchemaAckOutcome.QuorumBackstop, await minority.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, backstop, CancellationToken.None, SchemaAckScope.FenceOfVersion).WaitAsync(atOnce),
+            "the majority acked and the third node cannot");
+
+        SchemaAckTracker majority = new();
+        majority.RecordApplied("db", "A", Report(8));
+        majority.RecordApplied("db", "B", Report(8, Stalled(8, "busy")));
+        majority.RecordApplied("db", "C", Report(8, Stalled(8, "busy")));
+
+        Assert.AreEqual(SchemaAckOutcome.Stalled, await majority.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, backstop, CancellationToken.None, SchemaAckScope.FenceOfVersion).WaitAsync(atOnce),
+            "no majority can form");
+
+        SchemaAckTracker behind = new();
+        behind.RecordApplied("db", "A", Report(8));
+        behind.RecordApplied("db", "B", Report(7));
+        behind.RecordApplied("db", "C", Report(8, Stalled(8, "busy")));
+
+        Task<SchemaAckOutcome> gate = behind.WaitForAllLiveAsync(
+            "db", 8, timeout, members, NoLease, backstop, CancellationToken.None, SchemaAckScope.FenceOfVersion);
+
+        Assert.AreNotSame(gate, await Task.WhenAny(gate, Task.Delay(300)), "a node that has not applied the version can still join the majority");
+
+        behind.RecordApplied("db", "B", Report(8));
+
+        Assert.AreEqual(SchemaAckOutcome.QuorumBackstop, await gate.WaitAsync(atOnce));
+    }
+
     // ── The wire ─────────────────────────────────────────────────────────────────────────────
 
     [Test]
@@ -249,5 +391,21 @@ public sealed class TestSchemaAckScopes
         CollectionAssert.AreEqual(new[] { "t1", "t2" }, read.UnsettledFences[0].TableIds);
         Assert.IsNull(read.UnsettledFences[1].TableIds);
         Assert.IsNull(SchemaAckWire.ToMessages([]), "a report with no fence sends no list");
+    }
+
+    [Test]
+    public void TheStalledMarkSurvivesTheWire_AndAMessageWithoutItIsReadAsAFenceThatWaits()
+    {
+        SchemaAckReport sent = Report(7, Stalled(5, "t1"), Fence(6, "t2"));
+
+        SchemaAckReport read = SchemaAckWire.Read(sent.SettledVersion, sent.AppliedVersion, SchemaAckWire.ToMessages(sent.UnsettledFences));
+
+        Assert.IsTrue(read.UnsettledFences[0].Stalled);
+        Assert.IsFalse(read.UnsettledFences[1].Stalled);
+
+        // A node that predates the mark sends no such field.
+        SchemaAckReport fromOlderNode = SchemaAckWire.Read(4, 7, [new SchemaWriteFenceMessage { Version = 5, TableIds = ["t1"] }]);
+
+        Assert.AreEqual(SchemaAckAnswer.Waiting, fromOlderNode.Evaluate(7, SchemaAckScope.ForTables(["t1"])));
     }
 }

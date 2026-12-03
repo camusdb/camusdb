@@ -1735,6 +1735,21 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         bool enforceFullConvergence,
         CancellationToken cancellationToken,
         SchemaAckScope scope
+    ) => (await WaitForSchemaGateAsync(db, schemaVersion, timeout, enforceFullConvergence, cancellationToken, scope).ConfigureAwait(false)).Passed;
+
+    /// <summary>
+    /// As <see cref="WaitForSchemaAcksAsync(string, long, TimeSpan, TimeSpan?, bool, CancellationToken, SchemaAckScope)"/>,
+    /// and answers how the gate ended and which live nodes it still waited for. A caller that words its
+    /// refusal by the outcome uses this: <see cref="LastGateOutcome"/> is shared by every gate of this
+    /// node and can be the outcome of another one.
+    /// </summary>
+    internal async Task<SchemaGateResult> WaitForSchemaGateAsync(
+        string db,
+        long schemaVersion,
+        TimeSpan timeout,
+        bool enforceFullConvergence,
+        CancellationToken cancellationToken,
+        SchemaAckScope scope
     )
     {
         TimeSpan backstopDelay = enforceFullConvergence
@@ -1806,19 +1821,19 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
 
         // Capture who lagged (for the DDL warning) and bump the always-on metric. On full
         // convergence there are no laggards and no backstop activation.
-        if (outcome == SchemaAckOutcome.FullConvergence)
+        IReadOnlyList<string> laggards = [];
+
+        if (outcome != SchemaAckOutcome.FullConvergence)
         {
-            LastGateLaggards = [];
-        }
-        else
-        {
-            LastGateLaggards = schemaAcks.GetLaggingNodes(db, schemaVersion, LiveMembers(), scope);
+            laggards = schemaAcks.GetLaggingNodes(db, schemaVersion, LiveMembers(), scope);
 
             if (outcome == SchemaAckOutcome.QuorumBackstop)
                 Diagnostics.SchemaMetrics.RecordQuorumBackstop();
         }
 
-        return outcome != SchemaAckOutcome.Timeout;
+        LastGateLaggards = laggards;
+
+        return new SchemaGateResult(outcome, laggards);
     }
 
     /// <summary>

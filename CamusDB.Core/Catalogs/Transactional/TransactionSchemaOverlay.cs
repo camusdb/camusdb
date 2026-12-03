@@ -225,7 +225,8 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     public bool PublicationOutstanding { get; internal set; }
 
     /// <summary>
-    /// Opens the overlay of <paramref name="tx"/> on <paramref name="database"/>: takes the DDL lock, checks
+    /// Opens the overlay of <paramref name="tx"/> on <paramref name="database"/>: takes the DDL lock, waits
+    /// for this node to apply the schema changes it received (<see cref="WaitForReceivedSchemaAsync"/>), checks
     /// that no schema change landed under the transaction's earlier statements, and copies the shared
     /// schema. The caller then names the transaction for its flow (<see cref="TransactionSchemaScope.Enter"/>).
     ///
@@ -249,6 +250,8 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             // whose first statement is DDL has none yet, and its commit would take the path for a
             // transaction that never started, which commits nothing, change set included.
             await tx.EnsureSessionStartedAsync(CancellationToken.None).ConfigureAwait(false);
+
+            await WaitForReceivedSchemaAsync(database).ConfigureAwait(false);
 
             Schema shared = database.Schema;
             Schema copy;
@@ -334,6 +337,36 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     /// staging elements, and the statement is refused.
     /// </summary>
     private const int MaxSettleRounds = 3;
+
+    /// <summary>How long the new holder of the DDL lock waits for its node to apply the schema changes it received.</summary>
+    private const int ReceivedSchemaWaitMs = 2_000;
+
+    private const int ReceivedSchemaPollMs = 5;
+
+    /// <summary>
+    /// Waits until this node applied every schema-log entry it received and no change set is pending, for up
+    /// to <see cref="ReceivedSchemaWaitMs"/>. The holder before this one published its change set right
+    /// before it freed the DDL lock, and the lock passes to the next waiter within milliseconds, which can be
+    /// before this node applied that publish. A copy of the schema taken then holds the pending change set,
+    /// which refuses the statement, or has a base that refuses the commit, so the waiter that got its turn
+    /// would be sent back to retry.
+    /// <para>Returns when the time is up as well: the checks after it refuse a schema that is still behind,
+    /// as they do for an entry that this node has not received yet, which this wait cannot see.</para>
+    /// </summary>
+    private static async Task WaitForReceivedSchemaAsync(DatabaseDescriptor database)
+    {
+        long deadline = Environment.TickCount64 + ReceivedSchemaWaitMs;
+
+        while (Environment.TickCount64 < deadline)
+        {
+            Schema shared = database.SharedSchema;
+
+            if (shared.PendingChangeSet is null && shared.SchemaVersion >= database.HeadSchemaVersion)
+                return;
+
+            await Task.Delay(ReceivedSchemaPollMs).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// The retryable refusal of a schema statement that found an element which another transaction staged
