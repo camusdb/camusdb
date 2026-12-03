@@ -815,8 +815,13 @@ public sealed class ExecuteSQLController : CommandsController
                         principal: principal
                 );
 
-                await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
-                return new JsonResult(new ExecuteNonSQLQueryResponse("ok", 0) { ServerTimeMs = stopwatch.Elapsed.TotalMilliseconds });
+                // A REVOKE that removed less than it named carries a warning, as the DDL path does.
+                ExecuteNonSQLResult dbScopedResult = await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
+                return new JsonResult(new ExecuteNonSQLQueryResponse("ok", 0)
+                {
+                    Warning = dbScopedResult.Warning,
+                    ServerTimeMs = stopwatch.Elapsed.TotalMilliseconds,
+                });
             }
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle. Advice is

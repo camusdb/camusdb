@@ -363,7 +363,7 @@ internal sealed class NonQueryStatementDispatcher
         // open below. Shared with the DDL entry point so the two lists cannot drift again.
         ServerLevelOutcome serverLevel = await serverLevelDispatcher.TryExecuteAsync(ticket, ast).ConfigureAwait(false);
         if (serverLevel.Handled)
-            return default;
+            return serverLevel.Warning is null ? default : new ExecuteNonSQLResult(null, null!, 0, serverLevel.Warning);
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();

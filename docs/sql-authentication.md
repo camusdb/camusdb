@@ -270,8 +270,12 @@ Grants follow three rules.
 
 - **Additive and idempotent** — granting a privilege the user already has is a no-op; `REVOKE`
   subtracts from the grant at the same scope only. A `REVOKE` that matches no grant at its scope
-  succeeds and changes nothing. After `GRANT SELECT ON db.*`, `REVOKE SELECT ON db.orders` leaves
-  `SELECT` on `db.orders` in place. Check with `SHOW GRANTS FOR <user>`.
+  succeeds, changes nothing, and returns a warning. The warning names the broader grants that still
+  give the privilege. After `GRANT SELECT ON db.*`, `REVOKE SELECT ON db.orders` leaves `SELECT` on
+  `db.orders` in place and returns `REVOKE removed nothing: <user> has no SELECT grant on db.orders.
+  The grant on db.* still gives SELECT.` A `REVOKE` that removes only some of the privileges it names
+  warns about the others. `REVOKE ALL PRIVILEGES` names the privileges that the grant at its scope
+  holds, so it warns only when that grant holds none. Check with `SHOW GRANTS FOR <user>`.
 - **Bound to immutable object ids** — a dropped-and-recreated table does **not** inherit a prior
   grant, and a renamed table retains it. Names are not used.
 - The user and the target database/table must exist. `GRANT` does not create a user.

@@ -1124,7 +1124,7 @@ internal sealed class SchemaQuerier
             {
                 { "user", new ColumnValue(ColumnType.String, user) },
                 { "object", new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                { "privileges", new ColumnValue(ColumnType.String, FormatPrivileges(grant.Privileges)) }
+                { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
             });
         }
     }
@@ -1184,36 +1184,10 @@ internal sealed class SchemaQuerier
                 {
                     { "user",       new ColumnValue(ColumnType.String, grant.User) },
                     { "object",     new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                    { "privileges", new ColumnValue(ColumnType.String, FormatPrivileges(grant.Privileges)) }
+                    { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
                 });
             }
         }
-    }
-
-    /// <summary>
-    /// Renders a privilege bitmask as an uppercase, comma-separated list: <c>ALL PRIVILEGES</c> when
-    /// every object privilege is held, followed by <c>MONITOR</c> when the server-level bit is held too
-    /// (it is outside <see cref="Privilege.All"/>, so "ALL PRIVILEGES" alone would hide it).
-    /// </summary>
-    private static string FormatPrivileges(Privilege privileges)
-    {
-        bool monitor = (privileges & Privilege.Monitor) != 0;
-
-        if ((privileges & Privilege.All) == Privilege.All)
-            return monitor ? "ALL PRIVILEGES, MONITOR" : "ALL PRIVILEGES";
-
-        List<string> names = [];
-        if (privileges.HasFlag(Privilege.Select)) names.Add("SELECT");
-        if (privileges.HasFlag(Privilege.Insert)) names.Add("INSERT");
-        if (privileges.HasFlag(Privilege.Update)) names.Add("UPDATE");
-        if (privileges.HasFlag(Privilege.Delete)) names.Add("DELETE");
-        if (privileges.HasFlag(Privilege.CreateTable)) names.Add("CREATE TABLE");
-        if (privileges.HasFlag(Privilege.Drop)) names.Add("DROP");
-        if (privileges.HasFlag(Privilege.Alter)) names.Add("ALTER");
-        if (privileges.HasFlag(Privilege.Index)) names.Add("INDEX");
-        if (privileges.HasFlag(Privilege.Create)) names.Add("CREATE");
-        if (monitor) names.Add("MONITOR");
-        return string.Join(", ", names);
     }
 
     /// <summary>
