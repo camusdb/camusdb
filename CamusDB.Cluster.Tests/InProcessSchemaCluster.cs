@@ -790,6 +790,23 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
     }
 
     /// <summary>
+    /// Removes a live node from, or puts it back into, the registry that carries schema probes, schema acks
+    /// and query fragments between the nodes of this process. A node that is cut off from its peers answers
+    /// none of them, and the ack gate of the schema leader then stops waiting for it once its lease ran out.
+    /// Use it with <see cref="PauseDelivery"/> and <see cref="SetKahunaLinksBlocked"/> for a full partition.
+    /// </summary>
+    public void SetSchemaCallsReachable(int nodeIndex, bool reachable)
+    {
+        ValidateNodeIndex(nodeIndex);
+        Node node = Nodes[nodeIndex];
+
+        if (reachable)
+            buildContext.Registry.Register(node.Kahuna, node.Executor);
+        else
+            buildContext.Registry.Unregister(node.Kahuna.Raft.GetLocalEndpoint());
+    }
+
+    /// <summary>
     /// Cuts the Kahuna links of <paramref name="killed"/> to one other node: the calls it sends, by its sender
     /// name, and the calls that reach it, by its endpoint. A restart unblocks only the second, so what still
     /// runs of the killed process in this one stays cut off.

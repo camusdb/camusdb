@@ -475,11 +475,12 @@ code to decide what to do. The retry codes say "run the transaction again".
 ## 11. Limitations
 
 **A lagging node in a cluster.** Step 4 of the ADD waits for all *live* nodes. A node that the
-schema leader has not heard from for `schema_ack_live_node_lease_ms` (30 s by default) is treated
-as dead and is not waited for. If that node is alive and can commit to the data partitions while it is
-cut off from the schema leader, a commit of a write that it planned before the constraint
-can land after the validation. Set the lease to `-1` to make the ADD wait for all configured
-nodes, at the price of a schema change that stalls while a node is down.
+schema leader cannot reach is skipped once its schema lease ran out (15 s by default, half of
+`schema_ack_live_node_lease_ms`), and such a node runs no statement and commits no write until it
+took the lease again and reloaded the schema. A commit attempt of that node that began under a valid
+lease and is still in progress when the lease runs out is not covered, so a write it planned before
+the constraint can then land after the validation. Set the lease to `-1` to make the ADD wait for all
+configured nodes, at the price of a schema change that stalls while a node is down.
 
 **A commit whose outcome is unknown.** A commit that returned `CADB0509` is in flight until
 the client resolves it. While it is in flight on a table, an `ADD CONSTRAINT` or `CREATE INDEX` on

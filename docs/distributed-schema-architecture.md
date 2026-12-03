@@ -645,6 +645,46 @@ signal it uses:
   peer from `Raft.GetNodes()` — the gate waits for **every configured** member. Strictest (never
   false-evicts) but a crashed-but-configured node freezes DDL until `SchemaAckWaitTimeout`.
 
+**A node that is not live is skipped only while the gate holds its schema lease.** A peer outside the
+live set may be down, or cut off and still running statements with the schema it has. With a finite
+lease every node therefore holds a **schema lease** per database while it runs statements on it
+(`NodeSchemaLease`): a Kahuna lock `{dbId}/meta/schemalease:{endpoint}` that the node takes at its
+first statement and extends while statements or open transactions use it.
+
+| Side | Rule |
+| --- | --- |
+| Node | A statement binds a table only under a valid lease (`TableOpener`). A node whose lease ran out takes the lock again first. When the lock had expired or another owner had held it, the node reloads the schema from the checkpoint before it runs anything. |
+| Node | A writing transaction records the lease epoch when it plans a write. Its COMMIT is refused with `CADB0502` when the lease is not valid then or the node had to take it as new since. A commit with no outcome is not sent again once the lease ran out. |
+| Leader | For every roster peer that is not live, and for every peer it holds no acknowledgement of and that answers no probe, the gate asks Kahuna for that peer's lease lock (`SchemaLeaseFencer`). Kahuna grants it only after the peer's own lease expired. A peer whose lock the gate holds is skipped. A peer whose lock it cannot take blocks the gate like a live node, until it answers or its lease ran out. The gate frees the locks when it ends. |
+
+The second kind of peer is the one a new schema leader meets. The acknowledgements went to the leader
+before it, so it holds none, and the gate takes a member without an acknowledgement as one that does
+not hold the database open. Raft activity can still show a node that was cut off seconds ago. So the
+gate first asks every peer it holds no acknowledgement of (`SchemaAckProber.DiscoverAsync`), and a
+peer that does not answer is fenced or waited for.
+
+The lock lasts half of `schema_ack_live_node_lease_ms` (15 s by default) and the node extends it
+every third of that (5 s). The node counts its lease as valid from the moment before it sent an
+extension until one third of the lock's length before the lock would expire (10 s of validity,
+5 s of margin by default). So the node stops before the leader can take the lock, provided that the
+clocks of the nodes differ by less than the margin and that a commit attempt which began under a
+valid lease ends within the margin.
+
+Effects:
+
+- A schema change that begins right after a node died waits for that node's lease, at most 15 s by
+  default, and then goes on. The gate's own timeout is 30 s, so the change completes in one attempt.
+  Before the lease, a schema leader elected after the node was lost held no record of it and went on
+  at once, also when the node was only cut off.
+- A node that never took a lease for the database (no statement ran on it, or it is of a build
+  without leases) is skipped at once, as before.
+- A node that cannot reach the partition of its lease lock stops running statements on that database
+  after 10 s (`CADB0503`, retryable) until it can extend or take the lease again. This also covers a
+  process that was stopped for longer than its lease: its first statement after it runs again reloads
+  the schema.
+- A database that no statement uses holds no lease and costs no renewal.
+- With the strict lease (`-1`) the leader never skips a node, so no lease is taken.
+
 Acks are keyed on `Raft.GetLocalEndpoint()`, so each node reports under its real Raft identity.
 
 **Liveness is sourced from Raft activity.** Because membership already filters out
@@ -1602,10 +1642,14 @@ same table waits with them (§4.1).
 
 Limits of the fence:
 
-- **It is node-local and in memory.** A node the leader's liveness lease has dropped (§6.2) is not
-  waited for. If that node is alive, cut off from the schema leader only, and still able to commit to
-  data partitions, a write it planned before the change can land after the backfill. The strict lease
-  (`schema_ack_live_node_lease_ms: -1`) closes this at the price of DDL that stalls on a dead node.
+- **It is node-local and in memory, so a node that the leader skips must not write.** The schema
+  lease (§6.2) enforces this: the leader skips a node it cannot reach only after that node's lease
+  ran out, and a node without a valid lease runs no statement and commits no write. A node that was
+  cut off while an index was built takes its lease again, reloads the schema, and only then writes.
+  What the lease does not cover: a commit attempt that began under a valid lease and is still inside
+  Kahuna when the lease runs out (the margin is 5 s by default), and clocks that differ by more than
+  the margin. The strict lease (`schema_ack_live_node_lease_ms: -1`) has neither limit, at the price
+  of DDL that stalls while a node is down.
 - **A commit with an unknown outcome blocks the schema changes that read its table, for a bounded
   time.** A commit that returned the non-terminal `CADB0509` stays in flight until the client resumes
   it. This is the usual state of a commit whose coordinator node died or was cut off during the commit.
@@ -1633,7 +1677,8 @@ Tests: `TestSchemaChangeSpanningTransactions` (single node and shared node),
 the change on the leader), `CamusDB.Cluster.Tests/TestClusterSchemaChangeBesideUnsettledCommit` (a
 commit with no outcome on one node, the schema changes that run and do not run beside it, and the
 refusal at once when its client left it) and `TestSchemaAckScopes` (the report, its merge, each scope
-of the gate, and the stalled mark).
+of the gate, and the stalled mark). The schema lease: `CamusDB.Cluster.Tests/TestClusterSchemaLease`,
+and `TestClusterIndexBuildUnderOptimisticWrites` for an index created while a node is cut off.
 
 ### 9.2 Schema changes inside an explicit transaction
 

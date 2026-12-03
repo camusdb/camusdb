@@ -8,6 +8,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -117,6 +118,206 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
             (long id, long balance) probe = rows.Values.First();
             Assert.That(await IdsAsync(node, db, $"SELECT id FROM accounts@{{FORCE_INDEX=acct_balance}} WHERE balance = {probe.balance}"), Does.Contain(probe.id), $"node {node.Index}");
         }
+    }
+
+    /// <summary>
+    /// A node is cut off from the others while it holds its schema lease. The others create an index. The
+    /// leader may go on without the node only after the node's lease ran out, and the node may run
+    /// statements again only after it took the lease back and reloaded the schema.
+    ///
+    /// <para>Then the partition heals for the data and not yet for the schema log, which is the moment in
+    /// which such a node used to write rows with its old schema: the row kept its old index entry, and the
+    /// next update of it by another node added a second one ("601 entries for 600 rows"). Now a statement
+    /// of the node maintains the index, and the index holds one entry per row at its current value.</para>
+    /// </summary>
+    [Test]
+    public async Task ANodeThatMissedTheCreationOfAnIndexMustNotWriteRowsWithoutIt()
+    {
+        CamusDBOptions options = CamusDBOptions.Default with
+        {
+            DefaultTransactionLocking = KeyValueTransactionLocking.Optimistic,
+            DefaultIsolationLevel = CamusIsolationLevel.ReadCommitted,
+
+            // The sweep would reload the schema of the node from the checkpoint during the test. Without it
+            // the node stays where a node is in the moment after a partition healed: it reaches the data,
+            // and has not received the schema log yet.
+            SchemaFreshnessCheckIntervalMs = 0,
+        };
+
+        await using InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(nodeCount: 3, wireLeaderForwarder: true, options: options);
+        string db = cluster.NextSchemaLogDatabaseName();
+        await cluster.OpenDatabaseOnAllNodesAsync(db);
+        await SeedAsync(cluster, db);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            node.Kahuna.SchemaAckLiveNodeLease = TimeSpan.FromSeconds(3);
+
+        InProcessSchemaCluster.Node leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+        InProcessSchemaCluster.Node cutOff = cluster.Nodes.First(n => n.Index != leader.Index);
+        string leaderEndpoint = leader.Kahuna.Raft.GetLocalEndpoint();
+
+        // The node that will be cut off leads no partition, so its statements reach the data through the
+        // leaders of the other nodes.
+        foreach (Kommander.System.RaftPartitionRange range in leader.Kahuna.Raft.GetPartitionMap())
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            while (await cutOff.Kahuna.Raft.AmILeaderQuick(range.PartitionId))
+            {
+                Assert.That(waited.Elapsed, Is.LessThan(TimeSpan.FromSeconds(30)), $"partition {range.PartitionId} did not move");
+                await cutOff.Kahuna.Raft.TransferLeadershipAsync(range.PartitionId, leaderEndpoint);
+                await Task.Delay(200);
+            }
+        }
+
+        // The node ran a statement, so it holds its schema lease when it is cut off.
+        await RowsAsync(cutOff, db, "SELECT id FROM accounts WHERE id = 1");
+        Assert.That(cutOff.Database!.SchemaLease.IsValidNow, Is.True, "the node holds its schema lease before the cut");
+
+        cluster.PauseDelivery(cutOff.Index);
+        cluster.SetKahunaLinksBlocked(cutOff.Index, blocked: true);
+        cluster.SetSchemaCallsReachable(cutOff.Index, reachable: false);
+        try
+        {
+            leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+            Assert.That(leader.Index, Is.Not.EqualTo(cutOff.Index));
+
+            // Waits for the lease of the node to run out, then goes on without it.
+            await DdlAsync(leader, db, "CREATE INDEX acct_balance ON accounts (balance) INCLUDE (version)");
+
+            Assert.That(cutOff.Database!.Schema.Tables["accounts"].Indexes?.Exists(ix => ix.Name == "acct_balance") == true, Is.False, "the node that is cut off has not heard of the index");
+            Assert.That(cutOff.Database.SchemaLease.IsValidNow, Is.False, "the leader went on only after the lease of the node ran out");
+
+            // The partition heals. The node reaches the data partitions again before the schema log reaches it.
+            cluster.SetKahunaLinksBlocked(cutOff.Index, blocked: false);
+
+            // A new statement takes the lease back, reloads the schema, and then writes the row with its entry.
+            await DmlAsync(cutOff, db, "UPDATE accounts SET balance = balance + 1000, version = version + 1 WHERE id = 1").WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.That(cutOff.Database!.Schema.Tables["accounts"].Indexes?.Exists(ix => ix.Name == "acct_balance") == true, Is.True, "the node reloaded the schema before it wrote");
+
+            await DmlAsync(leader, db, "UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE id = 1");
+        }
+        finally
+        {
+            cluster.SetKahunaLinksBlocked(cutOff.Index, blocked: false);
+            cluster.SetSchemaCallsReachable(cutOff.Index, reachable: true);
+            cluster.ResumeDelivery(cutOff.Index);
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion, timeout: TimeSpan.FromSeconds(60));
+
+        Dictionary<ObjectIdValue, (long id, long balance)> rows = await TableRowsAsync(leader, db);
+        List<(long balance, ObjectIdValue rowId)> entries = await IndexEntriesAsync(leader, db);
+
+        List<string> wrong = [];
+        foreach ((long balance, ObjectIdValue rowId) in entries)
+        {
+            if (rows.TryGetValue(rowId, out (long id, long balance) row) && row.balance != balance)
+                wrong.Add($"row {row.id} holds {row.balance}, entry at {balance}");
+        }
+
+        Assert.That(wrong, Is.Empty, $"{entries.Count} entries for {rows.Count} rows; {string.Join("; ", wrong)}");
+        Assert.That(entries, Has.Count.EqualTo(Rows));
+
+        (long id, long balance) first = rows.Values.First(r => r.id == 1);
+        Assert.That(first.balance, Is.EqualTo(SeedBalance + 1 + 1001), "both updates of row 1 are there");
+    }
+
+    /// <summary>
+    /// With the strict lease (<c>schema_ack_live_node_lease_ms: -1</c>) the schema leader never stops
+    /// waiting for a node of the roster. An index is then not built while a node is cut off, so that node
+    /// cannot write a row without it; the build runs after the node is back, and the index is exact.
+    /// </summary>
+    [Test]
+    public async Task WithTheStrictLease_AnIndexIsNotBuiltWhileANodeIsCutOff()
+    {
+        CamusDBOptions options = CamusDBOptions.Default with
+        {
+            DefaultTransactionLocking = KeyValueTransactionLocking.Optimistic,
+            DefaultIsolationLevel = CamusIsolationLevel.ReadCommitted,
+            SchemaFreshnessCheckIntervalMs = 0,
+        };
+
+        await using InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(nodeCount: 3, wireLeaderForwarder: true, options: options);
+        string db = cluster.NextSchemaLogDatabaseName();
+        await cluster.OpenDatabaseOnAllNodesAsync(db);
+        await SeedAsync(cluster, db);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            node.Kahuna.SchemaAckLiveNodeLease = Timeout.InfiniteTimeSpan;
+            node.Kahuna.SchemaAckWaitTimeout = TimeSpan.FromSeconds(3);
+        }
+
+        InProcessSchemaCluster.Node leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+        InProcessSchemaCluster.Node cutOff = cluster.Nodes.First(n => n.Index != leader.Index);
+        string leaderEndpoint = leader.Kahuna.Raft.GetLocalEndpoint();
+
+        foreach (Kommander.System.RaftPartitionRange range in leader.Kahuna.Raft.GetPartitionMap())
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            while (await cutOff.Kahuna.Raft.AmILeaderQuick(range.PartitionId))
+            {
+                Assert.That(waited.Elapsed, Is.LessThan(TimeSpan.FromSeconds(30)), $"partition {range.PartitionId} did not move");
+                await cutOff.Kahuna.Raft.TransferLeadershipAsync(range.PartitionId, leaderEndpoint);
+                await Task.Delay(200);
+            }
+        }
+
+        cluster.PauseDelivery(cutOff.Index);
+        cluster.SetKahunaLinksBlocked(cutOff.Index, blocked: true);
+        cluster.SetSchemaCallsReachable(cutOff.Index, reachable: false);
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(4));
+
+            leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+
+            Assert.CatchAsync<CamusDBException>(
+                async () => await DdlAsync(leader, db, "CREATE INDEX acct_balance ON accounts (balance) INCLUDE (version)"),
+                "the build must not go on without the node that is cut off");
+
+            TableIndexSchema? left = leader.Database!.Schema.Tables["accounts"].Indexes?.Find(ix => ix.Name == "acct_balance");
+            Assert.That(left is null || left.State != SchemaElementState.Public, "no index may be Public that a node of the roster has not heard of");
+        }
+        finally
+        {
+            cluster.SetKahunaLinksBlocked(cutOff.Index, blocked: false);
+            cluster.SetSchemaCallsReachable(cutOff.Index, reachable: true);
+            cluster.ResumeDelivery(cutOff.Index);
+        }
+
+        // The node is back. The build runs, on the first try or once the leftovers of the refused one are gone.
+        Stopwatch retried = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+
+                if (leader.Database!.Schema.Tables["accounts"].Indexes?.Exists(ix => ix.Name == "acct_balance" && ix.State == SchemaElementState.Public) == true)
+                    break;
+
+                await DdlAsync(leader, db, "CREATE INDEX acct_balance ON accounts (balance) INCLUDE (version)");
+                break;
+            }
+            catch (CamusDBException) when (retried.Elapsed < TimeSpan.FromSeconds(60))
+            {
+                await Task.Delay(500);
+            }
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion, timeout: TimeSpan.FromSeconds(60));
+
+        await DmlAsync(cutOff, db, "UPDATE accounts SET balance = balance + 1000, version = version + 1 WHERE id = 1");
+        await DmlAsync(leader, db, "UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE id = 1");
+
+        Dictionary<ObjectIdValue, (long id, long balance)> rows = await TableRowsAsync(leader, db);
+        List<(long balance, ObjectIdValue rowId)> entries = await IndexEntriesAsync(leader, db);
+
+        Assert.That(entries, Has.Count.EqualTo(Rows));
+        foreach ((long balance, ObjectIdValue rowId) in entries)
+            Assert.That(balance, Is.EqualTo(rows[rowId].balance), $"the entry of row {rows[rowId].id} holds its current balance");
     }
 
     /// <summary>

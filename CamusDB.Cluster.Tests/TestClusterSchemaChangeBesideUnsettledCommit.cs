@@ -71,7 +71,7 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
 
     private static Task<InProcessSchemaCluster> StartClusterAsync() => StartClusterAsync(AckTimeout);
 
-    private static async Task<InProcessSchemaCluster> StartClusterAsync(TimeSpan ackTimeout)
+    private static async Task<InProcessSchemaCluster> StartClusterAsync(TimeSpan ackTimeout, int resolveAfterMs = 1_000)
     {
         InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
             nodeCount: 3,
@@ -80,7 +80,7 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
             options: CamusDBOptions.Default with
             {
                 TransactionalDdlEnabled = true,
-                TransactionalDdlResolveAfterMs = 1_000,
+                TransactionalDdlResolveAfterMs = resolveAfterMs,
                 CoordinatorJobSweepIntervalMs = 2_000,
             });
 
@@ -465,6 +465,60 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
             cluster.Nodes.FirstOrDefault(node => node.Database!.UnsettledWriteFences.Count > 0) is { } waits
                 ? $"node {waits.Index} still reports a fence that waits"
                 : null);
+    }
+
+    /// <summary>
+    /// A transaction on a node that does not lead the schema log changes the table of a commit that its
+    /// client left. The leader refuses the COMMIT at once, and the refusal reaches the node before the
+    /// pending entry of the change set does. The node must still abort its change set itself. It used to
+    /// read its own schema, find nothing pending, and skip the abort: the change set stayed pending, with
+    /// the table closed to every statement, until the resolver ended it.
+    /// </summary>
+    [Test]
+    public async Task ChangeSetRefusedBeforeItsNodeAppliedIt_IsAbortedByItsOwner()
+    {
+        // The resolver would hide a change set that its owner left pending.
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(TimeSpan.FromSeconds(40), resolveAfterMs: 120_000);
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        KvTransaction held = await LeaveCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        long before = scenario.Leader.Database!.Schema.SchemaVersion;
+
+        KvTransaction tx = await BeginSessionAsync(scenario.Driver);
+        try
+        {
+            await Ddl(scenario.Driver, tx, db, "DROP INDEX busy_v ON busy");
+
+            // From here the node receives no schema entry, so the refusal of the leader arrives first.
+            cluster.PauseDelivery(scenario.Driver.Index);
+
+            Task commit = scenario.Driver.Database!.Transactions.CommitAsync(tx);
+
+            await EventuallyAsync(TimeSpan.FromSeconds(20), () =>
+                scenario.Leader.Database!.Schema.SchemaVersion > before ? null : "the leader has not applied the pending entry");
+
+            Assert.IsNull(scenario.Driver.Database!.Schema.PendingChangeSet, "the node of the transaction must not have applied the pending entry yet");
+
+            await Task.Delay(500);
+            cluster.ResumeDelivery(scenario.Driver.Index);
+
+            CamusDBException refused = Assert.CatchAsync<CamusDBException>(async () => await commit.WaitAsync(StatementLimit))!;
+            StringAssert.Contains("left without an outcome", refused.Message);
+        }
+        finally
+        {
+            cluster.ResumeDelivery(scenario.Driver.Index);
+            await scenario.Driver.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+
+        await EventuallyAsync(TimeSpan.FromSeconds(10), () => DescribePending(cluster));
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            Assert.AreEqual(3, (await ReadAsync(node, db, "SELECT * FROM busy")).Count, $"node {node.Index} reads the table");
+
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
     }
 
     /// <summary>

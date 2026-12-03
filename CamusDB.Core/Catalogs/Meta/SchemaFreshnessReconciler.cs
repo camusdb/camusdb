@@ -51,20 +51,30 @@ internal static class SchemaFreshnessReconciler
     /// fresh checkpoint snapshot when memory is behind. Returns true only when a newer snapshot was
     /// installed. Safe to call concurrently: a per-descriptor gate makes the check single-flight,
     /// and <paramref name="cooldownMs"/> additionally rate-limits repeated probes (0 disables the
-    /// cooldown but keeps the single-flight gate). <paramref name="cancellationToken"/> ends the
+    /// cooldown but keeps the single-flight gate). With <paramref name="waitForTurn"/> the call waits for
+    /// a probe in flight to end and then runs its own, so a false answer then means "not behind".
+    /// <paramref name="cancellationToken"/> ends the
     /// probe and the snapshot load, which wait for a partition leader; the install under the schema
     /// lock does not observe it, so a cancelled call never leaves a half-installed schema.
     /// </summary>
     internal static async Task<bool> TryReconcileAsync(
         DatabaseDescriptor database, long cooldownMs, ILogger<ICamusDB> logger,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool waitForTurn = false)
     {
         // The reload replaces the shared schema. A statement of a transaction with a private schema can
         // reach this after a name miss, and the reload must not land on that private copy.
         Transactional.TransactionSchemaScope.Suppress();
 
-        if (!database.TryEnterSchemaFreshnessCheck(cooldownMs))
-            return false;
+        while (!database.TryEnterSchemaFreshnessCheck(cooldownMs))
+        {
+            if (!waitForTurn)
+                return false;
+
+            // A node that takes its schema lease again must compare with the checkpoint itself: a
+            // probe that began before the take says nothing about what was committed up to it.
+            cooldownMs = 0;
+            await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+        }
 
         try
         {

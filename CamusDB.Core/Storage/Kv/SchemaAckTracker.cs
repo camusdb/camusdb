@@ -182,6 +182,12 @@ internal sealed class SchemaAckTracker
     /// What counts as an ack of <paramref name="schemaVersion"/>. The default is the strictest scope:
     /// the node applied the version and none of its fences at or below it waits.
     /// </param>
+    /// <param name="getMustAnswer">
+    /// The members, among those of <paramref name="getLiveMembers"/>, that block the gate while this
+    /// tracker holds no record of them. A member with no record is otherwise taken as not holding the
+    /// database open. The caller names here the nodes it cannot reach and whose schema lease it does
+    /// not hold: such a node may still be running statements.
+    /// </param>
     public async Task<SchemaAckOutcome> WaitForAllLiveAsync(
         string database,
         long schemaVersion,
@@ -190,7 +196,8 @@ internal sealed class SchemaAckTracker
         TimeSpan liveNodeLease,
         TimeSpan quorumBackstopDelay,
         CancellationToken cancellationToken,
-        SchemaAckScope scope = default
+        SchemaAckScope scope = default,
+        Func<IReadOnlyCollection<string>>? getMustAnswer = null
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(database);
@@ -215,11 +222,12 @@ internal sealed class SchemaAckTracker
             Task? ackArrived = acks?.AckArrived;
 
             IReadOnlyCollection<string> liveMembers = getLiveMembers();
+            IReadOnlyCollection<string>? mustAnswer = getMustAnswer?.Invoke();
             DateTime now = DateTime.UtcNow;
 
             if (acks is null)
             {
-                if (HasEveryLiveNodeAcked(null, schemaVersion, scope, liveMembers, liveNodeLease, now))
+                if (HasEveryLiveNodeAcked(null, schemaVersion, scope, liveMembers, liveNodeLease, now, mustAnswer))
                     return SchemaAckOutcome.FullConvergence;
 
                 if (backstopEnabled && now >= backstopDeadline &&
@@ -230,7 +238,7 @@ internal sealed class SchemaAckTracker
             {
                 lock (acks.Sync)
                 {
-                    if (HasEveryLiveNodeAcked(acks, schemaVersion, scope, liveMembers, liveNodeLease, now))
+                    if (HasEveryLiveNodeAcked(acks, schemaVersion, scope, liveMembers, liveNodeLease, now, mustAnswer))
                         return SchemaAckOutcome.FullConvergence;
 
                     if (backstopEnabled && now >= backstopDeadline &&
@@ -329,7 +337,8 @@ internal sealed class SchemaAckTracker
         SchemaAckScope scope,
         IReadOnlyCollection<string> liveMembers,
         TimeSpan liveNodeLease,
-        DateTime now)
+        DateTime now,
+        IReadOnlyCollection<string>? mustAnswer = null)
     {
         // A finite lease lets a live Raft member that has gone silent (no ack within the lease)
         // be treated as down, so it stops blocking the gate. The default lease is infinite, so
@@ -361,6 +370,11 @@ internal sealed class SchemaAckTracker
                 // - acks == null && schemaVersion > 0: shouldn't happen in normal operation (the
                 //   proposing leader always acks before calling the gate), but return false as a
                 //   conservative fallback so we don't silently pass a corrupted state.
+                // - mustAnswer: the caller cannot reach the node and does not hold its schema lease, so the
+                //   node may still be running statements with the schema it has. It blocks.
+                if (mustAnswer is not null && mustAnswer.Contains(node))
+                    return false;
+
                 if (schemaVersion == 0 || acks is not null)
                     continue;
                 return false;

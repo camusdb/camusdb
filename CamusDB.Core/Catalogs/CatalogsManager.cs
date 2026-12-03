@@ -188,6 +188,14 @@ public sealed class CatalogsManager
         => await SchemaFreshnessReconciler.TryReconcileAsync(database, cooldownMs, logger, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
+    /// Brings the schema of a node that took its schema lease again up to the durable checkpoint, before
+    /// the node runs a statement (<see cref="Storage.Kv.NodeSchemaLease"/>). Unlike
+    /// <see cref="ReconcileSchemaFreshnessAsync"/> it never skips its probe because another one runs.
+    /// </summary>
+    internal async Task ReconcileSchemaAfterLeaseLapseAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+        => await SchemaFreshnessReconciler.TryReconcileAsync(database, 0, logger, cancellationToken, waitForTurn: true).ConfigureAwait(false);
+
+    /// <summary>
     /// Copies the source database's metadata namespace into the branch's namespace, as-of
     /// <paramref name="forkT"/>. See <see cref="BranchMetaCopier"/> for the snapshot and locking
     /// contract the caller must satisfy.

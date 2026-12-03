@@ -228,6 +228,10 @@ internal sealed class ChangeSetCommitter
                 database.Schema.ReleaseLock();
             }
 
+            // Before the proposal: a refusal says nothing about whether the entry reached the log, and the
+            // rollback that follows must find out (IsPendingAfterAnnounceAsync).
+            overlay.AnnouncedFromVersion = pending.FromVersion;
+
             try
             {
                 await catalogs.ProposeChangeSetEntryAsync(database, pending).ConfigureAwait(false);
@@ -288,7 +292,7 @@ internal sealed class ChangeSetCommitter
             {
                 await AtStepAsync(ChangeSetStep.Aborting).ConfigureAwait(false);
 
-                if (overlay.HasChanges && IsPendingInLog(database, overlay.ChangeSetId))
+                if (overlay.HasChanges && await IsPendingAfterAnnounceAsync(database, overlay).ConfigureAwait(false))
                     await DecideAsync(database, overlay.ChangeSetId, publish: false).ConfigureAwait(false);
 
                 await AtStepAsync(ChangeSetStep.Aborted).ConfigureAwait(false);
@@ -433,7 +437,7 @@ internal sealed class ChangeSetCommitter
             {
                 await AtStepAsync(ChangeSetStep.Aborting).ConfigureAwait(false);
 
-                if (overlay.HasChanges && IsPendingInLog(database, overlay.ChangeSetId))
+                if (overlay.HasChanges && await IsPendingAfterAnnounceAsync(database, overlay).ConfigureAwait(false))
                     await DecideAsync(database, overlay.ChangeSetId, publish: false).ConfigureAwait(false);
 
                 await AtStepAsync(ChangeSetStep.Aborted).ConfigureAwait(false);
@@ -583,6 +587,43 @@ internal sealed class ChangeSetCommitter
     private static bool IsPendingInLog(DatabaseDescriptor database, string changeSetId) =>
         database.Schema.PendingChangeSet is { } pending
         && string.Equals(pending.ChangeSetId, changeSetId, StringComparison.Ordinal);
+
+    /// <summary>How long a rollback waits for this node to apply a pending entry whose proposal was refused.</summary>
+    private const int RefusedAnnounceApplyWaitMs = 3_000;
+
+    private const int RefusedAnnounceApplyPollMs = 5;
+
+    /// <summary>
+    /// True when the change set of <paramref name="overlay"/> is pending in the schema log, for the abort
+    /// that a rollback or a refused commit proposes.
+    ///
+    /// <para><b>A refused announcement can still be in the log.</b> The post-commit gate of the pending entry
+    /// refuses the commit after the entry was committed. When this node does not lead the schema log, the
+    /// leader runs the gate, and its refusal can arrive before this node applied the entry: the gate
+    /// answers at once when a commit it needs an outcome of was left by its client. Read then, the local
+    /// schema shows no pending change set, the abort is skipped, and the change set stays pending, with
+    /// its tables closed and its staged constraints in force, until the resolver ends it.</para>
+    ///
+    /// <para>So after a refused proposal this waits, for a bounded time, until the node applied the version
+    /// the entry would have produced. That version then holds this change set, which is aborted, or
+    /// another change, which means the entry never reached the log. When the wait ends first, the abort
+    /// is skipped as before and the resolver is the backstop.</para>
+    /// </summary>
+    private static async Task<bool> IsPendingAfterAnnounceAsync(DatabaseDescriptor database, TransactionSchemaOverlay overlay)
+    {
+        if (IsPendingInLog(database, overlay.ChangeSetId))
+            return true;
+
+        if (overlay.AnnouncedFromVersion is not { } announcedFrom)
+            return false;
+
+        long deadline = Environment.TickCount64 + RefusedAnnounceApplyWaitMs;
+
+        while (database.Schema.SchemaVersion <= announcedFrom && Environment.TickCount64 < deadline)
+            await Task.Delay(RefusedAnnounceApplyPollMs).ConfigureAwait(false);
+
+        return IsPendingInLog(database, overlay.ChangeSetId);
+    }
 
     /// <summary>
     /// Writes into the transaction the history key of every table layout the change set created: for a

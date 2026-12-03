@@ -1770,7 +1770,42 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         if (prober is not null)
             await prober.DiscoverAsync(cancellationToken).ConfigureAwait(false);
 
-        IReadOnlyCollection<string> LiveMembers() => GetLiveSchemaNodes(prober?.Reached);
+        // The other half of the schema lease: a roster node that is not live is skipped only while this
+        // gate holds its lease lock. See SchemaLeaseFencer.
+        SchemaLeaseFencer? fencer = isClusterMode && SchemaAckLiveNodeLease != Timeout.InfiniteTimeSpan
+            ? new SchemaLeaseFencer(Kahuna, db, Raft.GetLocalEndpoint(), GetRosterPeers, logger: null)
+            : null;
+
+        IReadOnlyCollection<string> ReachableMembers() => GetLiveSchemaNodes(prober?.Reached);
+
+        IReadOnlyCollection<string> LiveMembers()
+        {
+            IReadOnlyCollection<string> reachable = ReachableMembers();
+
+            if (fencer?.Unfenced is not { Count: > 0 } unfenced)
+                return reachable;
+
+            List<string> members = new(reachable.Count + unfenced.Count);
+            members.AddRange(reachable);
+
+            foreach (string peer in unfenced)
+            {
+                if (!reachable.Contains(peer))
+                    members.Add(peer);
+            }
+
+            return members;
+        }
+
+        // Heard: the peer answered a probe of this gate, or this node holds its acknowledgement.
+        Func<string, bool> HeardPeers()
+        {
+            IReadOnlyCollection<string> reached = prober?.Reached ?? [];
+            return peer => reached.Contains(peer) || schemaAcks.TryGetReport(db, peer) is not null;
+        }
+
+        if (fencer is not null)
+            await fencer.RoundAsync(ReachableMembers(), HeardPeers(), cancellationToken).ConfigureAwait(false);
 
         IReadOnlyCollection<string> liveMembers = LiveMembers();
 
@@ -1785,6 +1820,10 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         Task probeLoop = prober is null
             ? Task.CompletedTask
             : prober.RunUntilCancelledAsync(LiveMembers, SchemaAckProbeInterval, probing.Token);
+
+        Task fenceLoop = fencer is null
+            ? Task.CompletedTask
+            : fencer.RunUntilCancelledAsync(ReachableMembers, HeardPeers, SchemaAckProbeInterval, probing.Token);
 
         SchemaAckOutcome outcome;
         try
@@ -1803,13 +1842,20 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
                 Timeout.InfiniteTimeSpan,
                 backstopDelay,
                 cancellationToken,
-                scope
+                scope,
+                // A node this gate cannot reach, and whose schema lease it does not hold, blocks it.
+                fencer is null ? null : () => fencer.Unfenced
             ).ConfigureAwait(false);
         }
         finally
         {
             probing.Cancel();
             await probeLoop.ConfigureAwait(false);
+            await fenceLoop.ConfigureAwait(false);
+
+            // The gate is over. A fenced node that comes back takes its lease and reloads the schema.
+            if (fencer is not null)
+                await fencer.ReleaseAsync().ConfigureAwait(false);
         }
 
         if (Diagnostics.SchemaDiag.Enabled)
