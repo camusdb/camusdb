@@ -382,13 +382,21 @@ internal sealed class RowDeleter
         await rowList.SealAsync().ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The write step: deletes the rows the locate step buffered. A match set with no rows is a normal
+    /// result, so the step ends without a log line; <see cref="DeleteInternal"/> logs the count of 0 at
+    /// debug level. Only a missing locate ticket is an error, because the locate step always sets it.
+    /// </summary>
     private async Task<FluxAction> DeleteRowsAndIndexesFromDisk(DeleteFluxState state)
     {
-        if (state.RowsToDelete.Count == 0 || state.LocateTicket is null)
+        if (state.LocateTicket is null)
         {
-            logger.LogError("Invalid rows to delete");
+            logger.LogError("DELETE on table {TableName} reached the write step without a locate query, and deleted no row", state.Table.Name);
             return FluxAction.Abort;
         }
+
+        if (state.RowsToDelete.Count == 0)
+            return FluxAction.Completed;
 
         TableDescriptor table = state.Table;
         KvTransaction tx = state.Ticket.TxnState;
