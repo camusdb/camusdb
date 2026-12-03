@@ -734,6 +734,14 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
 
     internal void MarkPending() => state = OverlayState.Pending;
 
+    /// <summary>
+    /// The schema version from which the commit proposed the pending entry of this change set, or null when
+    /// it proposed none. Set right before the proposal, so it is known also when the proposal is refused.
+    /// The entry, if it reached the schema log, took the shared schema from this version to the next.
+    /// See <c>ChangeSetCommitter.IsPendingAfterAnnounceAsync</c>.
+    /// </summary>
+    internal long? AnnouncedFromVersion { get; set; }
+
     /// <summary>Runs the after-publish work. Each action is independent; a failure is logged and the rest still run.</summary>
     internal async Task RunAfterPublishAsync()
     {

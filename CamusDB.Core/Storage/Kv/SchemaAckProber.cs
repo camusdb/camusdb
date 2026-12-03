@@ -107,11 +107,18 @@ internal sealed class SchemaAckProber
     }
 
     /// <summary>
-    /// Asks every roster peer that Raft activity does not show, and returns once each has answered or
-    /// timed out. Must complete before the gate evaluates for the first time: a gate that evaluated
-    /// against the Raft view alone could pass before a peer outside that view had been heard, which
-    /// is the hole this class closes. Costs nothing when every peer is Raft-active, the fully
-    /// replicated case.
+    /// Asks every roster peer that Raft activity does not show, and every peer the tracker holds no
+    /// record of for this database, and returns once each has answered or timed out. Must complete
+    /// before the gate evaluates for the first time: a gate that evaluated against the Raft view alone
+    /// could pass before a peer outside that view had been heard, which is the hole this class closes.
+    ///
+    /// <para>A peer without a record is asked also when Raft activity shows it. The gate takes a member
+    /// without a record as one that does not hold the database open and skips it. A node that just
+    /// became the schema leader holds no record of anybody, because the acks went to the leader before
+    /// it, so it would skip every peer at its first evaluation, a peer that is cut off included.</para>
+    ///
+    /// <para>Costs nothing when every peer is Raft-active and has a record, which is the steady state of
+    /// a leader in the fully replicated case.</para>
     /// </summary>
     public async Task DiscoverAsync(CancellationToken cancellationToken)
     {
@@ -124,7 +131,10 @@ internal sealed class SchemaAckProber
 
         foreach (string peer in peers)
         {
-            if (string.Equals(peer, localEndpoint, StringComparison.Ordinal) || active.Contains(peer))
+            if (string.Equals(peer, localEndpoint, StringComparison.Ordinal))
+                continue;
+
+            if (active.Contains(peer) && tracker.TryGetReport(database, peer) is not null)
                 continue;
 
             (probes ??= new List<Task>(peers.Count)).Add(ProbeOneAsync(peer, cancellationToken));

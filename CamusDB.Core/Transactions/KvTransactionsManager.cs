@@ -973,6 +973,22 @@ public sealed class KvTransactionsManager : IDisposable
         bool firstFinalizeAttempt = tx.Status == KvTransactionStatus.Active;
         if (firstFinalizeAttempt)
         {
+            // The schema lease. The node could not be reached at some time since the transaction planned
+            // its first write, long enough for the schema leader to go on without it, or it cannot renew
+            // its lease now. An index or a constraint may have been added that these writes do not
+            // maintain, and this node may not know of it yet. Nothing has left the node, so the refusal is
+            // a definite non-commit.
+            if (tx.SchemaLeasePin is { } leaseEpoch && SchemaLease is { } lease && !lease.Holds(leaseEpoch))
+            {
+                await AbandonRefusedCommitAsync(tx, cancellationToken).ConfigureAwait(false);
+
+                throw new CamusDBException(
+                    CamusDBErrorCodes.TransactionConflict,
+                    $"Transaction {tx.UniqueId} cannot commit: this node lost contact with the cluster after the transaction " +
+                    "planned its writes and cannot confirm that its schema was current; the transaction was rolled back, " +
+                    "retry it from BeginAsync");
+            }
+
             // The schema-version pin. A table this transaction read or wrote changed its row layout
             // (a column added or dropped, a column element moved state) or was dropped after the
             // statement was planned. Nothing staged has left the node, so the refusal is a definite
@@ -1191,6 +1207,12 @@ public sealed class KvTransactionsManager : IDisposable
                         break;
 
                     if (!await DelayBeforeFinalizeRetryAsync(attempt, commitTimer, cancellationToken).ConfigureAwait(false))
+                        break;
+
+                    // The lease ran out while the commit had no outcome: the schema leader may go on
+                    // without this node from now on, so the request is not sent again from here. The
+                    // outcome stays unresolved, as when the attempts are used up.
+                    if (tx.SchemaLeasePin is { } leaseEpochNow && SchemaLease is { } leaseNow && !leaseNow.Holds(leaseEpochNow))
                         break;
                 }
             }
@@ -1455,6 +1477,12 @@ public sealed class KvTransactionsManager : IDisposable
             logger.LogWarning(ex, "Transaction {TransactionId} ended without committing, and undoing its statement's committed schema change failed", tx.UniqueId);
         }
     }
+
+    /// <summary>
+    /// The schema lease of the database this manager belongs to, set by its descriptor; null for a
+    /// manager without one (tests that build a manager alone). See <see cref="Storage.Kv.NodeSchemaLease"/>.
+    /// </summary>
+    internal Storage.Kv.NodeSchemaLease? SchemaLease { get; set; }
 
     /// <summary>
     /// Finds the commits in flight on this node that wrote one of <paramref name="tables"/> under a

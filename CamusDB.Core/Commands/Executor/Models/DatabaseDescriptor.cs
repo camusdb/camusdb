@@ -193,6 +193,13 @@ public sealed record DatabaseDescriptor : IDisposable
     public KvTransactionsManager Transactions { get; }
 
     /// <summary>
+    /// The lease under which this node runs statements against this database in cluster mode. A statement
+    /// checks it before it binds a table (<c>TableOpener</c>) and a writing transaction at its commit.
+    /// See <see cref="NodeSchemaLease"/>.
+    /// </summary>
+    internal NodeSchemaLease SchemaLease { get; }
+
+    /// <summary>
     /// The DDL gate of this database on this node: the semaphore that serializes schema proposals and
     /// "resolve, then mutate" sequences, plus the tables a staged change holds while its backfill or
     /// validation runs outside that semaphore. A DDL that names a table enters through
@@ -938,6 +945,13 @@ public sealed record DatabaseDescriptor : IDisposable
         _name = name;
         Kahuna = kahuna;
         Transactions = transactions;
+        SchemaLease = new NodeSchemaLease(kahuna, id, name, logger: null);
+
+        if (transactions is not null)
+        {
+            transactions.SchemaLease = SchemaLease;
+            SchemaLease.KeepWhile = () => transactions.HasUnfinishedTransactions;
+        }
         this.tableDescriptors = tableDescriptors;
         Ancestors = ancestors ?? [];
         SnapshotProtection = snapshotProtection;
@@ -960,6 +974,9 @@ public sealed record DatabaseDescriptor : IDisposable
 
         IDisposable? subscription = Interlocked.Exchange(ref schemaReplicationSubscription, null);
         subscription?.Dispose();
+
+        // So the schema leader does not wait for the lease of a database this node no longer serves.
+        _ = SchemaLease.ReleaseAsync();
 
         // Cancel any outstanding range-lock heartbeat loops. Left running, each loop roots the
         // transactions manager and the Kahuna node it references, leaking the whole node.

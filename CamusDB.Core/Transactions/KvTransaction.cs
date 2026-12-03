@@ -249,6 +249,10 @@ public sealed class KvTransaction
     private List<WriteShapePin>? moreWriteShapePins;
     private bool commitInFlight;
 
+    // The epoch of the node's schema lease when this transaction first planned a write, or -1 when it
+    // planned none. Guarded by trackSync. See PinSchemaLease.
+    private long schemaLeaseEpoch = -1;
+
     // Whether an attempt to finalize this transaction runs now, and when the last one ended
     // (Environment.TickCount64). Guarded by trackSync. See IsCommitLeftWithoutOutcome.
     private bool finalizeAttemptRunning;
@@ -2208,6 +2212,31 @@ public sealed class KvTransaction
             }
 
             (moreWriteShapePins ??= []).Add(new(table, epoch));
+        }
+    }
+
+    /// <summary>
+    /// Records the epoch of the node's schema lease (<see cref="Storage.Kv.NodeSchemaLease.Epoch"/>) when a
+    /// statement of this transaction plans a write. The first record stays. The commit is refused when
+    /// the lease is not valid then, or when its epoch moved: the node may have missed a schema change
+    /// while it could not be reached, and the writes were planned without it.
+    /// </summary>
+    internal void PinSchemaLease(long epoch)
+    {
+        lock (trackSync)
+        {
+            if (schemaLeaseEpoch < 0)
+                schemaLeaseEpoch = epoch;
+        }
+    }
+
+    /// <summary>The epoch recorded by <see cref="PinSchemaLease"/>, or null when the transaction planned no write.</summary>
+    internal long? SchemaLeasePin
+    {
+        get
+        {
+            lock (trackSync)
+                return schemaLeaseEpoch < 0 ? null : schemaLeaseEpoch;
         }
     }
 

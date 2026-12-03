@@ -1529,8 +1529,12 @@ public sealed class TestInProcessSchemaCluster
         }
     }
 
-    // The gate proceeds on timeout when an ack is dropped (no relay for one follower).
-    // The lease-based liveness gate (finite SchemaAckLiveNodeLease) is the backstop.
+    /// <summary>
+    /// A follower whose ack never reached the leader. While the follower answers the leader's probe, the
+    /// gate learns that it is behind and waits for it. Once it answers no probe and shows no Raft activity
+    /// for longer than the lease, it is presumed down: it holds no schema lease, so the gate takes its
+    /// lease lock at once and goes on without it.
+    /// </summary>
     [Test]
     public async Task AckTransport_GateTimeoutWhenAckDropped()
     {
@@ -1544,20 +1548,37 @@ public sealed class TestInProcessSchemaCluster
             n.Kahuna.SchemaAckLiveNodeLease = shortLease;
 
         InProcessSchemaCluster.Node leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+        InProcessSchemaCluster.Node[] followers = [.. cluster.Nodes.Where(n => n.Index != leader.Index)];
+        InProcessSchemaCluster.Node current = followers[0];
+        InProcessSchemaCluster.Node behind = followers[1];
 
-        // Seed v0 and advance leader to v1; followers remain at v0 (dropped ack).
+        // Every node at v0; the leader and one follower at v1; the other follower stays at v0.
         foreach (InProcessSchemaCluster.Node n in cluster.Nodes)
             n.Kahuna.RecordLocalSchemaApplied(db, 0);
 
         leader.Kahuna.RecordLocalSchemaApplied(db, 1);
+        current.Kahuna.RecordLocalSchemaApplied(db, 1);
 
-        // Wait for the lease to expire so behind followers are considered expired.
-        await Task.Delay(shortLease + TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+        bool whileItAnswers = await leader.Kahuna.WaitForSchemaAcksAsync(
+            db, 1, TimeSpan.FromSeconds(1), liveNodeLease: shortLease, enforceFullConvergence: true, cancellationToken: CancellationToken.None);
+        Assert.IsFalse(whileItAnswers, "A follower that answers the probe and is behind must be waited for");
 
-        bool timedOut = await leader.Kahuna.WaitForSchemaAcksAsync(
-            db, 1, TimeSpan.FromSeconds(2), liveNodeLease: shortLease, cancellationToken: CancellationToken.None);
-        Assert.IsTrue(timedOut,
-            "Gate must proceed once the lease expires for behind followers (dropped ack backstop)");
+        cluster.PauseDelivery(behind.Index);
+        cluster.SetSchemaCallsReachable(behind.Index, reachable: false);
+        try
+        {
+            // Longer than the lease, so the leader's Raft activity no longer shows the follower.
+            await Task.Delay(shortLease + TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+
+            bool withoutIt = await leader.Kahuna.WaitForSchemaAcksAsync(
+                db, 1, TimeSpan.FromSeconds(20), liveNodeLease: shortLease, enforceFullConvergence: true, cancellationToken: CancellationToken.None);
+            Assert.IsTrue(withoutIt, "The gate must go on without a follower that is presumed down and holds no schema lease");
+        }
+        finally
+        {
+            cluster.SetSchemaCallsReachable(behind.Index, reachable: true);
+            cluster.ResumeDelivery(behind.Index);
+        }
     }
 
     // Ack-gate safety — the quorum backstop must NOT fire on the pre-proposal gate

@@ -2296,6 +2296,10 @@ internal sealed class SelectStatementExecutor
         PinSchemaVersion(database, table, tx);
 
         tx.PinWriteShape(table.Schema, writeShapeEpoch);
+
+        // The statement opened the table under a valid schema lease. The commit checks that the node
+        // held it without a gap since.
+        tx.PinSchemaLease(database.SchemaLease.Epoch);
     }
 
     internal static void PinSchemaVersion(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx)

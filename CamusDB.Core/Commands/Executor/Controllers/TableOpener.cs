@@ -54,6 +54,13 @@ internal sealed class TableOpener
         if (string.IsNullOrEmpty(tableName))
             throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, "Invalid or empty table name");
 
+        // The schema lease. A node that could not be reached may have been skipped by the schema leader,
+        // and nothing below can tell: the fence that follows knows only of entries that were delivered.
+        // So a node whose lease ran out takes it again and reloads the schema before it binds a table.
+        if (!database.SchemaLease.TryUse())
+            await database.SchemaLease.AcquireAsync(
+                ct => catalogs.ReconcileSchemaAfterLeaseLapseAsync(database, ct), CancellationToken.None).ConfigureAwait(false);
+
         // Fence: if HeadSchemaVersion − SchemaVersion > 1, at least two committed schema
         // deltas are in the apply pipeline but not yet materialised on this node. DML using a
         // schema that is more than one version behind the committed head risks mis-decoding rows

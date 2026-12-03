@@ -191,8 +191,9 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # version before it proposes the next one.
 # schema_ack_wait_timeout_ms: how long to wait for all acks before giving up (> 0).
 # schema_ack_live_node_lease_ms: how long since a member was last heard from before the gate presumes
-#   it down and stops waiting on it (> 0). -1 = infinite: wait on every member, so one dead node
-#   blocks all DDL.
+#   it down and stops waiting on it (> 0). Each node also holds a schema lease of half this length per
+#   database while it runs statements, and the gate skips a node only after that lease ran out.
+#   -1 = infinite: wait on every member, so one dead node blocks all DDL; no lease is taken.
 # schema_ack_wait_timeout_ms: 30000
 # schema_ack_live_node_lease_ms: 30000
 #
