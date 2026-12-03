@@ -34,6 +34,12 @@ namespace CamusDB.Tests.Cluster;
 ///
 /// <para>The commit is put in that state by passing its gate without sending the request, on a node
 /// that neither leads the schema log nor runs the schema change.</para>
+///
+/// <para>Two more rules follow from the same state. A transaction whose schema changes touch no table
+/// of the commit (a view, a sequence, a table it creates) commits without waiting. And once the commit
+/// was left by its client, with no attempt running, a change that needs its table is refused at once:
+/// the refused transaction held the DDL lock for the whole acknowledgement timeout before, and every
+/// schema change of the database waited behind it.</para>
 /// </summary>
 [TestFixture]
 public sealed class TestClusterSchemaChangeBesideUnsettledCommit
@@ -63,7 +69,9 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
         InProcessSchemaCluster.Node Driver,
         InProcessSchemaCluster.Node Holder);
 
-    private static async Task<InProcessSchemaCluster> StartClusterAsync()
+    private static Task<InProcessSchemaCluster> StartClusterAsync() => StartClusterAsync(AckTimeout);
+
+    private static async Task<InProcessSchemaCluster> StartClusterAsync(TimeSpan ackTimeout)
     {
         InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
             nodeCount: 3,
@@ -77,7 +85,7 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
             });
 
         foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
-            node.Kahuna.SchemaAckWaitTimeout = AckTimeout;
+            node.Kahuna.SchemaAckWaitTimeout = ackTimeout;
 
         return cluster;
     }
@@ -113,6 +121,47 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
         Assert.IsTrue(tx.IsCommitInFlight);
 
         return tx;
+    }
+
+    /// <summary>
+    /// As <see cref="HoldCommitWithoutOutcomeAsync"/>, and then the attempt returns to its client with no
+    /// outcome and the client does not ask again: what a commit is after <c>CADB0509</c> when its client
+    /// moves on. Returns once the node counts the commit as left.
+    /// </summary>
+    private static async Task<KvTransaction> LeaveCommitWithoutOutcomeAsync(InProcessSchemaCluster.Node holder, string db)
+    {
+        KvTransaction tx = await HoldCommitWithoutOutcomeAsync(holder, db);
+
+        tx.NoteFinalizeAttemptEnded();
+        await Task.Delay(KvTransactionsManager.CommitLeftWithoutOutcomeGraceMs + 200);
+
+        Assert.IsTrue(tx.IsCommitLeftWithoutOutcome(KvTransactionsManager.CommitLeftWithoutOutcomeGraceMs));
+
+        return tx;
+    }
+
+    /// <summary>Runs the statements and a COMMIT in one transaction on <paramref name="node"/>, and returns how long the COMMIT took.</summary>
+    private static async Task<TimeSpan> CommitInATransactionAsync(InProcessSchemaCluster.Node node, string db, params (string Sql, bool Ddl)[] statements)
+    {
+        KvTransaction tx = await BeginSessionAsync(node);
+        try
+        {
+            foreach ((string sql, bool ddl) in statements)
+            {
+                if (ddl)
+                    await Ddl(node, tx, db, sql).WaitAsync(StatementLimit);
+                else
+                    await Write(node, tx, db, sql).WaitAsync(StatementLimit);
+            }
+
+            Stopwatch commit = Stopwatch.StartNew();
+            await node.Database!.Transactions.CommitAsync(tx).WaitAsync(StatementLimit);
+            return commit.Elapsed;
+        }
+        finally
+        {
+            await node.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
     }
 
     private static Task<List<Dictionary<string, ColumnValue>>> ReadAsync(InProcessSchemaCluster.Node node, string db, string sql) =>
@@ -267,6 +316,155 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
 
         foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
             Assert.AreEqual(1, (await ReadAsync(node, db, "SELECT id FROM busy@{FORCE_INDEX=busy_late} WHERE v = 60")).Count, $"node {node.Index}: the row of the held commit is in the index");
+    }
+
+    /// <summary>
+    /// A node holds a commit with no outcome on <c>busy</c>, and a refused change of <c>busy</c> left that
+    /// node with a fence on the table that still waits. Beside it, a transaction that drops a view, one
+    /// that creates a sequence, and one that creates, fills, indexes and alters a table of its own each
+    /// commit, and none waits at the acknowledgement gate. Their change sets change no live table, so no
+    /// commit of another transaction wrote anything they change. They used to be refused after the whole
+    /// timeout, with the DDL lock held, naming the node that holds the commit.
+    /// </summary>
+    [Test]
+    public async Task ChangeSetsThatChangeNoLiveTable_CommitWithoutWaiting_BesideACommitWithNoOutcome()
+    {
+        TimeSpan ackTimeout = TimeSpan.FromSeconds(20);
+        TimeSpan withoutWaiting = TimeSpan.FromSeconds(8);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(ackTimeout);
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        await AutocommitAsync(scenario.Leader, db, "CREATE VIEW seven AS SELECT 7 AS x", ddl: true).WaitAsync(StatementLimit);
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Leader.Database!.Schema.SchemaVersion);
+
+        KvTransaction held = await LeaveCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        // The change of the table stamps it on every node, and the holder then reports a fence on it.
+        Assert.CatchAsync<CamusDBException>(async () => await DropIndexInATransactionAsync(scenario.Driver, db));
+        await EventuallyAsync(EndsWithin, () => DescribePending(cluster));
+
+        Assert.IsTrue(
+            scenario.Holder.Database!.UnsettledWriteFences.Count > 0,
+            "the node that holds the commit must report a fence that waits, or the commits below prove nothing");
+
+        foreach (InProcessSchemaCluster.Node node in new[] { scenario.Driver, scenario.Holder, scenario.Leader })
+        {
+            int n = node.Index;
+
+            TimeSpan view = await CommitInATransactionAsync(node, db,
+                ("DROP VIEW IF EXISTS seven", true),
+                ($"CREATE VIEW seven AS SELECT {70 + n} AS x", true));
+
+            TimeSpan sequence = await CommitInATransactionAsync(node, db, ($"CREATE SEQUENCE counted_{n}", true));
+
+            TimeSpan table = await CommitInATransactionAsync(node, db,
+                ($"CREATE TABLE fresh_{n} (id int64 PRIMARY KEY, v int64)", true),
+                ($"INSERT INTO fresh_{n} (id, v) VALUES (1, 10), (2, 20), (3, 30)", false),
+                ($"CREATE INDEX fresh_{n}_v ON fresh_{n} (v)", true),
+                ($"ALTER TABLE fresh_{n} ADD COLUMN w int64", true),
+                ($"ALTER TABLE fresh_{n} ADD CONSTRAINT fresh_{n}_ck CHECK (v < 1000)", true));
+
+            Assert.Less(view, withoutWaiting, $"node {n}: the view change waited at the gate");
+            Assert.Less(sequence, withoutWaiting, $"node {n}: the new sequence waited at the gate");
+            Assert.Less(table, withoutWaiting, $"node {n}: the new table waited at the gate");
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Leader.Database!.Schema.SchemaVersion);
+
+        Assert.IsTrue(held.IsCommitInFlight, "the commit must have had no outcome all along");
+        Assert.IsTrue(scenario.Holder.Database!.UnsettledWriteFences.Count > 0, "and its fence must have waited all along");
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            Assert.AreEqual(70L + scenario.Leader.Index, (await ReadAsync(node, db, "SELECT x FROM seven"))[0]["x"].LongValue, $"node {node.Index} reads the last view");
+
+            foreach (InProcessSchemaCluster.Node maker in cluster.Nodes)
+            {
+                Assert.AreEqual(
+                    1, (await ReadAsync(node, db, $"SELECT id FROM fresh_{maker.Index}@{{FORCE_INDEX=fresh_{maker.Index}_v}} WHERE v = 20")).Count,
+                    $"node {node.Index} reads the table made on node {maker.Index} through its index");
+
+                Assert.IsTrue(node.Database!.Schema.Sequences.ContainsKey($"counted_{maker.Index}"), $"node {node.Index} has the sequence made on node {maker.Index}");
+            }
+        }
+
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+    }
+
+    /// <summary>
+    /// A commit on <c>busy</c> was left by its client without an outcome. A transaction that drops an
+    /// index of <c>busy</c> must still be refused, and now it is refused at once and names the reason: the
+    /// gate cannot pass before that client asks again, so waiting out the timeout only held the DDL lock.
+    /// Right after the refusal another transaction changes the schema, so the lock is free; an index
+    /// build on the table fails soon as well; and once the commit has its outcome the drop commits.
+    /// </summary>
+    [Test]
+    public async Task ChangeOfTheTableOfACommitLeftByItsClient_IsRefusedAtOnce_AndTheDdlLockIsFree()
+    {
+        TimeSpan ackTimeout = TimeSpan.FromSeconds(40);
+        TimeSpan atOnce = TimeSpan.FromSeconds(15);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(ackTimeout);
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        KvTransaction held = await LeaveCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        Stopwatch refusal = Stopwatch.StartNew();
+        CamusDBException refused = Assert.CatchAsync<CamusDBException>(async () => await DropIndexInATransactionAsync(scenario.Driver, db))!;
+        refusal.Stop();
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, refused.Code, refused.Message);
+        StringAssert.Contains("left without an outcome", refused.Message);
+        Assert.Less(refusal.Elapsed, atOnce, $"the refusal waited: {refused.Message}");
+
+        Assert.IsTrue(
+            scenario.Holder.Database!.UnsettledWriteFences.Any(fence => fence.Stalled),
+            "the node that holds the commit reports its fence as stalled");
+
+        // The refused transaction no longer holds the DDL lock, and its change set ends without a wait.
+        TimeSpan elsewhere = await CommitInATransactionAsync(scenario.Driver, db,
+            ("ALTER TABLE calm ADD COLUMN w int64", true),
+            ("INSERT INTO calm (id, v, w) VALUES (9, 9, 9)", false));
+
+        Assert.Less(refusal.Elapsed + elsewhere, atOnce, "a schema change of another table waited behind the refused one");
+
+        // The same for a change outside a transaction that must read the table.
+        Stopwatch build = Stopwatch.StartNew();
+        Assert.CatchAsync<CamusDBException>(async () =>
+            await AutocommitAsync(scenario.Leader, db, "CREATE INDEX busy_late ON busy (v)", ddl: true).WaitAsync(StatementLimit));
+        Assert.Less(build.Elapsed, atOnce, "the index build waited for a commit that its client left");
+
+        // A second attempt meets the fence of the first, which is stalled already.
+        Stopwatch again = Stopwatch.StartNew();
+        Assert.CatchAsync<CamusDBException>(async () => await DropIndexInATransactionAsync(scenario.Driver, db));
+        Assert.Less(again.Elapsed, atOnce);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            Assert.AreEqual(1, (await ReadAsync(node, db, "SELECT id FROM busy@{FORCE_INDEX=busy_v} WHERE v = 2")).Count, $"node {node.Index} keeps the index");
+
+        // The client asks again, and the commit gets its outcome.
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+
+        await RetryAsync("the drop of the index in a transaction", () => DropIndexInATransactionAsync(scenario.Driver, db));
+
+        await EventuallyAsync(EndsWithin, () => DescribePending(cluster));
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Leader.Database!.Schema.SchemaVersion);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            Assert.IsFalse(
+                node.Database!.Schema.Tables["busy"].Indexes?.Exists(index => index.Name == "busy_v") == true,
+                $"node {node.Index}: the index is dropped");
+
+        }
+
+        await EventuallyAsync(EndsWithin, () =>
+            cluster.Nodes.FirstOrDefault(node => node.Database!.UnsettledWriteFences.Count > 0) is { } waits
+                ? $"node {waits.Index} still reports a fence that waits"
+                : null);
     }
 
     /// <summary>

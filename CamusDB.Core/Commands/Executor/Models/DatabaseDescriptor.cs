@@ -213,6 +213,12 @@ public sealed record DatabaseDescriptor : IDisposable
     /// </summary>
     internal Catalogs.Transactional.StatementDdlLock StatementDdlLock { get; } = new();
 
+    /// <summary>
+    /// The line of this node's acquisitions of the DDL lock of the database, which serves them in the order
+    /// in which they arrived; see <see cref="Catalogs.Transactional.DdlLockQueue"/>.
+    /// </summary>
+    internal Catalogs.Transactional.DdlLockQueue DdlLockQueue { get; } = new();
+
     public SemaphoreSlim SystemSchemaSemaphore { get; } = new(1, 1);
 
     // Set when persist-checkpoint exhausts all retries after a committed DDL.
@@ -339,8 +345,7 @@ public sealed record DatabaseDescriptor : IDisposable
     {
         long epoch = WriteShape.Advance(tables);
 
-        Task? settled = Transactions.WaitForCommitsPlannedBeforeAsync(tables, epoch);
-        if (settled is null)
+        if (Transactions.WaitForCommitsPlannedBeforeAsync(tables, epoch) is not { } drain)
             return null;
 
         // A table without an id cannot be named to a gate that asks about tables, so the fence then
@@ -358,7 +363,7 @@ public sealed record DatabaseDescriptor : IDisposable
             tableIds.Add(tableId);
         }
 
-        return new PendingWriteFence(settled, tableIds);
+        return new PendingWriteFence(drain.Settled, tableIds, drain.Stalled);
     }
 
     /// <summary>Holds <see cref="SchemaSnapshotFloor"/> as one object, so a reader with no lock never sees half of a timestamp.</summary>
@@ -463,6 +468,10 @@ public sealed record DatabaseDescriptor : IDisposable
     /// applied version back for that time stopped every schema change of the database, the abort of
     /// a pending change set included, so its tables stayed closed to every statement.</para>
     ///
+    /// <para><b>A fence that cannot end soon says so.</b> When every commit a fence waits for was left
+    /// without an outcome by its client, a further report marks the fence as stalled
+    /// (<see cref="SchemaWriteFence.Stalled"/>), and a gate that needs it refuses at once.</para>
+    ///
     /// <para><b>It never blocks.</b> The schema apply calls it from inside the commit pipeline of the
     /// schema partition, where a wait for a commit could wait on that same partition. The second
     /// report is sent by a task that this descriptor owns. It is not sent when the wait is cancelled,
@@ -476,8 +485,10 @@ public sealed record DatabaseDescriptor : IDisposable
             if (version > appliedAckVersion)
                 appliedAckVersion = version;
 
+            // A fence whose commits were all left by their clients before it was created is stalled
+            // in its first report, so a gate never waits for it.
             if (fence is { } created)
-                unsettledFences = [.. unsettledFences, new SchemaWriteFence(version, created.TableIds)];
+                unsettledFences = [.. unsettledFences, new SchemaWriteFence(version, created.TableIds, created.Stalled.IsCompleted)];
 
             // Under the lock, so the local record, which answers a peer's probe, never moves back to a
             // report that an earlier call built.
@@ -485,7 +496,12 @@ public sealed record DatabaseDescriptor : IDisposable
         }
 
         if (fence is { } pending)
+        {
             _ = PublishFenceSettledAsync(version, pending.Settled);
+
+            if (!pending.Stalled.IsCompleted)
+                _ = PublishFenceStalledAsync(version, pending);
+        }
     }
 
     /// <summary>
@@ -497,6 +513,41 @@ public sealed record DatabaseDescriptor : IDisposable
         {
             lock (appliedAckSync)
                 return unsettledFences;
+        }
+    }
+
+    /// <summary>
+    /// Reports the fence of <paramref name="version"/> as stalled once every commit it still waits for
+    /// was left without an outcome, unless it ended first. A gate that needs the fence then gives up at
+    /// once (<see cref="SchemaAckAnswer.Stalled"/>).
+    /// </summary>
+    private async Task PublishFenceStalledAsync(long version, PendingWriteFence fence)
+    {
+        // Never faults: nothing observes this task. A fence that ends as cancelled is not stalled.
+        try
+        {
+            await Task.WhenAny(fence.Stalled, fence.Settled).ConfigureAwait(false);
+
+            if (!fence.Stalled.IsCompletedSuccessfully)
+                return;
+
+            lock (appliedAckSync)
+            {
+                int at = unsettledFences.FindIndex(known => known.Version == version && !known.Stalled);
+                if (at < 0)
+                    return;
+
+                List<SchemaWriteFence> marked = [.. unsettledFences];
+                marked[at] = marked[at] with { Stalled = true };
+                unsettledFences = marked;
+
+                Kahuna.RecordAndPublishSchemaApplied(Id, new SchemaAckReport(appliedAckVersion, unsettledFences));
+            }
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.SchemaDiag.Log(
+                $"FENCE-STALL-UNREPORTED node={Kahuna.Raft.GetLocalEndpoint()} db={Name} ver={version} ex={ex.GetType().Name}:{ex.Message}");
         }
     }
 

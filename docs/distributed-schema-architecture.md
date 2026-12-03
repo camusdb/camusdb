@@ -572,7 +572,8 @@ Implemented by `SchemaAckTracker` (per-db `{node → NodeAck{Report, LastSeen}}`
   idempotent re-apply of the same version — so an apply is itself the interim liveness signal.
 - `WaitForAllLiveAsync(db, version, timeout, getLiveMembers, liveNodeLease, ct, scope)` waits until
   every endpoint returned by `getLiveMembers()` has acked `version` in the scope the caller names, or
-  returns a timeout.
+  returns a timeout. It returns `Stalled` before the timeout when a fence that the scope asks about
+  cannot end soon (below).
 
 **A node reports the applied version at once, and a gate names what else it needs.** A node that
 applied a version uses it for every new statement, and that is all the proposal barrier asks for
@@ -583,8 +584,12 @@ reader of the tables it wrote, and that reader asks for the fences:
 | --- | --- | --- |
 | `Applied` | the version is applied | the proposal barrier above; the last step of an index drop; the confirmation of a publish that another party proposed |
 | `FenceOfVersion` | applied, and the fence of that same version ended | the post-commit gate of an entry |
-| `ForTables(ids)` | applied, and no fence at or below the version covers one of the tables | the wait before a backfill, a fill or a validation pass; the purge of dropped data; the post-commit gate of a `PendingChangeSet` (§9.2) |
+| `ForTables(ids)` | applied, and no fence at or below the version covers one of the tables | the wait before a backfill, a fill or a validation pass; the purge of dropped data; the post-commit gate of a `PendingChangeSet` that changes a live table (§9.2) |
 | `EveryFence` | applied, and no fence at or below the version waits | the default of `WaitForSchemaAcksAsync`; a purge record that names no table |
+
+The post-commit gate of a `PendingChangeSet` that changes no live table uses `Applied`. Such a change
+set holds views, sequences, functions, or tables that its transaction created. No commit of another
+transaction wrote any of those, so no fence of any node concerns it.
 
 The applied version is never held back for a fence. A commit whose coordinator died, and whose client
 does not ask again, has no outcome until its session can no longer be alive (§9.1). A node that held
@@ -592,9 +597,29 @@ back the applied version for that time acknowledged no later version either, so 
 every schema change of the database, the abort of a pending change set included, and the tables of
 that change set stayed closed to every statement.
 
+**A fence that cannot end soon is reported as stalled, and a gate that needs it gives up at once.** A
+commit that returned the non-terminal `CADB0509` to its client stays in flight, and nothing on the node
+works on it until the client sends `COMMIT` or `ROLLBACK` again. The node marks a fence as stalled once
+every commit it still waits for is in that state and has been for one second
+(`KvTransaction.IsCommitLeftWithoutOutcome`, `SchemaWriteFence.Stalled`). The mark is never taken back:
+a commit that its client resumes ends the fence with its outcome. A gate decides from the marks without
+waiting out its timeout:
+
+| Gate | Stalled nodes | Outcome |
+| --- | --- | --- |
+| needs every live node (no quorum backstop) | one or more | `Stalled`: the caller refuses as on a timeout |
+| quorum backstop | so many that the other nodes are fewer than a majority | `Stalled` |
+| quorum backstop | fewer, and every other node acked | `QuorumBackstop`, without the backstop delay |
+
+The caller of such a gate often holds the DDL lock of the database (§9.2). Before the mark, a
+transaction whose change set touched the table of such a commit held the lock for the whole gate
+timeout (30 s) before it was refused, and every other schema change of the database waited behind it.
+A fence whose commit still runs is waited for as before.
+
 In a cluster with nodes of an older build, a node sends the old ack field with the highest version it
 applied with no fence at or below it, which is what the older build reads, and a message without the
-new fields is read as a report with no fence.
+new fields is read as a report with no fence. A fence from a node that predates the stalled mark is
+read as one that waits.
 
 **Live membership comes from Raft.**
 `EmbeddedKahuna.GetLiveSchemaNodes()` supplies the live set, and the lease controls which Raft
@@ -1585,11 +1610,12 @@ Limits of the fence:
   time.** A commit that returned the non-terminal `CADB0509` stays in flight until the client resumes
   it. This is the usual state of a commit whose coordinator node died or was cut off during the commit.
   The node reports the schema version as applied and reports the commit as a fence on the tables it
-  wrote (§6.2). A change that must read one of those tables fails at the gate timeout rather than read
-  too early: an index build, a column fill, a constraint validation, the purge of dropped data, and the
-  `COMMIT` of a transaction whose schema changes touch the table, which is refused with a retryable
-  code and whose change set is aborted. Every other schema change of the database runs, and so does
-  every statement on the table.
+  wrote (§6.2). A change that must read one of those tables is refused rather than read too early: an
+  index build, a column fill, a constraint validation, the purge of dropped data, and the `COMMIT` of a
+  transaction whose schema changes touch the table, which is refused with a retryable code and whose
+  change set is aborted. The refusal comes at once when the client of the commit has left it for a
+  second or more (the fence is stalled, §6.2), and at the gate timeout while an attempt of the commit
+  still runs. Every other schema change of the database runs, and so does every statement on the table.
   The node drops the fence when the commit has an outcome, or when the transaction is older than the
   session ceiling plus the coordinator's reclaim grace (`KahunaSessionLifetime`): past that age nothing
   the session started can still arrive. The ceiling is the larger of `kahuna.max_transaction_timeout_ms`
@@ -1605,8 +1631,9 @@ Limits of the fence:
 Tests: `TestSchemaChangeSpanningTransactions` (single node and shared node),
 `CamusDB.Cluster.Tests/TestClusterSchemaChangeSpanningTransactions` (the transaction on a follower,
 the change on the leader), `CamusDB.Cluster.Tests/TestClusterSchemaChangeBesideUnsettledCommit` (a
-commit with no outcome on one node, and the schema changes that run and do not run beside it) and
-`TestSchemaAckScopes` (the report, its merge, and each scope of the gate).
+commit with no outcome on one node, the schema changes that run and do not run beside it, and the
+refusal at once when its client left it) and `TestSchemaAckScopes` (the report, its merge, each scope
+of the gate, and the stalled mark).
 
 ### 9.2 Schema changes inside an explicit transaction
 
@@ -1879,9 +1906,12 @@ needs `ALTER` on the child and `SELECT` on the parent, and the `SELECT` was chec
    flight that wrote one of them as a fence on those tables until they ended (§6.2). A new statement that
    opens an affected table waits in `TableOpener` until the change set is published or aborted, then
    resolves the name again. The commit goes on only when **every live node** reported the pending entry
-   applied and no fence on an affected table, with no quorum backstop (§6.3). A node that does not answer
-   within the gate timeout, or whose fence still waits then, refuses the commit with the retryable
-   `CADB0504`, and so does a schema log with no leader. The KV commit never starts after that, so a replay
+   applied and no fence on an affected table, with no quorum backstop (§6.3). A change set with no
+   affected table (views, sequences, functions, tables the transaction created) needs the entry applied
+   only: a commit with no outcome on some table of the database does not concern it. A node that does not
+   answer within the gate timeout, or whose fence still waits then, refuses the commit with the retryable
+   `CADB0504`, and so does a schema log with no leader. A fence that is stalled refuses it at once
+   (§6.2), so the refused transaction frees the DDL lock without waiting out the timeout. The KV commit never starts after that, so a replay
    is safe also when the pending entry still lands in the log: the resolver aborts it. The abort and the
    publish are proposed once every live node applied the pending entry, whatever fence waits, so a commit
    with no outcome on an affected table refuses the transaction and cannot keep the change set pending.
@@ -2140,10 +2170,55 @@ setting is on (`StatementDdlLock`). A waiter gives up after 30 seconds with `CAD
 
 The statements share the lock because they do not need it between them: the DDL gate serializes their
 proposals, and a statement waits only for a staged change of its own table, as with the setting off. All of
-them use one owner value, on every node. Kahuna frees a lock for its whole owner value, so the last
-statement of one node also frees it for a statement that runs on another node. The renewer of that node
-takes it again within two seconds. A transaction that takes the lock in between runs beside the statement,
-which costs serialization only.
+them use one owner value, on every node. Kahuna frees a lock for its whole owner value, so an unlock by
+one node would free it under the statements of another node, and a transaction that waits would take it
+while they still run. Each node therefore holds a statement mark while its statements run, a Kahuna lock
+`{db}/meta/ddllock-statements:{node endpoint}`, which it takes before it asks for the DDL lock. The last
+statement of a node frees its mark, and unlocks the DDL lock only when no other node shows a mark;
+otherwise the other node keeps the lock and frees it.
+
+The mark is best effort. When a mark could not be taken or read, the lock can be freed under running
+statements. The renewer of their node takes it again
+within two seconds. A transaction that took the lock in between runs beside the statements, which costs
+serialization only: when a statement moves the schema, the transaction's next statement or its commit is
+refused with `CADB0502`. A node that dies with its mark keeps the other nodes from unlocking for one
+lease of the mark (30 seconds); the DDL lock they leave behind lapses with its own lease.
+
+**Order of the waiters.** Kahuna gives a freed lock to whoever asks first, and it keeps no list of
+waiters. A waiter that asks at intervals would lose the lock to every transaction that begins in the
+moment after a release, which is what a client does that commits one migration and begins the next. So
+the order is kept by the waiters (`TransactionalDdlLock.TakeAsync`), and they get the lock in the order
+in which they arrived, on whichever node:
+
+- **A line on each node.** The acquisitions of one node for one database stand in a line in memory
+  (`DdlLockQueue`) and are served in the order in which they arrived.
+- **A waiter slot for each node.** The first of each line takes a second Kahuna lock,
+  `{db}/meta/ddllock-waiter:{node endpoint}`, with a 3-second lease that it extends. Its owner value
+  holds the time at which the waiter arrived, read from the hybrid logical clock. The waiter leaves the
+  slot when it has the DDL lock or gives up.
+- **The earliest arrival asks.** A waiter reads the slots of the other nodes every 20 ms. While no slot
+  holds an earlier arrival, it asks for the DDL lock every 10 ms.
+
+An acquisition asks for the DDL lock without waiting only when no acquisition of its node waits and every
+slot is free, which costs one read of each slot. Otherwise it stands in line. So a transaction that
+begins while another one waits goes behind it, on any node.
+
+The slots order the waiters and exclude nobody. A waiter whose node stops loses its slot after the lease.
+A node reads only the slots of the nodes it knows. Two waiters can read each other's slots a moment
+apart. In each of these cases two waiters ask for the DDL lock at once, and they lose the order between
+them and nothing else. A waiter whose process dies keeps the later arrivals of the other nodes waiting
+for at most 3 seconds.
+
+The lock passes to the next waiter within about 10 ms of its release, which can be before the waiter's
+node applied the change set that the holder published. The new holder waits for its node to apply every
+schema-log entry it received, for up to 2 seconds, before it copies the schema
+(`TransactionSchemaOverlay.WaitForReceivedSchemaAsync`). Without the wait its first statement would be
+refused because the change set is still pending on its node, or its commit because the base moved.
+
+The statements outside a transaction keep sharing the lock. A statement joins the statements of another
+node that hold it, whoever waits, also when it stood in line before they got the lock. The first
+statement of a node stands in line like a transaction while a transaction holds the lock. The background attempts that do not wait (`TryAcquireAsync`: the resume of a
+staged job, and the rollback of a transaction that lost the lock) ask at once and do not stand in line.
 
 Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. A lost lock costs
 serialization only: the base-version check of the pending entry still refuses a change set whose base
@@ -2178,7 +2253,11 @@ cases of `TestClusterTransactionalDdl` (the reader and the changer on different 
 a read against a change set: a first schema statement that waited for the DDL lock while the holder
 changed a table it read, and a commit after such a change. `TestViewDefinitionPins` and two more cases
 of `TestClusterTransactionalDdl` cover the pin of a view: a read and a write through a view against
-each kind of change of it, a view under the view that was read, and the transaction's own changes.
+each kind of change of it, a view under the view that was read, and the transaction's own changes. `TestDdlLockWaitOrder`, `TestDdlLockQueue` and four cases of
+`TestClusterTransactionalDdl` cover the order of the waiters for the DDL lock: the line of one node, waiters
+on three nodes, a transaction that begins on the same node or on another one while a waiter waits, a
+waiter that gives up, the statements that share the lock, and the statements of one node that end while
+those of another node run.
 
 ---
 

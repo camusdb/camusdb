@@ -1150,8 +1150,9 @@ public sealed class SchemaChangeCoordinator
     ///
     /// <para><b>A commit with no outcome fails this wait, and only this one.</b> A commit whose
     /// coordinator died, and whose client never asks again, keeps its fence until its session can no
-    /// longer be alive. Until then a change that must read this table times out here, while every
-    /// other schema change of the database goes on.</para>
+    /// longer be alive. Until then a change that must read this table is refused here, while every
+    /// other schema change of the database goes on. Once the node marked the fence as stalled the
+    /// refusal comes at once (<see cref="SchemaAckOutcome.Stalled"/>); before that it comes at the timeout.</para>
     ///
     /// <para>On a timeout the element stays in <c>WriteOnly</c>, which is a safe resting state, and
     /// the job stays persisted for a resume or for the caller's compensation.</para>
@@ -1162,18 +1163,26 @@ public sealed class SchemaChangeCoordinator
 
         // The fences that cover this table, of this version and of earlier ones: on a resume the step to
         // WriteOnly is an earlier version than the one the node has now.
-        bool settled = await database.Kahuna.WaitForSchemaAcksAsync(
+        SchemaGateResult gate = await database.Kahuna.WaitForSchemaGateAsync(
             database.Id,
             version,
             database.Kahuna.SchemaAckWaitTimeout,
-            liveNodeLease: null,
             enforceFullConvergence: true,
             cancellationToken: CancellationToken.None,
             scope: SchemaAckScope.ForTables([job.TableId])
         ).ConfigureAwait(false);
 
-        if (settled)
+        if (gate.Passed)
             return;
+
+        // The gate did not wait: the commits it needs an outcome of were left by their clients.
+        if (gate.Outcome == SchemaAckOutcome.Stalled)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInternalOperation,
+                $"Table '{job.TableName}' of database '{database.Name}' cannot be read for {job.ElementKind.ToString().ToLowerInvariant()} " +
+                $"'{job.ElementName}' yet (schema version {version}): a commit that wrote it before the element existed was left " +
+                "without an outcome, and that commit must end first (its client sends COMMIT or ROLLBACK again, or its session ends)"
+            );
 
         throw new CamusDBException(
             CamusDBErrorCodes.InvalidInternalOperation,

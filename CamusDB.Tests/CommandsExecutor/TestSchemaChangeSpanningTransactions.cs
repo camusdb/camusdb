@@ -378,6 +378,60 @@ public sealed class TestSchemaChangeSpanningTransactions : BaseTest
         await database.Transactions.RollbackAsync(tx);
     }
 
+    /// <summary>
+    /// The wait of a schema change for the commits that wrote its table says when every one of them was
+    /// left by its client: the last attempt returned with no outcome and nobody asked again. It says so
+    /// once, and the wait itself ends when the client resumes the commit.
+    /// </summary>
+    [Test]
+    public async Task TheWaitForCommitsInFlightReportsCommitsThatTheirClientsLeft()
+    {
+        (_, DatabaseDescriptor database, _) = await CreateDatabase();
+
+        WriteShapeClock clock = new();
+        TableSchema table = new() { Id = ObjectIdGenerator.Generate().ToString(), Name = "t" };
+
+        KvTransaction left = await database.Transactions.BeginAsync();
+        KvTransaction running = await database.Transactions.BeginAsync();
+        await left.EnsureSessionStartedAsync(System.Threading.CancellationToken.None);
+        await running.EnsureSessionStartedAsync(System.Threading.CancellationToken.None);
+
+        left.PinWriteShape(table, clock.Current);
+        running.PinWriteShape(table, clock.Current);
+
+        Assert.IsTrue(left.TryEnterCommit(out _));
+        Assert.IsTrue(running.TryEnterCommit(out _));
+
+        long epoch = clock.Advance(table);
+
+        CommitDrain drain = database.Transactions.WaitForCommitsPlannedBeforeAsync([table], epoch)!;
+        Assert.IsNotNull(drain);
+
+        // The attempt of one commit returned to its client; the other still runs.
+        left.NoteFinalizeAttemptEnded();
+        await Task.Delay(KvTransactionsManager.CommitLeftWithoutOutcomeGraceMs + 300);
+
+        Assert.IsFalse(drain.Stalled.IsCompleted, "a commit that still runs can end, so the wait is not stalled");
+        Assert.IsFalse(drain.Settled.IsCompleted);
+
+        // The other commit ends. Only the one its client left remains.
+        await database.Transactions.CommitAsync(running);
+
+        await drain.Stalled.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(drain.Settled.IsCompleted, "a commit with no outcome can still land");
+
+        // A wait that starts now finds the commit left already.
+        CommitDrain later = database.Transactions.WaitForCommitsPlannedBeforeAsync([table], epoch)!;
+        Assert.IsTrue(later.Stalled.IsCompleted, "the first look is enough when the client left before the schema change");
+
+        // The client asks again.
+        await database.Transactions.CommitAsync(left);
+
+        await drain.Settled.WaitAsync(TimeSpan.FromSeconds(5));
+        await later.Settled.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNull(database.Transactions.WaitForCommitsPlannedBeforeAsync([table], epoch));
+    }
+
     /// <summary>A statement that read the epoch after the change planned with the new shape.</summary>
     [Test]
     public async Task APinTakenAfterTheChangeHolds()

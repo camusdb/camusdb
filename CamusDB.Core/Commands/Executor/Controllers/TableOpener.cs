@@ -65,6 +65,12 @@ internal sealed class TableOpener
         long applied = database.Schema.SchemaVersion;
         if (head - applied > 1)
         {
+            // Inside a transaction that changed the schema, the version read above is the one of its private
+            // copy, which stays at the base the copy was taken from. A gap then means that other schema
+            // changes landed while the transaction was open. The transaction cannot commit, and a retry of
+            // the statement inside it meets the same gap, so it gets the refusal that says to roll back.
+            Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database)?.RequireSharedBase();
+
             Diagnostics.SchemaMetrics.RecordFenceRejection(database.Name);
             throw new CamusDBException(
                 CamusDBErrorCodes.SchemaCatchingUp,

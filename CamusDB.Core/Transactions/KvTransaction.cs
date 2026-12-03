@@ -249,6 +249,11 @@ public sealed class KvTransaction
     private List<WriteShapePin>? moreWriteShapePins;
     private bool commitInFlight;
 
+    // Whether an attempt to finalize this transaction runs now, and when the last one ended
+    // (Environment.TickCount64). Guarded by trackSync. See IsCommitLeftWithoutOutcome.
+    private bool finalizeAttemptRunning;
+    private long finalizeAttemptEndedTicks;
+
     /// <summary>
     /// True when this transaction was built as a read-only snapshot: the synthetic
     /// <see cref="CreateReadOnly"/> and <see cref="CreateSnapshotReadOnly"/> transactions (identity
@@ -2248,6 +2253,7 @@ public sealed class KvTransaction
             }
 
             commitInFlight = true;
+            finalizeAttemptRunning = true;
             Status = KvTransactionStatus.Finalizing;
         }
 
@@ -2314,6 +2320,49 @@ public sealed class KvTransaction
     internal bool IsCommitInFlight
     {
         get { lock (trackSync) return commitInFlight && Status == KvTransactionStatus.Finalizing; }
+    }
+
+    /// <summary>
+    /// Records that an attempt to finalize this transaction starts: the first commit or rollback, or one
+    /// that resumes after an attempt that had no outcome.
+    /// </summary>
+    internal void NoteFinalizeAttemptStarted()
+    {
+        lock (trackSync)
+            finalizeAttemptRunning = true;
+    }
+
+    /// <summary>
+    /// Records that the running attempt to finalize this transaction returned to its caller. When it
+    /// returned without an outcome, the commit stays in flight and nothing on this node works on it
+    /// until the client asks again.
+    /// </summary>
+    internal void NoteFinalizeAttemptEnded()
+    {
+        lock (trackSync)
+        {
+            finalizeAttemptRunning = false;
+            finalizeAttemptEndedTicks = Environment.TickCount64;
+        }
+    }
+
+    /// <summary>
+    /// True when a commit of this transaction is in flight, no attempt to finalize it runs, and the last
+    /// one ended at least <paramref name="graceMs"/> ago. The client was told that the outcome is not
+    /// resolved and has not asked again. Such a commit ends when the client sends <c>COMMIT</c> or
+    /// <c>ROLLBACK</c> again, or when its session can no longer be alive, so a schema change that waits
+    /// for it cannot expect an outcome soon. The grace gives a client that asks again at once the time
+    /// to do it.
+    /// </summary>
+    internal bool IsCommitLeftWithoutOutcome(long graceMs)
+    {
+        lock (trackSync)
+        {
+            return commitInFlight
+                   && Status == KvTransactionStatus.Finalizing
+                   && !finalizeAttemptRunning
+                   && Environment.TickCount64 - finalizeAttemptEndedTicks >= graceMs;
+        }
     }
 
     /// <summary>

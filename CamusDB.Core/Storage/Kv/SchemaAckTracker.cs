@@ -26,6 +26,24 @@ internal enum SchemaAckOutcome
 
     /// <summary>Neither full convergence nor quorum was reached before the gate timeout.</summary>
     Timeout,
+
+    /// <summary>
+    /// The gate gave up before its timeout: enough live nodes applied the version and hold a fence in
+    /// the scope whose commits were all left without an outcome by their clients
+    /// (<see cref="SchemaAckAnswer.Stalled"/>), so the gate cannot pass until such a client asks again
+    /// or its session ends. The caller refuses as on a timeout, and holds nothing for the rest of it.
+    /// </summary>
+    Stalled,
+}
+
+/// <summary>
+/// How one schema ack gate ended, and the live nodes that had not acknowledged in its scope when it did
+/// (empty on full convergence).
+/// </summary>
+internal readonly record struct SchemaGateResult(SchemaAckOutcome Outcome, IReadOnlyList<string> Laggards)
+{
+    /// <summary>True when the gate passed, on every live node or on a majority.</summary>
+    public bool Passed => Outcome is SchemaAckOutcome.FullConvergence or SchemaAckOutcome.QuorumBackstop;
 }
 
 /// <summary>
@@ -66,6 +84,16 @@ internal enum SchemaAckOutcome
 /// or unreachable — the committed Raft log already guarantees durability on the majority, so DDL
 /// is safe to proceed. See <see cref="SchemaAckOutcome"/> and
 ///
+/// </para>
+///
+/// <para>
+/// <b>A gate that cannot pass gives up at once.</b> A node marks a fence as stalled when every commit it
+/// waits for was left without an outcome by its client (<see cref="SchemaWriteFence.Stalled"/>). Such a
+/// commit can stay for as long as its session can live. When the nodes that block a gate only through
+/// such fences are enough to keep it from passing, <see cref="WaitForAllLiveAsync"/> answers
+/// <see cref="SchemaAckOutcome.Stalled"/> and does not wait out its timeout. When the other nodes are a
+/// majority and all acked, a gate with the quorum backstop passes on them without the backstop delay.
+/// The caller often holds the DDL lock of the database, and every other schema change waits behind it.
 /// </para>
 /// </summary>
 internal sealed class SchemaAckTracker
@@ -208,6 +236,9 @@ internal sealed class SchemaAckTracker
                     if (backstopEnabled && now >= backstopDeadline &&
                         HasQuorumAcked(acks, schemaVersion, scope, liveMembers, liveNodeLease, now))
                         return SchemaAckOutcome.QuorumBackstop;
+
+                    if (DecideWhileStalled(acks, schemaVersion, scope, liveMembers, liveNodeLease, now, backstopEnabled) is { } decided)
+                        return decided;
                 }
             }
 
@@ -347,6 +378,74 @@ internal sealed class SchemaAckTracker
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// The outcome of a gate that has stalled members, when waiting longer cannot change it; null when
+    /// the gate has none or must go on waiting. A stalled member applied <paramref name="schemaVersion"/>
+    /// and blocks only through fences whose commits were all left without an outcome
+    /// (<see cref="SchemaAckAnswer.Stalled"/>).
+    ///
+    /// <list type="bullet">
+    /// <item>Without the quorum backstop the gate needs every live member, so one stalled member is
+    /// enough: <see cref="SchemaAckOutcome.Stalled"/>.</item>
+    /// <item>With the backstop the gate can pass on a majority. When the other members are fewer than
+    /// a majority, it cannot: <see cref="SchemaAckOutcome.Stalled"/>.</item>
+    /// <item>With the backstop, when every other member acked and they are a majority, the backstop
+    /// delay has nobody left to wait for: <see cref="SchemaAckOutcome.QuorumBackstop"/> now.</item>
+    /// </list>
+    ///
+    /// <para>A stalled member whose lease ran out does not count: the gate takes it as down and does
+    /// not wait for it.</para>
+    /// </summary>
+    private static SchemaAckOutcome? DecideWhileStalled(
+        DatabaseAcks acks,
+        long schemaVersion,
+        SchemaAckScope scope,
+        IReadOnlyCollection<string> liveMembers,
+        TimeSpan liveNodeLease,
+        DateTime now,
+        bool backstopEnabled)
+    {
+        if (scope.Kind == SchemaAckScopeKind.Applied)
+            return null;
+
+        bool leaseFinite = liveNodeLease != Timeout.InfiniteTimeSpan;
+        int stalled = 0;
+        int acked = 0;
+
+        foreach (string node in liveMembers)
+        {
+            if (!acks.Nodes.TryGetValue(node, out NodeAck ack))
+                continue;
+
+            if (leaseFinite && now - ack.LastSeen > liveNodeLease)
+                continue;
+
+            switch (ack.Report.Evaluate(schemaVersion, scope))
+            {
+                case SchemaAckAnswer.Stalled:
+                    stalled++;
+                    break;
+
+                case SchemaAckAnswer.Acked:
+                    acked++;
+                    break;
+            }
+        }
+
+        if (stalled == 0)
+            return null;
+
+        if (!backstopEnabled)
+            return SchemaAckOutcome.Stalled;
+
+        int quorum = liveMembers.Count / 2 + 1;
+
+        if (liveMembers.Count - stalled < quorum)
+            return SchemaAckOutcome.Stalled;
+
+        return acked >= quorum && acked + stalled == liveMembers.Count ? SchemaAckOutcome.QuorumBackstop : null;
     }
 
     /// <summary>

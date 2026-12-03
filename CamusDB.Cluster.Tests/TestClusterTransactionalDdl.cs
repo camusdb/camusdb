@@ -168,9 +168,10 @@ public sealed class TestClusterTransactionalDdl
     }
 
     /// <summary>
-    /// The statements of a node lose the DDL lock to a transaction, because the last statement of another node
-    /// freed it. When the transaction ends and a statement of the other node takes it first, the node sees
-    /// that the statements have it again, and its next statement does not wait.
+    /// The statements of a node lose the DDL lock to a transaction, because the lock was freed under them, as
+    /// it is when the statement mark of their node could not be read. When the transaction ends and a
+    /// statement of the other node takes it first, the node sees that the statements have it again, and its
+    /// next statement does not wait.
     /// </summary>
     [Test]
     public async Task ALostStatementLock_IsUsableAgain_WhenAnotherNodeTakesItFirst()
@@ -182,14 +183,18 @@ public sealed class TestClusterTransactionalDdl
         TimeSpan wait = TimeSpan.FromSeconds(30);
         await using StatementDdlLock.Share longStatement = await follower.Database!.StatementDdlLock.EnterAsync(follower.Database!, wait, logger: null);
 
-        TransactionalDdlLock? transaction = null;
-        for (int attempt = 0; attempt < 20 && transaction is null; attempt++)
-        {
-            await (await leader.Database!.StatementDdlLock.EnterAsync(leader.Database!, wait, logger: null)).DisposeAsync();
-            transaction = await TransactionalDdlLock.TryAcquireAsync(leader.Database!, logger: null);
-        }
+        // A statement of the leader comes and goes while the follower's statement runs, and the lock stays with
+        // the statements: the leader sees the mark of the follower.
+        await (await leader.Database!.StatementDdlLock.EnterAsync(leader.Database!, wait, logger: null)).DisposeAsync();
+        Assert.IsNull(await TransactionalDdlLock.TryAcquireAsync(leader.Database!, logger: null), "the statement of the follower keeps the lock");
 
-        Assert.IsNotNull(transaction, "the last statement of the leader frees the lock of every statement");
+        // The unlock that every statement shares, sent with their owner value.
+        await leader.Database!.Kahuna.Kahuna.LocateAndTryUnlock(
+            TransactionalDdlLock.ResourceOf(leader.Database!.Id), "ddl:statement"u8.ToArray(),
+            Kahuna.Shared.Locks.LockDurability.Persistent, CancellationToken.None);
+
+        TransactionalDdlLock? transaction = await TransactionalDdlLock.TryAcquireAsync(leader.Database!, logger: null);
+        Assert.IsNotNull(transaction, "a transaction takes the lock that was freed under the statement");
 
         // The renewer of the follower runs every two seconds and finds the transaction.
         await Task.Delay(TimeSpan.FromSeconds(5));
@@ -1182,6 +1187,197 @@ public sealed class TestClusterTransactionalDdl
 
         Assert.AreEqual(0, await CountKeysAsync(leader.Database!, MetaKeys.MetaBucketPrefix(leader.Database!.Id), MetaKeys.CoordinatorKeyPrefix(leader.Database!.Id)),
             "no job record is left");
+    }
+
+    /// <summary>
+    /// Two schema statements land on the shared schema while a transaction with a private schema is open,
+    /// which can happen when the statements of another node still run as the transaction takes the DDL lock.
+    /// The transaction's next statement must be told to roll back. The check that refuses a table on a node
+    /// that is behind the schema log reads the version of the private copy inside the transaction, and it
+    /// answered "the schema is catching up, retry the operation", which no retry in that transaction ends.
+    /// </summary>
+    [Test]
+    public async Task Statement_OfATransactionWhoseBaseMovedByTwoVersions_IsRefusedAsAConflict()
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+
+        KvTransaction tx = await BeginSessionAsync(follower);
+        await Ddl(follower, tx, db, "CREATE TABLE own (id int64 PRIMARY KEY)");
+        await ((TransactionSchemaOverlay)tx.SchemaChanges!).ReleaseDdlLockForTestsAsync();
+
+        // The private copy is one version past its base after the CREATE TABLE, so three statements put the
+        // schema log two versions past it, which is the gap that the check refuses.
+        for (int i = 1; i <= 3; i++)
+            await AutocommitAsync(leader, db, $"CREATE TABLE beside_{i} (id int64 PRIMARY KEY)", ddl: true);
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        Assert.Greater(
+            follower.Database!.HeadSchemaVersion - ((TransactionSchemaOverlay)tx.SchemaChanges!).Schema.SchemaVersion, 1,
+            "the schema log is more than one version past the transaction's private copy");
+
+        CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(
+            async () => await Ddl(follower, tx, db, "ALTER TABLE base ADD COLUMN extra int64"));
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, refused!.Code, refused.Message);
+
+        await follower.Database!.Transactions.RollbackAsync(tx);
+    }
+
+    /// <summary>
+    /// Schema statements outside a transaction run on two nodes and share the DDL lock under one owner value.
+    /// The statements of one node end. The lock must stay with the statements of the other node: an unlock
+    /// would free it for both, and a transaction that waits would take it while those statements still run.
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task StatementsOfOneNode_KeepTheDdlLock_WhenTheStatementsOfAnotherNodeEnd(bool leaderEndsFirst)
+    {
+        TimeSpan soon = TimeSpan.FromSeconds(20);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+        InProcessSchemaCluster.Node other = cluster.Nodes.First(node => node != leader && node != follower);
+
+        TransactionalDdlLock onLeader = await TransactionalDdlLock.AcquireForStatementsAsync(leader.Database!, soon, logger: null);
+        TransactionalDdlLock onFollower = await TransactionalDdlLock.AcquireForStatementsAsync(follower.Database!, soon, logger: null);
+
+        (TransactionalDdlLock first, TransactionalDdlLock last) = leaderEndsFirst ? (onLeader, onFollower) : (onFollower, onLeader);
+
+        Task<TransactionalDdlLock> transaction = TransactionalDdlLock.AcquireAsync(other.Database!, soon, logger: null);
+        await UntilInTheWaiterSlotAsync(other, soon);
+
+        await first.ReleaseAsync();
+
+        await Task.Delay(500);
+        Assert.IsFalse(transaction.IsCompleted, "the transaction waits while the statements of the other node run");
+        Assert.IsNull(await TransactionalDdlLock.TryAcquireAsync(other.Database!, logger: null), "the statements still hold the lock");
+
+        await last.ReleaseAsync();
+
+        await using TransactionalDdlLock taken = await transaction.WaitAsync(soon);
+        Assert.IsFalse(taken.IsLost);
+    }
+
+    private static async Task UntilInTheWaiterSlotAsync(InProcessSchemaCluster.Node node, TimeSpan soon)
+    {
+        System.Diagnostics.Stopwatch waited = System.Diagnostics.Stopwatch.StartNew();
+        string slot = TransactionalDdlLock.WaiterSlotOf(node.Database!.Id, node.Database!.Kahuna.Raft.GetLocalEndpoint());
+
+        while (true)
+        {
+            (Kahuna.Shared.Locks.LockResponseType type, _) = await node.Database!.Kahuna.Kahuna.LocateAndGetLock(
+                slot, Kahuna.Shared.Locks.LockDurability.Persistent, CancellationToken.None);
+
+            if (type == Kahuna.Shared.Locks.LockResponseType.Got)
+                return;
+
+            Assert.Less(waited.Elapsed, soon, $"the waiter of node {node.Index} took the slot of its node");
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>
+    /// A transaction on the leader holds the DDL lock and a transaction on a follower waits for it. Each time
+    /// the holder commits, a new transaction begins on the leader at once and asks for the lock, as a client
+    /// does that runs one migration after another. The follower's waiter must get the lock first: its slot
+    /// tells the leader's new transaction that another node waits.
+    /// </summary>
+    [Test]
+    public async Task TransactionThatBeginsOnAnotherNodeWhileOneWaits_GetsTheDdlLockAfterIt()
+    {
+        TimeSpan soon = TimeSpan.FromSeconds(20);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+
+        KvTransaction holder = await BeginSessionAsync(leader);
+        await Ddl(leader, holder, db, "CREATE TABLE held_0 (id int64 PRIMARY KEY)");
+
+        KvTransaction waiter = await BeginSessionAsync(follower);
+        Task waiting = Ddl(follower, waiter, db, "CREATE TABLE waited_0 (id int64 PRIMARY KEY)");
+        await UntilInTheWaiterSlotAsync(follower, soon);
+
+        for (int round = 1; round <= 4; round++)
+        {
+            Assert.IsFalse(waiting.IsCompleted, "the waiter waits for the holder");
+
+            await leader.Database!.Transactions.CommitAsync(holder);
+
+            KvTransaction next = await BeginSessionAsync(leader);
+            Task arrived = Ddl(leader, next, db, $"CREATE TABLE held_{round} (id int64 PRIMARY KEY)");
+
+            await waiting.WaitAsync(soon);
+            Assert.IsFalse(arrived.IsCompleted, $"round {round}: the transaction that began later waits behind the waiter of the other node");
+
+            await follower.Database!.Transactions.CommitAsync(waiter);
+            await arrived.WaitAsync(soon);
+
+            holder = next;
+            waiter = await BeginSessionAsync(follower);
+            waiting = Ddl(follower, waiter, db, $"CREATE TABLE waited_{round} (id int64 PRIMARY KEY)");
+            await UntilInTheWaiterSlotAsync(follower, soon);
+        }
+
+        await leader.Database!.Transactions.CommitAsync(holder);
+        await waiting.WaitAsync(soon);
+        await follower.Database!.Transactions.CommitAsync(waiter);
+    }
+
+    /// <summary>
+    /// Transactions wait for the DDL lock on all three nodes, two on each, and arrive one after another on a
+    /// different node each time. They must get the lock in the order in which they arrived: a waiter reads
+    /// the slots of the other nodes and gives way to an earlier arrival.
+    /// </summary>
+    [Test]
+    public async Task Waiters_OnDifferentNodes_GetTheDdlLock_InTheOrderTheyArrived()
+    {
+        TimeSpan soon = TimeSpan.FromSeconds(20);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+        InProcessSchemaCluster.Node other = cluster.Nodes.First(node => node != leader && node != follower);
+
+        KvTransaction holder = await BeginSessionAsync(leader);
+        await Ddl(leader, holder, db, "CREATE TABLE held (id int64 PRIMARY KEY)");
+
+        InProcessSchemaCluster.Node[] arrivalNodes = [follower, other, leader, other, follower, leader];
+        List<(InProcessSchemaCluster.Node Node, KvTransaction Tx, Task Statement)> waiters = [];
+
+        for (int i = 0; i < arrivalNodes.Length; i++)
+        {
+            InProcessSchemaCluster.Node node = arrivalNodes[i];
+            KvTransaction tx = await BeginSessionAsync(node);
+
+            waiters.Add((node, tx, Ddl(node, tx, db, $"CREATE TABLE waited_{i} (id int64 PRIMARY KEY)")));
+
+            // The first waiter of a node shows in its slot. The second one stands behind it in the node's line.
+            await UntilInTheWaiterSlotAsync(node, soon);
+            await Task.Delay(100);
+        }
+
+        KvTransaction current = holder;
+        InProcessSchemaCluster.Node currentNode = leader;
+
+        for (int i = 0; i < waiters.Count; i++)
+        {
+            for (int waiting = i; waiting < waiters.Count; waiting++)
+                Assert.IsFalse(waiters[waiting].Statement.IsCompleted, $"waiter {waiting} waits while waiter {i - 1} or the first holder has the lock");
+
+            await currentNode.Database!.Transactions.CommitAsync(current);
+
+            Task first = await Task.WhenAny(waiters.Skip(i).Select(waiter => waiter.Statement)).WaitAsync(soon);
+            Assert.AreSame(waiters[i].Statement, first, $"waiter {i} (node {waiters[i].Node.Index}) is the next holder");
+            await first;
+
+            (currentNode, current, _) = waiters[i];
+        }
+
+        await currentNode.Database!.Transactions.CommitAsync(current);
     }
 
     /// <summary>
