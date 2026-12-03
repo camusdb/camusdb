@@ -19,7 +19,9 @@ using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Config;
 using CamusDB.Core.Config.Models;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
+using CamusDB.App.Services;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -160,6 +162,106 @@ internal sealed class TestShowVariables : BaseTest
         Assert.AreNotEqual(Cell(overridden, "default"), Cell(overridden, "value"));
     }
 
+    // ── kahuna.* rows ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The <c>kahuna.*</c> rows report the options the engine's embedded node was built with, the same
+    /// values <c>GET /v1/engine-settings</c> reports. The endpoint uses the engine's names and units,
+    /// so each endpoint value is converted to the key's unit before the comparison.
+    ///
+    /// <para>The test node is built with its own options (memory storage, a 150 ms election timeout),
+    /// not from the configuration. Matching them proves the rows read the running node.</para>
+    /// </summary>
+    [Test]
+    public async Task ShowVariables_KahunaRowsMatchTheEngineSettingsReport()
+    {
+        (string db, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase();
+
+        List<QueryResultRow> rows = await QueryAsync(executor, db, "SHOW VARIABLES LIKE 'kahuna.%'");
+        IReadOnlyDictionary<string, string> engine = EngineSettingsReader.Describe(TestNode!.Options);
+
+        Dictionary<string, KahunaSettingField> fields = KahunaConfigReadBack.Fields.ToDictionary(
+            entry => "kahuna." + ConfigVariableCatalog.YamlName(entry.Key),
+            entry => entry.Value,
+            StringComparer.Ordinal);
+
+        Assert.AreEqual(fields.Count, rows.Count);
+
+        foreach (QueryResultRow row in rows)
+        {
+            string name = Cell(row, "variable")!;
+            string? value = Cell(row, "value");
+            KahunaSettingField field = fields[name];
+
+            // The endpoint renders this dictionary as a count, so there is nothing to compare. The test
+            // node does not run Solarium, so the key is unset.
+            if (field.EngineProperty == nameof(Kahuna.EmbeddedKahunaOptions.ExtensionOptions))
+            {
+                Assert.IsNull(value, name);
+                continue;
+            }
+
+            string reported = engine[field.EngineProperty];
+
+            // The endpoint renders null and the empty string the same way.
+            if (reported.Length == 0)
+            {
+                Assert.That(value, Is.Null.Or.Empty, name);
+                continue;
+            }
+
+            Assert.AreEqual(InKeyUnits(name, field.EngineProperty, reported), value, name);
+        }
+
+        Assert.AreEqual("memory", Cell(Single(rows, "kahuna.storage"), "value"));
+        Assert.AreEqual("150", Cell(Single(rows, "kahuna.start_election_timeout_ms"), "value"));
+    }
+
+    /// <summary>
+    /// A standalone engine reports the defaults of a standalone node: one partition, and the user data
+    /// location for <c>data_dir</c>. The <c>kahuna.*</c> defaults are the standalone baseline.
+    /// </summary>
+    [Test]
+    public async Task ShowVariables_ReportsTheStandaloneDefaults()
+    {
+        (string db, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase();
+
+        List<QueryResultRow> rows = await QueryAsync(executor, db, "SHOW VARIABLES");
+
+        Assert.AreEqual("1", Cell(Single(rows, "initial_partitions"), "default"));
+        Assert.AreEqual(ConfigLocator.DefaultDataDirectory(), Cell(Single(rows, "data_dir"), "default"));
+        Assert.AreEqual("true", Cell(Single(rows, "kahuna.one_phase_apply_time_validation"), "default"));
+        Assert.AreEqual("0", Cell(Single(rows, "kahuna.max_concurrent_sessions"), "default"));
+    }
+
+    /// <summary>
+    /// Converts a value as <c>GET /v1/engine-settings</c> renders it to the unit of the
+    /// <c>kahuna.*</c> key. The conversion follows the type of the engine field, so this is written
+    /// from the engine's side and does not reuse the production read-back.
+    /// </summary>
+    private static string InKeyUnits(string key, string engineProperty, string reported)
+    {
+        Type type = typeof(Kahuna.EmbeddedKahunaOptions).GetProperty(engineProperty)!.PropertyType;
+        type = Nullable.GetUnderlyingType(type) ?? type;
+
+        if (type == typeof(TimeSpan))
+        {
+            TimeSpan span = TimeSpan.ParseExact(reported, "c", CultureInfo.InvariantCulture);
+
+            return key.EndsWith("_seconds", StringComparison.Ordinal)
+                ? ((long)span.TotalSeconds).ToString(CultureInfo.InvariantCulture)
+                : ((long)span.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (engineProperty == nameof(Kahuna.EmbeddedKahunaOptions.StorageCompactionRateBytesPerSec))
+            return (long.Parse(reported, CultureInfo.InvariantCulture) / 1_000_000).ToString(CultureInfo.InvariantCulture);
+
+        if (type == typeof(Kommander.LostAcknowledgedEntriesPolicy))
+            return reported == nameof(Kommander.LostAcknowledgedEntriesPolicy.AcceptAndLog) ? "accept_and_log" : "quarantine";
+
+        return reported;
+    }
+
     // ── LIKE ──────────────────────────────────────────────────────────────────
 
     [Test]
@@ -268,7 +370,7 @@ internal sealed class TestShowVariables : BaseTest
         List<QueryResultRow> rows = await QueryAsync(executor, db, "SHOW VARIABLES");
 
         Assert.AreEqual(ColumnType.Null, Single(rows, "force_spill_threshold_rows").Row["value"].Type);
-        Assert.AreEqual(ColumnType.Null, Single(rows, "kahuna.storage").Row["value"].Type);
+        Assert.AreEqual(ColumnType.Null, Single(rows, "kahuna.raft_snapshot_max_pending_bytes").Row["value"].Type);
         Assert.AreEqual(ColumnType.String, Single(rows, "bootstrap_superuser").Row["value"].Type);
         Assert.AreEqual("", Cell(Single(rows, "bootstrap_superuser"), "value"));
     }

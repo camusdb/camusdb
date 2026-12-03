@@ -9,6 +9,8 @@ using System.Collections;
 using System.Globalization;
 using System.Reflection;
 using CamusDB.Core.Config.Models;
+using CamusDB.Core.Storage.Kv;
+using Kahuna;
 using YamlDotNet.Serialization.NamingConventions;
 
 namespace CamusDB.Core.Config;
@@ -17,7 +19,8 @@ namespace CamusDB.Core.Config;
 /// <param name="Name">The underscored YAML key, e.g. <c>ttl_span_lease_ms</c> or <c>kahuna.wal_sync_writes</c>.</param>
 /// <param name="Value">Effective value, or null for a setting that is genuinely unset.</param>
 /// <param name="Type">Coarse type label: <c>bool</c>, <c>int</c>, <c>long</c>, <c>double</c>, <c>string</c>, <c>enum</c>, <c>duration_ms</c>, or <c>list</c>.</param>
-/// <param name="Default">The built-in default rendered the same way, or null when the default is unset.</param>
+/// <param name="Default">The value the setting takes on this node when nothing sets it, rendered the
+/// same way, or null when that value is unset.</param>
 /// <param name="Source">Which layer supplied <paramref name="Value"/>.</param>
 /// <param name="Mutability">Whether a change takes effect live (<c>runtime</c>) or requires a restart.</param>
 /// <param name="Scope">Whether the fleet must agree on the value (<c>cluster</c>) or it is per-node.</param>
@@ -96,11 +99,41 @@ public static class ConfigVariableCatalog
 
     /// <summary>
     /// The settings of <paramref name="options"/>, ordinal-sorted by name, with every value already
-    /// formatted and redacted. Defaults are read from <see cref="CamusDBOptions.Default"/>, so the
-    /// caller can show what a setting would be if nothing overrode it.
+    /// formatted and redacted.
+    ///
+    /// <para>The <c>default</c> of a setting is the value it takes on a node of this mode when nothing
+    /// sets it. For the top-level settings that is <see cref="ConfigResolver.EffectiveDefaults"/>, so a
+    /// default that depends on the mode, such as <c>initial_partitions</c> or <c>data_dir</c>, matches
+    /// what a node gets. <see cref="CamusDBOptions.Default"/> is the fallback for engines built in code
+    /// and does not hold those values.</para>
+    ///
+    /// <para>The <c>kahuna.*</c> values come from <paramref name="runningKahuna"/>, the options the
+    /// embedded node was built with, read back through <see cref="KahunaConfigReadBack"/>. A key the
+    /// operator did not set is null in <see cref="KahunaOptionsConfig"/>, but the node runs with the value
+    /// of CamusDB's mode baseline or of Kahuna's own default, and only the built options hold it. Without
+    /// a running node the values are built from <paramref name="options"/> the same way the host builds
+    /// them. The <c>kahuna.*</c> defaults are the same build with no <c>kahuna:</c> keys. A value stays
+    /// null only when the engine field is unset, which means the node uses the default of the library
+    /// that reads it (Kommander for the Raft snapshot and WAL shard keys).</para>
     /// </summary>
-    public static IReadOnlyList<ConfigVariable> Describe(CamusDBOptions options)
+    /// <param name="options">The options the engine runs with.</param>
+    /// <param name="isClusterMode">True on a cluster node. It selects the defaults and the Kahuna
+    /// baseline.</param>
+    /// <param name="runningKahuna">The options of the node's embedded Kahuna, or null when the engine has
+    /// no node.</param>
+    public static IReadOnlyList<ConfigVariable> Describe(
+        CamusDBOptions options,
+        bool isClusterMode = false,
+        EmbeddedKahunaOptions? runningKahuna = null)
     {
+        CamusDBOptions defaults = ConfigResolver.EffectiveDefaults(isClusterMode);
+
+        EmbeddedKahunaOptions kahunaValues = runningKahuna
+            ?? EmbeddedKahunaOptionsBuilder.BuildForMode(isClusterMode, options.Kahuna, options);
+
+        EmbeddedKahunaOptions kahunaDefaults =
+            EmbeddedKahunaOptionsBuilder.BuildForMode(isClusterMode, new KahunaOptionsConfig(), options);
+
         List<ConfigVariable> variables = [];
 
         foreach (PropertyInfo property in typeof(CamusDBOptions).GetProperties(BindingFlags.Public | BindingFlags.Instance))
@@ -112,7 +145,7 @@ public static class ConfigVariableCatalog
                 YamlName(property.Name),
                 property.PropertyType,
                 property.GetValue(options),
-                property.GetValue(CamusDBOptions.Default),
+                property.GetValue(defaults),
                 options.ValueSources,
                 Classification(property)));
         }
@@ -125,8 +158,8 @@ public static class ConfigVariableCatalog
             variables.Add(Describe(
                 "kahuna." + YamlName(property.Name),
                 property.PropertyType,
-                property.GetValue(options.Kahuna),
-                property.GetValue(CamusDBOptions.Default.Kahuna),
+                KahunaConfigReadBack.Read(kahunaValues, property.Name),
+                KahunaConfigReadBack.Read(kahunaDefaults, property.Name),
                 options.ValueSources,
                 KahunaClassification));
         }

@@ -686,14 +686,19 @@ internal sealed class SelectStatementExecutor
                 current is null ? null : context.ExtensionScopes.Resolve(current)));
         }
 
-        // SHOW VARIABLES reports the configuration this engine was constructed with. Node-local for the
-        // same reason as the metrics above, and it opens no database and no transaction.
+        // SHOW VARIABLES reports the configuration this engine was constructed with, and the kahuna.*
+        // values its embedded node was built with. Node-local for the same reason as the metrics above,
+        // and it opens no database and no transaction.
         if (ast.nodeType == NodeType.ShowVariables)
         {
             if (schemaOut is not null)
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowVariablesSchema;
 
-            return (null!, schemaQuerier.ShowVariables(options, UnquoteLikePattern(ast.leftAst?.yytext)));
+            return (null!, schemaQuerier.ShowVariables(
+                options,
+                context.IsClusterMode,
+                context.SharedNode?.Options,
+                UnquoteLikePattern(ast.leftAst?.yytext)));
         }
 
         // SHOW CLUSTER SETTINGS lists the overlay entries the cluster currently carries — what SET

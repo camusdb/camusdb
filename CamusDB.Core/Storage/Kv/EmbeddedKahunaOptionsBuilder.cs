@@ -305,6 +305,22 @@ public static class EmbeddedKahunaOptionsBuilder
         => ApplyOverrides(StandaloneRocksDbBaseline(dataPath), kahuna, options);
 
     /// <summary>
+    /// The options the host builds for a node of the given mode from <paramref name="kahuna"/>: the
+    /// cluster baseline in a cluster, and the RocksDB baseline standalone. <c>SHOW VARIABLES</c> uses
+    /// it for the <c>kahuna.*</c> rows. With an empty <see cref="KahunaOptionsConfig"/> it gives the value
+    /// each key takes when it is not set, which is the <c>default</c> column.
+    ///
+    /// <para>Only the <c>kahuna.*</c> fields of the result are meaningful. The cluster baseline gets an
+    /// empty <see cref="ConfigDefinition"/>, so the node name, Raft endpoint and peers are not this
+    /// node's. <paramref name="options"/> must be the node's own options, because the memory profile
+    /// and the serializable transaction lifetime change the values of some <c>kahuna.*</c> keys.</para>
+    /// </summary>
+    internal static EmbeddedKahunaOptions BuildForMode(bool isClusterMode, KahunaOptionsConfig kahuna, CamusDBOptions options)
+        => isClusterMode
+            ? ApplyOverrides(ClusterBaseline(new ConfigDefinition(), options), kahuna, options)
+            : BuildStandaloneRocksDb(options.DataDirectory, kahuna, options);
+
+    /// <summary>
     /// Applies nullable Kahuna overrides. Unset fields keep the baseline value unchanged.
     /// </summary>
     public static EmbeddedKahunaOptions ApplyOverrides(
@@ -550,11 +566,10 @@ public static class EmbeddedKahunaOptionsBuilder
         if (kahuna.TransactionOutcomeRetentionMax is int outcomeRetentionMax)
             baseline.TransactionOutcomeRetentionMax = outcomeRetentionMax;
 
-        // The one-phase apply-time gate and the fence horizon it judges against. Both are stated by the
-        // operator or not at all: CamusDB keeps Kahuna's defaults (gate off, 600 s horizon) rather than a
-        // baseline of its own, because the gate is a per-group property — every node of the cluster must
-        // carry the same pair, and a CamusDB-side default would decide that for a cluster whose other
-        // nodes may be running an older Kahuna that does not apply the check.
+        // The one-phase apply-time gate and the fence horizon it judges against. Every baseline turns the
+        // gate on and keeps Kahuna's 600 s horizon; see ClusterBaseline for the rules. The gate is a
+        // per-group property: every node of the cluster must carry the same pair, so a cluster mid
+        // rolling upgrade across Kahuna versions sets the gate to false here.
         if (kahuna.OnePhaseApplyTimeValidation is bool onePhaseApplyTime)
             baseline.OnePhaseApplyTimeValidation = onePhaseApplyTime;
 

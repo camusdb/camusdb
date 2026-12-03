@@ -404,10 +404,10 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     /// The options this engine was constructed with — the values Kahuna is actually running, after
     /// CamusDB's mode-specific baseline and any configuration overrides were folded together.
     ///
-    /// <para>Retained solely so a node can report them. <c>SHOW VARIABLES</c> answers from the
-    /// configuration layer, which reports an engine key the operator never set as unset — true, but
-    /// useless to a benchmark that has to prove two runs used the same durability settings, since the
-    /// baseline underneath it is invisible there. This is the resolved instance.</para>
+    /// <para>Retained so a node can report them. A <c>kahuna.*</c> key the operator did not set is
+    /// null in the configuration, while the node runs with the baseline value. <c>SHOW VARIABLES</c>
+    /// reads the <c>kahuna.*</c> values from this instance, and <c>GET /v1/engine-settings</c> reports
+    /// all of its fields.</para>
     /// </summary>
     public EmbeddedKahunaOptions Options { get; }
 

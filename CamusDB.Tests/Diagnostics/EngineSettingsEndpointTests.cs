@@ -15,10 +15,9 @@ using NUnit.Framework;
 namespace CamusDB.Tests.Diagnostics;
 
 /// <summary>
-/// Covers the resolved-engine-settings surface. Its whole reason to exist is that
-/// <c>SHOW VARIABLES</c> reports the configuration layer, so a durability knob nobody wrote into a
-/// file reads as unset there — leaving a benchmark unable to state whether synchronous WAL was on for
-/// the run it is about to compare.
+/// Covers the resolved-engine-settings surface. A benchmark records it to state which durability
+/// settings, such as synchronous WAL, were on for a run, including fields that have no
+/// <c>kahuna.*</c> key.
 /// </summary>
 [TestFixture]
 public sealed class EngineSettingsEndpointTests

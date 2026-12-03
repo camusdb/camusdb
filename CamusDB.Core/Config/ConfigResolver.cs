@@ -195,17 +195,44 @@ public static class ConfigResolver
         if (!config.ProvidedKeys.Contains("initial_partitions"))
             config.InitialPartitions = config.IsClusterMode ? 3 : 1;
     }
+
+    /// <summary>
+    /// The options a node of the given mode resolves to when nothing configures it: no file, no
+    /// environment, no flags. <c>SHOW VARIABLES</c> reports these as the <c>default</c> column.
+    ///
+    /// <para>They come from the same chain a boot runs (an empty <see cref="ConfigDefinition"/>,
+    /// <see cref="ApplyEffectiveDefaults"/>, then the mapping in <see cref="Resolve"/>), so a default
+    /// that depends on the mode cannot differ from what a node gets. Two examples are
+    /// <c>initial_partitions</c> (1 standalone, 3 in a cluster) and <c>data_dir</c>
+    /// (<see cref="ConfigLocator.DefaultDataDirectory"/>). <see cref="CamusDBOptions.Default"/> holds
+    /// neither, because it is the fallback for engines built in code, such as tests.</para>
+    ///
+    /// <para>The environment override of <c>key_range_sharding</c> is not applied, because it is a
+    /// configured value. <c>data_dir</c> still follows <c>CAMUS_HOME</c> and <c>XDG_DATA_HOME</c>,
+    /// because those variables are part of the rule that picks the default location.</para>
+    /// </summary>
+    public static CamusDBOptions EffectiveDefaults(bool isClusterMode)
+    {
+        ConfigDefinition config = new() { Mode = isClusterMode ? "cluster" : "standalone" };
+
+        ApplyEffectiveDefaults(config);
+
+        return Resolve(config, readEnvironment: false);
+    }
+
     /// <summary>
     /// Builds the immutable options instance for one engine from resolved configuration. Precedence
     /// (CLI &gt; env &gt; YAML &gt; built-in default) has already been applied to <paramref name="config"/>
     /// by <see cref="ApplyCliOverrides"/> and the reader; this method only maps the result.
     /// </summary>
-    public static CamusDBOptions Resolve(ConfigDefinition config)
+    public static CamusDBOptions Resolve(ConfigDefinition config) => Resolve(config, readEnvironment: true);
+
+    private static CamusDBOptions Resolve(ConfigDefinition config, bool readEnvironment)
     {
         // Key-range sharding is the one knob the environment may override after YAML, so it is
         // computed before the initializer rather than mapped straight across.
         bool keyRangeSharding = config.KeyRangeSharding;
-        string? envSharding = Environment.GetEnvironmentVariable("CAMUS_KEY_RANGE_SHARDING");
+        string? envSharding = readEnvironment ? Environment.GetEnvironmentVariable("CAMUS_KEY_RANGE_SHARDING") : null;
 
         if (!string.IsNullOrEmpty(envSharding))
         {
@@ -218,9 +245,10 @@ public static class ConfigResolver
 
         return new CamusDBOptions
         {
-        // An empty data_dir means "unset": keep the built-in default rather than
-        // rooting the database at the current directory.
-        DataDirectory = !string.IsNullOrEmpty(config.DataDir) ? config.DataDir : CamusDBOptions.Default.DataDirectory,
+        // An empty data_dir means "unset". It resolves to the same location ApplyEffectiveDefaults
+        // picks, so a caller that skipped that step does not root the database at the working
+        // directory.
+        DataDirectory = !string.IsNullOrEmpty(config.DataDir) ? config.DataDir : ConfigLocator.DefaultDataDirectory(),
 
         MemoryProfile = config.ParseMemoryProfile(),
 

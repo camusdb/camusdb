@@ -16,9 +16,10 @@ namespace CamusDB.App.Controllers;
 /// Reports the engine settings this node resolved, so a benchmark can record what a measurement
 /// actually ran under rather than what a configuration file happened to mention.
 ///
-/// <para><c>SHOW VARIABLES</c> cannot answer this. It reports the configuration layer, so an engine
-/// key nobody set reads as unset there — while CamusDB's mode-specific baseline underneath it is
-/// where the durability knobs actually come from.</para>
+/// <para>It reports every field of the resolved <see cref="Kahuna.EmbeddedKahunaOptions"/> under its
+/// engine name and in the engine's units, including fields that have no <c>kahuna.*</c> key.
+/// <c>SHOW VARIABLES</c> reports the same values for the fields that have a key, under the key's name
+/// and in the key's units.</para>
 ///
 /// <para>Needs no credential when authentication is off. With authentication on, the authentication
 /// middleware requires a valid bearer token here, as on every route outside its exempt list — only

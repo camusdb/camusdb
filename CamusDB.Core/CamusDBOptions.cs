@@ -36,6 +36,13 @@ public sealed record CamusDBOptions
     /// per-instance, two engines in one process can hold separate data directories — which is how a
     /// test gives itself an isolated directory without an ambient override.
     ///
+    /// <para>The default here (<c>Data</c> under the working directory) applies only to an engine
+    /// built in code, such as a test. A server node gets its directory from
+    /// <see cref="ConfigResolver"/>, which uses <see cref="ConfigLocator.DefaultDataDirectory"/> when
+    /// <c>data_dir</c> is not set. That is also the default <c>SHOW VARIABLES</c> reports. This default
+    /// stays inside the working directory so that a test that sets no directory cannot write into the
+    /// user's real data location.</para>
+    ///
     /// <para>The default is computed inline rather than read from a static field: a static field
     /// declared after <see cref="Default"/> would still be null while <see cref="Default"/>'s own
     /// initializer runs, leaving the shared defaults with a null data directory.</para>
@@ -853,7 +860,10 @@ public sealed record CamusDBOptions
     /// to approximate the remote-data fraction for <c>NetworkFactor</c> cost estimates.
     ///
     /// Default: 1 (single-partition / single-node). Tests that do not set this explicitly
-    /// keep the single-node behaviour (NetworkFactor = 0).
+    /// keep the single-node behaviour (NetworkFactor = 0). A node started from configuration with
+    /// <c>initial_partitions</c> unset gets 1 standalone and 3 in a cluster, from
+    /// <see cref="ConfigResolver.ApplyEffectiveDefaults"/>. <c>SHOW VARIABLES</c> reports that value
+    /// as the default.
     /// </summary>
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Cluster)]
     public int ClusterPartitionCount { get; init; } = 1;

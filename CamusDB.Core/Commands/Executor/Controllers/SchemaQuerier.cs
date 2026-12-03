@@ -1730,12 +1730,20 @@ internal sealed class SchemaQuerier
     /// <para>Node-local: it describes the node that served the statement and is never gathered from
     /// peers, because nodes in a cluster can legitimately be configured differently and answering
     /// from the leader would hide exactly the drift an operator is looking for.</para>
+    ///
+    /// <para><paramref name="isClusterMode"/> selects the mode defaults, and
+    /// <paramref name="runningKahuna"/> holds the <c>kahuna.*</c> values the node runs with. See
+    /// <see cref="ConfigVariableCatalog.Describe(CamusDBOptions, bool, Kahuna.EmbeddedKahunaOptions?)"/>.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowVariables(CamusDBOptions options, string? pattern)
+    internal async IAsyncEnumerable<QueryResultRow> ShowVariables(
+        CamusDBOptions options,
+        bool isClusterMode,
+        Kahuna.EmbeddedKahunaOptions? runningKahuna,
+        string? pattern)
     {
         await Task.CompletedTask;
 
-        foreach (ConfigVariable variable in ConfigVariableCatalog.Describe(options))
+        foreach (ConfigVariable variable in ConfigVariableCatalog.Describe(options, isClusterMode, runningKahuna))
         {
             if (pattern is not null && !LikeMatch(variable.Name, pattern))
                 continue;
