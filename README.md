@@ -174,6 +174,18 @@ The service's configuration is in `$(brew --prefix)/var/camusdb/config.yml`, and
 `$(brew --prefix)/var/camusdb/data`. Its log is `$(brew --prefix)/var/log/camusdb.log`. You can
 also run `camusdb` in a shell, as described below.
 
+On Windows, install with [winget](https://learn.microsoft.com/windows/package-manager/winget/).
+This package also carries its own .NET runtime:
+
+```powershell
+winget install CamusDB.CamusDB
+camusdb               # in a new terminal, so it picks up the updated PATH
+```
+
+The package is x64. On Windows on Arm, it runs under emulation. It does not install a Windows service:
+run `camusdb` in a terminal. The node reads `%APPDATA%\camusdb\config.yml`, which `camusdb init`
+writes, and stores its data in `%LOCALAPPDATA%\camusdb`.
+
 CamusDB also ships as a .NET global tool. To install it, you need the
 [.NET 10 runtime or SDK](https://dotnet.microsoft.com/download).
 

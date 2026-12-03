@@ -1,12 +1,15 @@
 name: Release
 
 # Build the self-contained server archives for a published GitHub release, attach them to the
-# release, and update the Homebrew formula in camusdb/homebrew-tap.
+# release, update the Homebrew formula in camusdb/homebrew-tap, and submit the winget manifests to
+# microsoft/winget-pkgs.
 #
 # Cut a release:
 #   1. Set <Version> in CamusDB/CamusDB.csproj, then commit and push it.
 #   2. Publish a GitHub release with tag v<Version> (gh release create v0.17.2 --notes-file ...).
 #   3. This workflow builds one archive per platform, smoke-tests each archive on a runner of its own
+#      platform, attaches the archives, the formula and the winget manifests to the release, pushes the
+#      formula to the tap, and opens a pull request with the manifests on microsoft/winget-pkgs.
 #      platform, attaches the archives and the formula to the release, and pushes the formula to the tap.
 #   4. When the Docker image of the release is on Docker Hub, set CamusDbImage in
 #      camusdb-testcontainers (src/CamusDB.Testcontainers/CamusDbBuilder.cs) to camusdb/camusdb:<Version>.
@@ -17,8 +20,16 @@ name: Release
 # "Contents: read and write" on camusdb/homebrew-tap only. Without it, the workflow still attaches
 # camusdb.rb to the release, and the tap stays unchanged.
 #
-# A prerelease gets its archives but does not update the tap, so `brew install` keeps the last
-# stable version. Run the workflow by hand (workflow_dispatch) to rebuild the assets of an existing tag.
+# The winget submission needs the repository secret WINGET_TOKEN: a classic token with the
+# public_repo scope. A fine-grained token cannot open a pull request on a repository its owner does not
+# own. wingetcreate opens the pull request from a fork of microsoft/winget-pkgs on the token owner's
+# account, and creates the fork if there is none. Without the secret, the workflow still attaches the
+# manifests to the release. winget-pkgs merges the pull request after its validation pipeline passes
+# and, for a new package or a changed one, after a moderator approves it.
+#
+# A prerelease gets its archives but does not update the tap or winget, so `brew install` and
+# `winget install` keep the last stable version. Run the workflow by hand (workflow_dispatch) to
+# rebuild the assets of an existing tag.
 
 on:
   release:
@@ -53,6 +64,11 @@ jobs:
             os: ubuntu-latest
           - rid: linux-arm64
             os: ubuntu-24.04-arm
+          # No win-arm64: Kommander.RocksDB ships no native rocksdb.dll for it. Windows on Arm runs the
+          # x64 archive under emulation, and winget installs it there.
+          - rid: win-x64
+            os: windows-latest
+            extension: zip
     steps:
       - name: Check out the release tag
         uses: actions/checkout@v6
@@ -80,7 +96,7 @@ jobs:
 
       - name: Smoke-test the archive
         shell: bash
-        run: scripts/smoke-test-release.sh "artifacts/release/camusdb-$VERSION-${{ matrix.rid }}.tar.gz"
+        run: scripts/smoke-test-release.sh "artifacts/release/camusdb-$VERSION-${{ matrix.rid }}.${{ matrix.extension || 'tar.gz' }}"
 
       - name: Upload the archive
         uses: actions/upload-artifact@v4
@@ -88,6 +104,7 @@ jobs:
           name: camusdb-${{ matrix.rid }}
           path: |
             artifacts/release/*.tar.gz
+            artifacts/release/*.zip
             artifacts/release/*.sha256
           if-no-files-found: error
 
@@ -116,6 +133,19 @@ jobs:
           scripts/render-homebrew-formula.sh "$version" artifacts/release > artifacts/release/camusdb.rb
           cat artifacts/release/camusdb.rb
 
+      - name: Render the winget manifests
+        shell: bash
+        run: |
+          scripts/render-winget-manifests.sh "$VERSION" artifacts/release artifacts/winget
+          cat artifacts/winget/*.yaml
+
+      - name: Upload the winget manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: artifacts/winget/*.yaml
+          if-no-files-found: error
+
       - name: Attach the assets to the release
         shell: bash
         env:
@@ -123,8 +153,10 @@ jobs:
         run: |
           gh release upload "$TAG" \
             artifacts/release/*.tar.gz \
+            artifacts/release/*.zip \
             artifacts/release/*.sha256 \
             artifacts/release/camusdb.rb \
+            artifacts/winget/*.yaml \
             --clobber
 
       - name: Push the formula to the tap
@@ -156,3 +188,36 @@ jobs:
           git commit -m "camusdb $VERSION"
           # Name the branch: a clone of the still-empty tap has no upstream for a plain `git push`.
           git push origin HEAD:main
+
+  winget:
+    name: Submit the manifests to winget-pkgs
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - name: Download the winget manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: winget-manifests
+          path: winget
+
+      - name: Submit the manifests
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          # Read the flag from the release itself: a workflow_dispatch run has no release event.
+          $prerelease = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json isPrerelease --jq .isPrerelease
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($prerelease -eq 'true') {
+            Write-Output "::notice::$env:TAG is a prerelease. winget stays on the last stable version."
+            exit 0
+          }
+          if (-not $env:WINGET_TOKEN) {
+            Write-Output "::notice::WINGET_TOKEN is not set. The manifests are attached to the release only."
+            exit 0
+          }
+          # wingetcreate validates the manifests and opens the pull request from the token owner's fork.
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          .\wingetcreate.exe submit winget --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
