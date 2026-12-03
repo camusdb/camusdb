@@ -363,7 +363,7 @@ internal sealed class NonQueryStatementDispatcher
         // open below. Shared with the DDL entry point so the two lists cannot drift again.
         ServerLevelOutcome serverLevel = await serverLevelDispatcher.TryExecuteAsync(ticket, ast).ConfigureAwait(false);
         if (serverLevel.Handled)
-            return default;
+            return serverLevel.Warning is null ? default : new ExecuteNonSQLResult(null, null!, 0, serverLevel.Warning);
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();
@@ -405,7 +405,7 @@ internal sealed class NonQueryStatementDispatcher
         if (UpdatableViewRewriter.TargetsView(database.Schema, ast))
         {
             (ast, ViewWriteContext.Current) = await UpdatableViewRewriter.RewriteAsync(
-                database, ast, sql => SQLParserProcessor.Parse(sql, sqlParserCache), executor.OwnerPrincipalResolver).ConfigureAwait(false);
+                database, ast, sql => SQLParserProcessor.Parse(sql, sqlParserCache), executor.OwnerPrincipalResolver, ticket.TxnState).ConfigureAwait(false);
 
             // The rewrite puts a computed view column's expression wherever the statement names the
             // column, and that expression can hold a subquery, so the rewritten write can read more

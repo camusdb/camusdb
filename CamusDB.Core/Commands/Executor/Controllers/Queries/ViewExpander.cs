@@ -46,6 +46,11 @@ internal static class ViewExpander
     /// table, so nothing downstream can check the caller against the view object. Passing null skips
     /// the check and is for callers that have already made it.
     /// </param>
+    /// <param name="onExpanded">
+    /// Invoked for every view this expansion substitutes, the views named inside view bodies included,
+    /// before the body is read. A caller uses it to record which views the statement read. Null when the
+    /// caller records nothing.
+    /// </param>
     /// <param name="maxNodes">
     /// Most syntax-tree nodes the expansion may produce, counting each body as often as it is expanded;
     /// <c>&lt;= 0</c> for no limit. See <see cref="CamusDBOptions.MaxViewExpandedNodes"/>.
@@ -61,14 +66,15 @@ internal static class ViewExpander
         Func<string, NodeAst> parseBody,
         Action<string, ViewSchema>? authorize = null,
         long maxNodes = 0,
-        long maxRelations = 0)
+        long maxRelations = 0,
+        Action<string, ViewSchema>? onExpanded = null)
     {
         // The overwhelmingly common case is a statement with no views at all; a whole-tree walk that
         // allocates nothing when there is nothing to do keeps this off the hot path's conscience.
         if (schema.Views.Count == 0)
             return ast;
 
-        return Rewrite(schema, ast, new Expansion(maxDepth, parseBody, authorize, maxNodes, maxRelations));
+        return Rewrite(schema, ast, new Expansion(maxDepth, parseBody, authorize, onExpanded, maxNodes, maxRelations));
     }
 
     /// <summary>
@@ -89,6 +95,7 @@ internal static class ViewExpander
         int maxDepth,
         Func<string, NodeAst> parseBody,
         Action<string, ViewSchema>? authorize,
+        Action<string, ViewSchema>? onExpanded,
         long maxNodes,
         long maxRelations)
     {
@@ -99,6 +106,8 @@ internal static class ViewExpander
         public readonly Func<string, NodeAst> ParseBody = parseBody;
 
         public readonly Action<string, ViewSchema>? Authorize = authorize;
+
+        public readonly Action<string, ViewSchema>? OnExpanded = onExpanded;
 
         private long nodes;
 
@@ -333,6 +342,8 @@ internal static class ViewExpander
             throw new CamusDBException(
                 CamusDBErrorCodes.SystemSpaceCorrupt,
                 $"View '{name}' has no stored definition");
+
+        expansion.OnExpanded?.Invoke(name, view);
 
         // The DDL-time acyclicity check is the real defense; this catches a cycle that reached the
         // stored schema anyway (a hand-edited checkpoint, a partially-applied log) rather than

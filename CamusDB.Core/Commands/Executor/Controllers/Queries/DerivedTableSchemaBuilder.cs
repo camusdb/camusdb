@@ -1137,13 +1137,23 @@ internal static class DerivedTableSchemaBuilder
 
     /// <summary>
     /// The static type of an evaluated FROM-less projection. A NULL that replaces a scalar subquery gives
-    /// the declared type of the subquery column, which the static rules can lack (an aggregate); any other
+    /// the declared type of the subquery column, which the static rules can lack (an aggregate). A sequence
+    /// function call gives the type its function declares, because <c>setval</c> returns NULL when its
+    /// value or <c>is_called</c> argument is NULL, and a parameter there has no static type. Any other
     /// expression gives its type under the static rules.
     /// </summary>
-    private static ExpressionType? DeclaredFromlessType(NodeAst resolved) =>
-        QueryExpressionClassifier.UnwrapAlias(resolved) is { nodeType: NodeType.Null } target
-            ? SubqueryResultTypes.DeclaredTypeOf(target)
-            : ConditionalResultTypes.TypeOf(resolved, lookup: null);
+    private static ExpressionType? DeclaredFromlessType(NodeAst resolved)
+    {
+        NodeAst target = QueryExpressionClassifier.UnwrapAlias(resolved);
+
+        if (target.nodeType == NodeType.Null)
+            return SubqueryResultTypes.DeclaredTypeOf(target);
+
+        if (SequenceStatementBinder.IsSequenceCall(target))
+            return new ExpressionType(ScalarFunctionEvaluator.InferReturnType(target.leftAst!.yytext!.ToLowerInvariant(), []));
+
+        return ConditionalResultTypes.TypeOf(resolved, lookup: null);
+    }
 
     /// <summary>
     /// The declared type of the column of a scalar subquery, recorded by <see cref="SubqueryResultTypes"/>,
@@ -1152,8 +1162,10 @@ internal static class DerivedTableSchemaBuilder
     /// <item>The NULL that replaces an uncorrelated scalar subquery with no value. A stored definition binds
     /// every uncorrelated scalar subquery to such a NULL.</item>
     /// <item>The <see cref="NodeType.ExprScalarSubquery"/> that stays in the tree for a correlated subquery,
-    /// which runs for each outer row. Without it, <c>CREATE TABLE … AS SELECT</c> and a materialized view
-    /// declared a String column for an Int64 value and then refused to store the value.</item>
+    /// which runs for each outer row. Its declared type comes from the schema builder when the static rules
+    /// give none, as for an aggregate body such as <c>MAX(v)</c>. Without it, <c>CREATE TABLE … AS SELECT</c>
+    /// and a materialized view declared a String column for an Int64 value and then refused to store the
+    /// value.</item>
     /// </list>
     /// </summary>
     private static ExpressionType? RecordedSubqueryType(NodeAst target) =>

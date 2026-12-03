@@ -116,6 +116,12 @@ internal sealed class SchemaChangePublisher
                 $"Schema subsystem for database '{database.Name}' is degraded; DDL proposals are rejected until the node recovers"
             );
 
+        // A step that a DDL transaction stages on a shared table changes the shared schema before the
+        // transaction commits. Only the holder of the DDL lock may do that: a transaction that lost the
+        // lock would stage an element after the next holder removed its leftovers and read the schema.
+        if (Transactional.TransactionSchemaScope.StagingOwnerFor(database) is { } stagingOwner)
+            await stagingOwner.RequireDdlLockForStagedStepAsync().ConfigureAwait(false);
+
         // On a follower the leader proposes, persists the checkpoint and waits for the acks; this node
         // only waits to apply the result.
         if (ForwardWhenNotLeader is { } forward && await forward(database, entry).ConfigureAwait(false) is not null)

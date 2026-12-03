@@ -221,6 +221,7 @@ A negative `LIMIT` or `OFFSET` returns `CADB0400` and the message of PostgreSQL,
 | `SELECT nextval('s') LIMIT 0`, then `SELECT nextval('s')` | `2` | `1` | A FROM-less `SELECT` reserves one value for each call site before it evaluates. An unused value is a gap, which a sequence is allowed to have, and no value repeats. |
 | `SELECT CASE WHEN FALSE THEN nextval('s') ELSE 1 END`, then `SELECT nextval('s')` | `2` | `1` | The same reason. |
 | `SELECT COALESCE(1, setval('s', 100))` | `CADB0547` | `1` | `setval` moves a counter. It is allowed only as a top-level select-list item of a FROM-less `SELECT`. |
+| `SELECT setval(NULL, 5)` | `CADB0400` | `NULL` | The sequence name must be a string literal. The statement must know which sequence a call names before it runs, because it moves the counter then. A NULL value or `is_called` returns NULL, as in PostgreSQL. |
 
 ## EXISTS
 
@@ -295,6 +296,9 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT id, (SELECT 5) FROM d GROUP BY id` | `CADB0400` | Both rows |
 | `SELECT v FROM d GROUP BY v ORDER BY COUNT(*), v` | `CADB0400` | `10`, `20` |
 | `SELECT 1 FROM em HAVING COUNT(*) = 0` | `CADB0400` | `1` |
+| `SELECT v, COUNT(*) FROM d GROUP BY ROLLUP (v)`, and `CUBE (v)` | `CADB0533`: GROUP BY ROLLUP is not supported | `10, 1`, `20, 1` and `NULL, 2` |
+| `SELECT v, COUNT(*) FROM d GROUP BY GROUPING SETS ((v), ())` | `CADB0406` | `10, 1`, `20, 1` and `NULL, 2` |
+| `SELECT string_agg(CAST(v AS STRING), ',') FROM d`, and `array_agg(v)`, with or without `GROUP BY` | `CADB0407`: Function not found | `10,20`, and `{10,20}` |
 | `SELECT id FROM d LIMIT NULL` | `CADB0406` | Both rows |
 | `SELECT d.* FROM d` | `CADB0406` | Both rows |
 | `SELECT * FROM d a JOIN d b USING (id)` | `CADB0406` | Both rows, with one `id` column |

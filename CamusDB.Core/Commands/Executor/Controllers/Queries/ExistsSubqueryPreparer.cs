@@ -287,7 +287,8 @@ internal sealed class ExistsSubqueryPreparer
     /// <summary>
     /// A new scalar subquery node for the correlated body <paramref name="select"/>, with a hidden name and the
     /// type of its column. The rewriter folded every uncorrelated scalar subquery, so this one reads the
-    /// outer query.
+    /// outer query. The node carries the declared type of the column too, which the schema builders read for
+    /// an aggregate body; the statement checks read the static type only.
     /// </summary>
     private async Task<NodeAst> PrepareScalarAsync(
         DatabaseDescriptor database,
@@ -299,7 +300,8 @@ internal sealed class ExistsSubqueryPreparer
 
         NodeAst node = SubqueryResultTypes.Remember(
             new NodeAst(NodeType.ExprScalarSubquery, select, null, null, null, null, null, null, registry.NextHiddenName()),
-            prepared.Body.OutputType);
+            prepared.Body.OutputType,
+            prepared.Body.DeclaredType);
 
         registry.RegisterValue(node, prepared);
         return node;

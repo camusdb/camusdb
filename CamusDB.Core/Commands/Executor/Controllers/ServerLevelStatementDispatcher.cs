@@ -12,6 +12,7 @@ using CamusDB.Core.CommandsExecutor.Controllers.Auth;
 using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Controllers.DML;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Results;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.SQLParser;
 
@@ -35,10 +36,16 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// result. Preserves a long-standing distinction: user and grant administration answer
 /// <c>Success = true</c>, while drop/rename/comment/cluster-setting answer a defaulted result.
 /// </param>
+/// <param name="Warning">
+/// A note about a statement that succeeded but may not do what the caller intended, or null. Today
+/// only a <c>REVOKE</c> that removed less than it named sets it. Each entry point copies it into its
+/// result, so the warning reaches a remote client.
+/// </param>
 internal readonly record struct ServerLevelOutcome(
     bool Handled,
     DatabaseDescriptor? Database,
-    bool ReportsSuccess)
+    bool ReportsSuccess,
+    string? Warning = null)
 {
     /// <summary>The statement is not server-level; the caller should open a database and continue.</summary>
     internal static readonly ServerLevelOutcome NotHandled = new(false, null, false);
@@ -47,7 +54,7 @@ internal readonly record struct ServerLevelOutcome(
     internal static ServerLevelOutcome Done() => new(true, null, false);
 
     /// <summary>Handled, reported as an explicit success with no descriptor.</summary>
-    internal static ServerLevelOutcome Succeeded() => new(true, null, true);
+    internal static ServerLevelOutcome Succeeded(string? warning = null) => new(true, null, true, warning);
 
     /// <summary>Handled, producing a database descriptor.</summary>
     internal static ServerLevelOutcome Created(DatabaseDescriptor database) => new(true, database, true);
@@ -225,8 +232,10 @@ internal sealed class ServerLevelStatementDispatcher
 
             case NodeType.Grant:
             case NodeType.Revoke:
-                await userAdmin.Grant(sqlExecutor.CreateGrantTicket(ast)).ConfigureAwait(false);
-                return ServerLevelOutcome.Succeeded();
+                {
+                    ExecuteDDLSQLResult granted = await userAdmin.Grant(sqlExecutor.CreateGrantTicket(ast)).ConfigureAwait(false);
+                    return ServerLevelOutcome.Succeeded(granted.Warning);
+                }
 
             // The two flushes act on the same auth keyspace and on this node's own caches. They are
             // dispatched here for the same reason the statements above are: they name no database, so

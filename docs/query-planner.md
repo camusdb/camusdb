@@ -284,7 +284,10 @@ Each one becomes a new node with a hidden name. This means that the parsed tree 
 then to the outer query. This means that a bare outer name also makes the body correlated. Uncorrelated `EXISTS` is evaluated once; a correlated
 subquery is evaluated per outer row by `QueryFilterer` in the `WHERE` and by `QueryProjector` in the select
 list. A correlated scalar subquery records the type of its column, and the statement checks are repeated
-after this stage. This means that a type mistake returns an error before any outer row is read. A correlated `EXISTS` whose body
+after this stage. This means that a type mistake returns an error before any outer row is read. The subquery
+also records the declared type of its column, which the result schema and `CREATE TABLE … AS SELECT` read.
+The static rules give no type for an aggregate such as `MAX(v)`, so the schema builder gives it, as for an
+uncorrelated subquery. The statement checks do not read the declared type. A correlated `EXISTS` whose body
 reads one table and needs only its `FROM` and `WHERE` takes the fast form
 (`CorrelatedExistsScan`): the executor reads the inner table, with the outer row's columns injected into
 the subquery scope under inner keys first, and with an index seek when one fits. Any other body is a

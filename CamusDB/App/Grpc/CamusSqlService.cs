@@ -547,8 +547,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                     principal: principal
                 );
 
-                await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
-                return new NonQueryReply { AffectedRows = 0 };
+                // A REVOKE that removed less than it named carries a warning, as the DDL path does.
+                ExecuteNonSQLResult dbScopedResult = await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
+                return new NonQueryReply { AffectedRows = 0, Warning = dbScopedResult.Warning ?? "" };
             }
 
             // Explicit transaction — client handles retry and lifecycle. Advice is still collected:
@@ -1794,11 +1795,12 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                 txnState: null!, database: resolved.Database, sql: resolved.Sql,
                 parameters: resolved.Parameters, principal: principal);
 
-            await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
+            ExecuteNonSQLResult dbScopedResult = await executor.ExecuteNonSQLQuery(dbScopedTicket).ConfigureAwait(false);
 
             // No commit ran, so there is no causal token to carry. Zero affected rows matches what
-            // the unary path reports for the same statements.
-            reply = new NonQueryReply { AffectedRows = 0 };
+            // the unary path reports for the same statements. A REVOKE that removed less than it
+            // named carries a warning.
+            reply = new NonQueryReply { AffectedRows = 0, Warning = dbScopedResult.Warning ?? "" };
         }
         else if (request.TxnHandle is { TxnIdPt: > 0 } handle)
         {

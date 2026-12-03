@@ -233,7 +233,8 @@ internal sealed class DdlStatementDispatcher
             return tx;
         }
 
-        await TransactionSchemaOverlay.OpenAsync(database, tx, changeSetCommitter, context.Logger).ConfigureAwait(false);
+        await TransactionSchemaOverlay.OpenAsync(
+            database, tx, changeSetCommitter, context.DatabaseOpener.ResumeCoordinator, context.Logger).ConfigureAwait(false);
         return tx;
     }
 
@@ -243,6 +244,10 @@ internal sealed class DdlStatementDispatcher
     /// kind (<see cref="StatementDdlLock"/>). Null when the setting is off, when the statement is not a
     /// schema statement on the database, or when it belongs to an explicit transaction (which holds the
     /// lock itself, or is refused). Taken before the DDL gate, as the lock order requires.
+    /// <para>With the lock, the statement removes the elements that DDL transactions staged on shared tables
+    /// and did not commit (<see cref="SchemaChangeCoordinator.SettleAbandonedOwnedJobsAsync"/>), and is
+    /// refused with the retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/> when one cannot be
+    /// removed yet.</para>
     /// </summary>
     internal async Task<StatementDdlLock.Share?> AcquireStatementDdlLockAsync(
         DatabaseDescriptor database, ExecuteSQLTicket ticket, NodeAst ast)
@@ -256,8 +261,24 @@ internal sealed class DdlStatementDispatcher
         if (ticket.TxnState is { IsSessionOwned: true })
             return null;
 
-        return await database.StatementDdlLock.EnterAsync(
+        StatementDdlLock.Share share = await database.StatementDdlLock.EnterAsync(
             database, TransactionalDdlLock.DefaultWaitTimeout, context.Logger).ConfigureAwait(false);
+
+        try
+        {
+            // The statement reads the shared schema next. An element that a DDL transaction staged and did
+            // not commit must be gone by then, or the statement would build on it.
+            if (!await context.DatabaseOpener.ResumeCoordinator.SettleAbandonedOwnedJobsAsync(
+                    database, share.ConfirmHeldAsync).ConfigureAwait(false))
+                throw TransactionSchemaOverlay.StagedElementNotRemoved(database);
+        }
+        catch
+        {
+            await share.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        return share;
     }
 
     private AuthService RequireAuthService()
@@ -425,7 +446,7 @@ internal sealed class DdlStatementDispatcher
             if (serverLevel.Database is not null)
                 return new ExecuteDDLSQLResult(serverLevel.Database, true);
 
-            return serverLevel.ReportsSuccess ? new ExecuteDDLSQLResult(null, true) : default;
+            return serverLevel.ReportsSuccess ? new ExecuteDDLSQLResult(null, true, 0, serverLevel.Warning) : default;
         }
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);

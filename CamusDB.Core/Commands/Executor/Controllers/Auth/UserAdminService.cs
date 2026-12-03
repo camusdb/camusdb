@@ -265,6 +265,11 @@ internal sealed class UserAdminService
     /// Applies a <c>GRANT</c>/<c>REVOKE</c>. Resolves the grant object's name(s) to immutable ids first
     /// (a database via the registry; a table by opening the target database's catalog) so the grant is
     /// bound to the id, not the name, and never resurrects on a dropped-and-recreated object.
+    ///
+    /// <para>A <c>REVOKE</c> that does not remove every privilege it names still succeeds, and the
+    /// result carries a warning (see <see cref="RevokeShortfall"/>). The warning names the broader
+    /// grants that still give the privilege, because the operator otherwise believes the access is
+    /// removed.</para>
     /// </summary>
     internal async Task<ExecuteDDLSQLResult> Grant(GrantTicket ticket)
     {
@@ -272,10 +277,10 @@ internal sealed class UserAdminService
 
         AuthCatalog auth = await GetAuthCatalogAsync().ConfigureAwait(false);
         GrantScope scope = await ResolveGrantScopeAsync(ticket).ConfigureAwait(false);
-        await auth.GrantAsync(ticket.UserName, scope, ticket.Privileges, ticket.Revoke).ConfigureAwait(false);
+        RevokeShortfall? shortfall = await auth.GrantAsync(ticket.UserName, scope, ticket.Privileges, ticket.Revoke).ConfigureAwait(false);
 
         Audit(ticket.Revoke ? "revoke" : "grant", ticket.UserName);
-        return new ExecuteDDLSQLResult(null!, true);
+        return new ExecuteDDLSQLResult(null!, true, 0, shortfall?.ToWarning());
     }
 
     /// <summary>

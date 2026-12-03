@@ -31,7 +31,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <para>A rebuilt node loses its record, and the check then sees no type. That only moves the error to
 /// the moment a value reaches the operator, which is where it was before.</para>
 ///
-/// <para><b>Two records.</b> A NULL that replaces a scalar subquery can also carry a declared type: the
+/// <para><b>Two records.</b> A NULL that replaces a scalar subquery, and the node of a correlated scalar
+/// subquery, can also carry a declared type: the
 /// type that <see cref="DerivedTableSchemaBuilder"/> gives the subquery column, as
 /// <c>CREATE TABLE … AS SELECT</c> types a column. A stored column needs a type even when the static rules
 /// show none (<c>(SELECT MAX(v) FROM empty)</c>), so the schema builders read
@@ -90,12 +91,7 @@ internal static class SubqueryResultTypes
         if (type is null && declared is null)
             return ColumnValueAstBuilder.FromColumnValue(ColumnValue.Null);
 
-        NodeAst node = Remember(new NodeAst(NodeType.Null, null, null, null, null, null, null, null, null), type);
-
-        if (declared is { } stored)
-            DeclaredTypes.AddOrUpdate(node, new StrongBox<ExpressionType>(stored));
-
-        return node;
+        return Remember(new NodeAst(NodeType.Null, null, null, null, null, null, null, null, null), type, declared);
     }
 
     private static ExpressionType? Known(ExpressionType? type) =>
@@ -106,6 +102,22 @@ internal static class SubqueryResultTypes
     {
         if (type is { } known)
             Types.AddOrUpdate(node, new StrongBox<ExpressionType>(known));
+
+        return node;
+    }
+
+    /// <summary>
+    /// Records <paramref name="type"/> for <paramref name="node"/> as <see cref="Remember(NodeAst, ExpressionType?)"/>
+    /// does, and <paramref name="declared"/> as the type of a stored column (see the class summary). The node of a
+    /// correlated scalar subquery stays in the tree, and a schema builder reads its declared type: without it, a
+    /// column of <c>(SELECT MAX(v) FROM t WHERE t.k = o.k)</c> fell back to String.
+    /// </summary>
+    internal static NodeAst Remember(NodeAst node, ExpressionType? type, ExpressionType? declared)
+    {
+        Remember(node, type);
+
+        if (Known(declared) is { } stored)
+            DeclaredTypes.AddOrUpdate(node, new StrongBox<ExpressionType>(stored));
 
         return node;
     }

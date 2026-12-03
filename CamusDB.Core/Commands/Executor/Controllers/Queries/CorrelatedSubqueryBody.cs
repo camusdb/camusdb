@@ -97,6 +97,15 @@ internal sealed class CorrelatedSubqueryBody
     /// </summary>
     public Models.ExpressionType? OutputType { get; }
 
+    /// <summary>
+    /// The type of a stored column for the one output column of a body that is not an EXISTS body:
+    /// <see cref="OutputType"/>, else the type that the schema builder gives the column, as for an uncorrelated
+    /// subquery (<see cref="SubqueryOutputType.DeclaredType"/>). The static rules give no type for an aggregate
+    /// such as <c>MAX(v)</c>, and the result schema and <c>CREATE TABLE … AS SELECT</c> read this type for it. It
+    /// can be the String fallback of the builder, so no statement check reads it.
+    /// </summary>
+    public Models.ExpressionType? DeclaredType { get; }
+
     private CorrelatedSubqueryBody(
         SubqueryQueryExecutor executor,
         bool isExistsBody,
@@ -105,6 +114,7 @@ internal sealed class CorrelatedSubqueryBody
         SelectBindResult? bound,
         BoundSelectQuery checkedBound,
         Models.ExpressionType? outputType,
+        Models.ExpressionType? declaredType,
         string[] parameterNames,
         CorrelatedOuterValues outer,
         bool resultsCanBeKept)
@@ -116,6 +126,7 @@ internal sealed class CorrelatedSubqueryBody
         Bound = bound;
         Checked = checkedBound;
         OutputType = outputType;
+        DeclaredType = declaredType;
         this.parameterNames = parameterNames;
         Outer = outer;
         ResultsCanBeKept = resultsCanBeKept;
@@ -171,16 +182,19 @@ internal sealed class CorrelatedSubqueryBody
         }
 
         Models.ExpressionType? outputType = null;
+        Models.ExpressionType? declaredType = null;
 
         if (isValueBody)
         {
             SubqueryQueryExecutor.ValidateSingleColumnOutput(checkedBind.Bound);
 
             outputType = SubqueryResultTypes.OutputTypeOf(checkedBind.Bound);
+            declaredType = outputType ?? SubqueryQueryExecutor.DeclaredColumnType(checkedBind.Bound);
         }
 
         return new CorrelatedSubqueryBody(
-            executor, isExistsBody, isRelationBody, substituted, bound, checkedBind.Bound, outputType, parameterNames, outer, resultsCanBeKept);
+            executor, isExistsBody, isRelationBody, substituted, bound, checkedBind.Bound, outputType, declaredType,
+            parameterNames, outer, resultsCanBeKept);
     }
 
     /// <summary>

@@ -248,9 +248,9 @@ internal sealed class SubqueryQueryExecutor
     /// <summary>
     /// The type of the one output column of <paramref name="bound"/> as the schema builder derives it,
     /// or null when the builder gives NULL. Used when the static rules show no type for the column. See
-    /// <see cref="SubqueryOutputType.DeclaredType"/>.
+    /// <see cref="SubqueryOutputType.DeclaredType"/> and <see cref="CorrelatedSubqueryBody.DeclaredType"/>.
     /// </summary>
-    private static ExpressionType? DeclaredColumnType(BoundSelectQuery bound)
+    internal static ExpressionType? DeclaredColumnType(BoundSelectQuery bound)
     {
         IReadOnlyList<DerivedColumnSchema> columns = DerivedTableSchemaBuilder.Build(bound.Query, bound);
 

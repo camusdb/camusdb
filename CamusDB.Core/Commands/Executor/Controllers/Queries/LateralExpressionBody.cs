@@ -496,7 +496,8 @@ internal sealed class LateralExpressionBody
 
             NodeAst named = SubqueryResultTypes.Remember(
                 new NodeAst(NodeType.ExprScalarSubquery, select, null, null, null, null, null, null, hiddenName),
-                prepared.OutputType);
+                prepared.OutputType,
+                prepared.DeclaredType);
 
             CorrelatedResultCache<ColumnValue>? results = keyHoldsEveryValue
                 ? new CorrelatedResultCache<ColumnValue>(body.Outer)

@@ -810,8 +810,16 @@ public sealed class AuthCatalog
     /// and idempotent) and advances the user's authorization epoch in the same transaction. The user
     /// must exist. <paramref name="revoke"/> subtracts instead, deleting the grant record when its mask
     /// reaches <see cref="Privilege.None"/>.
+    ///
+    /// <para>A <c>REVOKE</c> subtracts from the grant at <paramref name="scope"/> only. When the grant
+    /// there does not hold a named privilege, the method returns a <see cref="RevokeShortfall"/> that
+    /// names the broader grants that still give it, so the statement can warn the operator that access
+    /// was not removed. It returns null for a <c>GRANT</c> and for a <c>REVOKE</c> that removed all
+    /// that it named. The broader grants are read in the same transaction, under the user lock that
+    /// every grant change takes, so no concurrent <c>GRANT</c> or <c>REVOKE</c> for this user can
+    /// change them before the read.</para>
     /// </summary>
-    public async Task GrantAsync(string user, GrantScope scope, Privilege privileges, bool revoke)
+    public async Task<RevokeShortfall?> GrantAsync(string user, GrantScope scope, Privilege privileges, bool revoke)
     {
         ArgumentNullException.ThrowIfNull(scope);
         string normalized = Normalize(user);
@@ -822,6 +830,7 @@ public sealed class AuthCatalog
         {
             UserRecord? updatedUser = null;
             GrantRecord? updatedGrant = null;
+            RevokeShortfall? shortfall = null;
             bool grantDeleted = false;
             bool noChange = false;
             long newGen = 0;
@@ -843,6 +852,17 @@ public sealed class AuthCatalog
                     : MetaJsonSerializer.Deserialize(grantCurrent, MetaJsonContext.Default.GrantRecord).Privileges;
 
                 Privilege newMask = revoke ? currentMask & ~privileges : currentMask | privileges;
+
+                if (revoke)
+                {
+                    Privilege notHeld = RevokeShortfall.NotHeldBy(privileges, currentMask);
+                    if (notHeld != Privilege.None)
+                    {
+                        List<GrantRecord> broader = await ReadBroaderGrantsAsync(tx, normalized, lockedUser, scope, notHeld).ConfigureAwait(false);
+                        shortfall = new RevokeShortfall(lockedUser.Name, scope, currentMask & ~newMask, notHeld, broader, lockedUser.IsSuperuser);
+                    }
+                }
+
                 if (newMask == currentMask)
                 {
                     noChange = true;
@@ -881,7 +901,7 @@ public sealed class AuthCatalog
             }).ConfigureAwait(false);
 
             if (noChange)
-                return;
+                return shortfall;
 
             usersByName[normalized] = updatedUser!;
             ConcurrentDictionary<string, GrantRecord> map = GetOrCreateGrantMap(normalized);
@@ -891,10 +911,54 @@ public sealed class AuthCatalog
                 map[scopeKey] = updatedGrant!;
 
             AdoptGeneration(newGen);
+            return shortfall;
         }
         finally
         {
             writeSem.Release();
+        }
+    }
+
+    /// <summary>
+    /// Reads the user's grants at the scopes broader than <paramref name="scope"/> that cover it, and
+    /// returns those that give some of <paramref name="privileges"/>: the database grant first, then
+    /// the global grant. A global scope has no broader scope.
+    ///
+    /// <para>The caller holds the lock on the user key. Every grant change takes that lock first, so
+    /// the keys read here cannot change under the caller, and taking their locks after the user lock
+    /// keeps the lock order of <see cref="GrantAsync"/>. A grant that names the id of an earlier
+    /// account with the same name is skipped, as the cache load skips it, because it gives this
+    /// account nothing.</para>
+    /// </summary>
+    private async Task<List<GrantRecord>> ReadBroaderGrantsAsync(
+        KvTransaction tx, string normalizedUser, UserRecord user, GrantScope scope, Privilege privileges)
+    {
+        List<GrantRecord> broader = [];
+
+        if (scope.Kind == GrantScopeKind.Table)
+        {
+            GrantScope database = new() { Kind = GrantScopeKind.Database, DatabaseId = scope.DatabaseId };
+            await AddIfItGivesAsync(GrantKey(normalizedUser, database.ScopeKey())).ConfigureAwait(false);
+        }
+
+        if (scope.Kind != GrantScopeKind.Global)
+            await AddIfItGivesAsync(GrantKey(normalizedUser, new GrantScope { Kind = GrantScopeKind.Global }.ScopeKey())).ConfigureAwait(false);
+
+        return broader;
+
+        async Task AddIfItGivesAsync(string key)
+        {
+            byte[]? value = await LockAndReadAsync(tx, key).ConfigureAwait(false);
+            if (value is null)
+                return;
+
+            GrantRecord grant = MetaJsonSerializer.Deserialize(value, MetaJsonContext.Default.GrantRecord);
+
+            if (user.Id is not null && grant.UserId is not null && !string.Equals(grant.UserId, user.Id, StringComparison.Ordinal))
+                return;
+
+            if ((grant.Privileges & privileges) != Privilege.None)
+                broader.Add(grant);
         }
     }
 

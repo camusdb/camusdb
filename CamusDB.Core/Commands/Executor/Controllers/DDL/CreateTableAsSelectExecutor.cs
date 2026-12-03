@@ -149,7 +149,7 @@ internal sealed class CreateTableAsSelectExecutor
         // Binding produces the output schema without reading any rows — the cursor stays unopened
         // until the table exists.
         await using SelectRowSource source = await selectExecutor.BuildSelectSourceAsync(
-            database, sourceAst, ticket, "CREATE TABLE ... AS SELECT").ConfigureAwait(false);
+            database, sourceAst, ticket, "CREATE TABLE ... AS SELECT", pinViews: false).ConfigureAwait(false);
 
         IReadOnlyList<DerivedColumnSchema> sourceColumns = source.Columns;
 

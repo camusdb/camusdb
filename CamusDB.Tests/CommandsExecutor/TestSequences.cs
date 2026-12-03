@@ -739,7 +739,6 @@ internal sealed class TestSequences : SharedNodeBaseTest
         await ExecuteDdl(executor, dbname, "CREATE SEQUENCE target");
         await ExecuteDdl(executor, dbname, "CREATE SEQUENCE other");
         await ExecuteDdl(executor, dbname, "CREATE TABLE rows_src (id int64 PRIMARY KEY, name string)");
-        await ExecuteDdl(executor, dbname, "CREATE TABLE empty_src (id int64 PRIMARY KEY)");
         await ExecuteNonQuery(executor, dbname, "INSERT INTO rows_src (id, name) VALUES (5, 'a'), (9, 'b')");
 
         (string Sql, string Code)[] refused =
@@ -755,12 +754,18 @@ internal sealed class TestSequences : SharedNodeBaseTest
 
             // The subquery runs and gives a value setval cannot take.
             ("SELECT setval('target', (SELECT name FROM rows_src WHERE id = 5)) AS v", CamusDBErrorCodes.InvalidInput),
-            ("SELECT setval('target', (SELECT MAX(id) FROM empty_src)) AS v", CamusDBErrorCodes.InvalidInput),
             ("SELECT setval('target', (SELECT id FROM rows_src)) AS v", CamusDBErrorCodes.InvalidInput),
             ("SELECT setval('target', 5, (SELECT 1)) AS v", CamusDBErrorCodes.InvalidInput),
 
-            // The name is still a string literal, even when a subquery could produce it.
+            // A value of the wrong type is refused, also when the other argument is NULL.
+            ("SELECT setval('target', 1.5) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval('target', 'x', NULL) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval('target', NULL, 'x') AS v", CamusDBErrorCodes.InvalidInput),
+
+            // The name is still a string literal, even when a subquery could produce it, and a NULL
+            // name is refused where PostgreSQL returns NULL.
             ("SELECT setval((SELECT 'target'), 5) AS v", CamusDBErrorCodes.InvalidInput),
+            ("SELECT setval(NULL, 5) AS v", CamusDBErrorCodes.InvalidInput),
         ];
 
         foreach ((string sql, string code) in refused)
@@ -772,6 +777,161 @@ internal sealed class TestSequences : SharedNodeBaseTest
 
         List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('target') AS v");
         Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    /// <c>setval</c> is strict, as in PostgreSQL: a NULL value or <c>is_called</c> means the call does not
+    /// run. Each form returns one row holding a NULL typed <c>int64</c>, and the next <c>nextval</c>
+    /// returns what it would have returned before the statement. The counter is moved first, so a call
+    /// that reset it to its start would show.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValWithANullArgumentReturnsNullAndLeavesTheSequence()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE TABLE agents (id SERIAL PRIMARY KEY, name string)");
+        await ExecuteDdl(executor, dbname, "CREATE TABLE empty_src (id int64 PRIMARY KEY)");
+        await Query(executor, dbname, "SELECT setval('agents_id_seq', 40)");
+
+        (string Sql, Dictionary<string, ColumnValue>? Parameters)[] nullCalls =
+        [
+            // The statement as users write it, on an empty table.
+            ("SELECT setval('agents_id_seq', (SELECT MAX(id) FROM empty_src))", null),
+            ("SELECT setval('agents_id_seq', NULL) AS v", null),
+            ("SELECT setval('agents_id_seq', 5, NULL) AS v", null),
+            ("SELECT setval('agents_id_seq', NULL, false) AS v", null),
+            ("SELECT setval('agents_id_seq', (SELECT MAX(id) FROM empty_src), false) AS v", null),
+            ("SELECT setval('agents_id_seq', @v) AS v", new() { ["@v"] = ColumnValue.Null }),
+            ("SELECT setval('agents_id_seq', 5, @flag) AS v", new() { ["@flag"] = ColumnValue.Null }),
+        ];
+
+        long expectedNext = 41;
+
+        foreach ((string sql, Dictionary<string, ColumnValue>? parameters) in nullCalls)
+        {
+            QuerySchemaHolder schema = new();
+            List<QueryResultRow> rows = await RowsWithSchema(
+                executor, database, await database.Transactions.BeginAsync(), dbname, sql, parameters, schema);
+
+            Assert.That(rows, Has.Count.EqualTo(1), sql);
+            Assert.That(rows[0].Row.Values.Single().Type, Is.EqualTo(ColumnType.Null), sql);
+            Assert.That(schema.Schema, Has.Count.EqualTo(1), sql);
+            Assert.That(schema.Schema[0].Type, Is.EqualTo(ColumnType.Integer64), sql);
+
+            List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('agents_id_seq') AS v");
+            Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(expectedNext), sql);
+            expectedNext++;
+        }
+    }
+
+    /// <summary>
+    /// A NULL <c>setval</c> records nothing as drawn. In a transaction that already drew from the
+    /// sequence, the call reports NULL and not the earlier <c>currval</c> the binder seeded, and
+    /// <c>currval</c> and <c>lastval</c> keep the earlier value.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValWithANullArgumentLeavesCurrvalAndLastvalAlone()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE SEQUENCE tracked");
+        await ExecuteDdl(executor, dbname, "CREATE TABLE empty_src (id int64 PRIMARY KEY)");
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        try
+        {
+            async Task<ColumnValue> Single(string sql)
+            {
+                (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
+                    await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null));
+
+                List<QueryResultRow> rows = await cursor.ToListAsync();
+                Assert.That(rows, Has.Count.EqualTo(1), sql);
+                return rows[0].Row.Values.Single();
+            }
+
+            Assert.That((await Single("SELECT nextval('tracked') AS v")).LongValue, Is.EqualTo(1));
+
+            foreach (string sql in new[]
+            {
+                "SELECT setval('tracked', (SELECT MAX(id) FROM empty_src)) AS v",
+                "SELECT setval('tracked', NULL) AS v",
+                "SELECT setval('tracked', 50, NULL) AS v",
+            })
+            {
+                Assert.That((await Single(sql)).Type, Is.EqualTo(ColumnType.Null), sql);
+                Assert.That((await Single("SELECT currval('tracked') AS v")).LongValue, Is.EqualTo(1), sql);
+                Assert.That((await Single("SELECT lastval() AS v")).LongValue, Is.EqualTo(1), sql);
+            }
+
+            Assert.That((await Single("SELECT nextval('tracked') AS v")).LongValue, Is.EqualTo(2));
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+    }
+
+    /// <summary>
+    /// A NULL <c>setval</c> changes nothing, so a transaction the client declared read-only runs it, as
+    /// PostgreSQL does. A <c>setval</c> that would move the counter is still refused there.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TestSetValWithANullArgumentRunsInADeclaredReadOnlyTransaction()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupDatabase();
+
+        await ExecuteDdl(executor, dbname, "CREATE SEQUENCE frozen");
+        await ExecuteDdl(executor, dbname, "CREATE TABLE empty_src (id int64 PRIMARY KEY)");
+
+        foreach (string sql in new[]
+        {
+            "SELECT setval('frozen', NULL) AS v",
+            "SELECT setval('frozen', 5, NULL) AS v",
+            "SELECT setval('frozen', (SELECT MAX(id) FROM empty_src)) AS v",
+        })
+        {
+            List<QueryResultRow> rows = await RowsWithSchema(
+                executor, database, database.Transactions.BeginReadOnly(declaredReadOnly: true), dbname, sql, null, new QuerySchemaHolder());
+
+            Assert.That(rows, Has.Count.EqualTo(1), sql);
+            Assert.That(rows[0].Row["v"].Type, Is.EqualTo(ColumnType.Null), sql);
+        }
+
+        CamusDBException? moving = Assert.ThrowsAsync<CamusDBException>(async () => await RowsWithSchema(
+            executor, database, database.Transactions.BeginReadOnly(declaredReadOnly: true), dbname,
+            "SELECT setval('frozen', 5) AS v", null, new QuerySchemaHolder()));
+        Assert.That(moving!.Code, Is.EqualTo(CamusDBErrorCodes.ReadOnlyTransaction));
+
+        List<Dictionary<string, ColumnValue>> drawn = await Query(executor, dbname, "SELECT nextval('frozen') AS v");
+        Assert.That(drawn[0]["v"].LongValue, Is.EqualTo(1));
+    }
+
+    /// <summary>Runs <paramref name="sql"/> in <paramref name="tx"/>, collects its rows and its output schema, and rolls back.</summary>
+    private static async Task<List<QueryResultRow>> RowsWithSchema(
+        CommandExecutor executor,
+        DatabaseDescriptor database,
+        KvTransaction tx,
+        string dbname,
+        string sql,
+        Dictionary<string, ColumnValue>? parameters,
+        QuerySchemaHolder schema)
+    {
+        try
+        {
+            (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
+                await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, parameters), schemaOut: schema);
+
+            return await cursor.ToListAsync();
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
     }
 
     // -----------------------------------------------------------------------

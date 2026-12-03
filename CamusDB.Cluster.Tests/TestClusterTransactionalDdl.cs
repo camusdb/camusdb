@@ -1072,6 +1072,119 @@ public sealed class TestClusterTransactionalDdl
     }
 
     /// <summary>
+    /// A transaction on a follower stages a constraint on a shared table and loses the DDL lock, as it does
+    /// when its node stops for longer than the lease. A transaction on the leader then adds the same
+    /// constraint and commits. The first transaction ends after that. Every node must keep the committed
+    /// constraint and refuse a row that breaks it, and no job record may be left.
+    /// </summary>
+    [TestCase("ALTER TABLE kids ALTER COLUMN v SET NOT NULL", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 1, NULL)", CamusDBErrorCodes.NotNullViolation, false)]
+    [TestCase("ALTER TABLE kids ALTER COLUMN v SET NOT NULL", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 1, NULL)", CamusDBErrorCodes.NotNullViolation, true)]
+    [TestCase("ALTER TABLE kids ADD CONSTRAINT v_positive CHECK (v > 0)", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 1, -1)", CamusDBErrorCodes.CheckConstraintViolation, false)]
+    [TestCase("ALTER TABLE kids ADD CONSTRAINT kids_base FOREIGN KEY (base_id) REFERENCES base (id)", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 99, 5)", CamusDBErrorCodes.ForeignKeyViolation, false)]
+    public async Task StagedConstraint_OfATransactionThatLostTheDdlLock_GivesWayToTheOneAnotherNodeCommits(
+        string constraint, string brokenRow, string refusalCode, bool firstCommits)
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+
+        await AutocommitAsync(leader, db, "CREATE TABLE kids (id int64 PRIMARY KEY, base_id int64, v int64 NULL)", ddl: true);
+        await AutocommitAsync(leader, db, "INSERT INTO kids (id, base_id, v) VALUES (1, 1, 5)", ddl: false);
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        KvTransaction first = await BeginSessionAsync(follower);
+        await Ddl(follower, first, db, constraint);
+        await ((TransactionSchemaOverlay)first.SchemaChanges!).ReleaseDdlLockForTestsAsync();
+        await cluster.WaitForSchemaConvergenceAsync(db, follower.Database!.Schema.SchemaVersion);
+
+        KvTransaction second = await BeginSessionAsync(leader);
+        await Ddl(leader, second, db, constraint);
+        await leader.Database!.Transactions.CommitAsync(second);
+
+        if (firstCommits)
+        {
+            CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(async () => await follower.Database!.Transactions.CommitAsync(first));
+            Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, refused!.Code, "the transaction that lost the lock cannot commit");
+        }
+        else
+        {
+            await follower.Database!.Transactions.RollbackAsync(first);
+        }
+
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        int id = 100;
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            string row = string.Format(System.Globalization.CultureInfo.InvariantCulture, brokenRow, id++);
+
+            CamusDBException? refusal = Assert.ThrowsAsync<CamusDBException>(async () => await AutocommitAsync(node, db, row, ddl: false));
+            Assert.AreEqual(refusalCode, refusal!.Code, $"node {node.Index} enforces the committed constraint after the first transaction ended");
+        }
+
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database!, MetaKeys.MetaBucketPrefix(leader.Database!.Id), MetaKeys.CoordinatorKeyPrefix(leader.Database!.Id)),
+            "no job record is left");
+    }
+
+    /// <summary>
+    /// A transaction on a follower holds the DDL lock, loses it before it stages anything, and a transaction
+    /// on the leader takes the lock. The first one then tries to stage a constraint on a shared table. It is
+    /// refused and no node gets the constraint, so the rows it would refuse are accepted until the second
+    /// transaction adds the constraint and commits.
+    /// </summary>
+    [TestCase("ALTER TABLE kids ALTER COLUMN v SET NOT NULL", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 1, NULL)", CamusDBErrorCodes.NotNullViolation)]
+    [TestCase("ALTER TABLE kids ADD CONSTRAINT v_positive CHECK (v > 0)", "INSERT INTO kids (id, base_id, v) VALUES ({0}, 1, -1)", CamusDBErrorCodes.CheckConstraintViolation)]
+    public async Task Constraint_IsNotStaged_ByATransactionThatLostTheDdlLock_WhileAnotherNodeHoldsIt(
+        string constraint, string brokenRow, string refusalCode)
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+
+        await AutocommitAsync(leader, db, "CREATE TABLE kids (id int64 PRIMARY KEY, base_id int64, v int64 NULL)", ddl: true);
+        await AutocommitAsync(leader, db, "INSERT INTO kids (id, base_id, v) VALUES (1, 1, 5)", ddl: false);
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        KvTransaction first = await BeginSessionAsync(follower);
+        await Ddl(follower, first, db, "CREATE TABLE first_own (id int64 PRIMARY KEY)");
+        await ((TransactionSchemaOverlay)first.SchemaChanges!).ReleaseDdlLockForTestsAsync();
+
+        KvTransaction second = await BeginSessionAsync(leader);
+        await Ddl(leader, second, db, "CREATE TABLE second_own (id int64 PRIMARY KEY)");
+
+        long versionBefore = leader.Database!.SharedSchema.SchemaVersion;
+
+        CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(async () => await Ddl(follower, first, db, constraint));
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, refused!.Code, "a transaction without the DDL lock cannot stage");
+        Assert.AreEqual(versionBefore, leader.Database!.SharedSchema.SchemaVersion, "nothing was proposed to the schema log");
+
+        await follower.Database!.Transactions.RollbackAsync(first);
+
+        int id = 100;
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            await AutocommitAsync(node, db, string.Format(System.Globalization.CultureInfo.InvariantCulture, brokenRow, id++), ddl: false);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            await AutocommitAsync(node, db, "DELETE FROM kids WHERE id >= 100", ddl: false);
+
+        await Ddl(leader, second, db, constraint);
+        await leader.Database!.Transactions.CommitAsync(second);
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        id = 200;
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            string row = string.Format(System.Globalization.CultureInfo.InvariantCulture, brokenRow, id++);
+
+            CamusDBException? refusal = Assert.ThrowsAsync<CamusDBException>(async () => await AutocommitAsync(node, db, row, ddl: false));
+            Assert.AreEqual(refusalCode, refusal!.Code, $"node {node.Index} enforces the constraint the second transaction committed");
+        }
+
+        Assert.AreEqual(0, await CountKeysAsync(leader.Database!, MetaKeys.MetaBucketPrefix(leader.Database!.Id), MetaKeys.CoordinatorKeyPrefix(leader.Database!.Id)),
+            "no job record is left");
+    }
+
+    /// <summary>
     /// Functions, triggers and extensions have no statement forward: outside a transaction a follower refuses
     /// them. Inside one, every object kind runs on the node that holds the transaction, and the commit
     /// publishes it on every node.
@@ -1259,5 +1372,153 @@ public sealed class TestClusterTransactionalDdl
 
         Assert.AreEqual(0, await CountKeysAsync(leader.Database!, MetaKeys.MetaBucketPrefix(leader.Database!.Id), MetaKeys.CoordinatorKeyPrefix(leader.Database!.Id)),
             "no job record is left");
+    }
+
+    /// <summary>
+    /// A transaction on one node reads a table, and its first schema statement then waits for the DDL lock
+    /// that a transaction on another node holds. The holder adds a column to that table and commits, which
+    /// publishes its change set on every node. The statement that waited must be refused on its own node:
+    /// its transaction read the table before that column, and would add its own column after it.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FirstSchemaStatement_ThatWaitedForTheDdlLock_IsRefused_WhenAnotherNodeChangedATableItRead(bool holderOnLeader)
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+        InProcessSchemaCluster.Node holderNode = holderOnLeader
+            ? leader
+            : cluster.Nodes.First(n => n.Index != leader.Index && n.Index != follower.Index);
+
+        KvTransaction reader = await BeginSessionAsync(follower);
+        KvTransaction holder = await BeginSessionAsync(holderNode);
+
+        try
+        {
+            (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
+                await follower.Executor.ExecuteSQLQuery(new ExecuteSQLTicket(reader, db, "SELECT * FROM base WHERE id = 1", null));
+
+            int read = 0;
+            await foreach (QueryResultRow _ in cursor)
+                read++;
+
+            Assert.AreEqual(1, read);
+
+            await Ddl(holderNode, holder, db, "ALTER TABLE base ADD COLUMN held int64 NULL");
+
+            Task waiting = Task.Run(() => Ddl(follower, reader, db, "ALTER TABLE base ADD COLUMN late int64 NULL"));
+
+            await Task.Delay(500);
+            Assert.IsFalse(waiting.IsCompleted, "the first schema statement waits for the DDL lock of the other node's transaction");
+
+            // The publish waits for every live node, so the reader's node holds the new table when this returns.
+            await holderNode.Database!.Transactions.CommitAsync(holder);
+
+            string code = await RefusalCode(() => waiting.WaitAsync(TimeSpan.FromSeconds(60)), "ALTER TABLE base ADD COLUMN late");
+            Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, code);
+        }
+        finally
+        {
+            await follower.Database!.Transactions.RollbackIfNotCompletedAsync(reader);
+            await holderNode.Database!.Transactions.RollbackIfNotCompletedAsync(holder);
+        }
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            List<string> columns = node.Database!.Schema.Tables["base"].Columns!.Select(c => c.Name).ToList();
+            CollectionAssert.Contains(columns, "held", $"node {node.Index} holds the committed column");
+            CollectionAssert.DoesNotContain(columns, "late", $"node {node.Index} holds no column of the refused transaction");
+        }
+    }
+
+    /// <summary>
+    /// A transaction on a follower reads a view and then replaces it. A transaction on another node reads
+    /// the same view, replaces it and commits first. The follower's first schema statement must be refused
+    /// on its own node, whether it ran after that commit or waited for the DDL lock of that transaction:
+    /// its new body would drop the change the other transaction committed.
+    /// </summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FirstSchemaStatement_IsRefused_WhenAnotherNodeReplacedAViewItRead(bool waitsForTheDdlLock)
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        string db = cluster.NextSchemaLogDatabaseName();
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
+
+        await AutocommitAsync(leader, db, "CREATE VIEW chain AS SELECT 'a' AS l", ddl: true);
+        await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        KvTransaction reader = await BeginSessionAsync(follower);
+        KvTransaction holder = await BeginSessionAsync(leader);
+
+        try
+        {
+            Assert.AreEqual("a", await ReadListAsync(follower, reader, db));
+            Assert.AreEqual("a", await ReadListAsync(leader, holder, db));
+
+            await Ddl(leader, holder, db, "COMMENT ON TABLE base IS 'holder'");
+            await Ddl(leader, holder, db, "CREATE OR REPLACE VIEW chain AS SELECT 'a,holder' AS l");
+
+            Task first;
+
+            if (waitsForTheDdlLock)
+            {
+                first = Task.Run(() => Ddl(follower, reader, db, "COMMENT ON TABLE base IS 'reader'"));
+
+                await Task.Delay(500);
+                Assert.IsFalse(first.IsCompleted, "the first schema statement waits for the DDL lock of the other node's transaction");
+
+                // The publish waits for every live node, so the reader's node holds the new view when this returns.
+                await leader.Database!.Transactions.CommitAsync(holder);
+            }
+            else
+            {
+                await leader.Database!.Transactions.CommitAsync(holder);
+
+                first = Ddl(follower, reader, db, "COMMENT ON TABLE base IS 'reader'");
+            }
+
+            string code = await RefusalCode(() => first.WaitAsync(TimeSpan.FromSeconds(60)), "COMMENT ON TABLE base");
+            Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, code);
+        }
+        finally
+        {
+            await follower.Database!.Transactions.RollbackIfNotCompletedAsync(reader);
+            await leader.Database!.Transactions.RollbackIfNotCompletedAsync(holder);
+        }
+
+        // The retry from BEGIN reads the committed list and keeps it.
+        KvTransaction retry = await BeginSessionAsync(follower);
+        try
+        {
+            string? list = await ReadListAsync(follower, retry, db);
+
+            await Ddl(follower, retry, db, "COMMENT ON TABLE base IS 'retry'");
+            await Ddl(follower, retry, db, $"CREATE OR REPLACE VIEW chain AS SELECT '{list},retry' AS l");
+            await follower.Database!.Transactions.CommitAsync(retry);
+        }
+        finally
+        {
+            await follower.Database!.Transactions.RollbackIfNotCompletedAsync(retry);
+        }
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            Assert.AreEqual(
+                "a,holder,retry",
+                (await QueryAsync(node, db, "SELECT l FROM chain")).Single()["l"].StrValue,
+                $"node {node.Index} holds both committed entries");
+    }
+
+    private static async Task<string?> ReadListAsync(InProcessSchemaCluster.Node node, KvTransaction tx, string db)
+    {
+        (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
+            await node.Executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, db, "SELECT l FROM chain", null));
+
+        string? list = null;
+        await foreach (QueryResultRow row in cursor)
+            list = row.Row["l"].StrValue;
+
+        return list;
     }
 }
