@@ -8,6 +8,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs;
@@ -701,6 +702,38 @@ public sealed class TestJoinQueryPlanner : BaseTest
         HashJoinNode join = FindHashJoinNode(plan.Root);
         Assert.AreEqual(HashJoinBuildSide.Right, join.BuildSide,
             "posts (200 rows) < app_users (50 000 rows) → build on right");
+    }
+
+    /// <summary>
+    /// The filter pushed to the right table of a hash join is labeled by that table's role. With
+    /// the smaller app_users on the left as the build, posts is the probe and its filter prints as
+    /// <c>probe-filter=</c>. With the smaller posts on the right as the build, the same filter
+    /// prints as <c>build-filter=</c>.
+    /// </summary>
+    [TestCase(10, 10_000, HashJoinBuildSide.Left, "build=u, probe-filter=p.published = true", "build-filter=")]
+    [TestCase(50_000, 200, HashJoinBuildSide.Right, "build=p, build-filter=p.published = true", "probe-filter=")]
+    public async Task HashJoinRightTableFilter_IsLabeledByBuildSide(
+        int usersRows, int postsRows, HashJoinBuildSide expectedBuildSide, string expectedLabel, string absentLabel)
+    {
+        (DatabaseDescriptor database, BoundSelectQuery bound, QueryTicket ticket, CommandExecutor executor) =
+            await BindJoinQueryWithExecutor(
+                "SELECT u.email, p.title FROM app_users u JOIN posts p ON p.user_id = u.id WHERE p.published = true");
+
+        TableDescriptor usersTable = await database.TableDescriptors["app_users"];
+        TableDescriptor postsTable = await database.TableDescriptors["posts"];
+        executor.Statistics.SeedRowCountForTesting(database, usersTable, usersRows);
+        executor.Statistics.SeedRowCountForTesting(database, postsTable, postsRows);
+
+        QueryPlan plan = new JoinQueryPlanner(Options, executor.Statistics).GetPlan(database, bound, ticket);
+
+        HashJoinNode join = FindHashJoinNode(plan.Root);
+        Assert.AreEqual(expectedBuildSide, join.BuildSide);
+        Assert.IsNotNull(join.BuildExecutionFilter, "p.published = true is pushed to the posts scan");
+
+        string rendered = PlanRenderer.Render(plan);
+        string joinLine = rendered.Split('\n').Single(line => line.TrimStart().StartsWith("hash-join(", StringComparison.Ordinal));
+        Assert.That(joinLine, Does.Contain(expectedLabel), rendered);
+        Assert.That(joinLine, Does.Not.Contain(absentLabel), rendered);
     }
 
     [Test]

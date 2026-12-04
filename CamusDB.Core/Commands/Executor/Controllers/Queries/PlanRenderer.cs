@@ -394,16 +394,23 @@ public static class PlanRenderer
             ? $"({RenderExpr(expression)})"
             : keys[index];
 
+    /// <summary>
+    /// Renders a hash join line. <see cref="HashJoinNode.BuildExecutionFilter"/> always filters the
+    /// right table, which is the build side for a right build and the probe side for a left build.
+    /// The label follows that role (<c>build-filter=</c> or <c>probe-filter=</c>) so it agrees with
+    /// the <c>build=</c> alias printed before it.
+    /// </summary>
     private static string RenderHashJoin(HashJoinNode node)
     {
         string keys = string.Join(", ", node.ProbeKeyColumns.Select((p, i) =>
             $"{RenderKey(node.ProbeKeyColumns, i)}={RenderKey(node.BuildKeyColumns, i)}"));
-        string build = node.BuildSide == HashJoinBuildSide.Left
+        bool buildIsLeft = node.BuildSide == HashJoinBuildSide.Left;
+        string build = buildIsLeft
             ? ResolveNodeAlias(node.Input) ?? node.BuildSource.Alias
             : node.BuildSource.Alias;
         string detail = $"on={keys}, build={build}";
         if (node.BuildExecutionFilter is not null)
-            detail += $", build-filter={RenderExpr(node.BuildExecutionFilter)}";
+            detail += $", {(buildIsLeft ? "probe-filter" : "build-filter")}={RenderExpr(node.BuildExecutionFilter)}";
         detail += RenderRightInput(node.RightPhysicalNode);
         detail += RenderJoinKind(node.Kind);
         return $"hash-join({detail})";

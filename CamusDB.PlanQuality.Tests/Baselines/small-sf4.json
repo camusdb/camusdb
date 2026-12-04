@@ -41,7 +41,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
-        "hash-join(on=ci.id=city_id, build=ci, build-filter=c.credit > 4500)",
+        "hash-join(on=ci.id=city_id, build=ci, probe-filter=c.credit > 4500)",
         "table-scan(table=cities)"
       ]
     },
@@ -209,7 +209,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
-        "hash-join(on=p.id=product_id, build=r, build-filter=r.stars = 5)",
+        "hash-join(on=p.id=product_id, build=r, probe-filter=r.stars = 5)",
         "index-nested-loop-join(on=b.id = p.brand_id, index=products_brand_idx, left=b.id, right=brand_id, probe-batches=1)",
         "table-scan(table=brands)"
       ]
@@ -1184,7 +1184,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
-        "hash-join(on=st.id=store_id, build=st, build-filter=x.n > 100)",
+        "hash-join(on=st.id=store_id, build=st, probe-filter=x.n > 100)",
         "derived-table-scan(alias=x)",
         "project",
         "aggregate(group=[store_id], aggs=[count(*)], streaming: true)",
