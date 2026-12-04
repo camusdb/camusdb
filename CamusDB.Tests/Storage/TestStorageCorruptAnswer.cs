@@ -117,7 +117,7 @@ public sealed class TestStorageCorruptAnswer
             () =>
             {
                 calls++;
-                return Task.FromResult((KeyValueResponseType.StorageCorrupt, 0L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.StorageCorrupt, 0L, HLCTimestamp.Zero));
             },
             CancellationToken.None))!;
 

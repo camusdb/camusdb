@@ -521,7 +521,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 () => kahuna.LocateAndTrySetKeyValue(
                     HLCTimestamp.Zero, GenerationKey, GenerationMarker, null, -1,
                     KeyValueFlags.Set, 0, KeyValueDurability.Persistent, CancellationToken.None),
-                r => r.Item1 is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication,
+                r => r.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication,
                 ValueStopwatch.StartNew()
             ).ConfigureAwait(false);
 

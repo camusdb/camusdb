@@ -271,7 +271,7 @@ internal sealed class TestFenceLease : BaseTest
     {
         public int RefuseSets;
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -279,7 +279,7 @@ internal sealed class TestFenceLease : BaseTest
             if (RefuseSets > 0 && key.Contains("drop-intent", StringComparison.Ordinal))
             {
                 RefuseSets--;
-                return Task.FromResult((KeyValueResponseType.NotSet, -1L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.NotSet, -1L, HLCTimestamp.Zero));
             }
 
             return base.LocateAndTrySetKeyValue(transactionId, key, value, compareValue, compareRevision,
@@ -296,7 +296,7 @@ internal sealed class TestFenceLease : BaseTest
     {
         public int InjectSetFaults;
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -304,7 +304,7 @@ internal sealed class TestFenceLease : BaseTest
             if (InjectSetFaults > 0 && key.Contains("drop-intent", StringComparison.Ordinal))
             {
                 InjectSetFaults--;
-                return Task.FromResult((KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
             }
 
             return base.LocateAndTrySetKeyValue(transactionId, key, value, compareValue, compareRevision,

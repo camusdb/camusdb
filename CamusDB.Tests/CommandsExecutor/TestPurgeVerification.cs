@@ -47,7 +47,7 @@ internal sealed class TestPurgeVerification : SharedNodeBaseTest
         private readonly string failPrefix;
         public FailDeleteKahuna(IKahuna inner, string failPrefix) : base(inner) => this.failPrefix = failPrefix;
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
             HLCTimestamp transactionId, string key, KeyValueDurability durability, CancellationToken cancellationToken,
             string coordinatorKey = "", TransactionOperationId operationId = default)
         {

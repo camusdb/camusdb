@@ -102,9 +102,9 @@
 
   <ItemGroup>
     <PackageReference Include="K4os.Compression.LZ4" Version="1.3.8" />
-    <PackageReference Include="Kahuna.Core" Version="1.19.3" />
+    <PackageReference Include="Kahuna.Core" Version="1.20.1" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" />
-    <PackageReference Include="System.IO.Hashing" Version="10.0.14" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.15" />
     <PackageReference Include="System.Formats.Cbor" Version="10.0.15" />
     <!-- Build-time tools: Gppg.Modern generates the SQL parser and adds its runtime
          (ShiftReduceParserCode.cs) to the build; YaccLexTools.Gplex generates the scanner. -->

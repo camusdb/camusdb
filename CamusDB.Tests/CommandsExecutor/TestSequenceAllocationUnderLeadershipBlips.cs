@@ -233,7 +233,7 @@ internal sealed class TestSequenceAllocationUnderLeadershipBlips : BaseTest
             Volatile.Write(ref blips, count);
         }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue,
             long compareRevision, KeyValueFlags flags, int expiresMs, KeyValueDurability durability,
             CancellationToken cancellationToken, long routedGeneration = 0,
@@ -247,7 +247,7 @@ internal sealed class TestSequenceAllocationUnderLeadershipBlips : BaseTest
             Interlocked.Increment(ref SetCalls);
 
             if (Interlocked.Decrement(ref blips) >= 0)
-                return Task.FromResult((KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero));
 
             return base.LocateAndTrySetKeyValue(
                 transactionId, key, value, compareValue, compareRevision, flags, expiresMs,

@@ -73,7 +73,7 @@ public sealed class TestKahunaRetryPolicyTransport
             {
                 if (++calls == 1)
                     throw LeaderRefused();
-                return Task.FromResult((KeyValueResponseType.Set, 42L, stamped));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.Set, 42L, stamped));
             },
             CancellationToken.None);
 

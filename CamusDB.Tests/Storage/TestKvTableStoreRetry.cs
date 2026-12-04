@@ -182,25 +182,25 @@ public sealed class TestKvTableStoreRetry
         }
 
         // ---- intercepted: single-key set ----
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp txId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken ct, long routedGeneration = 0,
             string coordinatorKey = "", TransactionOperationId operationId = default)
         {
             if (InjectSetKeyValueFaults-- > 0)
-                return Task.FromResult((KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
             if (InjectSetKeyValueLagFaults-- > 0)
-                return Task.FromResult((KeyValueResponseType.WaitingForReplication, -1L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.WaitingForReplication, -1L, HLCTimestamp.Zero));
             return inner.LocateAndTrySetKeyValue(txId, key, value, compareValue, compareRevision, flags, expiresMs, durability, ct, routedGeneration, coordinatorKey, operationId);
         }
 
         // ---- intercepted: single-key delete ----
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
             HLCTimestamp txId, string key, KeyValueDurability durability, CancellationToken ct,
             string coordinatorKey = "", TransactionOperationId operationId = default)
         {
             if (InjectDeleteKeyValueFaults-- > 0)
-                return Task.FromResult((KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, -1L, HLCTimestamp.Zero));
             return inner.LocateAndTryDeleteKeyValue(txId, key, durability, ct, coordinatorKey, operationId);
         }
 

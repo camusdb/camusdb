@@ -433,30 +433,28 @@ internal sealed class KahunaRetryPolicy
     /// <summary>
     /// Retries a Kahuna set/delete call that returns <see cref="KeyValueResponseType.MustRetry"/>.
     /// </summary>
-    internal static async Task<(KeyValueResponseType, long, HLCTimestamp)> RetryOnMustRetry(
-        Func<Task<(KeyValueResponseType, long, HLCTimestamp)>> fn,
+    internal static async Task<KeyValueWriteAnswer> RetryOnMustRetry(
+        Func<Task<KeyValueWriteAnswer>> fn,
         CancellationToken ct)
     {
-        KeyValueResponseType type;
-        long revision;
-        HLCTimestamp ts;
+        KeyValueWriteAnswer answer;
         int retries = 0;
         long deadline = TransientRetryDeadlineTicks();
 
         do
         {
-            (type, revision, ts) = await InvokeOrTransient(fn, (KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero), ct).ConfigureAwait(false);
-            if (type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication)
+            answer = await InvokeOrTransient(fn, new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero), ct).ConfigureAwait(false);
+            if (answer.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication)
             {
                 ServerDiagnostics.AddKvRetryWait("mustretry_2583");
                 await Task.Delay(RetryDelayMs(retries), ct).ConfigureAwait(false);
             }
         }
-        while (type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication && MayRetryTransient(ref retries, deadline));
+        while (answer.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication && MayRetryTransient(ref retries, deadline));
 
-        ThrowIfReadRefused(type);
+        ThrowIfReadRefused(answer.Type);
 
-        return (type, revision, ts);
+        return answer;
     }
 
     /// <summary>
@@ -495,40 +493,43 @@ internal sealed class KahunaRetryPolicy
     /// <see cref="CamusDBOptions.LockWaitDeadlineMs"/> instead of after the full retry budget.
     /// A <see cref="KeyValueResponseType.WaitingForReplication"/> answer is a wait on the store, not
     /// on another transaction, and runs on the replication-wait deadline instead, with no attempt cap.
+    /// The record anchor of every answer, a <c>MustRetry</c> included, is folded onto
+    /// <paramref name="tx"/> (<see cref="KvTransaction.CaptureRecordAnchor"/>), so a commit or a rollback
+    /// sent after the node of the coordinator session is lost still reaches the transaction's record,
+    /// even when that node died before the close answered.
     /// </summary>
-    internal async Task<(KeyValueResponseType, long, HLCTimestamp)> RetryOnMustRetryLocked(
+    internal async Task<KeyValueWriteAnswer> RetryOnMustRetryLocked(
         KvTransaction? tx,
         string operation,
         string key,
-        Func<Task<(KeyValueResponseType, long, HLCTimestamp)>> fn,
+        Func<Task<KeyValueWriteAnswer>> fn,
         CancellationToken ct)
     {
         long deadline = LockWaitDeadlineTicks();
         long replicationDeadline = ReplicationWaitDeadlineTicks();
-        KeyValueResponseType type;
-        long revision;
-        HLCTimestamp ts;
+        KeyValueWriteAnswer answer;
         int retries = 0;
         int rounds = 0;
 
         do
         {
-            (type, revision, ts) = await InvokeOrTransient(fn, (KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero), ct).ConfigureAwait(false);
-            if (type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication)
+            answer = await InvokeOrTransient(fn, new KeyValueWriteAnswer(KeyValueResponseType.MustRetry, 0L, HLCTimestamp.Zero), ct).ConfigureAwait(false);
+            tx?.CaptureRecordAnchor(answer.RecordAnchorKey);
+            if (answer.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication)
             {
-                ThrowIfTransientDeadlinePassed(tx, operation, key, type, deadline, replicationDeadline);
+                ThrowIfTransientDeadlinePassed(tx, operation, key, answer.Type, deadline, replicationDeadline);
                 ServerDiagnostics.AddKvRetryWait("mustretry_locked_2831");
                 await Task.Delay(RetryDelayMs(rounds++), ct).ConfigureAwait(false);
             }
         }
         // A lag answer spends no attempt of the budget: its loop is bounded by the replication-wait
         // deadline alone, and the backoff keeps growing on its own round counter up to the cap.
-        while (type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication
-               && (type == KeyValueResponseType.WaitingForReplication || ++retries < MaxKahunaRetries));
+        while (answer.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication
+               && (answer.Type == KeyValueResponseType.WaitingForReplication || ++retries < MaxKahunaRetries));
 
-        ThrowIfReadRefused(type);
+        ThrowIfReadRefused(answer.Type);
 
-        return (type, revision, ts);
+        return answer;
     }
 
     /// <summary>
@@ -593,11 +594,11 @@ internal sealed class KahunaRetryPolicy
     /// Deadline-aware set/delete retry that also registers the operation with the transaction
     /// coordinator. See the class summary for why the operation id is minted once and reused.
     /// </summary>
-    internal Task<(KeyValueResponseType, long, HLCTimestamp)> RetryOnMustRetryRegistered(
+    internal Task<KeyValueWriteAnswer> RetryOnMustRetryRegistered(
         KvTransaction tx,
         string operation,
         string key,
-        Func<string, TransactionOperationId, Task<(KeyValueResponseType, long, HLCTimestamp)>> fn,
+        Func<string, TransactionOperationId, Task<KeyValueWriteAnswer>> fn,
         CancellationToken ct)
     {
         TransactionOperationId operationId = TransactionOperationId.NewRandom();

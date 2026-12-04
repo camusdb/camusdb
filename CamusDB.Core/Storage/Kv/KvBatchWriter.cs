@@ -1415,6 +1415,10 @@ internal sealed class KvBatchWriter
             {
                 string key = resp.Key ?? "";
 
+                // Every item carries the same record anchor once the transaction has one, a MustRetry
+                // included; fold it onto the handle as the single-key writes do (RetryOnMustRetryLocked).
+                tx.CaptureRecordAnchor(resp.RecordAnchorKey);
+
                 switch (resp.Type)
                 {
                     case KeyValueResponseType.Set:
@@ -1590,6 +1594,8 @@ internal sealed class KvBatchWriter
             foreach (KahunaDeleteKeyValueResponseItem resp in responses ?? [])
             {
                 string key = resp.Key ?? "";
+
+                tx.CaptureRecordAnchor(resp.RecordAnchorKey);
 
                 switch (resp.Type)
                 {

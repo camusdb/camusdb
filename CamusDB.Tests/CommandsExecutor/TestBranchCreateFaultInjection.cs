@@ -66,7 +66,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
                 cancellationToken, coordinatorKey, operationId, readMode, intentWait);
         }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
             HLCTimestamp transactionId, string key, KeyValueDurability durability,
             CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
         {
@@ -120,7 +120,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
     {
         public FenceAcquireThrowsKahuna(IKahuna inner) : base(inner) { }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -309,7 +309,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
 
         public GenerationWriteThrowsKahuna(IKahuna inner) : base(inner) { }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -555,7 +555,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
 
         public void Resume() => resume.TrySetResult();
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -870,7 +870,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
         /// <summary>How many branch meta deletes were refused; proves the purge was attempted, not skipped.</summary>
         public int MetaDeleteAttempts => Volatile.Read(ref metaDeleteAttempts);
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTrySetKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
             KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
             long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
@@ -896,7 +896,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
                 cancellationToken, coordinatorKey, operationId, readMode, intentWait);
         }
 
-        public override Task<(KeyValueResponseType, long, HLCTimestamp)> LocateAndTryDeleteKeyValue(
+        public override Task<KeyValueWriteAnswer> LocateAndTryDeleteKeyValue(
             HLCTimestamp transactionId, string key, KeyValueDurability durability,
             CancellationToken cancellationToken, string coordinatorKey = "", TransactionOperationId operationId = default)
         {
@@ -906,7 +906,7 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
                 Interlocked.Increment(ref metaDeleteAttempts);
                 if (throwOnDelete)
                     throw new InvalidOperationException("injected branch meta delete failure");
-                return Task.FromResult((KeyValueResponseType.Errored, 0L, HLCTimestamp.Zero));
+                return Task.FromResult(new KeyValueWriteAnswer(KeyValueResponseType.Errored, 0L, HLCTimestamp.Zero));
             }
 
             return base.LocateAndTryDeleteKeyValue(transactionId, key, durability, cancellationToken, coordinatorKey, operationId);

@@ -333,7 +333,6 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
     /// completed while the scan read a page. With the data in memory the counts never differ.</para>
     /// </summary>
     [Test]
-    [Explicit("Fails with the pinned Kahuna package: a read of the storage engine takes the queued writes after the disk page, and a flush between the two hides a committed write.")]
     public async Task IndexAndRowCountsOfOneStatementAgreeWhileLeadershipMoves()
     {
         const int rows = 3000;
