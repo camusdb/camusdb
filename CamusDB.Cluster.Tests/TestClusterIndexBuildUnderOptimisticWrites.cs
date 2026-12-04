@@ -9,6 +9,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -321,6 +322,148 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
     }
 
     /// <summary>
+    /// An autocommit statement counts the entries of an index and the rows of its table at one snapshot,
+    /// while transfers change the indexed column from every node and the leadership of every partition
+    /// moves between the nodes. The two counts must be equal in every answer.
+    ///
+    /// <para>The nodes keep their data on disk, as a server does. A newly promoted leader holds none of
+    /// the rows it applied as a follower in memory, so it reads them from its storage engine and from the
+    /// writes still queued for that engine. A scan of such a leader returned an index entry that was
+    /// deleted up to a second earlier, or missed one written that recently, when a flush of the queue
+    /// completed while the scan read a page. With the data in memory the counts never differ.</para>
+    /// </summary>
+    [Test]
+    [Explicit("Fails with the pinned Kahuna package: a read of the storage engine takes the queued writes after the disk page, and a flush between the two hides a committed write.")]
+    public async Task IndexAndRowCountsOfOneStatementAgreeWhileLeadershipMoves()
+    {
+        const int rows = 3000;
+
+        CamusDBOptions options = CamusDBOptions.Default with
+        {
+            DefaultTransactionLocking = KeyValueTransactionLocking.Optimistic,
+            DefaultIsolationLevel = CamusIsolationLevel.ReadCommitted,
+        };
+
+        string dataRoot = Path.Combine(Path.GetTempPath(), "camusdb-index-count-" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            await using InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
+                nodeCount: 3, wireLeaderForwarder: true, options: options,
+                configureNode: node =>
+                {
+                    string data = Path.Combine(dataRoot, $"node{node.NodeId}");
+
+                    node.Storage = "rocksdb";
+                    node.StoragePath = Path.Combine(data, "kv");
+                    node.WalStorage = "rocksdb";
+                    node.WalPath = Path.Combine(data, "wal");
+
+                    Directory.CreateDirectory(node.StoragePath);
+                    Directory.CreateDirectory(node.WalPath);
+                });
+
+            string db = cluster.NextSchemaLogDatabaseName();
+            await cluster.OpenDatabaseOnAllNodesAsync(db);
+            await SeedAsync(cluster, db, rows);
+
+            InProcessSchemaCluster.Node schemaLeader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+            await DdlAsync(schemaLeader, db, "CREATE INDEX acct_balance ON accounts (balance)");
+            await cluster.WaitForSchemaConvergenceAsync(db, schemaLeader.Database!.Schema.SchemaVersion, timeout: TimeSpan.FromSeconds(60));
+
+            ConcurrentDictionary<long, long> applied = new();
+            ConcurrentDictionary<long, int> unresolved = new();
+            ConcurrentDictionary<string, int> refusals = new();
+            ConcurrentQueue<string> mismatches = new();
+            int reads = 0, moves = 0;
+            using CancellationTokenSource stop = new();
+            Stopwatch clock = Stopwatch.StartNew();
+
+            List<Task> work = [];
+            foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            {
+                for (int w = 0; w < WritersPerNode; w++)
+                {
+                    int seed = node.Index * 100 + w;
+                    work.Add(Task.Run(() => WriteUntilStopped(node, db, seed, applied, unresolved, refusals, stop.Token, rows)));
+                }
+
+                work.Add(Task.Run(async () =>
+                {
+                    while (!stop.IsCancellationRequested)
+                    {
+                        double sent = clock.Elapsed.TotalSeconds;
+
+                        try
+                        {
+                            QueryResultRow answer = (await AutocommitRowsAsync(node, db,
+                                "SELECT (SELECT COUNT(*) FROM accounts@{FORCE_INDEX=acct_balance} WHERE balance > 0) AS entries, (SELECT COUNT(*) FROM accounts) AS n"))[0];
+                            long entries = answer.Row["entries"].LongValue, n = answer.Row["n"].LongValue;
+
+                            Interlocked.Increment(ref reads);
+                            if (entries != rows || n != rows)
+                                mismatches.Enqueue($"node {node.Index}, sent {sent:F3} s, answered {clock.Elapsed.TotalSeconds:F3} s: {entries} entries for {n} rows");
+                        }
+                        catch (CamusDBException ex) when (SerializableRetryHelper.IsRetryable(ex))
+                        {
+                            // A read that a leadership move refused is sent again.
+                        }
+                    }
+                }));
+            }
+
+            work.Add(Task.Run(async () =>
+            {
+                // Each turn moves every partition to the next node, or to the one after it, so every node
+                // leads in turn and a node is promoted again soon after it lost a leadership.
+                for (int turn = 1; !stop.IsCancellationRequested; turn++)
+                {
+                    await Task.Delay(700);
+
+                    foreach (Kommander.System.RaftPartitionRange range in cluster.Nodes[0].Kahuna.Raft.GetPartitionMap())
+                    {
+                        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+                        {
+                            if (!await node.Kahuna.Raft.AmILeaderQuick(range.PartitionId))
+                                continue;
+
+                            InProcessSchemaCluster.Node target = cluster.Nodes[(node.Index + 1 + turn % 2) % cluster.Nodes.Length];
+
+                            try
+                            {
+                                await node.Kahuna.Raft.TransferLeadershipAsync(range.PartitionId, target.Kahuna.Raft.GetLocalEndpoint());
+                                Interlocked.Increment(ref moves);
+                            }
+                            catch (Exception)
+                            {
+                                // A move that is refused is tried again on the next turn.
+                            }
+
+                            break;
+                        }
+                    }
+                }
+            }));
+
+            await Task.Delay(TimeSpan.FromSeconds(20));
+            stop.Cancel();
+            await Task.WhenAll(work);
+
+            TestContext.Progress.WriteLine($"reads {reads}, leadership moves {moves}, updates {applied.Values.Sum(Math.Abs)}, refusals {string.Join(", ", refusals.Select(kv => $"{kv.Key}={kv.Value}"))}");
+
+            Assert.That(reads, Is.GreaterThan(100), "the readers must have run");
+            Assert.That(moves, Is.GreaterThan(10), "the leadership must have moved");
+            Assert.That(applied.Values.Sum(Math.Abs), Is.GreaterThan(0), "the writers must have run");
+            Assert.That(mismatches, Is.Empty);
+        }
+        finally
+        {
+            if (Directory.Exists(dataRoot))
+                Directory.Delete(dataRoot, recursive: true);
+        }
+    }
+
+    /// <summary>
     /// Alternates single-row increments and two-row transfers between random rows, one transaction at a
     /// time, until stopped. A retryable refusal is run again; a commit whose outcome is unknown is
     /// counted as possibly applied, on both rows of a transfer.
@@ -328,7 +471,7 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
     private static async Task WriteUntilStopped(
         InProcessSchemaCluster.Node node, string db, int seed,
         ConcurrentDictionary<long, long> applied, ConcurrentDictionary<long, int> unresolved,
-        ConcurrentDictionary<string, int> refusals, CancellationToken stop)
+        ConcurrentDictionary<string, int> refusals, CancellationToken stop, int rows = Rows)
     {
         Random random = new(seed);
         bool transfer = false;
@@ -336,8 +479,8 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
         while (!stop.IsCancellationRequested)
         {
             transfer = !transfer;
-            long a = random.Next(1, Rows + 1);
-            long b = random.Next(1, Rows + 1);
+            long a = random.Next(1, rows + 1);
+            long b = random.Next(1, rows + 1);
             if (transfer && a == b)
                 continue;
 
@@ -385,7 +528,7 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
         }
     }
 
-    private static async Task SeedAsync(InProcessSchemaCluster cluster, string db)
+    private static async Task SeedAsync(InProcessSchemaCluster cluster, string db, int rows = Rows)
     {
         long version = 0;
 
@@ -394,9 +537,9 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
             await DdlAsync(leader, db, "CREATE TABLE accounts (id INT64 PRIMARY KEY NOT NULL, balance INT64 NOT NULL, version INT64 NOT NULL)");
 
             const int rowsPerStatement = 200;
-            for (int start = 1; start <= Rows; start += rowsPerStatement)
+            for (int start = 1; start <= rows; start += rowsPerStatement)
             {
-                int end = Math.Min(Rows, start + rowsPerStatement - 1);
+                int end = Math.Min(rows, start + rowsPerStatement - 1);
                 string values = string.Join(", ", Enumerable.Range(start, end - start + 1).Select(i => $"({i}, {SeedBalance + i}, 0)"));
                 await DmlAsync(leader, db, "INSERT INTO accounts (id, balance, version) VALUES " + values);
             }
@@ -441,6 +584,21 @@ public sealed class TestClusterIndexBuildUnderOptimisticWrites
         {
             await node.Database.Transactions.RollbackIfNotCompletedAsync(tx);
         }
+    }
+
+    /// <summary>
+    /// Runs a SELECT as an autocommit statement does: every read of it is served as of one local
+    /// timestamp, with no transaction on the store.
+    /// </summary>
+    private static async Task<List<QueryResultRow>> AutocommitRowsAsync(InProcessSchemaCluster.Node node, string db, string sql)
+    {
+        KvTransaction tx = node.Database!.Transactions.BeginReadOnly();
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await node.Executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, db, sql, null));
+
+        List<QueryResultRow> rows = [];
+        await foreach (QueryResultRow row in cursor)
+            rows.Add(row);
+        return rows;
     }
 
     private static async Task<List<long>> IdsAsync(InProcessSchemaCluster.Node node, string db, string sql)
