@@ -331,7 +331,9 @@ internal sealed class NodeSchemaLease
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        logger?.LogDebug(ex, "The schema lease {Resource} could not be extended; trying again", resource);
+                        if (logger?.IsEnabled(LogLevel.Debug) == true)
+                            logger.LogDebug(ex, "The schema lease {Resource} could not be extended; trying again", resource);
+
                         type = LockResponseType.MustRetry;
                     }
 
@@ -388,7 +390,8 @@ internal sealed class NodeSchemaLease
         }
         catch (Exception ex)
         {
-            logger?.LogDebug(ex, "The schema lease {Resource} could not be freed; it runs out by itself", resource);
+            if (logger?.IsEnabled(LogLevel.Debug) == true)
+                logger.LogDebug(ex, "The schema lease {Resource} could not be freed; it runs out by itself", resource);
         }
     }
 }

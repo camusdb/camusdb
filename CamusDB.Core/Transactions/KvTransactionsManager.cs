@@ -63,6 +63,15 @@ public sealed class KvTransactionsManager : IDisposable
     internal void ApplyOptions(CamusDBOptions next) => options = next;
     private readonly ILogger logger;
 
+    /// <summary>
+    /// Receives the per-transaction "committed" / "rolled back" Debug lines. Every transaction writes
+    /// one, including the read-only scan transactions of background work such as the TTL sweep, so
+    /// these lines go to their own category (<c>CamusDB.Core.Transactions.KvTransactionsManager</c>
+    /// when the host supplies it) and an operator can keep the rest of the engine's Debug output
+    /// without them. Falls back to the main logger when no dedicated one is supplied.
+    /// </summary>
+    private readonly ILogger lifecycleLogger;
+
     // Bounded back-off for opening a Kahuna transaction while a partition leader is still being
     // elected / catching up (transient MustRetry / WaitingForReplication). 32 attempts at 25 ms
     // covers ~0.8s of node warmup, enough to absorb the startup race that background bootstrap work
@@ -138,13 +147,15 @@ public sealed class KvTransactionsManager : IDisposable
         Func<Kommander.Time.HLCTimestamp?, Kommander.Time.HLCTimestamp>? mintLocalT = null,
         ILogger<ICamusDB>? logger = null,
         IQueryResultCache? cache = null,
-        DiskSpaceMonitor? diskSpace = null)
+        DiskSpaceMonitor? diskSpace = null,
+        ILogger<KvTransactionsManager>? lifecycleLogger = null)
     {
         ArgumentNullException.ThrowIfNull(kahuna);
         this.kahuna = kahuna;
         this.options = options;
         this.mintLocalT = mintLocalT;
         this.logger = logger ?? NullLogger<ICamusDB>.Instance;
+        this.lifecycleLogger = lifecycleLogger ?? this.logger;
         _cache = cache;
         this.diskSpace = diskSpace ?? new DiskSpaceMonitor(options.DataDirectory, this.logger);
     }
@@ -1341,8 +1352,8 @@ public sealed class KvTransactionsManager : IDisposable
                 );
 
                 Diagnostics.ServerDiagnostics.RecordStagedMutations(tx.MutationCount);
-                if (logger.IsEnabled(LogLevel.Debug))
-                    Log.LogTransactionFinalized(logger, "committed", tx.UniqueId, (long)committedElapsedMs);
+                if (lifecycleLogger.IsEnabled(LogLevel.Debug))
+                    Log.LogTransactionFinalized(lifecycleLogger, "committed", tx.UniqueId, (long)committedElapsedMs);
 
                 // Gate: bump generation, evict stale entries, clear in-flight mark — all inside
                 // the gate's write lock so no concurrent publish can insert a stale entry.
@@ -1905,10 +1916,10 @@ public sealed class KvTransactionsManager : IDisposable
         // will never know it, so re-issuing the same rollback can only repeat the same answer.
         tx.Status = KvTransactionStatus.RolledBack;
 
-        if (logger.IsEnabled(LogLevel.Debug))
+        if (lifecycleLogger.IsEnabled(LogLevel.Debug))
         {
             long elapsedMs = rollbackTimer.GetElapsedMilliseconds();
-            Log.LogTransactionFinalized(logger, "rolled back", tx.UniqueId, elapsedMs);
+            Log.LogTransactionFinalized(lifecycleLogger, "rolled back", tx.UniqueId, elapsedMs);
         }
 
         Untrack(tx);

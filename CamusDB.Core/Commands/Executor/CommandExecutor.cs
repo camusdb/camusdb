@@ -509,7 +509,8 @@ public sealed class CommandExecutor : IAsyncDisposable
         ClusterSettingsService? clusterSettings = null,
         IQueryFragmentTransport? fragmentTransport = null,
         Diagnostics.IClusterActivityTransport? activityTransport = null,
-        Storage.DiskSpaceMonitor? diskSpace = null)
+        Storage.DiskSpaceMonitor? diskSpace = null,
+        ILogger<KvTransactionsManager>? transactionLogger = null)
     {
         this.validator = validator;
         this.catalogs = catalogs;
@@ -568,7 +569,8 @@ public sealed class CommandExecutor : IAsyncDisposable
             isClusterMode, 
             cache,
             statisticsManager.EvictTableStats,
-            DiskSpace
+            DiskSpace,
+            transactionLogger
         );
         databaseCloser = new(databaseDescriptors, logger);
         databaseEvictor = new(databaseDescriptors, statisticsManager, logger, options.DatabaseIdleEvictionMs);
