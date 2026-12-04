@@ -174,7 +174,9 @@ internal sealed class SchemaLeaseFencer
         }
         catch (Exception ex)
         {
-            logger?.LogDebug(ex, "The schema lease lock {Resource} could not be asked for", resource);
+            if (logger?.IsEnabled(LogLevel.Debug) == true)
+                logger.LogDebug(ex, "The schema lease lock {Resource} could not be asked for", resource);
+
             return false;
         }
     }
@@ -189,7 +191,8 @@ internal sealed class SchemaLeaseFencer
         }
         catch (Exception ex)
         {
-            logger?.LogDebug(ex, "The fence {Resource} could not be freed; it runs out by itself", resource);
+            if (logger?.IsEnabled(LogLevel.Debug) == true)
+                logger.LogDebug(ex, "The fence {Resource} could not be freed; it runs out by itself", resource);
         }
     }
 }

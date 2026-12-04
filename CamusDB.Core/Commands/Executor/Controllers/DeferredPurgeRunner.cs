@@ -302,9 +302,11 @@ internal sealed class DeferredPurgeRunner : IAsyncDisposable
 
             if (record.Kind != DeferredPurgeKind.SequenceCounter && !await EveryLiveNodeAppliedAsync(database, record, ct).ConfigureAwait(false))
             {
-                logger.LogInformation(
-                    "Deferred purge {PurgeId} of {Object} in database {Database} waits for every live node to apply the change that made the data unreachable",
-                    record.PurgeId, ObjectOf(record), database.Name);
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(
+                        "Deferred purge {PurgeId} of {Object} in database {Database} waits for every live node to apply the change that made the data unreachable",
+                        record.PurgeId, ObjectOf(record), database.Name);
+
                 return false;
             }
 
