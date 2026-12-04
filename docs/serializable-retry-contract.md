@@ -128,8 +128,37 @@ for (int attempt = 0; ; attempt++)
 Over HTTP the same rule applies: a `COMMIT`/`ROLLBACK` request that comes back as CADB0509 should be
 re-sent for the same transaction id. Do not turn it into a fresh `BEGIN` + re-run of the statements.
 
-An abandoned transaction left `Finalizing` forever is bounded by the Kahuna session timeout, which
-reclaims the server-side session and releases its locks as the ultimate backstop.
+### The node asks again when the client does not
+
+A client of an autocommit statement has no `COMMIT` to send again, and another client may never do
+it. The node that ran the transaction therefore asks for the outcome itself:
+
+- It waits one second after the client's last attempt, which gives a client that follows the rule
+  above the time to ask first. Then it sends the same request with the same handle, one request per
+  attempt, and pauses between attempts for 250 ms, doubling up to 5 s. It goes on until an attempt
+  returns an outcome.
+- A `COMMIT` sent again after the node ended the transaction returns the commit's causal token when
+  the transaction committed, and the refusal the commit ended with when it did not. No new request
+  goes out for it. A `COMMIT` or `ROLLBACK` that arrives while a request of the node is under way
+  waits for that request.
+- A `ROLLBACK` sent again after the node rolled the transaction back returns at once. A `ROLLBACK`
+  sent after the transaction committed is refused with `CADB0501`: the transaction is committed.
+
+The node sends the request the client asked for: the commit after a `COMMIT`, the rollback after a
+`ROLLBACK`. It rolls back a transaction that the client asked to commit in two cases. The commit
+request never left the node, so nothing can be committed. Or the node's schema lease ran out since the
+transaction planned its writes (see `distributed-schema-architecture.md` §6.2), so the node may not
+let them commit any more. A `COMMIT` sent again then gets `CADB0502` with the reason.
+
+Two orders of requests have a fixed answer:
+
+- **`ROLLBACK` after a `COMMIT` with no outcome.** The commit may have taken effect. If it did, the
+  rollback is refused with `CADB0501` ("is committed") and the transaction is committed. If it did
+  not, the transaction is rolled back.
+- **`COMMIT` after a `ROLLBACK` with no outcome.** Refused with `CADB0501` ("is being rolled back").
+  Send `ROLLBACK` again, or leave it to the node.
+
+Kahuna's session timeout stays the last backstop: it reclaims the session and releases its locks.
 
 ---
 

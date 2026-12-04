@@ -258,6 +258,18 @@ public sealed class KvTransaction
     private bool finalizeAttemptRunning;
     private long finalizeAttemptEndedTicks;
 
+    // The state of a finalize that returned to its client with no outcome, which the node then follows
+    // up (KvTransactionsManager.FollowUpFinalizeAsync). Guarded by trackSync, except the gate, which is
+    // written once under it and read without it.
+    private SemaphoreSlim? finalizeResumeGate;
+    private bool finalizeFollowUpClaimed;
+    private bool commitRequestIssued;
+    private bool rollbackRequested;
+    private bool clientRequestedRollback;
+    private bool endedByNode;
+    private HLCTimestamp nodeCommitToken;
+    private CamusDBException? nodeCommitRefusal;
+
     /// <summary>
     /// True when this transaction was built as a read-only snapshot: the synthetic
     /// <see cref="CreateReadOnly"/> and <see cref="CreateSnapshotReadOnly"/> transactions (identity
@@ -2372,6 +2384,123 @@ public sealed class KvTransaction
         {
             finalizeAttemptRunning = false;
             finalizeAttemptEndedTicks = Environment.TickCount64;
+        }
+    }
+
+    /// <summary>
+    /// The gate that every attempt to finalize this transaction takes once one attempt returned to its
+    /// client with no outcome: the client's later COMMIT or ROLLBACK, and the attempts of the node that
+    /// follows the transaction up. Null until then, so a transaction that finalizes at its first attempt
+    /// takes no gate.
+    /// </summary>
+    internal SemaphoreSlim? FinalizeResumeGate => Volatile.Read(ref finalizeResumeGate);
+
+    /// <summary>
+    /// Creates <see cref="FinalizeResumeGate"/> and claims the follow-up of this transaction for the
+    /// caller. Returns false when a follow-up is claimed already, so one transaction has one.
+    /// </summary>
+    internal bool TryClaimFinalizeFollowUp()
+    {
+        lock (trackSync)
+        {
+            finalizeResumeGate ??= new SemaphoreSlim(1, 1);
+
+            if (finalizeFollowUpClaimed)
+                return false;
+
+            finalizeFollowUpClaimed = true;
+            return true;
+        }
+    }
+
+    /// <summary>Gives the follow-up back, so a later finalize that returns with no outcome starts a new one.</summary>
+    internal void ReleaseFinalizeFollowUp()
+    {
+        lock (trackSync)
+            finalizeFollowUpClaimed = false;
+    }
+
+    /// <summary>
+    /// True from the moment the first commit request of this transaction left the node. Before it, the
+    /// transaction cannot be committed anywhere, and a rollback ends it for sure.
+    /// </summary>
+    internal bool CommitRequestIssued
+    {
+        get { lock (trackSync) return commitRequestIssued; }
+    }
+
+    internal void NoteCommitRequestIssued()
+    {
+        lock (trackSync)
+            commitRequestIssued = true;
+    }
+
+    /// <summary>
+    /// True once a rollback request of this transaction left the node, sent for the client or by the
+    /// node's follow-up. From then on only rollback requests are sent: a commit request could meet a
+    /// transaction that is half rolled back.
+    /// </summary>
+    internal bool RollbackRequested
+    {
+        get { lock (trackSync) return rollbackRequested; }
+    }
+
+    /// <summary>True once the client itself asked for a rollback of this transaction.</summary>
+    internal bool ClientRequestedRollback
+    {
+        get { lock (trackSync) return clientRequestedRollback; }
+    }
+
+    internal void NoteRollbackRequested(bool byClient)
+    {
+        lock (trackSync)
+        {
+            rollbackRequested = true;
+            clientRequestedRollback |= byClient;
+        }
+    }
+
+    /// <summary>
+    /// True when no attempt to finalize this transaction runs and the last one ended at least
+    /// <paramref name="graceMs"/> ago, whatever the client asked for. See
+    /// <see cref="IsCommitLeftWithoutOutcome"/> for the grace.
+    /// </summary>
+    internal bool IsFinalizeLeftWithoutOutcome(long graceMs)
+    {
+        lock (trackSync)
+        {
+            return Status == KvTransactionStatus.Finalizing
+                   && !finalizeAttemptRunning
+                   && Environment.TickCount64 - finalizeAttemptEndedTicks >= graceMs;
+        }
+    }
+
+    /// <summary>
+    /// Records the outcome that the node's follow-up found, for a client that sends COMMIT or ROLLBACK
+    /// again: the causal token of the commit, or the refusal that the commit ended with. A rollback that
+    /// the client asked for needs neither.
+    /// </summary>
+    internal void RecordOutcomeFoundByNode(HLCTimestamp commitToken, CamusDBException? commitRefusal)
+    {
+        lock (trackSync)
+        {
+            endedByNode = true;
+            nodeCommitToken = commitToken;
+            nodeCommitRefusal = commitRefusal;
+        }
+    }
+
+    /// <summary>
+    /// True when the node's follow-up ended this transaction, with what it found for a COMMIT that the
+    /// client sends afterwards (<see cref="RecordOutcomeFoundByNode"/>).
+    /// </summary>
+    internal bool TryGetOutcomeFoundByNode(out HLCTimestamp commitToken, out CamusDBException? commitRefusal)
+    {
+        lock (trackSync)
+        {
+            commitToken = nodeCommitToken;
+            commitRefusal = nodeCommitRefusal;
+            return endedByNode;
         }
     }
 

@@ -852,10 +852,68 @@ public sealed class KvTransactionsManager : IDisposable
     /// commit sets <see cref="KvTransaction.CommitTimestamp"/> from the Kahuna answer, and the token is
     /// above that value. A commit that skips Kahuna (a zero-snapshot transaction, or a Serializable
     /// read-only one) leaves the commit timestamp at zero.</para>
+    ///
+    /// <para>A commit that returns <c>CADB0509</c> has no outcome yet. The node then asks for the outcome
+    /// itself (<see cref="FollowUpFinalizeAsync"/>), and a COMMIT sent again for the same transaction gets
+    /// what the node found: the token when the transaction committed, the refusal when it did not.</para>
     /// </summary>
     public async Task<Kommander.Time.HLCTimestamp> CommitAsync(KvTransaction tx, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tx);
+
+        // Null for a transaction whose every finalize so far ended with an outcome: it takes no gate.
+        if (tx.FinalizeResumeGate is not { } resumeGate)
+            return await CommitAndFollowUpAsync(tx, cancellationToken).ConfigureAwait(false);
+
+        // An earlier finalize returned with no outcome. The node may be asking again right now, and one
+        // request at a time goes out for a transaction.
+        await resumeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (tx.TryGetOutcomeFoundByNode(out Kommander.Time.HLCTimestamp commitToken, out CamusDBException? commitRefusal))
+            {
+                // A publish of the transaction's schema changes that is still owed is completed below.
+                if (tx.Status == KvTransactionStatus.Committed && tx.SchemaChanges is not { PublicationOutstanding: true })
+                    return commitToken;
+
+                if (tx.Status == KvTransactionStatus.RolledBack && commitRefusal is not null)
+                    throw new CamusDBException(commitRefusal.Code, commitRefusal.Message);
+            }
+
+            return await CommitAndFollowUpAsync(tx, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            resumeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// One attempt of the client to commit, and the start of the node's follow-up when the attempt leaves
+    /// the transaction with no outcome: <c>CADB0509</c>, a cancellation, or any other exit that leaves it
+    /// <see cref="KvTransactionStatus.Finalizing"/>.
+    /// </summary>
+    private async Task<Kommander.Time.HLCTimestamp> CommitAndFollowUpAsync(KvTransaction tx, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await CommitCoreAsync(tx, cancellationToken, byNode: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (tx.Status == KvTransactionStatus.Finalizing)
+                StartFinalizeFollowUp(tx);
+        }
+    }
+
+    /// <summary>
+    /// The commit itself (see <see cref="CommitAsync"/>). <paramref name="byNode"/> is true for an attempt
+    /// of the node's follow-up: it sends one request with no retry inside, and it does not count as an
+    /// attempt of the client, so a schema change that waits for the commit still sees it as left by its
+    /// client until it has an outcome.
+    /// </summary>
+    private async Task<Kommander.Time.HLCTimestamp> CommitCoreAsync(KvTransaction tx, CancellationToken cancellationToken, bool byNode)
+    {
 
         // An aborted transaction ends in a rollback whatever the caller asked for, as in PostgreSQL. The
         // refusal then names the statement that aborted it, so a commit that stored nothing is never
@@ -1087,6 +1145,14 @@ public sealed class KvTransactionsManager : IDisposable
                 CamusDBErrorCodes.TransactionAlreadyCompleted,
                 $"Transaction {tx.UniqueId} is being rolled back; retry ROLLBACK on the same transaction");
         }
+        else if (!byNode && tx.RollbackRequested)
+        {
+            // A rollback was asked for and has no outcome yet. The node goes on with it, so a commit
+            // request sent now could meet a transaction that is half rolled back.
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionAlreadyCompleted,
+                $"Transaction {tx.UniqueId} is being rolled back; retry ROLLBACK on the same transaction");
+        }
 
         // Install the finalize fence locally: from here the transaction is no longer Active, so a
         // stray data operation is rejected (see KvTransaction.EnsureSessionStartedAsync), and a
@@ -1094,9 +1160,11 @@ public sealed class KvTransactionsManager : IDisposable
         // terminal value once Kahuna returns one.
         tx.Status = KvTransactionStatus.Finalizing;
 
-        // Also for a commit that resumes: a schema change that waits for this commit sees that an
-        // attempt works on it again.
-        tx.NoteFinalizeAttemptStarted();
+        // Also for a commit that the client resumes: a schema change that waits for this commit sees that
+        // an attempt works on it again. An attempt of the node does not count: it can take as long as the
+        // other node stays out of reach, and the schema change must not wait for that.
+        if (!byNode)
+            tx.NoteFinalizeAttemptStarted();
 
         // Cache invalidation protocol — gate write path.
         // The keys to invalidate are sourced from the coordinator's FROZEN server-owned working set,
@@ -1181,7 +1249,14 @@ public sealed class KvTransactionsManager : IDisposable
                     // The coordinator owns the working set: every confirmed write and exclusive point lock
                     // was folded server-side as the operation completed, so commit supplies only the routing
                     // handle.
+                    // A caller that is gone before the request is sent leaves a transaction that nothing
+                    // was asked to commit: the cache keeps its entries, and the node rolls the
+                    // transaction back when it follows it up. Passing the cancelled token to the call
+                    // would end the same way for the caller, with the request counted as sent.
+                    cancellationToken.ThrowIfCancellationRequested();
+
                     commitRequestIssued = true;
+                    tx.NoteCommitRequestIssued();
                     commitAttempts++;
 
                     Diagnostics.QueryStageProfile.KahunaScope commitCall = Diagnostics.QueryStageProfile.MeasureKahuna(Diagnostics.KahunaCallKind.Commit);
@@ -1204,6 +1279,10 @@ public sealed class KvTransactionsManager : IDisposable
                     tx.CaptureRecordAnchor(anchor);
 
                     if (result != KeyValueResponseType.MustRetry)
+                        break;
+
+                    // The follow-up paces its own attempts, and each one holds the transaction's gate.
+                    if (byNode)
                         break;
 
                     if (!await DelayBeforeFinalizeRetryAsync(attempt, commitTimer, cancellationToken).ConfigureAwait(false))
@@ -1377,7 +1456,8 @@ public sealed class KvTransactionsManager : IDisposable
         {
             // First, before the awaits below: when this attempt leaves the commit without an outcome,
             // the schema changes that wait for it must learn that nothing works on it any more.
-            tx.NoteFinalizeAttemptEnded();
+            if (!byNode)
+                tx.NoteFinalizeAttemptEnded();
 
             // Safety net: if an unexpected exception or a cancellation escaped the commit body before
             // the gate was resolved, release the in-flight mark so concurrent probes are not blocked
@@ -1673,10 +1753,52 @@ public sealed class KvTransactionsManager : IDisposable
 
     /// <summary>
     /// Rolls back the transaction via Kahuna, releasing all acquired locks.
+    ///
+    /// <para>A rollback that returns <c>CADB0509</c> has no outcome yet. The node then finishes it
+    /// (<see cref="FollowUpFinalizeAsync"/>), and a ROLLBACK sent again after that returns at once.</para>
     /// </summary>
     public async Task RollbackAsync(KvTransaction tx, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tx);
+
+        if (tx.FinalizeResumeGate is not { } resumeGate)
+        {
+            await RollbackAndFollowUpAsync(tx, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await resumeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // The node rolled the transaction back since the client last asked: that is the answer.
+            if (tx.Status == KvTransactionStatus.RolledBack && tx.TryGetOutcomeFoundByNode(out _, out _))
+                return;
+
+            await RollbackAndFollowUpAsync(tx, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            resumeGate.Release();
+        }
+    }
+
+    /// <summary>One attempt of the client to roll back; see <see cref="CommitAndFollowUpAsync"/>.</summary>
+    private async Task RollbackAndFollowUpAsync(KvTransaction tx, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RollbackCoreAsync(tx, cancellationToken, byNode: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (tx.Status == KvTransactionStatus.Finalizing)
+                StartFinalizeFollowUp(tx);
+        }
+    }
+
+    /// <summary>The rollback itself (see <see cref="RollbackAsync"/>); <paramref name="byNode"/> as for <see cref="CommitCoreAsync"/>.</summary>
+    private async Task RollbackCoreAsync(KvTransaction tx, CancellationToken cancellationToken, bool byNode)
+    {
 
         if (tx.TransactionId == Kommander.Time.HLCTimestamp.Zero)
         {
@@ -1720,7 +1842,9 @@ public sealed class KvTransactionsManager : IDisposable
         // dropping the entry — the previous behaviour — reported success while intents could remain and
         // left the caller unable to retry the handle Kahuna still expects).
         tx.Status = KvTransactionStatus.Finalizing;
-        tx.NoteFinalizeAttemptStarted();
+        tx.NoteRollbackRequested(byClient: !byNode);
+        if (!byNode)
+            tx.NoteFinalizeAttemptStarted();
 
         ValueStopwatch rollbackTimer = ValueStopwatch.StartNew();
 
@@ -1731,11 +1855,12 @@ public sealed class KvTransactionsManager : IDisposable
         long retryElapsedMs;
         try
         {
-            (result, attempts, retryElapsedMs) = await RollbackHandleWithRetryAsync(tx, cancellationToken).ConfigureAwait(false);
+            (result, attempts, retryElapsedMs) = await RollbackHandleWithRetryAsync(tx, cancellationToken, retry: !byNode).ConfigureAwait(false);
         }
         finally
         {
-            tx.NoteFinalizeAttemptEnded();
+            if (!byNode)
+                tx.NoteFinalizeAttemptEnded();
 
             // A rollback with no outcome, or one that was cut off, can be the client's last word. The DDL
             // lock does not wait for a retry; the schema changes of the transaction can never commit from
@@ -1750,6 +1875,21 @@ public sealed class KvTransactionsManager : IDisposable
                 $"Transaction {tx.UniqueId} rollback outcome is not yet resolved after {attempts} attempts " +
                 $"over {retryElapsedMs} ms; retry ROLLBACK on the same transaction"
             );
+
+        if (result == KeyValueResponseType.Committed && tx.CommitRequestIssued)
+        {
+            // A commit request was sent before this rollback and its outcome was not known. The
+            // coordinator answers that the commit took effect, so the transaction is committed and the
+            // rollback changes nothing. The commit is finished here as a COMMIT sent again would finish
+            // it: the answer of the commit request carries the commit timestamp, which the publish of
+            // the schema changes and the causal token need. An answer with no outcome leaves the
+            // transaction as it was, and the next attempt meets the same answer.
+            await CommitCoreAsync(tx, cancellationToken, byNode: true).ConfigureAwait(false);
+
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionAlreadyCompleted,
+                $"Transaction {tx.UniqueId} is committed: the COMMIT sent before this rollback took effect");
+        }
 
         // Errored is the coordinator-unknown outcome: no session, no retained outcome, no durable
         // record to consult. It released nothing, because the working set it finalizes from died with
@@ -1791,11 +1931,14 @@ public sealed class KvTransactionsManager : IDisposable
     /// a persistent <c>MustRetry</c> is surfaced (explicit rollback) or swallowed (best-effort cleanup
     /// such as the lifetime-expiry abort). Retrying the same handle is exactly what the coordinator
     /// contract requires: rollback returns <c>MustRetry</c> until every intent-bearing release is
-    /// acknowledged, and only then <c>RolledBack</c>.
+    /// acknowledged, and only then <c>RolledBack</c>. With <paramref name="retry"/> false it sends one
+    /// request, for the node's follow-up, which paces its own attempts. The answer is <c>Committed</c>
+    /// when a commit request that was sent before took effect.
     /// </summary>
     private async Task<(KeyValueResponseType Result, int Attempts, long ElapsedMs)> RollbackHandleWithRetryAsync(
         KvTransaction tx, 
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool retry = true
     )
     {
         KeyValueResponseType result = KeyValueResponseType.MustRetry;
@@ -1808,7 +1951,7 @@ public sealed class KvTransactionsManager : IDisposable
             using (Diagnostics.QueryStageProfile.MeasureKahuna(Diagnostics.KahunaCallKind.Rollback))
                 result = await kahuna.LocateAndRollbackTransaction(tx.Handle, cancellationToken).ConfigureAwait(false);
 
-            if (result != KeyValueResponseType.MustRetry)
+            if (result != KeyValueResponseType.MustRetry || !retry)
                 break;
 
             if (!await DelayBeforeFinalizeRetryAsync(attempt, rollbackRetryTimer, cancellationToken).ConfigureAwait(false))
@@ -2162,6 +2305,180 @@ public sealed class KvTransactionsManager : IDisposable
         }
     }
 
+    // The pause before the node's first attempt is CommitLeftWithoutOutcomeGraceMs, which leaves a client
+    // that follows the retry contract the time to ask again itself. The pauses after an attempt with no
+    // outcome double from the first value below up to the second.
+    private const int FinalizeFollowUpFirstRetryMs = 250;
+    private const int FinalizeFollowUpMaxRetryMs = 5_000;
+
+    // When an attempt of the follow-up that found no outcome is logged: this one, and then every so many.
+    private const int FinalizeFollowUpFirstReportAttempt = 5;
+    private const int FinalizeFollowUpReportEvery = 12;
+
+    // Cancelled by Dispose, which ends every follow-up of this manager.
+    private readonly CancellationTokenSource finalizeFollowUps = new();
+
+    /// <summary>
+    /// Starts the follow-up of a transaction whose finalize returned to its client with no outcome, unless
+    /// one runs already. From here on every attempt to finalize the transaction takes its gate
+    /// (<see cref="KvTransaction.FinalizeResumeGate"/>).
+    /// </summary>
+    private void StartFinalizeFollowUp(KvTransaction tx)
+    {
+        if (Volatile.Read(ref disposed) != 0 || !tx.TryClaimFinalizeFollowUp())
+            return;
+
+        _ = Task.Run(() => FollowUpFinalizeAsync(tx));
+    }
+
+    /// <summary>
+    /// Asks for the outcome of a transaction that its client left <see cref="KvTransactionStatus.Finalizing"/>,
+    /// until an attempt returns one, and keeps the outcome for a client that sends COMMIT or ROLLBACK
+    /// again (<see cref="KvTransaction.RecordOutcomeFoundByNode"/>).
+    ///
+    /// <para><b>Why.</b> A commit with no outcome keeps the tables it wrote closed to schema changes that
+    /// read them, until the transaction's session can no longer be alive: over an hour with the default
+    /// settings (<see cref="CommitSettledAgeMs"/>). The session is usually alive on another node that
+    /// could not be reached for a moment, and it finishes when it is asked again. The client of an
+    /// autocommit statement has no COMMIT to send again, and another client may never do it, so the node
+    /// that ran the transaction is the one party that always can.</para>
+    ///
+    /// <para><b>What it sends.</b> The request the client's last attempt stood for, with the same handle:
+    /// a rollback when the client asked for one, and the commit otherwise. Two cases are rolled back
+    /// although the client asked to commit. No commit request ever left the node (the attempt was cut
+    /// off before it), so nothing can be committed. Or the node's schema lease ran out since the
+    /// transaction planned its writes, so the node may not let them commit any more
+    /// (<see cref="NodeSchemaLease"/>). A rollback cannot undo a commit that took effect: the coordinator
+    /// then answers that the transaction is committed, and it is finished as committed.</para>
+    ///
+    /// <para><b>Order with the client.</b> The first attempt waits for
+    /// <see cref="CommitLeftWithoutOutcomeGraceMs"/> after the client's last one, and no attempt runs
+    /// while one of the client runs. Each attempt holds the transaction's gate, which a COMMIT or ROLLBACK
+    /// of the client takes too, so one request at a time is under way. An attempt is one request, and it
+    /// is not counted as an attempt of the client: a schema change that needs the commit's outcome is
+    /// refused at once while there is none, as before, and does not wait behind a request to a node that
+    /// cannot be reached.</para>
+    ///
+    /// <para>Ends when the transaction has an outcome or this manager is disposed.</para>
+    /// </summary>
+    private async Task FollowUpFinalizeAsync(KvTransaction tx)
+    {
+        CancellationToken stop = finalizeFollowUps.Token;
+        ValueStopwatch followed = ValueStopwatch.StartNew();
+        int attempts = 0;
+        bool endedHere = false;
+        int delayMs = CommitLeftWithoutOutcomeGraceMs;
+        int retryMs = FinalizeFollowUpFirstRetryMs;
+
+        try
+        {
+            while (tx.Status == KvTransactionStatus.Finalizing)
+            {
+                await Task.Delay(delayMs, stop).ConfigureAwait(false);
+
+                // The client is at it, or was a moment ago: it gets its grace again.
+                if (!tx.IsFinalizeLeftWithoutOutcome(CommitLeftWithoutOutcomeGraceMs))
+                {
+                    delayMs = FinalizeFollowUpFirstRetryMs;
+                    continue;
+                }
+
+                SemaphoreSlim gate = tx.FinalizeResumeGate!;
+                await gate.WaitAsync(stop).ConfigureAwait(false);
+                try
+                {
+                    if (tx.Status != KvTransactionStatus.Finalizing)
+                        break;
+
+                    attempts++;
+                    await FollowUpFinalizeOnceAsync(tx, stop).ConfigureAwait(false);
+                    endedHere = true;
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    // No outcome yet, or a fault of this attempt. The next attempt asks again. Said at
+                    // the fifth attempt and then about once a minute, so a transaction that no attempt
+                    // can end shows in the log without a line per attempt.
+                    if (attempts == FinalizeFollowUpFirstReportAttempt || (attempts > FinalizeFollowUpFirstReportAttempt && attempts % FinalizeFollowUpReportEvery == 0))
+                        Log.LogFinalizeFollowUpStillOpen(logger, tx.UniqueId, attempts, followed.GetElapsedMilliseconds(), ex.Message);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+
+                delayMs = retryMs;
+                retryMs = Math.Min(retryMs * 2, FinalizeFollowUpMaxRetryMs);
+            }
+
+            // A transaction that its client ended meanwhile is the client's to report.
+            if (endedHere)
+                Log.LogFinalizeFollowUpEnded(logger, tx.UniqueId, tx.Status.ToString(), attempts, followed.GetElapsedMilliseconds());
+        }
+        catch (OperationCanceledException)
+        {
+            // The manager was disposed.
+        }
+        finally
+        {
+            tx.ReleaseFinalizeFollowUp();
+        }
+    }
+
+    /// <summary>
+    /// One attempt of <see cref="FollowUpFinalizeAsync"/>, under the transaction's gate. Records the
+    /// outcome when the attempt ends the transaction, and throws when it does not.
+    /// </summary>
+    private async Task FollowUpFinalizeOnceAsync(KvTransaction tx, CancellationToken stop)
+    {
+        // Read before the attempt: a rollback of the node sets the first flag too.
+        bool clientAskedToRollBack = tx.ClientRequestedRollback;
+        bool neverSent = !tx.CommitRequestIssued;
+        bool leaseRanOut = tx.SchemaLeasePin is { } leaseEpoch && SchemaLease is { } lease && !lease.Holds(leaseEpoch);
+        bool rollBack = tx.RollbackRequested || neverSent || leaseRanOut;
+
+        try
+        {
+            if (rollBack)
+            {
+                await RollbackCoreAsync(tx, stop, byNode: true).ConfigureAwait(false);
+
+                // A client that asked to commit and sends COMMIT again is told why the node rolled back.
+                tx.RecordOutcomeFoundByNode(
+                    Kommander.Time.HLCTimestamp.Zero,
+                    clientAskedToRollBack
+                        ? null
+                        : new CamusDBException(
+                            CamusDBErrorCodes.TransactionConflict,
+                            $"Transaction {tx.UniqueId} was rolled back by its node after its commit was left without an outcome: " +
+                            (neverSent
+                                ? "the commit request never left the node"
+                                : "the node lost contact with the cluster after the transaction planned its writes and could not confirm that its schema was current") +
+                            "; retry it from BeginAsync"));
+            }
+            else
+            {
+                Kommander.Time.HLCTimestamp token = await CommitCoreAsync(tx, stop, byNode: true).ConfigureAwait(false);
+                tx.RecordOutcomeFoundByNode(token, commitRefusal: null);
+            }
+        }
+        catch (CamusDBException) when (tx.Status == KvTransactionStatus.Committed)
+        {
+            // The rollback met a commit that took effect, and finished the transaction as committed.
+            Kommander.Time.HLCTimestamp committedAt = tx.CommitTimestamp.IsNull() ? tx.TransactionId : tx.CommitTimestamp;
+            tx.RecordOutcomeFoundByNode(mintLocalT?.Invoke(committedAt) ?? committedAt, commitRefusal: null);
+        }
+        catch (CamusDBException refusal) when (tx.Status == KvTransactionStatus.RolledBack)
+        {
+            // The commit was refused for good. A client that sends COMMIT again gets this refusal.
+            tx.RecordOutcomeFoundByNode(Kommander.Time.HLCTimestamp.Zero, refusal);
+        }
+    }
+
     /// <summary>
     /// Rolls back the transaction only if it has not already been committed or rolled back.
     /// Safe to call in a <c>finally</c> or <c>catch</c> block without knowing the outcome.
@@ -2203,6 +2520,10 @@ public sealed class KvTransactionsManager : IDisposable
     public void Dispose()
     {
         Volatile.Write(ref disposed, 1);
+
+        // Ends the follow-ups of transactions that were left without an outcome. The source is not
+        // disposed: a follow-up that is between two reads of its token would then throw.
+        finalizeFollowUps.Cancel();
 
         // Drain through Untrack rather than clearing: a disposed manager has no active transactions,
         // and a gauge left standing at whatever was live when it died reads as a leak for the rest of

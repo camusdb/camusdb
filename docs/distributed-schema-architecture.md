@@ -598,12 +598,21 @@ every schema change of the database, the abort of a pending change set included,
 that change set stayed closed to every statement.
 
 **A fence that cannot end soon is reported as stalled, and a gate that needs it gives up at once.** A
-commit that returned the non-terminal `CADB0509` to its client stays in flight, and nothing on the node
-works on it until the client sends `COMMIT` or `ROLLBACK` again. The node marks a fence as stalled once
-every commit it still waits for is in that state and has been for one second
-(`KvTransaction.IsCommitLeftWithoutOutcome`, `SchemaWriteFence.Stalled`). The mark is never taken back:
-a commit that its client resumes ends the fence with its outcome. A gate decides from the marks without
-waiting out its timeout:
+commit that returned the non-terminal `CADB0509` to its client stays in flight until it has an outcome.
+The node marks a fence as stalled once every commit it still waits for is in that state and its client
+has not asked again for one second (`KvTransaction.IsCommitLeftWithoutOutcome`,
+`SchemaWriteFence.Stalled`). The mark is never taken back: a commit that gets its outcome ends the
+fence.
+
+From that second on the node asks for the outcome itself, with the transaction's handle, until an
+attempt returns one (`KvTransactionsManager.FollowUpFinalizeAsync`). The commit's session is usually
+alive on a node that could not be reached for a moment, so the commit ends within seconds of the heal,
+and the fence with it. An attempt of the node does not clear the mark: it can take as long as the
+other node stays out of reach, and a gate must not wait behind it. A node whose schema lease ran out
+since the transaction planned its writes rolls the transaction back instead of committing it; when
+the commit already took effect, the rollback finds that and the transaction ends as committed.
+
+A gate decides from the marks without waiting out its timeout:
 
 | Gate | Stalled nodes | Outcome |
 | --- | --- | --- |
@@ -1650,9 +1659,11 @@ Limits of the fence:
   Kahuna when the lease runs out (the margin is 5 s by default), and clocks that differ by more than
   the margin. The strict lease (`schema_ack_live_node_lease_ms: -1`) has neither limit, at the price
   of DDL that stalls while a node is down.
-- **A commit with an unknown outcome blocks the schema changes that read its table, for a bounded
-  time.** A commit that returned the non-terminal `CADB0509` stays in flight until the client resumes
-  it. This is the usual state of a commit whose coordinator node died or was cut off during the commit.
+- **A commit with an unknown outcome blocks the schema changes that read its table until it has an
+  outcome.** A commit that returned the non-terminal `CADB0509` stays in flight until the client
+  resumes it or the node that ran it gets its outcome (§6.2). This is the usual state of a commit whose
+  coordinator node died or was cut off during the commit. It lasts as long as the coordinator's node
+  cannot be reached, and a few seconds more.
   The node reports the schema version as applied and reports the commit as a fence on the tables it
   wrote (§6.2). A change that must read one of those tables is refused rather than read too early: an
   index build, a column fill, a constraint validation, the purge of dropped data, and the `COMMIT` of a
@@ -1665,9 +1676,10 @@ Limits of the fence:
   the session started can still arrive. The ceiling is the larger of `kahuna.max_transaction_timeout_ms`
   (300 s) and `max_serializable_transaction_lifetime_ms` (1 hour by default), and the grace is 30 s, so
   the bound is 3,630 s with the default settings and 330 s when the serializable lifetime is 300 s or
-  less. A positive `abandoned_transaction_release_after_ms` replaces the derived age. Kahuna answers a
-  commit whose session is lost and whose transaction record does not exist as unresolved for as long as
-  it is asked, so no retry of the commit shortens this wait.
+  less. A positive `abandoned_transaction_release_after_ms` replaces the derived age. That age is the
+  bound for a commit that no attempt can end: Kahuna aborts a transaction whose session no node holds
+  at the transaction's record, and the node's own attempts end a commit whose session lives on a node
+  it can reach again.
 - **A freshness reload (§6.4) retires every `TableSchema` instance**, so each transaction that wrote
   a table before the reload is refused at commit. The node missed deltas, and nothing says what the
   transaction lacks.

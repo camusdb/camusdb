@@ -483,12 +483,14 @@ the constraint can then land after the validation. Set the lease to `-1` to make
 configured nodes, at the price of a schema change that stalls while a node is down.
 
 **A commit whose outcome is unknown.** A commit that returned `CADB0509` is in flight until
-the client resolves it. While it is in flight on a table, an `ADD CONSTRAINT` or `CREATE INDEX` on
-that table waits, and fails after `schema_ack_wait_timeout_ms`. Retry the COMMIT of that transaction
-until it gives an outcome, then run the schema change again. If the client is gone, the engine stops
-the wait by itself when the transaction is older than the longest life of a session: the larger of 300 s
-and `max_serializable_transaction_lifetime_ms` (1 hour by default), plus 30 s. Until then the schema
-changes that must read that table fail in the same way. Schema changes of other tables, and every
+it has an outcome. While it is in flight on a table, an `ADD CONSTRAINT` or `CREATE INDEX` on
+that table is refused, at once when the client of the commit has not asked again for a second. The
+node that ran the transaction asks for the outcome itself from then on, so the commit usually ends
+within seconds of the moment the other nodes can be reached, and the schema change runs when it is
+sent again. A client can also retry the COMMIT of that transaction. If no attempt can end the commit,
+the engine stops the wait when the transaction is older than the longest life of a session: the larger
+of 300 s and `max_serializable_transaction_lifetime_ms` (1 hour by default), plus 30 s. Until then the
+schema changes that must read that table fail in the same way. Schema changes of other tables, and every
 statement on the table, run (see `distributed-schema-architecture.md` §9.1).
 
 ---

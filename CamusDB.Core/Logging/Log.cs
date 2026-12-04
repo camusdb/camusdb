@@ -218,6 +218,14 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Debug, Message = "Transaction {Outcome}: tx={TxId} in {ElapsedMs} ms")]
     public static partial void LogTransactionFinalized(ILogger logger, string outcome, string txId, long elapsedMs);
 
+    // Follow-up of a transaction that its client left without an outcome
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction tx={TxId} was left without an outcome by its client; the node ended it as {Outcome} after {Attempts} attempt(s), {ElapsedMs} ms after the client's last one")]
+    public static partial void LogFinalizeFollowUpEnded(ILogger logger, string txId, string outcome, int attempts, long elapsedMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction tx={TxId} was left without an outcome by its client and still has none after {Attempts} attempt(s) of the node over {ElapsedMs} ms: {Reason}")]
+    public static partial void LogFinalizeFollowUpStillOpen(ILogger logger, string txId, int attempts, long elapsedMs, string reason);
+
     // Coordinator-unknown finalize (the rollback found no session, no retained outcome and no durable
     // record, so it released nothing at the participants)
 
