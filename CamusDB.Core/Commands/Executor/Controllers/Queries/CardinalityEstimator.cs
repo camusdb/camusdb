@@ -1334,6 +1334,46 @@ internal static class CardinalityEstimator
         EqualitySelectivity(bound, hist, ndv, distribution, trace: null, column: null);
 
     /// <summary>
+    /// The share of the rows that hold <paramref name="value"/> in the index key column
+    /// <paramref name="column"/>, by the rule the filter estimate uses for <c>column = value</c>, when
+    /// the column's statistics tell its values apart: the value is heavy, or the column has heavy
+    /// values and the value takes the residual share. An index scan and a filter on the same
+    /// equality must give the same estimate, or the planner prices a common value and a rare one
+    /// alike when it prices the index, and the join-order search starts from that number.
+    ///
+    /// <para>Returns null when the statistics give every value the same share: no distinct count,
+    /// no histogram, no heavy value on the column, or a NULL value. The caller then keeps its own
+    /// distinct-count form, which divides the rows instead of multiplying by the inverse (see
+    /// <see cref="EstimateFactor.Divided"/>). <paramref name="trace"/> receives the factor, with the
+    /// <see cref="EstimateStage.Index"/> stage, only when the result is not null.</para>
+    /// </summary>
+    internal static double? IndexKeyEqualitySelectivity(
+        ColumnValue value,
+        string column,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        StatisticsManager stats,
+        EstimateTrace? trace)
+    {
+        if (TryGetBound(value) is not { } bound)
+            return null;
+
+        long? ndv = stats.GetColumnNdv(database, table, column);
+        if (ndv is not > 0)
+            return null;
+
+        ColumnHistogram? hist = stats.GetColumnHistogram(database, table, column);
+        if (hist is null || hist.TotalRows <= 0)
+            return null;
+
+        JoinKeyDistribution? distribution = EqualityDistribution(hist, ndv);
+        if (distribution is not { HeavyValues.Count: > 0 } && !hist.IsHeavyValue(bound))
+            return null;
+
+        return EqualitySelectivity(bound, hist, ndv, distribution, trace, column, EstimateStage.Index);
+    }
+
+    /// <summary>
     /// Estimates selectivity for <c>col = constant</c>. A heavy value, one of the most common
     /// values <c>ANALYZE</c> kept or one that fills whole buckets of the column's histogram
     /// (<see cref="ColumnHistogram.IsHeavyValue"/>), takes the share the statistics counted for
@@ -1349,7 +1389,9 @@ internal static class CardinalityEstimator
     ///
     /// <para>For a trace, the branch the estimator did not take is computed too and recorded as
     /// the factor's alternative (the histogram share next to a distinct-count estimate, and the
-    /// reverse); without a trace the histogram is read no more than it was.</para>
+    /// reverse); without a trace the histogram is read no more than it was. <paramref name="stage"/>
+    /// is the stage of the recorded factor: a filter comparison, or the key of an index scan
+    /// (<see cref="IndexKeyEqualitySelectivity"/>).</para>
     /// </summary>
     private static double EqualitySelectivity(
         ScalarBound? bound,
@@ -1357,7 +1399,8 @@ internal static class CardinalityEstimator
         long? ndv,
         JoinKeyDistribution? distribution,
         EstimateTrace? trace,
-        string? column)
+        string? column,
+        EstimateStage stage = EstimateStage.Comparison)
     {
         EstimateRule rule;
         double value;
@@ -1431,7 +1474,7 @@ internal static class CardinalityEstimator
         trace?.Factors.Add(new EstimateFactor
         {
             Rule = rule,
-            Stage = EstimateStage.Comparison,
+            Stage = stage,
             Column = column,
             Selectivity = value,
             Raw = value,

@@ -92,8 +92,11 @@ robots  index   year_idx  20    NULL  NULL  NULL  NULL  2026-08-15T…  0
 When [`EXPLAIN`](explain.md) shows an `estimated_rows` you do not believe, this statement shows the
 inputs that produced it. Each kind of predicate is priced from a different value.
 
-- `col = v` is priced at `1 / distinct_count`. A `distinct_count` of NULL means the estimate used a
-  fixed constant. An index may then look far less attractive than it is.
+- `col = v` is priced at the share of `v` when `v` is one of the most common values that `ANALYZE`
+  keeps next to the histogram (`stats_top_values`). Another value of such a column gets an equal
+  part of the remaining rows. A column with no common value is priced at `1 / distinct_count`. A
+  filter and an index scan on the same equality use the same rule. A `distinct_count` of NULL means
+  the estimate used a fixed constant. An index may then look far less attractive than it is.
 - Range predicates are priced from the histogram. `histogram_buckets` of NULL means the same
   fallback.
 - `WHERE a = ? AND b = ?` over a composite index uses the `key` row for `a,b`. Multiplying two

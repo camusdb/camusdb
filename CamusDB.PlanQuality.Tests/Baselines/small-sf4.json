@@ -13,14 +13,14 @@
       ],
       "rows": 1,
       "resultHash": "2a60d4ffd485b3d7",
-      "work": 119252,
-      "statementRowsRead": 59626,
-      "qErrorMedian": 2.56,
-      "qErrorMax": 2.57,
+      "work": 15854,
+      "statementRowsRead": 7927,
+      "qErrorMedian": 1,
+      "qErrorMax": 1.01,
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
-        "hash-join(on=o.id=order_id, build=i)",
+        "index-nested-loop-join(on=i.order_id = o.id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=37)",
         "index-range-scan(index=orders_status_total_idx, from>='pending', to<='pending')"
       ]
     },
@@ -118,15 +118,15 @@
       ],
       "rows": 1,
       "resultHash": "5fdae0ece679d4a2",
-      "work": 16660,
-      "statementRowsRead": 8330,
+      "work": 662,
+      "statementRowsRead": 331,
       "qErrorMedian": 55.5,
       "qErrorMax": 110,
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
         "index-nested-loop-join(on=o.customer_id = c.id, index=orders_customer_idx, left=c.id, right=customer_id, probe-batches=1)",
-        "table-scan(table=customers)"
+        "index-range-scan(index=~pk, from>=7, to<=7)"
       ]
     },
     {
@@ -315,8 +315,8 @@
       ],
       "rows": 32,
       "resultHash": "b96e549009ca9408",
-      "work": 35224,
-      "statementRowsRead": 17612,
+      "work": 19226,
+      "statementRowsRead": 9613,
       "qErrorMedian": 824.86,
       "qErrorMax": 962.33,
       "joinOrder": "cost-based",
@@ -327,7 +327,7 @@
         "index-nested-loop-join(on=p.id = i.product_id, index=~pk, left=i.product_id, right=id, probe-memo-hits=4427, probe-batches=91)",
         "index-nested-loop-join(on=i.order_id = o.id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=39)",
         "index-nested-loop-join(on=o.customer_id = c.id, index=orders_customer_idx, left=c.id, right=customer_id, probe-batches=1)",
-        "table-scan(table=customers)"
+        "index-range-scan(index=~pk, from>=1, to<=1)"
       ]
     },
     {
@@ -341,20 +341,20 @@
       ],
       "rows": 1,
       "resultHash": "6ac348621aaebb58",
-      "work": 12918,
-      "statementRowsRead": 6459,
+      "work": 892,
+      "statementRowsRead": 446,
       "qErrorMedian": 15,
       "qErrorMax": 15,
       "joinOrder": "cost-based",
       "joinStepsCosted": 42,
       "plan": [
         "hash-join(on=co.region_id=id, build=r)",
-        "hash-join(on=ci.country_id=id, build=co)",
+        "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=119, probe-batches=2)",
         "index-nested-loop-join(on=ci.id = c.city_id, index=~pk, left=c.city_id, right=id, probe-memo-hits=86, probe-batches=3)",
         "index-nested-loop-join(on=c.id = o.customer_id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=39, probe-batches=3)",
         "index-nested-loop-join(on=o.id = i.order_id, index=~pk, left=i.order_id, right=id, probe-batches=3)",
         "index-nested-loop-join(on=i.product_id = p.id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=1)",
-        "table-scan(table=products)"
+        "index-range-scan(index=~pk, from>=42, to<=42)"
       ]
     },
     {
@@ -367,20 +367,20 @@
       ],
       "rows": 1,
       "resultHash": "6ac348621aaebb58",
-      "work": 12918,
-      "statementRowsRead": 6459,
+      "work": 892,
+      "statementRowsRead": 446,
       "qErrorMedian": 15,
       "qErrorMax": 15,
       "joinOrder": "cost-based",
       "joinStepsCosted": 42,
       "plan": [
         "hash-join(on=co.region_id=id, build=r)",
-        "hash-join(on=ci.country_id=id, build=co)",
+        "index-nested-loop-join(on=ci.country_id = co.id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=119, probe-batches=2)",
         "index-nested-loop-join(on=c.city_id = ci.id, index=~pk, left=c.city_id, right=id, probe-memo-hits=86, probe-batches=3)",
         "index-nested-loop-join(on=o.customer_id = c.id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=39, probe-batches=3)",
         "index-nested-loop-join(on=i.order_id = o.id, index=~pk, left=i.order_id, right=id, probe-batches=3)",
         "index-nested-loop-join(on=p.id = i.product_id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=1)",
-        "table-scan(table=products)"
+        "index-range-scan(index=~pk, from>=42, to<=42)"
       ]
     },
     {
@@ -392,8 +392,8 @@
       ],
       "rows": 6,
       "resultHash": "498d83058aeda0b9",
-      "work": 35116,
-      "statementRowsRead": 17678,
+      "work": 34878,
+      "statementRowsRead": 17559,
       "qErrorMedian": 1.23,
       "qErrorMax": 1.23,
       "joinOrder": "cost-based",
@@ -406,7 +406,7 @@
         "index-nested-loop-join(on=i.order_id = o.id, index=~pk, left=i.order_id, right=id, probe-memo-hits=389, probe-batches=72)",
         "index-nested-loop-join(on=p.id = i.product_id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=7)",
         "index-nested-loop-join(on=b.id = p.brand_id, index=products_brand_idx, left=b.id, right=brand_id, probe-batches=1)",
-        "table-scan(table=brands)"
+        "index-range-scan(index=~pk, from>=3, to<=3)"
       ]
     },
     {
@@ -681,8 +681,8 @@
       "resultHash": "50bc3a75b0a2f6af",
       "work": 17638,
       "statementRowsRead": 8819,
-      "qErrorMedian": 3.15,
-      "qErrorMax": 3.26,
+      "qErrorMedian": 1.21,
+      "qErrorMax": 1.25,
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
@@ -703,7 +703,7 @@
       "work": 9140,
       "statementRowsRead": 5025,
       "qErrorMedian": 1.01,
-      "qErrorMax": 4.42,
+      "qErrorMax": 1.7,
       "joinOrder": "cost-based",
       "joinStepsCosted": 36,
       "plan": [
@@ -746,8 +746,8 @@
       ],
       "rows": 1,
       "resultHash": "88a7e84025142c28",
-      "work": 2320,
-      "statementRowsRead": 2041,
+      "work": 2022,
+      "statementRowsRead": 1892,
       "qErrorMedian": 1,
       "qErrorMax": 1,
       "joinOrder": "cost-based",
@@ -756,7 +756,7 @@
         "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=1, probe-batches=1)",
         "hash-join(on=o.day_id=id, build=d, build-filter=d.cal_month = 12 AND d.cal_year = 2025)",
         "index-nested-loop-join(on=st.id = o.store_id, index=orders_store_idx, left=st.id, right=store_id, probe-batches=1)",
-        "table-scan(table=stores)"
+        "index-range-scan(index=~pk, from>=10, to<=10)"
       ]
     },
     {
@@ -868,8 +868,8 @@
       "plan": [
         "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=675, probe-batches=1)",
         "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=658, probe-batches=4)",
-        "hash-join(on=c.city_id=id, build=ci)",
         "hash-join(on=p.brand_id=id, build=b)",
+        "hash-join(on=c.city_id=id, build=ci)",
         "index-nested-loop-join(on=c.id = o.customer_id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=358, probe-batches=11)",
         "index-nested-loop-join(on=cat.id = p.category_id, index=~pk, left=p.category_id, right=id, right-filter=cat.parent_id = 1, probe-memo-hits=2405, probe-batches=20)",
         "hash-join(on=i.product_id=id, build=p)",
@@ -918,25 +918,25 @@
       ],
       "rows": 1,
       "resultHash": "963dd499143c13a3",
-      "work": 20380,
-      "statementRowsRead": 10190,
+      "work": 8372,
+      "statementRowsRead": 4186,
       "qErrorMedian": 112.11,
       "qErrorMax": 112.11,
       "joinOrder": "cost-based",
       "joinStepsCosted": 831,
       "plan": [
-        "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=241, probe-batches=16)",
-        "index-nested-loop-join(on=st.id = o.store_id, index=~pk, left=o.store_id, right=id, probe-memo-hits=866, probe-batches=15)",
+        "index-nested-loop-join(on=st.id = o.store_id, index=~pk, left=o.store_id, right=id, probe-memo-hits=866, probe-batches=13)",
         "index-nested-loop-join(on=d.id = o.day_id, index=~pk, left=o.day_id, right=id, probe-memo-hits=467, probe-batches=16)",
         "hash-join(on=co.region_id=id, build=r)",
-        "hash-join(on=ci.country_id=id, build=co)",
+        "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=241, probe-batches=16)",
+        "index-nested-loop-join(on=ci.country_id = co.id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=984, probe-batches=9)",
         "index-nested-loop-join(on=c.city_id = ci.id, index=~pk, left=c.city_id, right=id, probe-memo-hits=873, probe-batches=16)",
         "index-nested-loop-join(on=o.customer_id = c.id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=516, probe-batches=17)",
         "index-nested-loop-join(on=i.order_id = o.id, index=~pk, left=i.order_id, right=id, probe-memo-hits=20, probe-batches=17)",
         "index-nested-loop-join(on=p.id = i.product_id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=1)",
         "index-nested-loop-join(on=b.id = p.brand_id, index=~pk, left=p.brand_id, right=id, probe-batches=1)",
         "index-nested-loop-join(on=cat.id = p.category_id, index=~pk, left=p.category_id, right=id, probe-batches=1)",
-        "table-scan(table=products)"
+        "index-range-scan(index=~pk, from>=7, to<=7)"
       ]
     },
     {
@@ -1030,8 +1030,8 @@
         "hash-join(on=o.day_id=id, build=d)",
         "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=314, probe-batches=2)",
         "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=303, probe-batches=4)",
-        "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=26, probe-batches=5)",
         "hash-join(on=c.city_id=id, build=ci)",
+        "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=26, probe-batches=5)",
         "index-nested-loop-join(on=pr.id = o.promotion_id, index=~pk, left=o.promotion_id, right=id, right-filter=pr.discount_pct >= 45, probe-memo-hits=1630, probe-batches=21)",
         "hash-join(on=c.id=customer_id, build=o)",
         "index-nested-loop-join(on=seg.id = c.segment_id, index=customers_segment_idx, left=seg.id, right=segment_id, probe-batches=1)",
@@ -1048,25 +1048,25 @@
       ],
       "rows": 12,
       "resultHash": "0a8d35ebf269092a",
-      "work": 69270,
-      "statementRowsRead": 35106,
+      "work": 33000,
+      "statementRowsRead": 16971,
       "qErrorMedian": 1.17,
       "qErrorMax": 1.25,
       "joinOrder": "cost-based",
       "joinStepsCosted": 22929,
       "plan": [
-        "index-nested-loop-join(on=ca.id = sh.carrier_id, index=~pk, left=sh.carrier_id, right=id, probe-memo-hits=765, probe-batches=2)",
+        "index-nested-loop-join(on=ca.id = sh.carrier_id, index=~pk, left=sh.carrier_id, right=id, probe-memo-hits=765, probe-batches=1)",
         "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=213, probe-batches=13)",
         "hash-join(on=o.store_id=id, build=st)",
-        "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=771, probe-batches=2)",
-        "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=753, probe-batches=8)",
+        "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=771, probe-batches=1)",
+        "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=753, probe-batches=6)",
         "hash-join(on=c.city_id=id, build=ci)",
         "index-nested-loop-join(on=seg.id = c.segment_id, index=~pk, left=c.segment_id, right=id, probe-memo-hits=772, probe-batches=1)",
         "index-nested-loop-join(on=c.id = o.customer_id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=404, probe-batches=13)",
         "index-nested-loop-join(on=sh.order_id = o.id, index=shipments_order_idx, left=o.id, right=order_id, probe-memo-hits=91, probe-batches=15)",
         "hash-join(on=o.day_id=id, build=d, build-filter=d.cal_year = 2025)",
         "index-nested-loop-join(on=pr.id = o.promotion_id, index=~pk, left=o.promotion_id, right=id, probe-memo-hits=1893, probe-batches=20)",
-        "hash-join(on=i.order_id=id, build=o)",
+        "index-nested-loop-join(on=o.id = i.order_id, index=~pk, left=i.order_id, right=id, probe-memo-hits=733, probe-batches=104)",
         "index-nested-loop-join(on=p.id = i.product_id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=13)",
         "hash-join(on=p.supplier_id=id, build=su)",
         "hash-join(on=p.brand_id=id, build=b)",
@@ -1180,7 +1180,7 @@
       "work": 24300,
       "statementRowsRead": 150,
       "qErrorMedian": 32,
-      "qErrorMax": 102.04,
+      "qErrorMax": 48.98,
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
@@ -1202,8 +1202,8 @@
       "resultHash": "b8c91b09ee11a073",
       "work": 7382,
       "statementRowsRead": 3691,
-      "qErrorMedian": 1.63,
-      "qErrorMax": 169.49,
+      "qErrorMedian": 1,
+      "qErrorMax": 62.56,
       "joinOrder": "heuristic",
       "joinStepsCosted": 0,
       "plan": [
@@ -1446,8 +1446,8 @@
       "resultHash": "13336681270c3cd3",
       "work": 36524,
       "statementRowsRead": 18262,
-      "qErrorMedian": 5.61,
-      "qErrorMax": 9.02,
+      "qErrorMedian": 9.02,
+      "qErrorMax": 121.93,
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
@@ -1513,8 +1513,8 @@
       "resultHash": "99b24df791c6e533",
       "work": 184,
       "statementRowsRead": 92,
-      "qErrorMedian": 6.49,
-      "qErrorMax": 6.49,
+      "qErrorMedian": 1.34,
+      "qErrorMax": 1.34,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
@@ -1534,7 +1534,7 @@
       "work": 2353,
       "statementRowsRead": 0,
       "qErrorMedian": 1,
-      "qErrorMax": 2.55,
+      "qErrorMax": 1,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
@@ -1896,17 +1896,16 @@
       ],
       "rows": 1,
       "resultHash": "170a5a6af6bfcaf4",
-      "work": 16000,
-      "statementRowsRead": 8000,
+      "work": 1600,
+      "statementRowsRead": 800,
       "qErrorMedian": 1,
-      "qErrorMax": 10,
+      "qErrorMax": 1,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "filter(segment_id = 4 OR segment_id = 5)",
-        "table-scan(table=customers)"
+        "index-in-list(index=customers_segment_idx, values=2)"
       ]
     },
     {
@@ -2240,7 +2239,7 @@
       "work": 48000,
       "statementRowsRead": 24000,
       "qErrorMedian": 1.33,
-      "qErrorMax": 27.55,
+      "qErrorMax": 39.65,
       "joinOrder": "heuristic",
       "joinStepsCosted": 0,
       "plan": [

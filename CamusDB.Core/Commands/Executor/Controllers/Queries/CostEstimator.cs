@@ -1199,6 +1199,15 @@ internal static class CostEstimator
     /// and the formula. The equality forms divide the table rows by the distinct count, and the
     /// trace marks those factors as divided, because the product by the inverse differs in the
     /// last bit and the truncation to whole rows can see it.
+    ///
+    /// <para>The equalities are priced as the filter estimate prices the same predicate. An equality
+    /// on one key column with heavy values (a most-common-value list, or values that fill whole
+    /// histogram buckets) takes the share of its value
+    /// (<see cref="CardinalityEstimator.IndexKeyEqualitySelectivity"/>), so a common value and a rare
+    /// one get different estimates through an index too. Equalities on several key columns take
+    /// <c>1 / KeyNdv</c>, else the product over the columns
+    /// (<see cref="IndependentKeyEqualitySelectivity"/>). A column without heavy values keeps the
+    /// distinct-count form.</para>
     /// </summary>
     internal static long EstimateRangeScanRows(
         IndexRangeScanNode node,
@@ -1257,45 +1266,29 @@ internal static class CostEstimator
             if (isFullEquality)
             {
                 // Price via composite KeyNdv for the full prefix, then single-column NDV, then
-                // NDV product as successive fallbacks.
+                // NDV product as successive fallbacks. A column with heavy values prices its value
+                // by the share the filter estimate gives it, in the one-column form and in the
+                // product, as the filter does for the same equalities.
                 string[] eqCols = node.Index.Columns[..Math.Min(fromLen, node.Index.Columns.Length)];
+                ColumnValue[] eqValues = node.FromBound!.Values;
 
                 if (eqCols.Length > 1)
                 {
                     long? keyNdv = stats.GetKeyNdv(database, table, eqCols);
                     if (keyNdv is { } kn && kn > 0)
                         return DividedRows(tableRowCount, kn, EstimateRule.IndexEqualityKeyNdv, string.Join(",", eqCols), eqCols.Length, trace);
-                }
 
-                if (eqCols.Length == 1)
-                {
-                    long? colNdv = stats.GetColumnNdv(database, table, eqCols[0]);
-                    if (colNdv is { } cn && cn > 0)
-                        return DividedRows(tableRowCount, cn, EstimateRule.IndexEqualityNdv, eqCols[0], 1, trace);
+                    if (IndependentKeyEqualitySelectivity(eqCols, eqValues, EstimateRule.IndexEqualityNdvProduct, stats, database, table, trace) is { } productSel)
+                        return Math.Max(1, (long)(tableRowCount * productSel));
                 }
                 else
                 {
-                    // NDV product fallback for composite when KeyNdv is absent.
-                    double sel = 1.0;
-                    bool hasSel = false;
-                    foreach (string col in eqCols)
-                    {
-                        long? colNdv = stats.GetColumnNdv(database, table, col);
-                        if (colNdv is { } cn && cn > 0) { sel /= cn; hasSel = true; }
-                    }
-                    if (hasSel)
-                    {
-                        trace?.Factors.Add(new EstimateFactor
-                        {
-                            Rule = EstimateRule.IndexEqualityNdvProduct,
-                            Stage = EstimateStage.Index,
-                            Column = string.Join(",", eqCols),
-                            Selectivity = sel,
-                            Raw = sel,
-                            Values = eqCols.Length,
-                        });
-                        return Math.Max(1, (long)(tableRowCount * sel));
-                    }
+                    if (CardinalityEstimator.IndexKeyEqualitySelectivity(eqValues[0], eqCols[0], database, table, stats, trace) is { } share)
+                        return Math.Max(1, (long)(tableRowCount * share));
+
+                    long? colNdv = stats.GetColumnNdv(database, table, eqCols[0]);
+                    if (colNdv is { } cn && cn > 0)
+                        return DividedRows(tableRowCount, cn, EstimateRule.IndexEqualityNdv, eqCols[0], 1, trace);
                 }
                 // Fall through to general path when no NDV stats are available.
             }
@@ -1327,73 +1320,11 @@ internal static class CostEstimator
             if (equalityPrefixLen > 0 && rangeColIdx < keyColumnCount)
             {
                 string[] prefixCols = node.Index.Columns[..equalityPrefixLen];
-                long? prefixNdv = null;
-                bool prefixPriced = false;
-                if (equalityPrefixLen == 1)
-                {
-                    long? colNdv = stats.GetColumnNdv(database, table, prefixCols[0]);
-                    if (colNdv is { } ndv && ndv > 0)
-                    {
-                        prefixSel = 1.0 / ndv;
-                        prefixNdv = ndv;
-                        prefixPriced = true;
-                    }
-                }
-                else
-                {
-                    long? keyNdv = stats.GetKeyNdv(database, table, prefixCols);
-                    if (keyNdv is { } ndv && ndv > 0)
-                    {
-                        prefixSel = 1.0 / ndv;
-                        prefixNdv = ndv;
-                        prefixPriced = true;
-                    }
-                    else
-                    {
-                        // Independence fallback: multiply per-column NDV inverses.
-                        foreach (string pc in prefixCols)
-                        {
-                            long? pNdv = stats.GetColumnNdv(database, table, pc);
-                            if (pNdv is { } pn && pn > 0)
-                            {
-                                prefixSel /= pn;
-                                prefixPriced = true;
-                            }
-                        }
-                    }
-                }
 
-                if (prefixPriced)
-                {
-                    trace?.Factors.Add(new EstimateFactor
-                    {
-                        Rule = EstimateRule.IndexPrefixNdv,
-                        Stage = EstimateStage.Index,
-                        Column = string.Join(",", prefixCols),
-                        Selectivity = prefixSel,
-                        Raw = prefixSel,
-                        Ndv = prefixNdv,
-                        Values = prefixCols.Length,
-                    });
-                }
-                else
-                {
-                    // No distinct count for the prefix (a bool column, a column ANALYZE did not
-                    // reach): the equality fallback the filter estimate uses. The prefix must weigh
-                    // the same in every step that binds it, or the step that binds the prefix alone,
-                    // priced by this constant, beats the step that also binds the range column, priced
-                    // by the histogram of that column.
-                    prefixSel = CardinalityEstimator.FallbackSelectivity;
-                    trace?.Factors.Add(new EstimateFactor
-                    {
-                        Rule = EstimateRule.EqualityFallback,
-                        Stage = EstimateStage.Index,
-                        Column = string.Join(",", prefixCols),
-                        Selectivity = prefixSel,
-                        Raw = prefixSel,
-                        Values = prefixCols.Length,
-                    });
-                }
+                // The prefix columns hold the same values in both bounds; a bound shorter than the
+                // prefix (an inferred node with one side) does not hold them all.
+                ColumnValue[] prefixValues = fromLen >= equalityPrefixLen ? node.FromBound!.Values : node.ToBound!.Values;
+                prefixSel = PrefixEqualitySelectivity(prefixCols, prefixValues, stats, database, table, trace);
             }
 
             // Range column bounds (null = open on that side).
@@ -1495,6 +1426,144 @@ internal static class CostEstimator
             Raw = selectivity,
         });
         return Math.Max(1, (long)Math.Ceiling(tableRowCount * selectivity));
+    }
+
+    /// <summary>
+    /// The selectivity of the equality prefix <paramref name="prefixCols"/> of a range step, by the
+    /// rules the filter estimate uses for the same equalities. One column: the share of its value
+    /// when the column has heavy values (<see cref="CardinalityEstimator.IndexKeyEqualitySelectivity"/>),
+    /// else <c>1 / NDV</c>. Several columns: <c>1 / KeyNdv</c>, else the product over the columns
+    /// (<see cref="IndependentKeyEqualitySelectivity"/>). A prefix with no statistics takes
+    /// <see cref="CardinalityEstimator.FallbackSelectivity"/>, the equality fallback of the filter
+    /// estimate.
+    ///
+    /// <para>The prefix must weigh the same in every step that binds it. If not, the step that binds
+    /// the prefix alone, priced by its last column's histogram, beats the step that also binds the
+    /// range column, or the reverse.</para>
+    /// </summary>
+    private static double PrefixEqualitySelectivity(
+        string[] prefixCols,
+        ColumnValue[] prefixValues,
+        StatisticsManager stats,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        EstimateTrace? trace)
+    {
+        if (prefixCols.Length == 1)
+        {
+            if (CardinalityEstimator.IndexKeyEqualitySelectivity(prefixValues[0], prefixCols[0], database, table, stats, trace) is { } share)
+                return share;
+
+            long? colNdv = stats.GetColumnNdv(database, table, prefixCols[0]);
+            if (colNdv is { } ndv && ndv > 0)
+                return PrefixNdvFactor(prefixCols, 1.0 / ndv, ndv, trace);
+        }
+        else
+        {
+            long? keyNdv = stats.GetKeyNdv(database, table, prefixCols);
+            if (keyNdv is { } kn && kn > 0)
+                return PrefixNdvFactor(prefixCols, 1.0 / kn, kn, trace);
+
+            if (IndependentKeyEqualitySelectivity(prefixCols, prefixValues, EstimateRule.IndexPrefixNdv, stats, database, table, trace) is { } productSel)
+                return productSel;
+        }
+
+        // No distinct count for the prefix (a bool column, a column ANALYZE did not reach).
+        trace?.Factors.Add(new EstimateFactor
+        {
+            Rule = EstimateRule.EqualityFallback,
+            Stage = EstimateStage.Index,
+            Column = string.Join(",", prefixCols),
+            Selectivity = CardinalityEstimator.FallbackSelectivity,
+            Raw = CardinalityEstimator.FallbackSelectivity,
+            Values = prefixCols.Length,
+        });
+        return CardinalityEstimator.FallbackSelectivity;
+    }
+
+    /// <summary>Records the distinct-count factor of an equality prefix and returns its selectivity.</summary>
+    private static double PrefixNdvFactor(string[] prefixCols, double selectivity, long ndv, EstimateTrace? trace)
+    {
+        trace?.Factors.Add(new EstimateFactor
+        {
+            Rule = EstimateRule.IndexPrefixNdv,
+            Stage = EstimateStage.Index,
+            Column = string.Join(",", prefixCols),
+            Selectivity = selectivity,
+            Raw = selectivity,
+            Ndv = ndv,
+            Values = prefixCols.Length,
+        });
+        return selectivity;
+    }
+
+    /// <summary>
+    /// The selectivity of equalities on the key columns <paramref name="columns"/> when no key
+    /// distinct count covers them: the product over the columns, as the filter estimate multiplies
+    /// the same equalities. A column with heavy values gives the share of its value
+    /// (<see cref="CardinalityEstimator.IndexKeyEqualitySelectivity"/>), recorded as a factor of
+    /// its own. The other columns give <c>1 / NDV</c>, recorded together as one factor under
+    /// <paramref name="ndvRule"/>; with no skewed column that factor is the whole product. A column
+    /// with no distinct count adds nothing. Returns null when no column is priced, and the trace
+    /// then holds no factor from this call.
+    ///
+    /// <para>A key distinct count, when there is one, is used in place of this product and is not
+    /// scaled by the frequency of the first value. A common first value often has more distinct
+    /// values of the next column than a rare one (a large city has more postcodes), so its keys
+    /// are not larger in proportion. The filter estimate makes the same choice.</para>
+    /// </summary>
+    private static double? IndependentKeyEqualitySelectivity(
+        string[] columns,
+        ColumnValue[] values,
+        EstimateRule ndvRule,
+        StatisticsManager stats,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        EstimateTrace? trace)
+    {
+        double skewedSel = 1.0;
+        double ndvSel = 1.0;
+        bool skewedPriced = false;
+        bool ndvPriced = false;
+        List<string>? ndvColumns = null;
+
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (CardinalityEstimator.IndexKeyEqualitySelectivity(values[i], columns[i], database, table, stats, trace) is { } share)
+            {
+                skewedSel *= share;
+                skewedPriced = true;
+                continue;
+            }
+
+            ndvColumns ??= new List<string>(columns.Length);
+            ndvColumns.Add(columns[i]);
+
+            long? ndv = stats.GetColumnNdv(database, table, columns[i]);
+            if (ndv is { } n && n > 0)
+            {
+                ndvSel /= n;
+                ndvPriced = true;
+            }
+        }
+
+        if (ndvPriced)
+        {
+            trace?.Factors.Add(new EstimateFactor
+            {
+                Rule = ndvRule,
+                Stage = EstimateStage.Index,
+                Column = string.Join(",", ndvColumns!),
+                Selectivity = ndvSel,
+                Raw = ndvSel,
+                Values = ndvColumns!.Count,
+            });
+        }
+
+        if (!skewedPriced && !ndvPriced)
+            return null;
+
+        return skewedSel * ndvSel;
     }
 
     /// <summary>

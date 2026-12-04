@@ -22,10 +22,16 @@ public enum EstimateRule
     /// <summary>A node with an estimate that no rule explains; the harness reports its share.</summary>
     Unknown = 0,
 
-    /// <summary>An equality on a heavy value: its share from the most-common-value list or the whole buckets it fills.</summary>
+    /// <summary>
+    /// An equality on a heavy value: its share from the most-common-value list or the whole buckets it fills. On a filter
+    /// (stage comparison), or on a key column of an index scan (stage index).
+    /// </summary>
     EqualityHeavy,
 
-    /// <summary>An equality on a non-heavy value of a column with heavy values: the residual share over the residual distinct values.</summary>
+    /// <summary>
+    /// An equality on a non-heavy value of a column with heavy values: the residual share over the residual distinct values.
+    /// On a filter (stage comparison), or on a key column of an index scan (stage index).
+    /// </summary>
     EqualityResidual,
 
     /// <summary>An equality priced at <c>1 / NDV</c>.</summary>
@@ -88,13 +94,19 @@ public enum EstimateRule
     /// <summary>An index equality on a composite prefix priced at <c>rows / KeyNdv</c>.</summary>
     IndexEqualityKeyNdv,
 
-    /// <summary>An index equality on one column priced at <c>rows / NDV</c>, without the histogram.</summary>
+    /// <summary>An index equality on one column with no heavy value, priced at <c>rows / NDV</c>.</summary>
     IndexEqualityNdv,
 
-    /// <summary>An index equality on a composite prefix with no key count: the product of the column NDV inverses.</summary>
+    /// <summary>
+    /// An index equality on a composite prefix with no key count: the product of the column NDV inverses. A column with
+    /// heavy values has a factor of its own and is not in this product.
+    /// </summary>
     IndexEqualityNdvProduct,
 
-    /// <summary>The equality prefix of a composite index step, before its range column.</summary>
+    /// <summary>
+    /// The equality prefix of a composite index step, before its range column, priced by distinct counts. A one-column
+    /// prefix with heavy values is priced by the share of its value instead.
+    /// </summary>
     IndexPrefixNdv,
 
     /// <summary>An index range on a column with no histogram: linear interpolation between the column's min and max.</summary>

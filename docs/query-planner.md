@@ -1209,7 +1209,13 @@ locks (see above), where the list always seeks.
 
 **How an index range scan is priced** (`CostEstimator.EstimateRangeScanRows`). The equality prefix of the
 step (`EqualityPrefixLength`) is priced by distinct count: `KeyNdv` of the prefix tuple, else the column's
-NDV, else the product of the column NDVs. If no distinct count exists for a prefix (for example, a `bool`
+NDV, else the product of the column NDVs. A key column with heavy values (see *Cardinality estimation*
+below) is priced by the same rule as the filter `col = v`, in the one-column form and in the product: the
+share of a heavy value, else the residual. Thus an index equality and a filter on the same value give the
+same estimate, and a common value and a rare one get different estimates through the index. The same rules
+apply to an equality on all the key columns. A `KeyNdv` is not scaled by the share of the first value, as in
+the filter estimate. The reason is that a common first value often has more distinct values of the next
+column (a large city has more postcodes), so its keys are not larger in proportion. If no distinct count exists for a prefix (for example, a `bool`
 column or a column `ANALYZE` did not reach), it is priced at the equality fallback 0.10. The filter estimate uses the same
 constant. This means that the prefix weighs the same in each step that binds it. The column after the prefix is
 priced by its histogram over the bounds the step puts on it, else by linear interpolation between its
