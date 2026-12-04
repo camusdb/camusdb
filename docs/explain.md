@@ -326,7 +326,7 @@ An index with expression key parts ([expression-indexes.md](expression-indexes.m
 | `null-aware-anti-join`   | `NOT IN (subquery)` over a **nullable** indexed inner column (SQL three-valued semantics) | `outer=<col>, inner=<table>.<col>, index=<name>` |
 | `nested-loop-join`       | Join where no index on the right side can be used | `on=<expr>, right=<alias>` |
 | `index-nested-loop-join` | Join where the right side's join key is indexed | `on=<expr>, index=<name>, left=<col>, right=<col>` |
-| `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` (build-filter appended when a pushed-down filter is present) |
+| `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` (a pushed-down filter on the right table is appended as `build-filter=` when the right table is the build, or `probe-filter=` when the left side is the build) |
 | `merge-join`             | Equi-join using a streaming two-pointer merge; chosen when both sides have free index ordering on the join key | `on=<left>=<right>, right-order=forced-index=<name>\|sort` (right-filter appended when present) |
 | `derived-table-scan`     | Subquery in the `FROM` clause | `alias=<alias>` |
 | `window`                 | The window functions of a `SELECT`, one entry per distinct `(PARTITION BY, ORDER BY)`. Under `ANALYZE`, the detail adds `partitions=<n> rows=<n> spilled=<n>` ([window-functions.md](./window-functions.md#explain)) | `partition=[…] order=[…] functions=[…]` |
@@ -350,6 +350,15 @@ Several of these nodes follow rules that the tables do not show.
 - `hash-join` `build=<alias>` names the side materialised into the in-memory hash table; the
   planner picks the smaller estimated side as the build side to minimise memory. For a left outer
   join, the build side is always the right table. This means that the preserved side is the probe.
+- A filter pushed down to the right table of a `hash-join` is named by the role of that table.
+  It is `build-filter=` when the right table is the build, and `probe-filter=` when the left side
+  is the build. In the following plan, `players` is the build and the filter applies to the
+  `items` rows that probe it.
+
+  ```text
+  hash-join(on=p.id=owner_id, build=p, probe-filter=i.rarity = 'legendary', right-index=items_rarity_idx)
+    table-scan(table=players)
+  ```
 - Each join node appends `kind=left-outer` for a `LEFT [OUTER] JOIN` (a `RIGHT JOIN` is executed as
   a left join with the operands swapped). An inner join renders no kind. The following plan is a
   left outer hash join.

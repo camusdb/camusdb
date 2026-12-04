@@ -55,13 +55,10 @@ public sealed class HashJoinNode : PhysicalPlanNode
     public JoinKind Kind { get; init; } = JoinKind.Inner;
 
     /// <summary>
-    /// The build (materialised) side of the join.
-    ///
-    /// Today <c>BuildSource</c> is always the declared right side of the join and
-    /// <see cref="PhysicalPlanNode.Input"/> is always the probe (left) side.
-    /// The smaller-side-as-build optimisation will need to swap these when the left input is smaller.
-    /// Swapping changes which side's alias qualifies output columns in <c>MergeRows</c> — the
-    /// executor must pass the build alias, not a hardcoded "right alias", after any swap.
+    /// The declared right side of the join. <see cref="PhysicalPlanNode.Input"/> is always the left
+    /// side. The planner does not swap the two when it builds the smaller left input: it sets
+    /// <see cref="BuildSide"/> instead, and this source is then the probe. Read
+    /// <see cref="BuildSide"/> before treating this source as the build.
     /// </summary>
     public BoundJoinRightSource BuildSource { get; }
 
@@ -83,7 +80,13 @@ public sealed class HashJoinNode : PhysicalPlanNode
     /// </summary>
     public IReadOnlyList<string> BuildKeyColumns { get; }
 
-    /// <summary>Single-table predicate pushed into the build-side scan.</summary>
+    /// <summary>
+    /// Single-table predicate pushed into the scan of the right table (<see cref="BuildSource"/>).
+    /// The name dates from when the right table was always the build. With
+    /// <see cref="BuildSide"/> = <see cref="HashJoinBuildSide.Left"/> the right table is the probe,
+    /// and this filter applies to the probe rows. EXPLAIN labels it <c>build-filter=</c> or
+    /// <c>probe-filter=</c> by that role.
+    /// </summary>
     public NodeAst? BuildExecutionFilter { get; init; }
 
     /// <summary>
