@@ -423,7 +423,8 @@ if (config.IsClusterMode)
             optionsHolder: services.GetRequiredService<CamusDB.Core.Config.CamusDBOptionsHolder>(),
             clusterSettings: services.GetRequiredService<CamusDB.Core.Config.ClusterSettingsService>(),
             fragmentTransport: services.GetRequiredService<IQueryFragmentTransport>(),
-            activityTransport: services.GetRequiredService<CamusDB.Core.Diagnostics.IClusterActivityTransport>()
+            activityTransport: services.GetRequiredService<CamusDB.Core.Diagnostics.IClusterActivityTransport>(),
+            transactionLogger: services.GetRequiredService<ILogger<CamusDB.Core.Transactions.KvTransactionsManager>>()
         ));
 }
 else
@@ -447,7 +448,8 @@ else
             isClusterMode: false,
             cache: queryResultCache,
             optionsHolder: services.GetRequiredService<CamusDB.Core.Config.CamusDBOptionsHolder>(),
-            clusterSettings: services.GetRequiredService<CamusDB.Core.Config.ClusterSettingsService>()
+            clusterSettings: services.GetRequiredService<CamusDB.Core.Config.ClusterSettingsService>(),
+            transactionLogger: services.GetRequiredService<ILogger<CamusDB.Core.Transactions.KvTransactionsManager>>()
         ));
 }
 

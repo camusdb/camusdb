@@ -70,6 +70,13 @@ internal sealed class DatabaseOpener
     /// </summary>
     private readonly Storage.DiskSpaceMonitor? diskSpace;
 
+    /// <summary>
+    /// The logger for each database's per-transaction commit and rollback lines, kept in its own
+    /// category so they can be filtered apart from the rest of the engine's Debug output. Null sends
+    /// them to the main logger.
+    /// </summary>
+    private readonly ILogger<KvTransactionsManager>? transactionLogger;
+
     public DatabaseOpener(
         CommandExecutor commandExecutor,
         DatabaseDescriptors databaseDescriptors,
@@ -81,9 +88,11 @@ internal sealed class DatabaseOpener
         bool isClusterMode = false,
         IQueryResultCache? cache = null,
         Action<DatabaseDescriptor, string>? evictTableStatistics = null,
-        Storage.DiskSpaceMonitor? diskSpace = null)
+        Storage.DiskSpaceMonitor? diskSpace = null,
+        ILogger<KvTransactionsManager>? transactionLogger = null)
     {
         this.commandExecutor = commandExecutor;
+        this.transactionLogger = transactionLogger;
         this.options = options;
         this.databaseDescriptors = databaseDescriptors;
         this.catalogs = catalogs;
@@ -243,7 +252,7 @@ internal sealed class DatabaseOpener
         if (ancestors.Count > 0 && ancestors[0].ForkTimestamp.L > 0)
             sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), ancestors[0].ForkTimestamp);
 
-        KvTransactionsManager transactions = new(sharedNode.Kahuna, options, (Func<HLCTimestamp?, HLCTimestamp>)mintLocalT, logger, cache, diskSpace);
+        KvTransactionsManager transactions = new(sharedNode.Kahuna, options, (Func<HLCTimestamp?, HLCTimestamp>)mintLocalT, logger, cache, diskSpace, transactionLogger);
         ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> tableDescriptors = new(StringComparer.OrdinalIgnoreCase);
 
         BranchSnapshotHoldGuard? snapshotProtection = ancestors.Count > 0
