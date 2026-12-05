@@ -49,6 +49,12 @@ internal sealed class InlineUnitPlan
 
     /// <summary>Names the body sees as values with small types, for the bound of the type growth check.</summary>
     public required IReadOnlyList<string> ParameterNames { get; init; }
+
+    /// <summary>
+    /// Whether the compile adds one to <see cref="InlineFunctionCompiler.Compilations"/>. False only for
+    /// the warm-up compile at engine start, which ends at no fixed time.
+    /// </summary>
+    public bool Counted { get; init; } = true;
 }
 
 /// <summary>

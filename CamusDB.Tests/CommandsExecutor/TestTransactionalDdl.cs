@@ -774,7 +774,7 @@ internal sealed class TestTransactionalDdl : BaseTest
         // The job record stays for the rollback, which removes the entries the backfill wrote before it
         // found the duplicate.
         TableSchema table = database.Schema.Tables["r"];
-        PersistedCoordinatorJob? record = await executor.Catalogs.TryLoadCoordinatorJobAsync(database, table.Id, "r_v");
+        PersistedCoordinatorJob? record = await executor.Catalogs.TryLoadCoordinatorJobAsync(database, table.Id!, "r_v");
         Assert.IsNotNull(record?.IndexId);
 
         string indexSpace = KvKeyBuilder.IndexSpaceOf(database.Id, table.EffectiveStorageId, record!.IndexId!);

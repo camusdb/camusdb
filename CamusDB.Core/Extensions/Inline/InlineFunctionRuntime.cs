@@ -158,7 +158,10 @@ internal sealed class InlineFunctionRuntime : IDisposable
         InlineFunctionCompiler.LanguageName;
 #endif
 
-    /// <summary>How many compiles this engine ran. For tests and diagnostics.</summary>
+    /// <summary>
+    /// How many compiles of functions and triggers this engine ran. For tests and diagnostics. The
+    /// warm-up compile at start is not counted, so the count does not change in the background.
+    /// </summary>
     public long Compilations =>
 #if CAMUSDB_BROWSER
         0;
@@ -747,7 +750,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
 
         try
         {
-            compiler.Compile(
+            compiler.WarmUp(
                 new InlineFunctionDefinition
                 {
                     Name = "warm",
@@ -755,7 +758,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
                     ReturnType = ColumnType.String,
                     Source = "var parts = new List<string>(); foreach (var c in s) parts.Add($\"{c}\"); return string.Join(\"-\", parts.Select(p => p.Trim()));",
                 },
-                CancellationToken.None).Context.Unload();
+                CancellationToken.None);
         }
         catch (Exception failed) when (failed is CamusDBException or ObjectDisposedException)
         {

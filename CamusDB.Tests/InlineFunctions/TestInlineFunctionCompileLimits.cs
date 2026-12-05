@@ -327,6 +327,23 @@ public sealed class TestInlineFunctionCompileLimits
         Assert.AreEqual(1, probe.Runtime.PeakConcurrentCompilations, "no two compiles ran at the same time");
     }
 
+    /// <summary>
+    /// The warm-up compile at engine start runs in the background and ends at no fixed time, so
+    /// <see cref="InlineFunctionRuntime.Compilations"/> leaves it out. A count that held it changed
+    /// under a test that read the count twice with no compile between the two reads.
+    /// </summary>
+    [Test]
+    public void TheWarmUpCompileAtStart_IsNotCounted()
+    {
+        using InlineFunctionProbe probe = new(CamusDBOptions.Default with { InlineFunctionsEnabled = true, InlineFunctionCompileConcurrency = 1 });
+
+        // The warm-up holds the only compile slot while it runs, so the next compile starts after it ends.
+        Assert.That(() => probe.Runtime.PeakConcurrentCompilations, Is.EqualTo(1).After(30_000, 20), "the warm-up compile started");
+        probe.Validate(InlineFunctionProbe.Number("return n + 1;"));
+
+        Assert.AreEqual(1, probe.Runtime.Compilations, "only the compile of the function is counted");
+    }
+
     [Test]
     public async Task ConcurrentFirstCalls_CompileASourceOnce()
     {

@@ -166,7 +166,12 @@ internal sealed class InlineFunctionCompiler : IDisposable
         slots = new SemaphoreSlim(Math.Max(1, concurrency));
     }
 
-    /// <summary>How many compiles this instance ran to the end or to an error. For tests and diagnostics.</summary>
+    /// <summary>
+    /// How many compiles of functions and triggers this instance ran to the end or to an error. For
+    /// tests and diagnostics. The count leaves out the compile of <see cref="WarmUp"/>: that compile
+    /// runs in the background and ends at no fixed time, so a count that held it could change between
+    /// two reads with no statement between them.
+    /// </summary>
     public long Compilations => Interlocked.Read(ref compilations);
 
     /// <summary>The most compiles that ran at the same time. For tests of the concurrency limit.</summary>
@@ -211,7 +216,19 @@ internal sealed class InlineFunctionCompiler : IDisposable
     /// the timeout error; the thread keeps its compile slot until it ends, so runaway compiles can
     /// never use more cores than <see cref="CamusDBOptions.InlineFunctionCompileConcurrency"/>.</para>
     /// </summary>
-    public CompiledInlineFunction Compile(InlineFunctionDefinition function, CancellationToken cancellation)
+    public CompiledInlineFunction Compile(InlineFunctionDefinition function, CancellationToken cancellation) =>
+        CompileFunction(function, counted: true, cancellation);
+
+    /// <summary>
+    /// Compiles <paramref name="function"/> and unloads the result, so that the first compile of a
+    /// statement does not pay to load the compiler. The engine calls it once, in the background, when
+    /// it starts. The compile uses a compile slot as any other does, and it is not counted in
+    /// <see cref="Compilations"/>. Throws as <see cref="Compile"/> throws.
+    /// </summary>
+    public void WarmUp(InlineFunctionDefinition function, CancellationToken cancellation) =>
+        CompileFunction(function, counted: false, cancellation).Context.Unload();
+
+    private CompiledInlineFunction CompileFunction(InlineFunctionDefinition function, bool counted, CancellationToken cancellation)
     {
         CheckSignature(function);
         CheckText("Function", function.Name, function.Source);
@@ -242,6 +259,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             CheckWrapper = WrapperSource(function, unit, withRun: false),
             FinalWrapper = WrapperSource(function, unit, withRun: true),
             ParameterNames = names,
+            Counted = counted,
         }, cancellation);
     }
 
@@ -371,7 +389,10 @@ internal sealed class InlineFunctionCompiler : IDisposable
         finally
         {
             Interlocked.Decrement(ref running);
-            Interlocked.Increment(ref compilations);
+
+            if (job.Plan.Counted)
+                Interlocked.Increment(ref compilations);
+
             job.Deadline.Dispose();
 
             try
