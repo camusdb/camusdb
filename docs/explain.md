@@ -305,8 +305,8 @@ not show where the subtree of the first child ends. A client that draws the tree
 |--------------------------|-----------------|-------------------|
 | `table-scan`             | Full table scan or forced-index scan | `table=<name>` (forced-index adds `, forced-index=<name>`) |
 | `index-lookup`           | Equality on a **unique** index | `index=<name>, key=<value>` |
-| `index-range-scan`       | Range predicate (`<`, `>`, `BETWEEN`), or equality on a **non-unique** index | `index=<name>, from>=<val>, to<<val>` |
-| `index-in-list`          | `x IN (v1, v2, …)`, or `x = v1 OR x = v2 OR …`, where `x` is the first column of an index — one index seek per distinct value, results unioned. The index can be a unique index of several columns, such as a composite primary key: each value then seeks all entries that start with it | `index=<name>, values=<n>` (count of seek values) |
+| `index-range-scan`       | Range predicate (`<`, `>`, `BETWEEN`), or equality on a **non-unique** index | `index=<name>, from>=<val>, to<<val>`, in the key order of the index (see [Range on a descending index column](#range-on-a-descending-index-column)) |
+| `index-in-list`          | `x IN (v1, v2, …)`, or `x = v1 OR x = v2 OR …`, where `x` is the first key column of an index, or the first key column after the columns that `=` conjuncts fix (`studio_id = ? AND id IN (…)`). An OR of full-key equalities that differ in one column is the same list. One index seek per distinct value, results unioned. When the seek key is the whole key of a unique index, each seek is a point lookup. Otherwise each seek reads all entries that start with the seek key | `index=<name>, values=<n>` (count of seek values), and `prefix=<k>` when the seek key starts with `k` key columns that equalities fix (see [IN list after an equality prefix](#in-list-after-an-equality-prefix)) |
 
 An index with expression key parts ([expression-indexes.md](expression-indexes.md)) adds
 `, expressions=[<expr>, …]` after `index=<name>` on `index-lookup`, `index-range-scan` and
@@ -499,6 +499,51 @@ the index and appears as a residual `filter` above the scan.
 > **Tree depth in result rows:** the node name in the `node` column is not indented. The `depth`
 > column gives the level that the indentation shows here: `0` for the root, `1`
 > for its child, and so on.
+
+---
+
+### Range on a descending index column
+
+```sql
+EXPLAIN SELECT * FROM audit
+WHERE studio_id = 7 AND created_at >= 1020 AND created_at <= 1040;
+```
+
+(Assumes an index `audit_recent` on `(studio_id ASC, created_at DESC, id DESC)`.)
+
+```
+stage     node               detail
+physical  index-range-scan   index=audit_recent, from>=(7, 1040), to<=(7, 1020)
+```
+
+The bounds are in the key order of the index. A descending column stores its high values first, so
+`created_at <= 1040` gives the start bound and `created_at >= 1020` gives the end bound. The scan
+reads only the entries in the range. A keyset cursor such as
+`created_at <= c AND (created_at < c OR id < i)` starts the scan at `(7, c)`. NULL sorts last on a
+descending column, and the scan never returns a row with NULL in a bound column.
+
+---
+
+### IN list after an equality prefix
+
+```sql
+EXPLAIN SELECT * FROM audit WHERE studio_id = 7 AND id IN (101, 102, 103);
+```
+
+(Assumes `PRIMARY KEY (studio_id, id)`.)
+
+```
+stage     node            detail
+physical  filter          studio_id = 7
+physical  index-in-list   index=~pk, prefix=1, values=3
+```
+
+Each value seeks the key `(studio_id, value)`. That is the whole primary key, so each seek is a
+point lookup, and `rows_read` under `EXPLAIN (ANALYZE)` is the number of values that exist. The
+equality stays in the `filter`: a second equality on `studio_id` with another value then removes
+every row. The OR `(studio_id = 7 AND id = 101) OR (studio_id = 7 AND id = 102)` is the same list,
+and parameters in place of the literals give the same plan. A list so long that its seeks cost more
+than the table scan still gives a `table-scan`.
 
 ---
 

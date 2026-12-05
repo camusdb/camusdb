@@ -955,13 +955,14 @@ internal sealed class KvIndexAccessor
     ///
     /// <para><b>Two meanings of the bounds.</b> The raw range always uses the encoded key order, in
     /// which a descending column runs from its largest value to its smallest. By default the decoded
-    /// filter then compares the keys with the bounds in natural value order. That is what the query
-    /// planner relies on: it gives a descending column an equality bound only, where both orders
-    /// agree. With <paramref name="boundsInIndexOrder"/> the filter compares each column in the
-    /// direction of the index instead, so <paramref name="from"/> and <paramref name="to"/> are
-    /// positions in the scan order. A caller that pages through an index by passing the last key of
-    /// one page as the exclusive start of the next needs this mode: in natural order, the keys after a
-    /// descending cursor are smaller and the filter would reject every one of them.</para>
+    /// filter then compares the keys with the bounds in natural value order, which agrees with the
+    /// raw range only when every descending column has an equality bound. With
+    /// <paramref name="boundsInIndexOrder"/> the filter compares each column in the direction of the
+    /// index instead, so <paramref name="from"/> and <paramref name="to"/> are positions in the scan
+    /// order. Two kinds of caller need this mode. A planner range scan with a range on a descending
+    /// column starts at the high value and ends at the low value. A caller that pages through an index
+    /// passes the last key of one page as the exclusive start of the next. In natural order the filter
+    /// would reject every key of both.</para>
     /// </summary>
     internal async IAsyncEnumerable<(CompositeColumnValue key, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple)> ScanIndex(
         KvTransaction tx,
@@ -1352,11 +1353,12 @@ internal sealed class KvIndexAccessor
     /// <summary>
     /// A bound on the first <c>n</c> key columns comes from an equality or range comparison on each
     /// of them, and no comparison is satisfied by NULL. A non-unique index stores rows with NULL
-    /// keys, and NULL orders first, so a scan with an open lower side (<c>b &lt; 10</c> alone) starts
-    /// at those entries and <see cref="ComparePrefix"/> — an ordering compare, NULL first — would
-    /// place them inside the upper bound. The planner drops the absorbed conjunct from the residual
-    /// filter, so nothing downstream would exclude them: this check must. A key with a NULL in any
-    /// bound-covered column is never in range.
+    /// keys. NULL orders first on an ascending column and last on a descending column, so a scan with
+    /// an open side reaches those entries: <c>b &lt; 10</c> alone on an ascending <c>b</c> starts at
+    /// them, and <c>b &lt;= 10</c> on a descending <c>b</c> ends after them. <see cref="ComparePrefix"/>
+    /// is an ordering compare and would place them inside the bounds. The planner drops the absorbed
+    /// conjunct from the residual filter, so nothing downstream would exclude them: this check must.
+    /// A key with a NULL in any bound-covered column is never in range.
     /// </summary>
     private static bool HasNullInBoundColumns(CompositeColumnValue key, CompositeColumnValue? from, CompositeColumnValue? to)
     {

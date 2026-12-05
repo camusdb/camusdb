@@ -474,6 +474,15 @@ on a multi index renders as `index-range-scan(... from>=2000, to<2001)`, while `
 unique PK renders as `index-lookup`. If a partial prefix is followed by a range predicate on the next
 column, both bounds are combined.
 
+**The bounds are in the key order of the index.** A descending column stores its high values first.
+For a range on a descending column the planner swaps the two bounds: `created_at <= hi` gives the start
+bound and `created_at >= lo` gives the end bound. On `(studio_id ASC, created_at DESC, id DESC)` the
+range `[lo, hi]` renders as `from>=(?, hi), to<=(?, lo)`. The executors compare the bounds in that order
+(`KvIndexAccessor.ScanIndex` with `boundsInIndexOrder`), and the range lock encodes them in that order.
+`IndexScanBoundAnalysis` and `CostEstimator` swap them back to value order for a descending column, to
+drop the absorbed conjuncts and to read the histogram. NULL sorts last on a descending column. The scan
+drops an entry with NULL in a bound column in either direction.
+
 **Equality on a value whose "next value" can't be computed** uses an **inclusive `[v, v]`** range in
 place of an exclusive upper bound. That is the case for a type with no successor (`String`, `Id`, `date`,
 `datetime`, `float32`, `bytes`), for a value at its type's maximum (`true`, the largest `int64`, `uuid`
@@ -1187,7 +1196,7 @@ statements are the scans of a Serializable read-write transaction and the locate
 estimates say.
 
 - the scan pins at least one leading key column by equality (`WHERE usersId = @p`), or the predicate is an
-  IN list on the first column of an index;
+  IN list that an index can seek (see below);
 - the table contains no more than 50 rows (or no more than `lock_escalation_threshold`, when that setting is
   below 50).
 
@@ -1200,16 +1209,43 @@ costs the leaves the builder makes. With the plan cache on, a locking statement 
 one shape have separate entries, and a cached decision is planned again when the row count of the table
 moved by more than 4 times.
 
-**Which index an IN list can seek** (`IndexScanSelector.TryPickInListIndex`). The list column must be the
-first column of a readable index. A unique index of one column answers each value with a point lookup. A
-non-unique index, and a unique index of several columns (a composite primary key), answer each value with a
-seek over the entries that start with it. A unique index of several columns qualifies if its later
-columns are `NOT NULL`. A unique index contains no entry for a row with a NULL key column, and the seek
-would then lose rows. An OR chain of equalities on one column (`k = 'a' OR k = 'b'`) is analyzed as the list
-`k IN ('a', 'b')` and takes the same path. The list gate needs column statistics to price a long list.
-If they are missing, each value counts as a tenth of the table. A list of five or more values on a table
-that has not been analyzed therefore reads the full table. The exception is a scan that takes predicate
-locks (see above), where the list always seeks.
+**Which index an IN list can seek** (`IndexScanSelector.TryPickInListIndex`). The list column must be a
+key column of a readable index, and each key column before it must have an `=` conjunct in the query. With
+no such columns, the list column leads the index. Each value seeks the key `(prefix values, value)`
+(`IndexInListScanNode.SeekKey`), so `studio_id = ? AND id IN (…)` seeks `PRIMARY KEY (studio_id, id)` once
+for each value. When the seek key is the whole key of a unique index, each value is a point lookup
+(`IndexInListScanNode.IsPointLookup`). Every other index answers each value with a seek over the entries
+that start with the seek key: a non-unique index, and a unique index with key columns after the list
+column. Such a unique index qualifies only if those later columns are `NOT NULL`. A unique index contains
+no entry for a row with a NULL key column, and the seek would then lose rows. When several indexes
+qualify, a point lookup wins, then the longer prefix, then the index with fewer columns. The prefix
+equalities stay in the residual filter, so a second equality on a prefix column with another value
+removes every row. EXPLAIN shows the prefix length as `prefix=<k>`.
+
+Two OR shapes are analyzed as lists (`PredicateAnalyzer.TryAnalyzeEqualityDisjunction`). An OR chain of
+equalities on one column (`k = 'a' OR k = 'b'`) is the list `k IN ('a', 'b')`. An OR of AND chains of
+equalities is a list when every operand names the same columns and only one column takes different
+values: `(studio_id = 7 AND id = 1) OR (studio_id = 7 AND id = 2)` is `studio_id = 7 AND id IN (1, 2)`.
+The equalities that do not vary become equalities of the query, and the OR is the list conjunct. An
+operand with a NULL constant, with a comparison other than `=`, or with a column named twice keeps the
+OR in the residual filter.
+
+The list gate prices the seeks (`CostEstimator.EstimateInListScanRows`). A point lookup reads one entry
+for each value. A seek over the entries of a value is priced by the fan-out of the list column, times the
+share of the prefix. The list needs column statistics to price a long list of such seeks. If they are
+missing, each value counts as a tenth of the table, so a list of five or more values on a non-unique
+column of a table that has not been analyzed reads the full table. The exception is a scan that takes
+predicate locks (see above), where the list always seeks.
+
+**An IN list against a chosen range scan** (`QueryPlanner.TryBuildCompetingInListScanNode`). When the
+planner picks a bounded range scan, an IN list can still replace it. With a row count, each side costs two
+units for each entry it reads. A range scan that gives the `ORDER BY` order keeps what that order is
+worth: under a `LIMIT` it pays only for its share up to the `LIMIT` (`LimitReadShare`, below), and the IN
+list pays for the sort of its rows. So `studio_id = ? AND id IN (…) ORDER BY created_at DESC LIMIT 51`
+takes the point lookups over a scan of every entry of the studio on `(studio_id, created_at DESC, id DESC)`.
+A table that has no row-count estimate yet takes the IN list. A planner with no statistics manager lets
+only point lookups compete, for a list of at most 100 values, against a range that does not give the
+order.
 
 **How an index range scan is priced** (`CostEstimator.EstimateRangeScanRows`). The equality prefix of the
 step (`EqualityPrefixLength`) is priced by distinct count: `KeyNdv` of the prefix tuple, else the column's

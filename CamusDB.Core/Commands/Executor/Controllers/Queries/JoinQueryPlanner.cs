@@ -1348,28 +1348,28 @@ internal sealed class JoinQueryPlanner
                 if (inList.Values.Count == 0) continue;
 
                 TableIndexSchema? bestIndex = IndexScanSelector.TryPickInListIndex(
-                    boundSource.Table, inList.ColumnName, StringComparison.Ordinal, out bool bestIsUnique);
+                    boundSource.Table, inList.ColumnName, StringComparison.Ordinal, analysis, out _, out ColumnValue[] prefix);
 
-                if (bestIndex is null) 
-                    continue;
-
-                long inListRows = CardinalityEstimator.EstimateInListRows(
-                    inList.ColumnName, inList.Values, bestIsUnique,
-                    trc, database, boundSource.Table, stats);
-
-                long breakeven = (long)Math.Ceiling(trc * CostEstimator.BreakevenFraction);
-                if (JoinLeafAccess.ListPrefersFullScan(inListRows, breakeven, keepBoundedLeaves))
+                if (bestIndex is null)
                     continue;
 
                 NodeAst? residual = PredicateAnalyzer.BuildExecutionFilter(
                     analysis, scanStep: null, boundSource.Table, inList.Conjunct);
 
-                var inListNode = new IndexInListScanNode(bestIndex, inList.ColumnName, inList.Values)
+                var inListNode = new IndexInListScanNode(bestIndex, inList.ColumnName, inList.Values, prefix)
                 {
+                    SourceConjunct = inList.Conjunct,
                     BoundSource = boundSource,
                     ExecutionFilter = residual,
                     Distribution = PlacementReader.GetLookupDistribution()
                 };
+
+                long inListRows = CostEstimator.EstimateInListScanRows(inListNode, trc, database, boundSource.Table, stats);
+
+                long breakeven = (long)Math.Ceiling(trc * CostEstimator.BreakevenFraction);
+                if (JoinLeafAccess.ListPrefersFullScan(inListRows, breakeven, keepBoundedLeaves))
+                    continue;
+
                 return inListNode;
             }
         }

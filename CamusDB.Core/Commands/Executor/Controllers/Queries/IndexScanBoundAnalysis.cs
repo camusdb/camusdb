@@ -132,6 +132,15 @@ internal static class IndexScanBoundAnalysis
                 bool lowerInclusive = columnIndex < fromBoundLength - 1 || scanStep.FromInclusive;
                 bool upperInclusive = columnIndex < toBoundLength - 1 || scanStep.ToInclusive;
 
+                // The bounds are in the key order of the index. A descending column holds its high
+                // value in the start bound and its low value in the end bound, so the value range of
+                // the column swaps them back.
+                if (index.DirectionAt(columnIndex) == OrderType.Descending)
+                {
+                    (lower, upper) = (upper, lower);
+                    (lowerInclusive, upperInclusive) = (upperInclusive, lowerInclusive);
+                }
+
                 return new ColumnScanBounds
                 {
                     Lower = lower,

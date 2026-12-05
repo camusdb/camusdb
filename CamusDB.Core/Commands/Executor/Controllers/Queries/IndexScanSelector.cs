@@ -233,12 +233,15 @@ internal static class IndexScanSelector
             return true;
         }
 
-        // A trailing range bound is only absorbed when its column is ascending: the tightest-bound
-        // selection and the [v, next) prefix caps below assume ascending encoded order. A descending
-        // range column is left to the executor's residual filter (the index may still be chosen for
-        // its equality prefix or to satisfy ORDER BY).
+        // A range on the column after the equality prefix bounds the scan in either direction.
+        // TryBuildRangeBounds gives the bounds in value order: the low value starts the range and the
+        // high value ends it. A descending column encodes its high values first, so there the two
+        // bounds swap: the high value starts the scan and the low value ends it. The scan bounds are
+        // always in the key order of the index. The executors compare them in that order
+        // (KvIndexAccessor.ScanIndex with boundsInIndexOrder), and the range lock encodes them in it.
+        // IndexScanBoundAnalysis and CostEstimator swap them back to value order for a descending
+        // column.
         if (equalityPrefixLength < columns.Length
-            && IsAscending(index, equalityPrefixLength)
             && byColumn.TryGetValue(columns[equalityPrefixLength], out List<AnalyzedComparison>? rangeComparisons)
             && TryBuildRangeBounds(
                 equalityValues,
@@ -254,6 +257,9 @@ internal static class IndexScanSelector
             if (!UniqueIndexHoldsEveryQualifyingRow(table, index, byColumn, equalityPrefixLength + 1))
                 return false;
 
+            if (!IsAscending(index, equalityPrefixLength))
+                (fromBound, fromInclusive, toBound, toInclusive) = (toBound, toInclusive, fromBound, fromInclusive);
+
             if (equalityPrefixLength > 0)
             {
                 ColumnValue[] prefixVals = new ColumnValue[equalityPrefixLength];
@@ -263,7 +269,7 @@ internal static class IndexScanSelector
                 (CompositeColumnValue prefixUpperBound, bool prefixUpperInclusive) = EqualitySeekUpperBound(table, index, prefixBound);
 
                 if (!prefixUpperInclusive)
-                    (toBound, toInclusive) = TightenUpperBound(toBound, toInclusive, prefixUpperBound);
+                    (toBound, toInclusive) = TightenUpperBound(index, toBound, toInclusive, prefixUpperBound);
                 else if (toBound is null)
                 {
                     // No usable ascending successor for the prefix column (a type with none, a value
@@ -440,38 +446,51 @@ internal static class IndexScanSelector
     }
 
     /// <summary>
-    /// True when an IN list on the leading column of <paramref name="index"/> resolves each value
-    /// with one point lookup: a unique index of exactly one column. Every other usable index (a
-    /// non-unique index, or a unique index of several columns such as a composite primary key) holds
-    /// any number of entries for one leading value, so each value is a seek over the range of that
-    /// value. The planner, the cost model and both IN-list executors must agree on this, so all of
-    /// them ask here.
+    /// True when an IN list on the key column at position <paramref name="prefixLength"/> of
+    /// <paramref name="index"/>, after equalities on every key column before it, resolves each value
+    /// with one point lookup: the seek key <c>(prefix…, v)</c> is the whole key of a unique index.
+    /// Every other usable index (a non-unique index, or a unique index with key columns after the
+    /// list column) holds any number of entries for one seek key, so each value is a seek over the
+    /// range of that key. The planner, the cost model and both IN-list executors must agree on this,
+    /// so all of them ask here or through <see cref="Models.Plans.IndexInListScanNode.IsPointLookup"/>.
     /// </summary>
-    internal static bool IsInListPointLookup(TableIndexSchema index)
-        => index.Type == IndexType.Unique && index.Columns.Length == 1;
+    internal static bool IsInListPointLookup(TableIndexSchema index, int prefixLength = 0)
+        => index.Type == IndexType.Unique && index.Columns.Length == prefixLength + 1;
 
     /// <summary>
     /// Picks the index that serves <c>column IN (...)</c> with one seek for each value, or null when
-    /// no readable index leads with <paramref name="columnName"/>. This is the single rule behind the
-    /// single-table planner, the join-leaf builder and the join-leaf cost, so the three cannot
-    /// disagree about which lists can seek.
-    /// <para>A unique index of several columns is usable through its leading column, as a
-    /// non-unique index is: each value becomes a seek over the entries that share that leading
-    /// value. A composite primary key is the common case. The completeness rule of
-    /// <see cref="UniqueIndexHoldsEveryQualifyingRow"/> applies: a unique index has no entry for a
-    /// row with NULL in a key column, so the columns after the leading one must be NOT NULL, or the
-    /// seek loses rows that satisfy the list.</para>
+    /// no readable index can. This is the single rule behind the single-table planner, the join-leaf
+    /// builder and the join-leaf cost, so the three cannot disagree about which lists can seek.
+    /// <para>The list column must be the first key column of the index that the query does not fix
+    /// by an equality: every key column before it has an equality with a constant in
+    /// <paramref name="analysis"/>. Those constants are <paramref name="prefix"/>, and each value then
+    /// seeks <c>(prefix…, v)</c>. <c>studio_id = ? AND id IN (…)</c> on
+    /// <c>PRIMARY KEY (studio_id, id)</c> is the common case: one point lookup for each value. With
+    /// no equality the list column must lead the index. The equalities are not absorbed: the
+    /// caller keeps them in the residual filter.</para>
+    /// <para>A unique index with key columns after the list column is usable as a non-unique index
+    /// is: each value becomes a seek over the entries that share the seek key. The completeness rule
+    /// of <see cref="UniqueIndexHoldsEveryQualifyingRow"/> applies: a unique index has no entry for
+    /// a row with NULL in a key column, so each column after the list column must be NOT NULL or
+    /// constrained by a comparison of the query, or the seek loses rows that satisfy the list.</para>
     /// <para>Preference: a point lookup (<see cref="IsInListPointLookup"/>) first, because its cost
-    /// is exact; then the index with the fewest key columns, whose entries are the shortest; then
-    /// the first one found.</para>
+    /// is exact; then the longer prefix, whose seeks read a subset of the shorter one's; then the
+    /// index with the fewest key columns, whose entries are the shortest; then the first one
+    /// found.</para>
     /// </summary>
     internal static TableIndexSchema? TryPickInListIndex(
         TableDescriptor table,
         string columnName,
         StringComparison columnComparison,
-        out bool pointLookup)
+        PredicateAnalysis? analysis,
+        out bool pointLookup,
+        out ColumnValue[] prefix)
     {
+        Dictionary<string, List<AnalyzedComparison>>? byColumn =
+            analysis is { IndexableComparisons.Count: > 0 } ? BuildColumnMap(table, analysis) : null;
+
         TableIndexSchema? best = null;
+        int bestPosition = 0;
         pointLookup = false;
 
         foreach (TableIndexSchema index in table.Indexes.Values)
@@ -479,24 +498,63 @@ internal static class IndexScanSelector
             if (!SchemaElementStateRules.IsReadableIndex(table.Schema, index))
                 continue;
 
-            if (index.Columns.Length == 0 || !string.Equals(index.Columns[0], columnName, columnComparison))
+            int position = ListColumnPosition(index, columnName, columnComparison, byColumn);
+            if (position < 0)
                 continue;
 
-            bool isPoint = IsInListPointLookup(index);
+            bool isPoint = IsInListPointLookup(index, position);
 
-            if (!isPoint && !UniqueIndexHoldsEveryQualifyingRow(table, index, byColumn: null, constrainedPrefixLength: 1))
+            if (!isPoint && !UniqueIndexHoldsEveryQualifyingRow(table, index, byColumn, constrainedPrefixLength: position + 1))
                 continue;
 
             if (best is null
                 || (isPoint && !pointLookup)
-                || (isPoint == pointLookup && index.Columns.Length < best.Columns.Length))
+                || (isPoint == pointLookup
+                    && (position > bestPosition
+                        || position == bestPosition && index.Columns.Length < best.Columns.Length)))
             {
                 best = index;
+                bestPosition = position;
                 pointLookup = isPoint;
             }
         }
 
+        prefix = [];
+        if (best is null || bestPosition == 0)
+            return best;
+
+        prefix = new ColumnValue[bestPosition];
+        for (int i = 0; i < bestPosition; i++)
+        {
+            TryGetEquality(byColumn!, best.Columns[i], out ColumnValue? value);
+            prefix[i] = value!;
+        }
+
         return best;
+    }
+
+    /// <summary>
+    /// The position of <paramref name="columnName"/> in the key of <paramref name="index"/> when an
+    /// equality fixes every key column before it, else -1.
+    /// </summary>
+    private static int ListColumnPosition(
+        TableIndexSchema index,
+        string columnName,
+        StringComparison columnComparison,
+        Dictionary<string, List<AnalyzedComparison>>? byColumn)
+    {
+        string[] columns = index.Columns;
+
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (string.Equals(columns[i], columnName, columnComparison))
+                return i;
+
+            if (byColumn is null || !TryGetEquality(byColumn, columns[i], out _))
+                return -1;
+        }
+
+        return -1;
     }
 
     private static bool HasAbsorbableComparison(Dictionary<string, List<AnalyzedComparison>> byColumn, string column)
@@ -760,7 +818,8 @@ internal static class IndexScanSelector
     /// <see cref="TryMatchPredicateIndex"/> builds it for a range with no equality prefix. A join range
     /// seek (<see cref="Models.Plans.JoinRangeSeek"/>) calls it once per left row with that row's bound
     /// values, so the seek and a single-table range scan read the same keys for the same bounds. Each
-    /// constant must already have the key column's type, and the column must be ascending.
+    /// constant must already have the key column's type, and the column must be ascending: the bounds
+    /// come back in value order, which is the key order of an ascending column only.
     /// </summary>
     internal static bool TryBuildLeadingColumnRange(
         List<AnalyzedComparison> comparisons,
@@ -770,6 +829,14 @@ internal static class IndexScanSelector
         out bool toInclusive) =>
         TryBuildRangeBounds([], 0, comparisons, out fromBound, out fromInclusive, out toBound, out toInclusive);
 
+    /// <summary>
+    /// The tightest range that <paramref name="comparisons"/> give for the key column at
+    /// <paramref name="rangeColumnIndex"/>, after the equality prefix. The bounds are in value
+    /// order: <paramref name="fromBound"/> holds the low value and <paramref name="toBound"/> the
+    /// high value, whatever the direction of the column. The candidates share the prefix, so their
+    /// ascending encodings compare as their values do. The caller swaps the two bounds for a
+    /// descending column.
+    /// </summary>
     private static bool TryBuildRangeBounds(
         ColumnValue[] equalityPrefixValues,
         int rangeColumnIndex,
@@ -863,9 +930,11 @@ internal static class IndexScanSelector
 
     /// <summary>
     /// When a trailing range follows an equality prefix, cap the scan so later prefix values
-    /// (e.g. year = 2001 after year = 2000) cannot leak through.
+    /// (e.g. year = 2001 after year = 2000) cannot leak through. Both bounds are end bounds in the
+    /// key order of <paramref name="index"/>, so they are compared in the index's own encoding.
     /// </summary>
     private static (CompositeColumnValue? toBound, bool toInclusive) TightenUpperBound(
+        TableIndexSchema index,
         CompositeColumnValue? rangeToBound,
         bool rangeToInclusive,
         CompositeColumnValue? prefixUpperBound)
@@ -878,8 +947,8 @@ internal static class IndexScanSelector
         if (rangeToBound is null)
             return (prefixUpperBound, prefixUpperInclusive);
 
-        string prefixEncoded = KeyEncoder.Encode(prefixUpperBound);
-        string rangeEncoded = KeyEncoder.Encode(rangeToBound);
+        string prefixEncoded = KeyEncoder.Encode(prefixUpperBound, index.ColumnDirections);
+        string rangeEncoded = KeyEncoder.Encode(rangeToBound, index.ColumnDirections);
         int cmp = string.CompareOrdinal(rangeEncoded, prefixEncoded);
 
         if (cmp < 0)

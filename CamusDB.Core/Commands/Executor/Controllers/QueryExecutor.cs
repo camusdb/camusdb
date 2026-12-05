@@ -1465,7 +1465,8 @@ internal sealed class QueryExecutor
                 fromInclusive,
                 toInclusive,
                 maxRows: plan.ScanRowLimit,
-                cancellationToken: cancellationToken)))
+                cancellationToken: cancellationToken,
+                boundsInIndexOrder: true)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 statementDeadline?.ThrowIfExpired();
@@ -1538,7 +1539,8 @@ internal sealed class QueryExecutor
             fromInclusive,
             toInclusive,
             maxRows: plan.ScanRowLimit,
-            cancellationToken: cancellationToken)))
+            cancellationToken: cancellationToken,
+            boundsInIndexOrder: true)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             statementDeadline?.ThrowIfExpired();
@@ -1579,8 +1581,9 @@ internal sealed class QueryExecutor
         QueryTicket ticket = plan.Ticket;
         HLCTimestamp txId = ticket.TxnState.TransactionId;
         TableIndexSchema index = inListNode.Index;
-        // isUnique selects the point-lookup arm. A unique index of several columns takes the range
-        // arm: a point lookup of its leading column alone finds nothing.
+        // isUnique selects the point-lookup arm: the seek key (prefix, value) is the whole key of a
+        // unique index. A unique index with key columns after the list column takes the range arm:
+        // a point lookup of a partial key finds nothing.
         bool isUnique = inListNode.IsPointLookup;
         bool uniqueEntries = index.Type == IndexType.Unique;
         ColumnType[] keyTypes = GetIndexColumnTypes(table, index);
@@ -1616,7 +1619,7 @@ internal sealed class QueryExecutor
         // is too long for one lock each (see InListSeekLocks). Shared for SELECT; Exclusive for
         // UPDATE/DELETE.
         bool lockEachValue = !isUnique && await InListSeekLocks.BeginAsync(
-            table, index, inListNode.Values, ticket.TxnState,
+            table, inListNode, ticket.TxnState,
             plan.Ticket.ExclusivePredicateLocks, cancellationToken).ConfigureAwait(false);
 
         // One seek per IN value: the check belongs here as well as in the inner loops, so a list
@@ -1626,7 +1629,7 @@ internal sealed class QueryExecutor
             cancellationToken.ThrowIfCancellationRequested();
             statementDeadline?.ThrowIfExpired();
 
-            CompositeColumnValue lookupKey = new(new[] { value });
+            CompositeColumnValue lookupKey = inListNode.SeekKey(value);
 
             if (isUnique)
             {
@@ -1662,10 +1665,10 @@ internal sealed class QueryExecutor
             }
             else
             {
-                // Equality scan over one IN value: every entry whose leading column holds the value.
-                // The helper picks a range that is non-empty in the index's own key order, which a
-                // descending column reverses. On a unique index of several columns the key is a
-                // prefix bound, and ScanIndex extends it over the columns that follow.
+                // Equality scan over one IN value: every entry whose leading key columns hold the
+                // seek key. The helper picks a range that is non-empty in the index's own key order,
+                // which a descending column reverses. When key columns follow the list column, the
+                // key is a prefix bound, and ScanIndex extends it over those columns.
                 (CompositeColumnValue toBound, bool toInclusive) = IndexScanSelector.EqualitySeekUpperBound(table, index, lookupKey);
 
                 if (lockEachValue)

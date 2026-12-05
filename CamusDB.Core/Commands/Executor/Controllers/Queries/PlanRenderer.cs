@@ -207,8 +207,15 @@ public static class PlanRenderer
         return $"index-lookup(index={node.Index.Name}{RenderIndexExpressions(node.Index)}, key={key}{indexOnly})";
     }
 
-    private static string RenderIndexInListScan(IndexInListScanNode node) =>
-        $"index-in-list(index={node.Index.Name}{RenderIndexExpressions(node.Index)}, values={node.Values.Count})";
+    /// <summary>
+    /// <c>index-in-list(index=…, values=N)</c>; with an equality prefix also <c>prefix=K</c>, the
+    /// number of leading key columns each seek fixes before the list value.
+    /// </summary>
+    private static string RenderIndexInListScan(IndexInListScanNode node)
+    {
+        string prefix = node.Prefix.Count > 0 ? $", prefix={node.Prefix.Count}" : "";
+        return $"index-in-list(index={node.Index.Name}{RenderIndexExpressions(node.Index)}{prefix}, values={node.Values.Count})";
+    }
 
     /// <summary>
     /// <c>, expressions=[...]</c> with the key expressions of an expression index, in key order, or an

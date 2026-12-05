@@ -1149,12 +1149,16 @@ internal static class CardinalityEstimator
     /// <summary>
     /// Estimates output rows for an IN-list index scan.
     /// <list type="bullet">
-    ///   <item>Unique index: at most one match per value → <c>min(n, trc)</c>.</item>
-    ///   <item>Non-unique with stats: per-value equality selectivity summed across the list
-    ///     (via histogram / NDV) × trc.</item>
-    ///   <item>Non-unique without stats: conservative heuristic
-    ///     (<see cref="FallbackSelectivity"/> per value × trc).</item>
+    ///   <item>Point lookups (the seek key is the whole key of a unique index): at most one match
+    ///     per value → <c>min(n, trc)</c>.</item>
+    ///   <item>Range seeks with stats: per-value equality selectivity summed across the list
+    ///     (via histogram / NDV) × <paramref name="prefixSelectivity"/> × trc.</item>
+    ///   <item>Range seeks without stats: conservative heuristic
+    ///     (<see cref="FallbackSelectivity"/> per value × <paramref name="prefixSelectivity"/> × trc).</item>
     /// </list>
+    /// <paramref name="prefixSelectivity"/> is the share of the table that the equality prefix of
+    /// the seeks keeps (<see cref="CostEstimator.EstimateInListScanRows"/>), 1 when the list column
+    /// leads the index. The list column and the prefix are taken as independent.
     /// Always returns at least 1 for a non-empty list. When given, <paramref name="trace"/>
     /// receives the whole estimate of the scan: its formula, the table rows and the one list factor
     /// (the capped sum; the per-value equalities inside the list are not recorded one by one).
@@ -1167,7 +1171,8 @@ internal static class CardinalityEstimator
         DatabaseDescriptor database,
         TableDescriptor? table,
         StatisticsManager? stats,
-        EstimateTrace? trace = null)
+        EstimateTrace? trace = null,
+        double prefixSelectivity = 1.0)
     {
         int n = values.Count;
         if (n == 0) return 0L;
@@ -1197,7 +1202,7 @@ internal static class CardinalityEstimator
                 total += EqualitySelectivity(TryGetBound(val), hist, ndv, distribution);
 
             double sel = Math.Min(1.0, total);
-            long rows = Math.Max(1L, (long)(trc * sel));
+            long rows = Math.Max(1L, (long)(trc * prefixSelectivity * sel));
             if (trace is not null)
             {
                 trace.Factors.Add(new EstimateFactor
@@ -1219,7 +1224,7 @@ internal static class CardinalityEstimator
 
         // Conservative no-stats heuristic: FallbackSelectivity per value.
         double heuristicSel = Math.Min(1.0, n * FallbackSelectivity);
-        long heuristicRows = Math.Max(1L, (long)(trc * heuristicSel));
+        long heuristicRows = Math.Max(1L, (long)(trc * prefixSelectivity * heuristicSel));
         if (trace is not null)
         {
             trace.Factors.Add(new EstimateFactor { Rule = EstimateRule.InListFallback, Stage = EstimateStage.Index, Column = colKey, Selectivity = heuristicSel, Raw = heuristicSel, Values = n });

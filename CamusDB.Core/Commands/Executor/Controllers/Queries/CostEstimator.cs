@@ -372,12 +372,10 @@ internal static class CostEstimator
             case IndexInListScanNode inListNode:
             {
                 // A point lookup finds at most one row per value: min(n, trc). A range seek (a
-                // non-unique index, or the leading column of a unique index of several columns)
-                // uses NDV/histogram to estimate the fan-out.
+                // non-unique index, or a unique index with key columns after the list column)
+                // uses NDV/histogram to estimate the fan-out, times the share its prefix keeps.
                 bool isUnique = inListNode.IsPointLookup;
-                long rows = CardinalityEstimator.EstimateInListRows(
-                    inListNode.ColumnName, inListNode.Values, isUnique,
-                    trc, database, resolvedTable ?? primaryTable, stats, trace);
+                long rows = EstimateInListScanRows(inListNode, trc, database, resolvedTable ?? primaryTable, stats, trace);
                 int n = inListNode.Values.Count;
                 return (rows, new PlanCost
                 {
@@ -1215,6 +1213,48 @@ internal static class CostEstimator
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
+    /// The rows an IN-list scan returns: <see cref="CardinalityEstimator.EstimateInListRows"/> for
+    /// its values, times the share of the table its equality prefix keeps when each value is a range
+    /// seek. The prefix is priced by <see cref="PrefixEqualitySelectivity"/>, the rule that prices
+    /// the prefix of a range step, so an IN list and a range scan on the same prefix weigh it the
+    /// same and the comparison between them turns on the list alone. Without statistics the prefix
+    /// takes <see cref="CardinalityEstimator.FallbackSelectivity"/>, as an unpriced prefix of a range
+    /// step does. Every planner site that prices an IN list calls this, so a site cannot price a
+    /// list without its prefix.
+    /// </summary>
+    internal static long EstimateInListScanRows(
+        IndexInListScanNode node,
+        long tableRowCount,
+        DatabaseDescriptor database,
+        TableDescriptor? table,
+        StatisticsManager? stats,
+        EstimateTrace? trace = null)
+    {
+        bool pointLookup = node.IsPointLookup;
+        double prefixSelectivity = 1.0;
+
+        if (!pointLookup && node.Prefix.Count > 0)
+        {
+            if (stats is not null && table is not null)
+            {
+                ColumnValue[] prefixValues = new ColumnValue[node.Prefix.Count];
+                for (int i = 0; i < prefixValues.Length; i++)
+                    prefixValues[i] = node.Prefix[i];
+
+                prefixSelectivity = PrefixEqualitySelectivity(
+                    node.Index.Columns[..prefixValues.Length], prefixValues, stats, database, table, trace);
+            }
+            else
+            {
+                prefixSelectivity = CardinalityEstimator.FallbackSelectivity;
+            }
+        }
+
+        return CardinalityEstimator.EstimateInListRows(
+            node.ColumnName, node.Values, pointLookup, tableRowCount, database, table, stats, trace, prefixSelectivity);
+    }
+
+    /// <summary>
     /// The rows an index range scan returns: an equality prefix through the key or column
     /// distinct counts, a range column through its histogram or its min/max, fixed constants
     /// without statistics. <paramref name="trace"/>, when given, receives each of those factors
@@ -1349,9 +1389,18 @@ internal static class CostEstimator
                 prefixSel = PrefixEqualitySelectivity(prefixCols, prefixValues, stats, database, table, trace);
             }
 
-            // Range column bounds (null = open on that side).
+            // Range column bounds (null = open on that side), in value order: the scan bounds are in
+            // the key order of the index, so a descending range column holds its high value in the
+            // start bound and its low value in the end bound.
             ColumnValue? rangeFrom = (hasFrom && rangeColIdx < fromLen) ? node.FromBound!.Values[rangeColIdx] : null;
             ColumnValue? rangeTo   = (hasTo   && rangeColIdx < toLen)   ? node.ToBound!.Values[rangeColIdx]   : null;
+            bool rangeFromInclusive = node.FromInclusive;
+            bool rangeToInclusive = node.ToInclusive;
+            if (rangeColIdx < keyColumnCount && node.Index.DirectionAt(rangeColIdx) == OrderType.Descending)
+            {
+                (rangeFrom, rangeTo) = (rangeTo, rangeFrom);
+                (rangeFromInclusive, rangeToInclusive) = (rangeToInclusive, rangeFromInclusive);
+            }
 
             if (rangeColIdx < keyColumnCount)
             {
@@ -1367,7 +1416,7 @@ internal static class CostEstimator
                     // composite inclusivity flags apply to it directly; an inclusive lower
                     // bound keeps the equality mass at the bound value.
                     double histSel = CardinalityEstimator.EstimateRangeFraction(
-                        fb, node.FromInclusive, tb, node.ToInclusive, rangeCol, database, table, stats, trace, EstimateStage.Index);
+                        fb, rangeFromInclusive, tb, rangeToInclusive, rangeCol, database, table, stats, trace, EstimateStage.Index);
                     return Math.Max(1, (long)(tableRowCount * prefixSel * histSel));
                 }
 

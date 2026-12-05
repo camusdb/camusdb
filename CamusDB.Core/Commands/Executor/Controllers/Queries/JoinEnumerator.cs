@@ -1531,19 +1531,20 @@ internal static class JoinEnumerator
                     if (inList.Values.Count == 0) continue;
 
                     TableIndexSchema? bestIndex = IndexScanSelector.TryPickInListIndex(
-                        table, inList.ColumnName, StringComparison.Ordinal, out bool bestIsUnique);
+                        table, inList.ColumnName, StringComparison.Ordinal, analysis, out _, out ColumnValue[] prefix);
 
                     if (bestIndex is null) continue;
 
+                    IndexInListScanNode candidate = new(bestIndex, inList.ColumnName, inList.Values, prefix);
+
                     // The breakeven test must not leave factors in the trace of a list the leaf
                     // then rejects, so it runs untraced and the kept list is traced on its own.
-                    long inListRows = CardinalityEstimator.EstimateInListRows(
-                        inList.ColumnName, inList.Values, bestIsUnique, tableRows, database, table, stats);
+                    long inListRows = CostEstimator.EstimateInListScanRows(candidate, tableRows, database, table, stats);
                     long inListBreakeven = (long)Math.Ceiling(tableRows * CostEstimator.BreakevenFraction);
                     if (JoinLeafAccess.ListPrefersFullScan(inListRows, inListBreakeven, keepBoundedLeaves)) continue;
 
                     if (trace is not null)
-                        CardinalityEstimator.EstimateInListRows(inList.ColumnName, inList.Values, bestIsUnique, tableRows, database, table, stats, trace);
+                        CostEstimator.EstimateInListScanRows(candidate, tableRows, database, table, stats, trace);
 
                     cost = inListRows * 2.0;
                     card = inListRows;

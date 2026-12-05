@@ -22,16 +22,23 @@ public record struct QueryPlanStep
     /// <summary>Composite lookup key used by <see cref="QueryPlanStepType.QueryFromIndex"/>.</summary>
     public CompositeColumnValue? LookupKey { get; } = null;
 
-    /// <summary>Inclusive lower bound for <see cref="QueryPlanStepType.RangeScanFromIndex"/>. Null means unbounded.</summary>
+    /// <summary>
+    /// Start bound of a <see cref="QueryPlanStepType.RangeScanFromIndex"/> step, in the key order of
+    /// the index. Null means unbounded. On a descending column the start bound holds the highest
+    /// value of the range: a range on such a column starts at its high value and ends at its low one.
+    /// </summary>
     public CompositeColumnValue? FromBound { get; } = null;
 
-    /// <summary>Whether the lower bound is inclusive (≥) or exclusive (>).</summary>
+    /// <summary>Whether the start bound is inclusive or exclusive.</summary>
     public bool FromInclusive { get; } = true;
 
-    /// <summary>Inclusive upper bound for <see cref="QueryPlanStepType.RangeScanFromIndex"/>. Null means unbounded.</summary>
+    /// <summary>
+    /// End bound of a <see cref="QueryPlanStepType.RangeScanFromIndex"/> step, in the key order of the
+    /// index (see <see cref="FromBound"/>). Null means unbounded.
+    /// </summary>
     public CompositeColumnValue? ToBound { get; } = null;
 
-    /// <summary>Whether the upper bound is inclusive (≤) or exclusive (&lt;).</summary>
+    /// <summary>Whether the end bound is inclusive or exclusive.</summary>
     public bool ToInclusive { get; } = true;
 
     /// <summary>

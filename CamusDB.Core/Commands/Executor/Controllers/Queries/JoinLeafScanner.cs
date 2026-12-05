@@ -304,7 +304,8 @@ internal sealed class JoinLeafScanner
             to: rangeNode.ToBound,
             fromInclusive: rangeNode.FromInclusive,
             toInclusive: rangeNode.ToInclusive,
-            unique: unique, cancellationToken: scanToken)).ConfigureAwait(false))
+            unique: unique, cancellationToken: scanToken,
+            boundsInIndexOrder: true)).ConfigureAwait(false))
         {
             scanToken.ThrowIfCancellationRequested();
             statementDeadline?.ThrowIfExpired();
@@ -331,9 +332,10 @@ internal sealed class JoinLeafScanner
     }
 
     /// <summary>
-    /// Executes an IN-list index scan for a join leaf node.
-    /// A unique index of one column performs one <c>LookupUnique</c> per value; every other index
-    /// (non-unique, or a unique index of several columns led by the list column) performs one
+    /// Executes an IN-list index scan for a join leaf node. Each value seeks
+    /// <see cref="IndexInListScanNode.SeekKey"/>: the equality prefix, then the value. When that key
+    /// is the whole key of a unique index, the seek is one <c>LookupUnique</c>; every other index
+    /// (non-unique, or a unique index with key columns after the list column) performs one
     /// equality range scan per value. Duplicate row IDs are suppressed across all values, on the
     /// index side, before a row id is buffered. The surviving ids are fetched one page at a time
     /// (see <see cref="JoinLeafRowPage"/>) and the residual
@@ -349,8 +351,9 @@ internal sealed class JoinLeafScanner
         BoundTableSource source = inListNode.BoundSource!;
         TableDescriptor table = source.Table;
         ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, inListNode.Index);
-        // isUnique selects the point-lookup arm. A unique index of several columns takes the range
-        // arm: a point lookup of its leading column alone finds nothing.
+        // isUnique selects the point-lookup arm: the seek key (prefix, value) is the whole key of a
+        // unique index. A unique index with key columns after the list column takes the range arm:
+        // a point lookup of a partial key finds nothing.
         bool isUnique = inListNode.IsPointLookup;
         bool uniqueEntries = inListNode.Index.Type == IndexType.Unique;
         HashSet<ObjectIdValue> seen = new();
@@ -369,7 +372,7 @@ internal sealed class JoinLeafScanner
         // key in LookupUnique, present or absent; a range seek locks the range of each value, or one
         // span over all the values when the list is too long for one lock each (see InListSeekLocks).
         bool lockEachValue = !isUnique && await InListSeekLocks.BeginAsync(
-            table, inListNode.Index, inListNode.Values, plan.Ticket.TxnState,
+            table, inListNode, plan.Ticket.TxnState,
             plan.Ticket.ExclusivePredicateLocks, scanToken).ConfigureAwait(false);
 
         // One page spans the whole IN list: ids are appended in list order (and, per value, in index
@@ -385,7 +388,7 @@ internal sealed class JoinLeafScanner
             scanToken.ThrowIfCancellationRequested();
             statementDeadline?.ThrowIfExpired();
 
-            CompositeColumnValue lookupKey = new(new[] { value });
+            CompositeColumnValue lookupKey = inListNode.SeekKey(value);
 
             if (isUnique)
             {
@@ -413,10 +416,10 @@ internal sealed class JoinLeafScanner
             }
             else
             {
-                // Equality scan over one IN value: every entry whose leading column holds the value.
-                // The helper picks a range that is non-empty in the index's own key order, which a
-                // descending column reverses. On a unique index of several columns the key is a
-                // prefix bound, and ScanIndex extends it over the columns that follow.
+                // Equality scan over one IN value: every entry whose leading key columns hold the
+                // seek key. The helper picks a range that is non-empty in the index's own key order,
+                // which a descending column reverses. When key columns follow the list column, the
+                // key is a prefix bound, and ScanIndex extends it over those columns.
                 (CompositeColumnValue toBound, bool toInclusive) = IndexScanSelector.EqualitySeekUpperBound(table, inListNode.Index, lookupKey);
 
                 if (lockEachValue)

@@ -43,7 +43,7 @@ public static class PredicateAnalyzer
             }
 
             if (TryAnalyzeInMembership(conjunct, parameters, out AnalyzedInList? inList)
-                || TryAnalyzeEqualityDisjunction(conjunct, parameters, out inList))
+                || TryAnalyzeEqualityDisjunction(conjunct, parameters, indexable, out inList))
             {
                 inListComparisons.Add(inList!);
                 continue;
@@ -820,20 +820,37 @@ public static class PredicateAnalyzer
     }
 
     /// <summary>
-    /// Recognizes <c>column = v1 OR column = v2 OR …</c>: an OR chain in which every operand is an
-    /// equality between the same bare column and a constant or resolved parameter. As a WHERE
-    /// conjunct it keeps exactly the rows of <c>column IN (v1, v2, …)</c>, so it is analyzed as
-    /// that list and can drive the same index seeks. Without this the chain is a residual
-    /// conjunct, and the statement reads the whole table for a predicate that names its rows.
+    /// Recognizes an OR chain of equalities that is an IN list, in two forms:
+    /// <list type="bullet">
+    ///   <item><c>column = v1 OR column = v2 OR …</c>: every operand is an equality between the same
+    ///     bare column and a constant or resolved parameter.</item>
+    ///   <item><c>(a = x AND b = v1) OR (a = x AND b = v2) OR …</c>: every operand is an AND chain of
+    ///     such equalities on the same set of columns, and exactly one column (<c>b</c>) takes
+    ///     another constant in some operand. An ORM emits this form for a list of composite keys
+    ///     that share all but their last column.</item>
+    /// </list>
+    /// As a WHERE conjunct the first form keeps exactly the rows of <c>column IN (v1, v2, …)</c>,
+    /// and the second form keeps the rows of <c>a = x AND b IN (v1, v2, …)</c>, by the distributive
+    /// law, which holds in three-valued logic. So the chain is analyzed as that list and can drive
+    /// the same index seeks. Without this the chain is a residual conjunct, and the statement reads
+    /// the whole table for a predicate that names its rows.
     /// <para>The conjunct of the result is the OR chain itself. A scan that absorbs the list drops
-    /// it from the filter; every other plan evaluates it unchanged. An operand of any other shape
-    /// (another column, another operator, a NULL constant, an expression) leaves the whole chain
-    /// residual. The equivalence holds for a conjunct only: under NOT the two forms differ on
+    /// it from the filter; every other plan evaluates it unchanged. For the second form each column
+    /// that holds one constant in every operand also goes into <paramref name="impliedEqualities"/>,
+    /// with the equality of the first operand as its conjunct. The OR chain implies that equality,
+    /// so it can bound an index scan, or be the equality prefix of the IN-list seeks, and a filter
+    /// that also evaluates it changes no result. An IN-list scan does not absorb those equalities:
+    /// they stay in the residual filter, which keeps the seek keys honest when another conjunct
+    /// fixes the same column to another value.</para>
+    /// <para>An operand of any other shape (another operator, a NULL constant, an expression, a
+    /// column twice in one operand, another set of columns, two columns that vary) leaves the whole
+    /// chain residual. The equivalence holds for a conjunct only: under NOT the two forms differ on
     /// NULL, and the analyzer never looks below a conjunct.</para>
     /// </summary>
     private static bool TryAnalyzeEqualityDisjunction(
         NodeAst conjunct,
         Dictionary<string, ColumnValue>? parameters,
+        List<AnalyzedComparison> impliedEqualities,
         out AnalyzedInList? result)
     {
         result = null;
@@ -841,32 +858,106 @@ public static class PredicateAnalyzer
         if (conjunct.nodeType != NodeType.ExprOr)
             return false;
 
-        List<NodeAst> leaves = [];
-        ExpressionChains.Flatten(conjunct, NodeType.ExprOr, leaves);
+        List<NodeAst> operands = [];
+        ExpressionChains.Flatten(conjunct, NodeType.ExprOr, operands);
 
-        string? column = null;
-        List<ColumnValue> values = new(leaves.Count);
+        List<NodeAst> terms = [];
+        List<AnalyzedComparison>[] equalities = new List<AnalyzedComparison>[operands.Count];
 
-        foreach (NodeAst leaf in leaves)
+        for (int i = 0; i < operands.Count; i++)
         {
-            if (leaf.nodeType != NodeType.ExprEquals
-                || !TryAnalyzeColumnConstantComparison(leaf, parameters, out AnalyzedComparison? equality))
+            terms.Clear();
+            ExpressionChains.Flatten(operands[i], NodeType.ExprAnd, terms);
+
+            List<AnalyzedComparison> operandEqualities = new(terms.Count);
+            foreach (NodeAst term in terms)
+            {
+                if (term.nodeType != NodeType.ExprEquals
+                    || !TryAnalyzeColumnConstantComparison(term, parameters, out AnalyzedComparison? equality)
+                    || FindEquality(operandEqualities, equality!.ColumnName) is not null)
+                    return false;
+
+                operandEqualities.Add(equality);
+            }
+
+            if (operandEqualities.Count == 0
+                || (i > 0 && operandEqualities.Count != equalities[0].Count))
                 return false;
 
-            if (column is null)
-                column = equality!.ColumnName;
-            else if (!string.Equals(column, equality!.ColumnName, StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            values.Add(equality.Constant);
+            equalities[i] = operandEqualities;
         }
 
-        if (column is null)
+        List<AnalyzedComparison> first = equalities[0];
+
+        // An operand of one equality each is the first form: the list column is that column, and
+        // the values may repeat. In the second form it is the one column whose constant varies.
+        bool singleColumn = first.Count == 1;
+        string? listColumn = singleColumn ? first[0].ColumnName : null;
+        List<AnalyzedComparison> common = new(first.Count - 1);
+
+        foreach (AnalyzedComparison column in first)
+        {
+            bool sameInEveryOperand = true;
+
+            // Every operand has as many equalities as the first one, so an operand that holds each
+            // of its columns has the same set of columns.
+            for (int i = 1; i < equalities.Length; i++)
+            {
+                AnalyzedComparison? other = FindEquality(equalities[i], column.ColumnName);
+                if (other is null)
+                    return false;
+
+                if (!SameConstant(column.Constant, other.Constant))
+                    sameInEveryOperand = false;
+            }
+
+            if (singleColumn)
+                break;
+
+            if (sameInEveryOperand)
+            {
+                common.Add(column);
+                continue;
+            }
+
+            if (listColumn is not null)
+                return false;
+
+            listColumn = column.ColumnName;
+        }
+
+        // Every operand the same conjunction of several equalities: not a list.
+        if (listColumn is null)
             return false;
 
-        result = new AnalyzedInList(column, values, conjunct);
+        List<ColumnValue> values = new(operands.Count);
+        foreach (List<AnalyzedComparison> operandEqualities in equalities)
+            values.Add(FindEquality(operandEqualities, listColumn)!.Constant);
+
+        impliedEqualities.AddRange(common);
+
+        result = new AnalyzedInList(listColumn, values, conjunct);
         return true;
     }
+
+    private static AnalyzedComparison? FindEquality(List<AnalyzedComparison> equalities, string columnName)
+    {
+        foreach (AnalyzedComparison equality in equalities)
+        {
+            if (string.Equals(equality.ColumnName, columnName, StringComparison.OrdinalIgnoreCase))
+                return equality;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when two constants of an OR chain are the same value. Constants of two types are taken
+    /// as different: the analyzer runs before the constants are coerced to the column type, and
+    /// <see cref="ColumnValue.CompareTo"/> refuses two types.
+    /// </summary>
+    private static bool SameConstant(ColumnValue a, ColumnValue b)
+        => a.Type == b.Type && a.CompareTo(b) == 0;
 
     private static bool TryExtractInListValues(
         NodeAst node,

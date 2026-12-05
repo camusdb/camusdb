@@ -12,7 +12,14 @@ using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Core.CommandsExecutor.Models.Plans;
 
-/// <summary>Bounded or half-bounded scan on an index key range.</summary>
+/// <summary>
+/// Bounded or half-bounded scan on an index key range. <see cref="FromBound"/> and
+/// <see cref="ToBound"/> are the start and the end of the scan in the key order of the index, the
+/// order the executor reads entries in. On a descending column that order is the reverse of value
+/// order, so a range on such a column has its high value in <see cref="FromBound"/>. The executors
+/// compare decoded keys with the bounds in the same order (<c>boundsInIndexOrder</c> of
+/// <c>KvIndexAccessor.ScanIndex</c>).
+/// </summary>
 public sealed class IndexRangeScanNode : PhysicalPlanNode
 {
     public TableIndexSchema Index { get; }

@@ -1619,33 +1619,18 @@ public sealed class QueryPlanner
                     && (chosenRange.FromBound is not null || chosenRange.ToBound is not null)
                     && analysis.InListComparisons is { Count: > 0 })
                 {
-                    bool rangeSatisfiesOrder = ticket.OrderBy is { Count: > 0 }
-                        && IndexScanSelector.ScanSatisfiesOrderBy(table, chosenRange, ticket.OrderBy, IndexScanSelector.ConstantColumns(analysis));
-                    if (!rangeSatisfiesOrder)
-                    {
-                        IndexInListScanNode? competitor = TryBuildCompetingInListScanNode(
-                            database, table, analysis.InListComparisons, chosenRange);
-                        if (competitor is not null)
-                        {
-                            NodeAst? absorbed = analysis.InListComparisons
-                                .FirstOrDefault(il => string.Equals(il.ColumnName, competitor.ColumnName, StringComparison.OrdinalIgnoreCase))
-                                ?.Conjunct;
-                            return (WithDistribution(competitor, table), null, absorbed);
-                        }
-                    }
+                    IndexInListScanNode? competitor = TryBuildCompetingInListScanNode(
+                        database, table, ticket, analysis, chosenRange);
+                    if (competitor is not null)
+                        return (WithDistribution(competitor, table), null, competitor.SourceConjunct);
                 }
 
                 // If cost-based chose the full scan, check whether an IN-list is even cheaper.
                 if (bestStep is null && analysis.InListComparisons is { Count: > 0 })
                 {
-                    IndexInListScanNode? inListNode = TryBuildInListScanNode(database, table, analysis.InListComparisons, holdsPredicateLocks);
+                    IndexInListScanNode? inListNode = TryBuildInListScanNode(database, table, analysis, holdsPredicateLocks);
                     if (inListNode is not null)
-                    {
-                        NodeAst? absorbed = analysis.InListComparisons
-                            .FirstOrDefault(il => string.Equals(il.ColumnName, inListNode.ColumnName, StringComparison.OrdinalIgnoreCase))
-                            ?.Conjunct;
-                        return (WithDistribution(inListNode, table), null, absorbed);
-                    }
+                        return (WithDistribution(inListNode, table), null, inListNode.SourceConjunct);
                 }
 
                 if ((bestStep is null || bestStep.Value.Type == QueryPlanStepType.FullScanFromTableIndex)
@@ -1701,29 +1686,19 @@ public sealed class QueryPlanner
             }
         }
 
-        // If a predicate-driven range scan was selected, check whether a unique
-        // single-column IN-list on another column would be cheaper. Unique point-lookups have a
-        // deterministic cost of 2·N (N index reads + N row fetches), making them a safe bet against
-        // range scans of unknown cardinality. Guard: never switch when the range scan was chosen
-        // specifically to satisfy ORDER BY (that would lose sort-elision).
+        // If a predicate-driven range scan was selected, check whether an IN-list scan would be
+        // cheaper (TryBuildCompetingInListScanNode). Point lookups have a deterministic cost of
+        // 2·N (N index reads + N row fetches), making them a safe bet against range scans of
+        // unknown cardinality. A range scan that gives the ORDER BY order keeps the cost of the
+        // sort it saves in the comparison.
         if (scanStep is { Type: QueryPlanStepType.RangeScanFromIndex } rangeStep
             && (rangeStep.FromBound is not null || rangeStep.ToBound is not null)
             && analysis.InListComparisons is { Count: > 0 })
         {
-            bool rangeSatisfiesOrder = ticket.OrderBy is { Count: > 0 }
-                && IndexScanSelector.ScanSatisfiesOrderBy(table, rangeStep, ticket.OrderBy, IndexScanSelector.ConstantColumns(analysis));
-            if (!rangeSatisfiesOrder)
-            {
-                IndexInListScanNode? competitor = TryBuildCompetingInListScanNode(
-                    database, table, analysis.InListComparisons, rangeStep);
-                if (competitor is not null)
-                {
-                    NodeAst? absorbed = analysis.InListComparisons
-                        .FirstOrDefault(il => string.Equals(il.ColumnName, competitor.ColumnName, StringComparison.OrdinalIgnoreCase))
-                        ?.Conjunct;
-                    return (WithDistribution(competitor, table), null, absorbed);
-                }
-            }
+            IndexInListScanNode? competitor = TryBuildCompetingInListScanNode(
+                database, table, ticket, analysis, rangeStep);
+            if (competitor is not null)
+                return (WithDistribution(competitor, table), null, competitor.SourceConjunct);
         }
 
         if (scanStep is not null)
@@ -1733,14 +1708,9 @@ public sealed class QueryPlanner
         // Only attempted when there are IN-list comparisons in the predicate analysis.
         if (analysis.InListComparisons is { Count: > 0 })
         {
-            IndexInListScanNode? inListNode = TryBuildInListScanNode(database, table, analysis.InListComparisons, holdsPredicateLocks);
+            IndexInListScanNode? inListNode = TryBuildInListScanNode(database, table, analysis, holdsPredicateLocks);
             if (inListNode is not null)
-            {
-                NodeAst? absorbed = analysis.InListComparisons
-                    .FirstOrDefault(il => string.Equals(il.ColumnName, inListNode.ColumnName, StringComparison.OrdinalIgnoreCase))
-                    ?.Conjunct;
-                return (WithDistribution(inListNode, table), null, absorbed);
-            }
+                return (WithDistribution(inListNode, table), null, inListNode.SourceConjunct);
         }
 
         // No ordered index narrows the scan: a GIN index may, for the jsonb operators. It runs
@@ -1798,10 +1768,11 @@ public sealed class QueryPlanner
     ///   • Without stats: allow up to <c>MaxInListSizeWithoutStats</c> values (1000).
     ///   • No gate when <paramref name="holdsPredicateLocks"/>: the list always seeks.
     ///
-    /// The index comes from <see cref="IndexScanSelector.TryPickInListIndex"/>. A unique index of
-    /// one column supports all column types via <c>LookupUnique</c>. A non-unique index, and a
-    /// unique index of several columns that leads with the list column (a composite primary key),
-    /// use an equality-as-range scan for each value: types with a computable successor
+    /// The index comes from <see cref="IndexScanSelector.TryPickInListIndex"/>. The list column is
+    /// the first key column the query does not fix by an equality, so <c>studio_id = ? AND id IN (…)</c>
+    /// seeks <c>(studio_id, id)</c> once for each value. When the seek key is the whole key of a
+    /// unique index, each value is a <c>LookupUnique</c> point lookup, for every column type. Every
+    /// other index uses an equality-as-range scan for each value: types with a computable successor
     /// (Integer64, Float64, Bool) use <c>[v, successor(v))</c>; String and Id use an
     /// exact-match scan <c>[v, v]</c> inclusive — <see cref="KvTableStore.ScanIndex"/> appends
     /// a high sentinel for non-unique, so all <c>encode(v)+rowIdHex</c> entries are captured
@@ -1810,20 +1781,18 @@ public sealed class QueryPlanner
     private IndexInListScanNode? TryBuildInListScanNode(
         DatabaseDescriptor database,
         TableDescriptor table,
-        IReadOnlyList<AnalyzedInList> inListComparisons,
+        PredicateAnalysis analysis,
         bool holdsPredicateLocks)
     {
         const int MaxInListSizeWithoutStats = 1000;
 
-        foreach (AnalyzedInList inList in inListComparisons)
+        foreach (AnalyzedInList inList in analysis.InListComparisons)
         {
             if (inList.Values.Count == 0)
                 continue;
 
-            TableIndexSchema? bestIndex = IndexScanSelector.TryPickInListIndex(
-                table, inList.ColumnName, StringComparison.OrdinalIgnoreCase, out bool bestIsUnique);
-
-            if (bestIndex is null)
+            IndexInListScanNode? candidate = TryPickInListNode(table, inList, analysis);
+            if (candidate is null)
                 continue;
 
             int n = inList.Values.Count;
@@ -1837,8 +1806,7 @@ public sealed class QueryPlanner
                 long? tableRowCount = _stats.GetRowCountEstimate(database, table);
                 if (tableRowCount is { } trc && trc > 0)
                 {
-                    long estimatedRows = CardinalityEstimator.EstimateInListRows(
-                        inList.ColumnName, inList.Values, bestIsUnique, trc, database, table, _stats);
+                    long estimatedRows = CostEstimator.EstimateInListScanRows(candidate, trc, database, table, _stats);
                     if (2L * estimatedRows >= trc)
                         continue; // full scan is cheaper
                 }
@@ -1848,84 +1816,105 @@ public sealed class QueryPlanner
                 continue;
             }
 
-            return new IndexInListScanNode(bestIndex, inList.ColumnName, inList.Values);
+            return candidate;
         }
 
         return null;
     }
 
     /// <summary>
+    /// The IN-list scan <see cref="IndexScanSelector.TryPickInListIndex"/> allows for
+    /// <paramref name="inList"/>, with the equality prefix from <paramref name="analysis"/> and the
+    /// list's own conjunct as <see cref="IndexInListScanNode.SourceConjunct"/>, or null when no index
+    /// can seek the list.
+    /// </summary>
+    private static IndexInListScanNode? TryPickInListNode(TableDescriptor table, AnalyzedInList inList, PredicateAnalysis analysis)
+    {
+        TableIndexSchema? index = IndexScanSelector.TryPickInListIndex(
+            table, inList.ColumnName, StringComparison.OrdinalIgnoreCase, analysis, out _, out ColumnValue[] prefix);
+
+        return index is null
+            ? null
+            : new IndexInListScanNode(index, inList.ColumnName, inList.Values, prefix) { SourceConjunct = inList.Conjunct };
+    }
+
+    /// <summary>
     /// Attempts to find an IN-list scan that is cheaper than an already-selected range scan.
     ///
     /// With stats: every index that <see cref="IndexScanSelector.TryPickInListIndex"/> accepts
-    /// competes, priced via <see cref="CardinalityEstimator.EstimateInListRows"/> (min(n, trc) for
-    /// a point lookup; NDV/histogram fan-out for a seek over the range of each value).
+    /// competes, priced via <see cref="CostEstimator.EstimateInListScanRows"/> (min(n, trc) for
+    /// point lookups; NDV/histogram fan-out times the prefix share for a seek over the range of each
+    /// value). Each side costs two units for each entry it reads, an index entry and a row fetch.
+    /// When the range scan gives the ORDER BY order, the comparison keeps what that order is worth:
+    /// under a LIMIT the range reads only its share up to the LIMIT (<see cref="LimitReadShare"/>),
+    /// and the IN list pays for the sort of its rows (<see cref="SortCost"/>), which the plan then
+    /// adds. So <c>studio_id = ? AND id IN (…) ORDER BY created_at DESC</c> takes the point lookups
+    /// over a scan of every entry of the studio on <c>(studio_id, created_at DESC)</c>.
     ///
-    /// Without stats: unique single-column only (cost exactly 2·N; bounded and predictable),
-    /// compete only when N ≤ <c>MaxCompetingInListSizeWithoutStats</c>.
+    /// Without stats: point lookups only (cost exactly 2·N; bounded and predictable), and only
+    /// when N ≤ <c>MaxCompetingInListSizeWithoutStats</c> and the range scan does not give the
+    /// ORDER BY order: with no estimate of the range, the sort it saves cannot be weighed. That
+    /// includes a list on the last key column of a unique index after equalities on the others,
+    /// such as <c>studio_id = ? AND id IN (…)</c> on <c>PRIMARY KEY (studio_id, id)</c>.
     /// </summary>
     private IndexInListScanNode? TryBuildCompetingInListScanNode(
         DatabaseDescriptor database,
         TableDescriptor table,
-        IReadOnlyList<AnalyzedInList> inListComparisons,
+        QueryTicket ticket,
+        PredicateAnalysis analysis,
         QueryPlanStep rangeScanStep)
     {
         const int MaxCompetingInListSizeWithoutStats = 100;
 
-        foreach (AnalyzedInList inList in inListComparisons)
+        bool rangeSatisfiesOrder = ticket.OrderBy is { Count: > 0 }
+            && IndexScanSelector.ScanSatisfiesOrderBy(table, rangeScanStep, ticket.OrderBy, IndexScanSelector.ConstantColumns(analysis));
+
+        foreach (AnalyzedInList inList in analysis.InListComparisons)
         {
             if (inList.Values.Count == 0)
                 continue;
 
             int n = inList.Values.Count;
 
+            IndexInListScanNode? candidate = TryPickInListNode(table, inList, analysis);
+            if (candidate is null)
+                continue;
+
             if (_stats is not null)
             {
-                // With stats: point lookups and range seeks may both compete; price via EstimateInListRows.
-                TableIndexSchema? bestIndex = IndexScanSelector.TryPickInListIndex(
-                    table, inList.ColumnName, StringComparison.OrdinalIgnoreCase, out bool bestIsUnique);
-
-                if (bestIndex is null)
-                    continue;
-
+                // With stats: point lookups and range seeks may both compete; price both scans.
                 long? tableRowCount = _stats.GetRowCountEstimate(database, table);
                 if (tableRowCount is { } trc && trc > 0)
                 {
                     var tempRangeNode = (IndexRangeScanNode)ToScanNode(rangeScanStep);
                     long rangeRows = CostEstimator.EstimateRangeScanRows(tempRangeNode, trc, _options, _stats, database, table);
-                    long inListRows = CardinalityEstimator.EstimateInListRows(
-                        inList.ColumnName, inList.Values, bestIsUnique, trc, database, table, _stats);
-                    if (2L * inListRows >= 2L * rangeRows)
+                    long inListRows = CostEstimator.EstimateInListScanRows(candidate, trc, database, table, _stats);
+
+                    double rangeCost = 2.0 * rangeRows;
+                    double inListCost = 2.0 * inListRows;
+
+                    if (rangeSatisfiesOrder)
+                    {
+                        long? rowDemand = TryComputeRowDemand(ticket);
+                        if (rowDemand is { } demand)
+                            rangeCost *= LimitReadShare(rangeRows, trc * EstimateWhereSelectivity(database, table, analysis), demand);
+
+                        inListCost += SortCost(inListRows, rowDemand);
+                    }
+
+                    if (inListCost >= rangeCost)
                         continue; // range scan is cheaper or equal
                 }
                 // No row-count estimate — fall through and compete conservatively.
 
-                return new IndexInListScanNode(bestIndex, inList.ColumnName, inList.Values);
+                return candidate;
             }
-            else
-            {
-                // Without stats: unique single-column only.
-                if (n > MaxCompetingInListSizeWithoutStats)
-                    continue;
 
-                TableIndexSchema? uniqueIndex = null;
-                foreach (TableIndexSchema index in table.Indexes.Values)
-                {
-                    if (!SchemaElementStateRules.IsReadableIndex(table.Schema, index))
-                        continue;
-                    if (index.Type != IndexType.Unique || index.Columns.Length != 1)
-                        continue;
-                    if (!string.Equals(index.Columns[0], inList.ColumnName, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    uniqueIndex = index;
-                    break;
-                }
+            // Without stats: point lookups only, and never against a range that gives the order.
+            if (rangeSatisfiesOrder || n > MaxCompetingInListSizeWithoutStats || !candidate.IsPointLookup)
+                continue;
 
-                if (uniqueIndex is null)
-                    continue;
-
-                return new IndexInListScanNode(uniqueIndex, inList.ColumnName, inList.Values);
-            }
+            return candidate;
         }
 
         return null;
