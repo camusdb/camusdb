@@ -136,7 +136,7 @@ jobs:
       - name: Render the winget manifests
         shell: bash
         run: |
-          scripts/render-winget-manifests.sh "$VERSION" artifacts/release artifacts/winget
+          bash scripts/render-winget-manifests.sh "$VERSION" artifacts/release artifacts/winget
           cat artifacts/winget/*.yaml
 
       - name: Upload the winget manifests
