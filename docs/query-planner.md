@@ -455,7 +455,9 @@ A join leaf, and a query whose rows are keyed by qualified names, is not matched
 ### 4c. IndexScanSelector
 
 **File:** `Controllers/Queries/IndexScanSelector.cs`. `TrySelectScan` scores each index and picks the
-best. On a tie, the index with fewer columns wins, as the more selective one.
+best. Two steps with the same score bind the same key columns in the same way, so they read about the
+same entries. On such a tie, the step that delivers the `ORDER BY` order wins: the sort is then dropped,
+and a `LIMIT` stops the scan early. Then the index with fewer columns wins, as the more selective one.
 
 | Match type | Score |
 |-----------|-------|
@@ -992,7 +994,9 @@ filter → 10 %, group-by → 20 %, distinct → 70 %). These annotations feed `
 `estimated_cost`.
 
 **Always-on cost decisions** (no flag): the range-scan-vs-full-scan veto (`ShouldPreferFullScan` — replace
-a predicate range scan with a full scan when estimated entries reach the 40 % breakeven), join-algorithm
+a predicate range scan with a full scan when estimated entries reach the 40 % breakeven; a scan that
+delivers the `ORDER BY` order under a `LIMIT` counts only the entries it reads before the `LIMIT` has
+enough rows, as in the cost-based rule below), join-algorithm
 selection (INLJ vs hash vs merge), and the unique-`IN` vs range-scan comparison. These existed before the
 flagged passes and remain on by default.
 
@@ -1252,13 +1256,23 @@ result, and two rules account for this.
 - With an `ORDER BY`, a candidate that does not deliver that order also pays for the sort of its estimated
   output. The cost is 0.1 for each row the sort buffers, as the plan annotation prices a `SortNode`. A
   bounded sort buffers `limit + offset` rows. A candidate that delivers the order pays no extra cost.
-- With a `LIMIT` on a row-preserving query (no DISTINCT, grouping, HAVING, aggregate or semi-join), the
-  index that delivers the `ORDER BY` order joins the competition even when no predicate drives it. It
-  stops once enough rows survive the filter. Its cost is `min(tableRows, (limit + offset) / selectivity)`
-  entries at 2 units each (1 when the index covers the projection). `selectivity` is the estimate of the
-  full `WHERE`. A conjunct the statistics cannot estimate counts at the fallback 0.1, which only makes
-  this candidate look more expensive. If there is no `LIMIT`, it would read all entries and a row for
-  each, and it loses to the full scan.
+- With a `LIMIT` on a row-preserving query (no DISTINCT, grouping, HAVING, aggregate or semi-join), a
+  candidate that delivers the `ORDER BY` order stops once enough rows survive the filter. It pays only
+  for the share of its range that it reads (`QueryPlanner.LimitReadShare`). Of the `rangeRows` entries in
+  its range, `tableRows × selectivity` survive the full `WHERE`, so it reads
+  `min(rangeRows, (limit + offset) × rangeRows / (tableRows × selectivity))` entries, at 2 units each (1
+  when the index covers the projection). When the `WHERE` estimate is larger than the range estimate,
+  every entry of the range is taken to survive. A conjunct the statistics cannot estimate counts at the
+  fallback 0.1, which only makes the candidate look more expensive.
+- The rule applies to a predicate-driven step. `WHERE studio_id = ? ORDER BY created_at DESC, id DESC
+  LIMIT 51` over `(studio_id, created_at DESC, id DESC)` reads about 51 entries and 51 rows, also when
+  `studio_id` holds one value and the range is the whole table. Without the rule, the step was priced at
+  its whole range plus a row fetch for each entry, and a non-covering index lost to the table scan plus
+  a top-k sort.
+- The index that delivers the `ORDER BY` order also joins the competition when no predicate drives it.
+  Its range is the whole table, so it reads `min(tableRows, (limit + offset) / selectivity)` entries.
+- If there is no `LIMIT`, a candidate reads all the entries of its range and a row for each. A
+  non-covering candidate whose range is most of the table then loses to the full scan.
 
 **A column fixed by `=` does not affect the order.** Sort elision skips the columns that a top-level `=` conjunct
 fixes, on the index side and on the `ORDER BY` side (`IndexScanSelector.ConstantColumns`). So

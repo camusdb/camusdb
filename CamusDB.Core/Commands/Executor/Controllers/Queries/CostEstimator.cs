@@ -146,8 +146,23 @@ internal static class CostEstimator
         TableDescriptor table,
         CamusDBOptions options,
         bool coversProjection = false)
+        => EstimateScanLeaf(scanNode, tableRowCount, stats, database, table, options, coversProjection).Cost;
+
+    /// <summary>
+    /// <see cref="EstimateScanLeafCost"/> plus the rows the scan returns when it reads its whole
+    /// range. The access-path enumerator needs both to price an index scan that a LIMIT stops early:
+    /// the cost is linear in the entries read, so the share of the rows the scan reads scales it.
+    /// </summary>
+    public static (long Rows, double Cost) EstimateScanLeaf(
+        PhysicalPlanNode scanNode,
+        long tableRowCount,
+        StatisticsManager? stats,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        CamusDBOptions options,
+        bool coversProjection = false)
     {
-        (_, PlanCost cost) = EstimateNodeCost(
+        (long rows, PlanCost cost) = EstimateNodeCost(
             scanNode,
             inputCardinality: tableRowCount,
             tableRowCount: tableRowCount,
@@ -158,9 +173,9 @@ internal static class CostEstimator
             resolvedTable: table);
 
         // Row fetches carry weight 1.0 in PlanCost.Total; a covering scan performs none of them.
-        return coversProjection
+        return (rows, coversProjection
             ? cost.Total - cost.RowFetchesAfterIndex
-            : cost.Total;
+            : cost.Total);
     }
 
     /// <summary>
@@ -182,8 +197,15 @@ internal static class CostEstimator
         StatisticsManager? stats = null,
         DatabaseDescriptor? database = null,
         TableDescriptor? table = null)
+        => ShouldPreferFullScan(EstimateRangeScanRows(indexNode, tableRowCount, options, stats, database, table), tableRowCount);
+
+    /// <summary>
+    /// True when an index scan that reads <paramref name="estimatedEntries"/> entries, with a row
+    /// fetch for each, costs at least as much as a full table scan. The caller passes fewer entries
+    /// than the range holds when a LIMIT stops the scan early.
+    /// </summary>
+    internal static bool ShouldPreferFullScan(long estimatedEntries, long tableRowCount)
     {
-        long estimatedEntries = EstimateRangeScanRows(indexNode, tableRowCount, options, stats, database, table);
         // Use ceiling so tiny tables don't mis-trigger on rounding (e.g. ceil(3 × 0.50) = 2,
         // so 1 estimated entry < 2 breakeven → index wins).
         long breakeven = (long)Math.Ceiling(tableRowCount * BreakevenFraction);

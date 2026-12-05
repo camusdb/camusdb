@@ -1109,11 +1109,14 @@ public sealed class QueryPlanner
     /// <para><b>ORDER BY and LIMIT.</b> The cheapest scan is not always the cheapest result. With an
     /// ORDER BY, a candidate that does not deliver that order also pays for the sort of its output
     /// (<see cref="SortCost"/>, priced as the plan annotation prices a sort). With a LIMIT on a
-    /// row-preserving query, the index that delivers the ORDER BY order joins the competition even
-    /// though no predicate drives it: it stops once the LIMIT has enough surviving rows, so it reads
-    /// about <c>(limit + offset) / selectivity</c> entries, never more than the table holds. Without a
-    /// LIMIT that candidate reads every entry plus a row fetch each and loses to the full scan, as
-    /// before.</para>
+    /// row-preserving query, a candidate that delivers the order stops once the LIMIT has enough
+    /// surviving rows, so it pays only for the share of its range it reads
+    /// (<see cref="LimitReadShare"/>). This holds for a predicate-driven step, for example an equality
+    /// on the first column of <c>(a, b DESC)</c> under <c>ORDER BY b DESC LIMIT k</c>, and for the
+    /// index that delivers the ORDER BY order with no predicate on it, which joins the competition
+    /// with about <c>(limit + offset) / selectivity</c> entries, never more than the table holds.
+    /// Without a LIMIT such a candidate reads its whole range plus a row fetch each, and a
+    /// non-covering one loses to the full scan when its range is most of the table.</para>
     ///
     /// <para><b><paramref name="keepBoundedScan"/>.</b> For a statement whose scan holds predicate
     /// locks (<see cref="ScanHoldsPredicateLocks"/>). A step that <see cref="KeepsBoundedScan"/>
@@ -1149,10 +1152,18 @@ public sealed class QueryPlanner
             // scan reads at most as many index entries as the full scan reads rows, for any table size.
             bool covers = ScanCoversProjection(step, ticket);
             PhysicalPlanNode candidateNode = WithDistribution(ToScanNode(step), table);
-            double cost = CostEstimator.EstimateScanLeafCost(candidateNode, tableRowCount, _stats, database, table, _options, covers);
+            (long stepRows, double cost) = CostEstimator.EstimateScanLeaf(candidateNode, tableRowCount, _stats, database, table, _options, covers);
 
-            if (hasOrderBy && !IndexScanSelector.ScanSatisfiesOrderBy(table, step, ticket.OrderBy, constantColumns))
-                cost += sortCost;
+            // A step that does not deliver the ORDER BY order pays for the sort. A step that delivers
+            // it stops once the LIMIT has enough surviving rows, so it pays only for that share of
+            // its range.
+            if (hasOrderBy)
+            {
+                if (!IndexScanSelector.ScanSatisfiesOrderBy(table, step, ticket.OrderBy, constantColumns))
+                    cost += sortCost;
+                else if (rowDemand is { } stepDemand)
+                    cost *= LimitReadShare(stepRows, tableRowCount * selectivity, stepDemand);
+            }
 
             // Ties resolve in three layers, all required for determinism and plan quality:
             //   1. A covering candidate beats a non-covering equal-cost best (including the
@@ -1277,6 +1288,28 @@ public sealed class QueryPlanner
 
     /// <summary>Lower bound on an estimated selectivity, so a division by it stays finite.</summary>
     private const double MinimumSelectivity = 1e-9;
+
+    /// <summary>
+    /// The share of its range that an index scan reads when it delivers the ORDER BY order and a
+    /// LIMIT needs <paramref name="rowDemand"/> rows: the scan stops once that many rows survive the
+    /// residual filter. Of the <paramref name="scanRows"/> entries in the range, the estimated
+    /// <paramref name="survivingRows"/> survive the whole WHERE, so the scan reads about
+    /// <c>rowDemand × scanRows / survivingRows</c> entries, never more than the range holds.
+    ///
+    /// <para>The two estimates come from different estimators (the range estimate and the WHERE
+    /// selectivity). When the WHERE estimate is the larger, every entry of the range is taken to
+    /// survive.</para>
+    /// </summary>
+    private static double LimitReadShare(double scanRows, double survivingRows, long rowDemand)
+    {
+        if (scanRows <= 0)
+            return 1.0;
+
+        double survivingShare = Math.Clamp(survivingRows / scanRows, MinimumSelectivity, 1.0);
+        double entries = Math.Min(scanRows, rowDemand / survivingShare);
+
+        return entries / scanRows;
+    }
 
     /// <summary>
     /// How far a cached single-table decision's estimate may move, in either direction, before a hit
@@ -1560,10 +1593,10 @@ public sealed class QueryPlanner
         // will never cross the auto-analyze staleness threshold.
         // Skipped for UPDATE/DELETE paths (ExclusivePredicateLocks) to avoid widening exclusive
         // row-range locks from a narrow range to the full table.
-        // ORDER BY needs no special handling here: sort-elision is applied downstream from the
-        // chosen scan node's own ordering, so a cost-picked order-satisfying index still elides
-        // the sort, and a non-satisfying pick correctly retains it. (Folding sort cost into the
-        // candidate comparison — "interesting orders" — is a future enhancement, not a correctness need.)
+        // Sort elision is applied downstream from the chosen scan node's own ordering. The
+        // candidate comparison prices the ORDER BY: a candidate that does not deliver the order
+        // pays for the sort, and one that delivers it under a LIMIT pays only for the entries it
+        // reads before the LIMIT is met (PickCheapestIndexOrFullScan).
         // A Serializable read-write SELECT takes the cost-based path too, but without the full
         // scan as a candidate when an index can bound the scan (see ScanHoldsPredicateLocks).
         bool holdsPredicateLocks = ScanHoldsPredicateLocks(ticket);
@@ -1640,6 +1673,8 @@ public sealed class QueryPlanner
         //      column) fetches zero primary rows, so it is at least as cheap as a full table scan for
         //      any table size; downgrading it would defeat the covering-index optimization — most
         //      visibly on tiny tables, where the breakeven fraction rounds down to the matched rows.
+        // A scan that delivers the ORDER BY order under a LIMIT counts only the entries it reads
+        // before the LIMIT has enough rows (LimitReadShare), as in the cost-based choice.
         if (scanStep is { Type: QueryPlanStepType.RangeScanFromIndex } step
             && (step.FromBound is not null || step.ToBound is not null)
             && _stats is not null
@@ -1651,7 +1686,17 @@ public sealed class QueryPlanner
                 && !(holdsPredicateLocks && KeepsBoundedScan(step.EqualityPrefixLength, trc, _options)))
             {
                 var tempRangeNode = (IndexRangeScanNode)ToScanNode(scanStep.Value);
-                if (CostEstimator.ShouldPreferFullScan(tempRangeNode, trc, _options, _stats, database, table))
+                long entries = CostEstimator.EstimateRangeScanRows(tempRangeNode, trc, _options, _stats, database, table);
+
+                if (ticket.OrderBy is { Count: > 0 }
+                    && TryComputeRowDemand(ticket) is { } demand
+                    && IndexScanSelector.ScanSatisfiesOrderBy(table, step, ticket.OrderBy, IndexScanSelector.ConstantColumns(analysis)))
+                {
+                    double share = LimitReadShare(entries, trc * EstimateWhereSelectivity(database, table, analysis), demand);
+                    entries = (long)Math.Ceiling(entries * share);
+                }
+
+                if (CostEstimator.ShouldPreferFullScan(entries, trc))
                     scanStep = null; // fall through to full table scan
             }
         }

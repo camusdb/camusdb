@@ -22,16 +22,25 @@ internal static class IndexScanSelector
     private const int RangeScanScore = 5000;
     private const int OrderByScanScore = 1000;
 
+    /// <summary>
+    /// The rule-based choice of a scan: the predicate step with the highest score, else the index
+    /// that delivers the ORDER BY order. Two steps with the same score bind the same key columns in
+    /// the same way, so they read about the same entries. Between them, the step that delivers the
+    /// ORDER BY order wins, because the sort is then dropped and a LIMIT stops the scan early. Then
+    /// the step on the index with fewer columns wins.
+    /// </summary>
     public static QueryPlanStep? TrySelectScan(
         TableDescriptor table,
         PredicateAnalysis analysis,
         IReadOnlyList<QueryOrderBy>? orderBy = null)
     {
         Dictionary<string, List<AnalyzedComparison>> byColumn = BuildColumnMap(table, analysis);
+        IReadOnlySet<string>? constantColumns = orderBy is { Count: > 0 } ? ConstantColumns(analysis) : null;
 
         QueryPlanStep? bestStep = null;
         int bestScore = -1;
         int bestIndexColumnCount = int.MaxValue;
+        bool bestDeliversOrder = false;
 
         foreach (TableIndexSchema index in table.Indexes.Values)
         {
@@ -41,12 +50,17 @@ internal static class IndexScanSelector
             if (!TryMatchPredicateIndex(table, index, byColumn, out QueryPlanStep step, out int score))
                 continue;
 
+            bool deliversOrder = orderBy is { Count: > 0 } && ScanSatisfiesOrderBy(table, step, orderBy, constantColumns);
+
             if (score > bestScore
-                || (score == bestScore && index.Columns.Length < bestIndexColumnCount))
+                || (score == bestScore
+                    && (deliversOrder && !bestDeliversOrder
+                        || deliversOrder == bestDeliversOrder && index.Columns.Length < bestIndexColumnCount)))
             {
                 bestStep = step;
                 bestScore = score;
                 bestIndexColumnCount = index.Columns.Length;
+                bestDeliversOrder = deliversOrder;
             }
         }
 
