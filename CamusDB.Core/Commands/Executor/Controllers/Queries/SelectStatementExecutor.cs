@@ -1726,7 +1726,8 @@ internal sealed class SelectStatementExecutor
     /// marker so later executions skip the analysis. An eligible shape is published only when the
     /// schema stamp read before the pipeline still holds — a stamp that moved means a schema
     /// change raced the bind, and a possibly-torn binding is dropped rather than cached (the next
-    /// execution simply tries again). Freezing the resolver must precede publication: from the
+    /// execution simply tries again) — and while the table descriptor is still the open one.
+    /// Freezing the resolver must precede publication: from the
     /// moment another execution can see it, its memo is read-only.
     /// </summary>
     private static BoundQuerySlot? TryStoreBoundQuerySlot(
@@ -1755,10 +1756,14 @@ internal sealed class SelectStatementExecutor
             return null;
         }
 
+        // A descriptor that left the map while the statement bound (index DDL replaces it without a new
+        // schema version) can never be served. Its slot would only hold the old table store until the
+        // statement runs again.
         if (!ReferenceEquals(boundQuery.Sources[0].Table, stampTable)
             || stampTable!.Schema.Version != stampVersion
             || stampTable.Schema.ContentsGeneration != stampGeneration
-            || database.Schema.CallableStamp != stampExtensions)
+            || database.Schema.CallableStamp != stampExtensions
+            || !BoundQueryCache.IsOpen(database.TableDescriptors, stampTable))
             return null;
 
         boundQuery.RowNames.FreezeForSharedReuse();

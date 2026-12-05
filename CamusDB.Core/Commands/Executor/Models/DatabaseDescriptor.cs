@@ -982,6 +982,13 @@ public sealed record DatabaseDescriptor : IDisposable
         // transactions manager and the Kahuna node it references, leaking the whole node.
         Transactions?.Dispose();
 
+        // Release the cached bindings and the open tables now. The parser cache keeps the key of a
+        // slot alive while its statement runs on another database, and a slot holds a table
+        // descriptor with its table store and row-id cache. A statement that still runs here finds
+        // no slot and binds again, and its next table open builds a new table descriptor.
+        boundQueries.Clear();
+        tableDescriptors.Clear();
+
         schema.Dispose();
         DdlGate?.Dispose();
         SystemSchemaSemaphore?.Dispose();

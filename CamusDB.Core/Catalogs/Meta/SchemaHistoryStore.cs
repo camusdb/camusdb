@@ -37,21 +37,33 @@ namespace CamusDB.Core.Catalogs.Meta;
 /// </summary>
 internal static class SchemaHistoryStore
 {
+    /// <summary>
+    /// Installs the loader that reads one past layout of <paramref name="table"/> from its history key.
+    ///
+    /// <para>The loader keeps the database id and the shared node, never the
+    /// <see cref="DatabaseDescriptor"/>. A table schema can outlive its database descriptor: a slot of
+    /// the bound-query cache holds a table descriptor, and the parser cache keeps the slot's key alive
+    /// while its statement runs on any database. A loader that held the descriptor kept a closed or
+    /// evicted database on the heap with its schema, its table stores and their row-id caches.</para>
+    /// </summary>
     internal static void ConfigureSchemaHistoryLoader(DatabaseDescriptor database, TableSchema table)
     {
+        EmbeddedKahuna node = database.Kahuna;
+        string databaseId = database.Id;
         string tableId = table.Id ?? "";
         table.SchemaHistoryLoader = (txId, version) =>
-            new ValueTask<TableSchemaHistory?>(LoadSchemaHistoryEntryAsync(database, tableId, txId, version));
+            new ValueTask<TableSchemaHistory?>(LoadSchemaHistoryEntryAsync(node, databaseId, tableId, txId, version));
     }
 
-    private static async Task<TableSchemaHistory?> LoadSchemaHistoryEntryAsync(DatabaseDescriptor database, string tableId, HLCTimestamp txId, int version)
+    private static async Task<TableSchemaHistory?> LoadSchemaHistoryEntryAsync(
+        EmbeddedKahuna node, string databaseId, string tableId, HLCTimestamp txId, int version)
     {
-        IKahuna kahuna = database.Kahuna.Kahuna;
+        IKahuna kahuna = node.Kahuna;
 
         (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) =
             await kahuna.LocateAndTryGetValue(
                 txId,
-                MetaKeys.HistoryKey(database.Id, tableId, version),
+                MetaKeys.HistoryKey(databaseId, tableId, version),
                 -1,
                 HLCTimestamp.Zero,
                 KeyValueDurability.Persistent,

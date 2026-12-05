@@ -7,6 +7,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
@@ -17,6 +18,7 @@ using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.SQLParser;
 using CamusDB.Core.Transactions;
 using CamusDB.Core.Util.ObjectIds;
 
@@ -139,13 +141,16 @@ public sealed class TestDatabaseIdleEviction : BaseTest
         return outcome;
     }
 
-    private static async Task<int> CountRobotsAsync(CommandExecutor executor, string dbname)
+    private static Task<int> CountRobotsAsync(CommandExecutor executor, string dbname) =>
+        CountRowsAsync(executor, dbname, $"SELECT * FROM {TableName}");
+
+    private static async Task<int> CountRowsAsync(CommandExecutor executor, string dbname, string sql)
     {
         DatabaseDescriptor database = await executor.OpenDatabase(dbname);
 
         KvTransaction txn = await database.Transactions.BeginAsync();
         (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-            new ExecuteSQLTicket(txn, dbname, $"SELECT * FROM {TableName}", null));
+            new ExecuteSQLTicket(txn, dbname, sql, null));
 
         int rows = 0;
         await foreach (QueryResultRow _ in cursor)
@@ -235,6 +240,104 @@ public sealed class TestDatabaseIdleEviction : BaseTest
         Assert.IsTrue(
             secondReopen.Schema.Tables[TableName].Columns!.Exists(c => c.Name == "nickname"),
             "The added column must survive a second release/reopen cycle");
+    }
+
+    // ── Memory given back ────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// An evicted descriptor is collected while a statement that it ran stays in the parser cache.
+    ///
+    /// <para>The bound-query cache of a database keys each slot by the parsed tree of its statement,
+    /// and the parser cache of the engine keeps that tree alive while the statement runs on any
+    /// database. A slot holds a table descriptor and its schema. When the history loader of that
+    /// schema held the database descriptor, each eviction left the whole database on the heap: its
+    /// schema, its table stores and their row-id caches. This test holds the tree itself, so the key
+    /// stays alive whatever the expiry of the parser cache.</para>
+    /// </summary>
+    [Test]
+    public async Task AnEvictedDatabaseIsCollectedWhileItsStatementStaysInTheParserCache()
+    {
+        const string sql = "SELECT name FROM robots WHERE year > 2000";
+
+        (CommandExecutor executor, NodeAst tree, WeakReference descriptor) = await OpenAndBindAsync(sql);
+
+        Assert.IsTrue(await SweepUntilOneReleasedAsync(executor), "The idle database must be released");
+        Assert.AreSame(tree, executor.ParseSql(sql), "Precondition: the statement is still in the parser cache");
+
+        Assert.IsTrue(
+            await WaitForAsync(() => !SurvivesFullCollection(descriptor)),
+            "An evicted database descriptor must be collected while its cached statement stays alive");
+
+        GC.KeepAlive(tree);
+    }
+
+    /// <summary>
+    /// A released descriptor drops its cached bindings and its open tables at once, also while
+    /// something still holds the descriptor. A path back to the descriptor from a slot then keeps the
+    /// descriptor and its schema alive, but not the table stores and their row-id caches.
+    /// </summary>
+    [Test]
+    public async Task AReleasedDescriptorDropsItsSlotsAndItsOpenTables()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase(Options);
+        await CreateRobotsTableAsync(executor, dbname);
+
+        const string sql = "SELECT name FROM robots WHERE year > 2000";
+        Assert.AreEqual(0, await CountRowsAsync(executor, dbname, sql));
+
+        NodeAst tree = executor.ParseSql(sql);
+        Assert.IsTrue(
+            database.BoundQueries.TryGet(tree) is { Eligible: true },
+            "Precondition: the statement is bound and its slot is stored");
+        Assert.IsFalse(database.TableDescriptors.IsEmpty, "Precondition: the table is open");
+
+        Assert.AreEqual(
+            DatabaseEvictionOutcome.Evicted, await TryEvictWhenQuiescentAsync(executor, database.Id),
+            "The idle database must be released");
+
+        Assert.IsNull(database.BoundQueries.TryGet(tree), "A released descriptor must keep no slot");
+        Assert.IsTrue(database.TableDescriptors.IsEmpty, "A released descriptor must keep no open table");
+    }
+
+    /// <summary>
+    /// Creates a database with the robots table, runs <paramref name="sql"/> on it so that its
+    /// bound-query cache stores a slot, and returns the tree that keys the slot and a weak reference
+    /// to the descriptor. The strong references to the descriptor stay in this method, whose state is
+    /// cleared when it completes.
+    /// </summary>
+    private async Task<(CommandExecutor Executor, NodeAst Tree, WeakReference Descriptor)> OpenAndBindAsync(string sql)
+    {
+        CommandExecutor executor = CreateCommandExecutor(Options);
+        string dbname = await CreateExtraDatabaseAsync(executor);
+
+        await CreateRobotsTableAsync(executor, dbname);
+        await InsertRobotsAsync(executor, dbname, 3);
+
+        Assert.AreEqual(2, await CountRowsAsync(executor, dbname, sql),
+            "Precondition: the statement reads the rows written after 2000");
+
+        DatabaseDescriptor database = await executor.OpenDatabase(dbname);
+        NodeAst tree = executor.ParseSql(sql);
+        Assert.IsTrue(
+            database.BoundQueries.TryGet(tree) is { Eligible: true },
+            "Precondition: the statement is bound and its slot is stored");
+
+        return (executor, tree, new WeakReference(database));
+    }
+
+    /// <summary>
+    /// True when <paramref name="target"/> is still alive after a full collection. The second
+    /// collection is necessary: a <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/>
+    /// frees its entries in a finalizer, so its values become collectable one collection after the
+    /// table itself.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool SurvivesFullCollection(WeakReference target)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        return target.IsAlive;
     }
 
     // ── Everything that must be spared ───────────────────────────────────────────────────────

@@ -6,8 +6,10 @@
  * file that was distributed with this source code.
  */
 
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using CamusDB.Core.SQLParser;
+using Nito.AsyncEx;
 
 namespace CamusDB.Core.CommandsExecutor.Models.Queries;
 
@@ -25,7 +27,8 @@ namespace CamusDB.Core.CommandsExecutor.Models.Queries;
 /// references to a <see cref="TableDescriptor"/> and the bound sources built over it. Hanging the
 /// weak table off the database descriptor makes the descriptor's lifetime an upper bound for every
 /// slot: when a database is closed, dropped, or idle-evicted, its whole bound-query cache becomes
-/// unreachable with it, so a slot can never keep a closed database's objects alive. It also makes
+/// unreachable with it. That holds only while nothing in a slot reaches the descriptor (see
+/// <b>Lifetime</b> below). It also makes
 /// database identity implicit — the same SQL text executed against two databases uses two
 /// independent caches, and a dropped-and-recreated database starts empty because it starts with a
 /// fresh descriptor.</para>
@@ -43,6 +46,14 @@ namespace CamusDB.Core.CommandsExecutor.Models.Queries;
 /// <para><b>Concurrency.</b> Slot creation is a benign race: two first executions may both bind and
 /// both store, and the last writer wins. Both slots are correct for their stamps, so either result
 /// is safe to serve. Reads are lock-free.</para>
+///
+/// <para><b>Lifetime.</b> The parser cache is shared by every database of the engine, and a hit
+/// moves its expiry forward. A statement that runs often on any database therefore keeps its tree,
+/// and with it every slot keyed by that tree, alive without limit. A slot holds a table descriptor
+/// with its table store and row-id cache, so nothing in a slot may reach the
+/// <see cref="DatabaseDescriptor"/>: a path back to it keeps a closed or evicted database on the
+/// heap. The descriptor clears its cache when it is disposed (<see cref="Clear"/>), and the table
+/// opener releases the slots over a replaced table descriptor (<see cref="ReleaseClosedTables"/>).</para>
 /// </summary>
 public sealed class BoundQueryCache
 {
@@ -54,6 +65,61 @@ public sealed class BoundQueryCache
 
     /// <summary>Stores or replaces the slot for <paramref name="ast"/>. Last writer wins.</summary>
     internal void Store(NodeAst ast, BoundQuerySlot slot) => slots.AddOrUpdate(ast, slot);
+
+    /// <summary>
+    /// Removes every slot. The database descriptor calls it when it is disposed, so the table
+    /// descriptors that the slots hold are released at once. A statement that still runs on the
+    /// disposed descriptor finds no slot and binds again.
+    /// </summary>
+    internal void Clear() => slots.Clear();
+
+    /// <summary>
+    /// Removes every slot whose table descriptor is no longer the one that
+    /// <paramref name="openTables"/> gives out for its name.
+    ///
+    /// <para>Such a slot can never pass its identity check again. A descriptor that left the map never
+    /// goes back into it, so the next open of its table builds a new one. Until its statement runs
+    /// again on this database, the slot holds the old descriptor with its table store and row-id
+    /// cache. The table opener calls this method each time it builds a descriptor. In a database that
+    /// is open and in use, that follows a DDL or a schema reload that replaced a descriptor. The slot of
+    /// a dropped table stays until the database builds another descriptor or the statement leaves the
+    /// parser cache.</para>
+    ///
+    /// <para>A store that runs at the same time can replace a slot between the check and the removal.
+    /// The removal then takes a valid slot, and the cost is one bind.</para>
+    /// </summary>
+    internal void ReleaseClosedTables(ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> openTables)
+    {
+        List<KeyValuePair<NodeAst, BoundQuerySlot>>? stale = null;
+
+        // The enumerator of a ConditionalWeakTable is safe while other threads add and remove entries.
+        foreach (KeyValuePair<NodeAst, BoundQuerySlot> entry in (IEnumerable<KeyValuePair<NodeAst, BoundQuerySlot>>)slots)
+        {
+            if (entry.Value.Table is { } table && !IsOpen(openTables, table))
+                (stale ??= []).Add(entry);
+        }
+
+        if (stale is null)
+            return;
+
+        foreach (KeyValuePair<NodeAst, BoundQuerySlot> entry in stale)
+        {
+            if (slots.TryGetValue(entry.Key, out BoundQuerySlot? current) && ReferenceEquals(current, entry.Value))
+                slots.Remove(entry.Key);
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="table"/> is the descriptor that <paramref name="openTables"/> gives out
+    /// for its name: the map is keyed by the table name, and only the table opener adds to it. False
+    /// when the entry is missing, still loads, or holds another descriptor. The table opener then
+    /// returns another instance, so a slot over <paramref name="table"/> fails its identity check.
+    /// </summary>
+    internal static bool IsOpen(ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> openTables, TableDescriptor table) =>
+        openTables.TryGetValue(table.Name, out AsyncLazy<TableDescriptor>? open)
+        && open.IsStarted
+        && open.Task.IsCompletedSuccessfully
+        && ReferenceEquals(open.Task.Result, table);
 }
 
 /// <summary>

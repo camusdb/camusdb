@@ -313,7 +313,8 @@ internal sealed class DatabaseEvictor : IAsyncDisposable
     /// <summary>
     /// Frees everything the descriptor kept alive, including the per-database state that lives outside
     /// it. The descriptor's own <see cref="DatabaseDescriptor.Dispose"/> releases its schema-apply
-    /// subscription, transactions manager, schema and semaphores; the statistics cache and the
+    /// subscription, transactions manager, bound-query cache, table descriptors, schema and
+    /// semaphores; the statistics cache and the
     /// schema-ack tracker are process-wide maps keyed by database, so they have to be told separately
     /// or the memory this exists to reclaim stays held by them instead.
     /// </summary>

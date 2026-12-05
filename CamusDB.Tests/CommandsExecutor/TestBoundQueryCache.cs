@@ -5,8 +5,10 @@
  * file that was distributed with this source code.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
@@ -17,6 +19,7 @@ using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.SQLParser;
 using CamusDB.Core.Transactions;
 
 namespace CamusDB.Tests.CommandsExecutor;
@@ -413,6 +416,71 @@ public sealed class TestBoundQueryCache : BaseTest
 
         if (before is { Eligible: true })
             Assert.AreNotSame(before, SlotFor(db, executor, sql), "a refresh must not serve the pre-refresh binding");
+    }
+
+    /// <summary>
+    /// A slot over a table descriptor that DDL replaced is released when the table opens again, while
+    /// its statement stays in the parser cache and does not run again. The slot holds the descriptor
+    /// with its table store and row-id cache, and it can never pass its identity check again. A
+    /// statement that is hot on another database keeps its tree in the parser cache, so without the
+    /// release the old descriptor stays on the heap of a database that is still open.
+    /// </summary>
+    [Test]
+    public async Task ReplacedTableDescriptor_IsReleased_WhileItsStatementStaysCached()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupRobots();
+
+        const string sql = "SELECT name FROM robots WHERE year > 1970";
+        Assert.AreEqual(2, (await RunSelect(dbname, executor, sql)).Count);
+
+        NodeAst tree = executor.ParseSql(sql);
+        WeakReference replaced = WeakTableOf(db, tree);
+
+        // Index DDL replaces the table descriptor and keeps the schema version.
+        await RunDdl(dbname, executor, "CREATE INDEX robots_year ON robots (year)");
+
+        // Another statement opens the table, which builds the new descriptor.
+        Assert.AreEqual(3, (await RunSelect(dbname, executor, "SELECT id FROM robots")).Count);
+
+        Assert.IsNull(db.BoundQueries.TryGet(tree), "the slot over the replaced descriptor must be released");
+        Assert.IsTrue(await IsCollectedAsync(replaced), "the replaced table descriptor must be collected");
+
+        // The statement binds again over the new descriptor.
+        Assert.AreEqual(2, (await RunSelect(dbname, executor, sql)).Count);
+        Assert.IsTrue(db.BoundQueries.TryGet(tree) is { Eligible: true }, "the statement must store a new slot");
+
+        GC.KeepAlive(tree);
+    }
+
+    /// <summary>A weak reference to the table descriptor of the slot stored for <paramref name="tree"/>.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference WeakTableOf(DatabaseDescriptor db, NodeAst tree) =>
+        new(db.BoundQueries.TryGet(tree)!.Table!);
+
+    /// <summary>
+    /// Collects until <paramref name="target"/> is gone, for at most five seconds. A background task
+    /// of the engine can hold an object for a short time, so one collection is not enough evidence.
+    /// </summary>
+    private static async Task<bool> IsCollectedAsync(WeakReference target)
+    {
+        for (int waited = 0; waited < 5_000; waited += 50)
+        {
+            if (!SurvivesFullCollection(target))
+                return true;
+
+            await Task.Delay(50);
+        }
+
+        return !SurvivesFullCollection(target);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool SurvivesFullCollection(WeakReference target)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        return target.IsAlive;
     }
 
     [Test]

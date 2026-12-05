@@ -222,6 +222,11 @@ internal sealed class TableOpener
 
     private async Task<TableDescriptor> LoadTable(DatabaseDescriptor database, TableSchema tableSchema)
     {
+        // A new descriptor for a table that was open before means that the old one left the map. A
+        // slot of the bound-query cache over the old one can never be served again, but it holds the
+        // old table store and its row-id cache while its statement stays in the parser cache.
+        database.BoundQueries.ReleaseClosedTables(database.TableDescriptors);
+
         // A table loaded from disk reads its older layouts from the history keys; a table created in
         // this process has only the layouts it went through here. A row can carry a layout this node
         // has not applied yet: one written by a committed transaction whose schema change set is not
