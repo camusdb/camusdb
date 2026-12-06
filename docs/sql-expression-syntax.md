@@ -16,6 +16,7 @@ scripts use them often.
 | Concatenation | `first_name \|\| ' ' \|\| last_name` | The two strings joined; `NULL` if one side is `NULL` |
 | Bitwise operators | `flags & 4`, `a \| b`, `a # b`, `~a`, `1 << n`, `a >> n` | AND, OR, XOR, NOT and shifts on `int64` and `bytes` |
 | Power | `2 ^ 10` | The same as `pow(2, 10)`; a `float64` |
+| SQL-standard `TRIM` | `TRIM(LEADING '0' FROM code)` | The same as `ltrim(code, '0')`; see [The SQL-standard `TRIM` form](#the-sql-standard-trim-form) |
 | Window functions | `row_number() OVER (PARTITION BY g ORDER BY t)` | A value per row computed from related rows; see [window-functions.md](./window-functions.md) |
 
 A single statement can combine several of these forms.
@@ -422,6 +423,41 @@ A minus sign written directly before a number is part of the number. This means 
 the string `'-1'`. (PostgreSQL applies the cast first, and the minus on a string is then an error.)
 
 `SHOW CREATE VIEW` and a CHECK constraint show the `CAST(x AS type)` form.
+
+## The SQL-standard `TRIM` form
+
+`TRIM([BOTH | LEADING | TRAILING] [characters] FROM value)` is another way to write `trim`, `ltrim` and
+`rtrim`. `BOTH` removes the characters from both ends, and it is the default. `LEADING` removes them
+from the start, and `TRAILING` from the end.
+
+| Standard form | Call form |
+|---|---|
+| `TRIM(BOTH 'x' FROM s)`, `TRIM('x' FROM s)` | `trim(s, 'x')` |
+| `TRIM(LEADING 'x' FROM s)` | `ltrim(s, 'x')` |
+| `TRIM(TRAILING 'x' FROM s)` | `rtrim(s, 'x')` |
+| `TRIM(BOTH FROM s)`, `TRIM(FROM s)` | `trim(s)` |
+| `TRIM(LEADING FROM s)`, `TRIM(TRAILING FROM s)` | `ltrim(s)`, `rtrim(s)` |
+
+```sql
+SELECT TRIM(BOTH 'x' FROM 'xxaxx');      -- a
+SELECT TRIM(LEADING '0' FROM '007');     -- 7
+SELECT TRIM(TRAILING FROM 'a   ');       -- a
+SELECT TRIM(BOTH @chars FROM name) FROM users;
+```
+
+The characters are a set: each one is removed, as in `trim(s, 'xy')`. They can be any expression, such
+as a column or a parameter. Without characters, white space is removed from a `string`, and `0x00`
+bytes from a `bytes` value, as with the one-argument functions.
+
+`BOTH`, `LEADING` and `TRAILING` are not reserved words, so a column can have one of these names.
+CamusDB reads the word as a side only directly after `TRIM(`, and only when a value or `FROM` comes
+after it. `trim(leading)` trims a column named `leading`, and so does `TRIM(BOTH FROM leading)`. In
+PostgreSQL the three words are reserved.
+
+Only white space can come between `TRIM(` and the side. With a comment there, as in
+`TRIM /* note */ (BOTH 'x' FROM s)`, the statement is an error (`CADB0406`) that names the form.
+
+`SHOW CREATE VIEW` and a CHECK constraint show the call form, such as `ltrim(s, 'x')`.
 
 ## Array subscripts
 

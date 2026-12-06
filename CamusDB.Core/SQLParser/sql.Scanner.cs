@@ -43,6 +43,30 @@ internal partial class sqlScanner
 	}
 
 	/// <summary>
+	/// Finishes the <c>TTRIM_SPEC</c> token that opens <c>TRIM(BOTH …</c>, <c>TRIM(LEADING …</c> or
+	/// <c>TRIM(TRAILING …</c>. The lexer rule matches one character past the side word, plus the blanks
+	/// before it, so that a longer name such as <c>leading_total</c> is never cut. This gives those
+	/// characters back to the scanner, so they are read again as the start of the next token. The token
+	/// value is the side word in lowercase, which <see cref="TrimCall.Build"/> maps to a function.
+	/// </summary>
+	private int ReadTrimSide()
+	{
+		string text = yytext;
+
+		int end = text.Length - 1;
+		while (end > 0 && char.IsWhiteSpace(text[end - 1]))
+			end--;
+
+		int start = end;
+		while (start > 0 && char.IsAsciiLetter(text[start - 1]))
+			start--;
+
+		yylval.s = text[start..end].ToLowerInvariant();
+		yyless(end);
+		return (int)Token.TTRIM_SPEC;
+	}
+
+	/// <summary>
 	/// Intercepts the yyerror method. Uses first-error-wins: if <see cref="YYError"/> is already
 	/// set (e.g. by <see cref="yywrap"/> detecting an unterminated block comment), the subsequent
 	/// parser "Syntax error, unexpected EOF" message is not allowed to overwrite it.

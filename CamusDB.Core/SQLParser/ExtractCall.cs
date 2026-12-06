@@ -18,8 +18,9 @@ namespace CamusDB.Core.SQLParser;
 /// <c>extract('year', x)</c> written as a call means the same thing.</para>
 ///
 /// <para><b>Why EXTRACT is not a keyword.</b> The grammar matches the name as an identifier, so a
-/// table or column named <c>extract</c> still parses. <see cref="Build"/> therefore receives any name
-/// that is followed by <c>(word FROM</c> and must reject every name other than <c>extract</c>.</para>
+/// table or column named <c>extract</c> still parses. One grammar rule reads every
+/// <c>name(x FROM y)</c>, and <see cref="sqlParser"/> sends it here only when the name is
+/// <c>extract</c>; <see cref="TrimCall"/> takes the same form for TRIM.</para>
 ///
 /// <para>The renderers use <see cref="TryDeconstruct"/> to print the call back in the
 /// <c>EXTRACT(field FROM value)</c> form, which re-parses to the same node.</para>
@@ -29,16 +30,21 @@ internal static class ExtractCall
     public const string FunctionName = "extract";
 
     /// <summary>
-    /// Builds the call node for <c>name(field FROM source)</c>. The field is kept as a string literal
-    /// argument; whether it names a supported unit is checked when the call is evaluated, with the
-    /// same error as <c>date_part</c>.
+    /// Builds the call node for <c>EXTRACT(field FROM source)</c>. <paramref name="fieldOperand"/> is the
+    /// operand the parser read before FROM: a bare word such as <c>year</c>, which parses as a column
+    /// reference, or a string literal. Anything else, including a qualified name, a parameter or no
+    /// operand at all, is a syntax error. The field is kept as a string literal argument; whether it
+    /// names a supported unit is checked when the call is evaluated, with the same error as
+    /// <c>date_part</c>.
     /// </summary>
-    public static NodeAst Build(NodeAst name, string? field, NodeAst source)
+    public static NodeAst Build(NodeAst name, NodeAst? fieldOperand, NodeAst source)
     {
-        if (!string.Equals(name.yytext, FunctionName, StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(
-                CamusDBErrorCodes.SqlSyntaxError,
-                $"FROM is not valid in the arguments of '{name.yytext}'. Only EXTRACT(field FROM value) takes this form");
+        string? field = fieldOperand switch
+        {
+            { nodeType: NodeType.Identifier, yytext: string word } when !word.Contains('.') => word,
+            { nodeType: NodeType.String } => SqlStringLiteral.Decode(fieldOperand.yytext ?? ""),
+            _ => null
+        };
 
         if (string.IsNullOrWhiteSpace(field))
             throw new CamusDBException(
