@@ -147,7 +147,7 @@ of an autocommit statement is not listed: `SHOW QUERIES` lists that statement wi
 | `query_id` | The `SHOW QUERIES` id of the oldest statement that runs on it now. NULL when none runs. |
 | `last_sql` | The last statement it ran, with credential literals masked, cut to `query_activity_max_sql_length`. NULL before the first statement. The typed row APIs send no SQL and leave it unchanged. |
 | `modified_keys` | The keys it has written so far: rows, index entries and out-of-line values. A transaction that wrote nothing holds no row lock. |
-| `holds_ddl_lock` | True when a DDL statement of it holds its database's DDL lock (`transactional_ddl_enabled`). Every other DDL of that database waits until it ends. |
+| `holds_ddl_lock` | True while a DDL statement of it holds its database's DDL lock (`transactional_ddl_enabled`). Every other DDL of that database waits until the lock is free. A commit or a rollback frees the lock. A transaction whose commit or rollback returned `CADB0509` stays listed, so that its client can send that COMMIT or ROLLBACK again. Its value is then false, because the lock is free. |
 | `error` | NULL on a transaction row. See [Cluster forms](#cluster-forms). |
 
 ## `KILL TRANSACTION`

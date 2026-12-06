@@ -230,7 +230,11 @@ public enum TransactionKillOutcome
 /// <param name="QueryId">The <c>SHOW QUERIES</c> id of the oldest statement running on the transaction, or null.</param>
 /// <param name="LastSql">The last statement, redacted and cut to <see cref="CamusDBOptions.QueryActivityMaxSqlLength"/>; null before the first one.</param>
 /// <param name="ModifiedKeys">The keys the transaction wrote so far, as its client-side mirror counts them.</param>
-/// <param name="HoldsDdlLock">True when a DDL statement of the transaction holds its database's DDL lock (transactional DDL).</param>
+/// <param name="HoldsDdlLock">
+/// True while a DDL statement of the transaction holds its database's DDL lock (transactional DDL). False once
+/// a commit or a rollback freed the lock, also when the transaction stays listed because that finalize has no
+/// outcome yet; see <see cref="Transactions.ITransactionSchemaChanges.HoldsDdlLock"/>.
+/// </param>
 /// <param name="Error">Null for a transaction row; set only on the row that stands in for an unreachable peer.</param>
 public sealed record TransactionActivityRow(
     string TransactionId,

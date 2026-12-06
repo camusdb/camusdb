@@ -182,6 +182,8 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
 
     public bool HasChanges => deltas.Count > 0;
 
+    public bool HoldsDdlLock => ddlLock.IsHeld;
+
     /// <summary>
     /// The coordinator job records of the elements this transaction staged on shared tables, by table id
     /// and element name (<see cref="AddOwnedJob"/>). The commit deletes them in the transaction's own KV

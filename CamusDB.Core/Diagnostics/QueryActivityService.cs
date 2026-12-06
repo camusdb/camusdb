@@ -164,7 +164,7 @@ public sealed class QueryActivityService
                 running.GetValueOrDefault(tx.ClientId)?.Id,
                 sql,
                 tx.ModifiedKeyCount,
-                tx.SchemaChanges is not null,
+                tx.SchemaChanges is { HoldsDdlLock: true },
                 Error: null));
         }
 

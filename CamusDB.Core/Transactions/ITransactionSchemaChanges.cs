@@ -29,6 +29,14 @@ public interface ITransactionSchemaChanges
     bool HasChanges { get; }
 
     /// <summary>
+    /// True while the transaction holds the DDL lock of its database. The schema changes outlive the lock:
+    /// a rollback or a commit with no outcome frees the lock (<see cref="ReleaseAsync"/>) and leaves the
+    /// transaction tracked for a retry, and a lease that lapsed leaves the lock lost. This value is then
+    /// false. Reads local state only, so a report can read it from any thread.
+    /// </summary>
+    bool HoldsDdlLock { get; }
+
+    /// <summary>
     /// Checks the transaction's schema pins against the transaction's own view of the schema, so the
     /// tables it created or changed count as present. Replaces <see cref="KvTransaction.TryValidateSchemaPins"/>
     /// for a transaction with schema changes.

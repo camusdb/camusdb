@@ -467,6 +467,7 @@ internal sealed class TestTransactionalDdlRaces : BaseTest
         KvTransaction tx = await BeginSessionAsync(transactions);
         await Ddl(executor, tx, dbname, "CREATE TABLE fresh (id int64 PRIMARY KEY)");
         await Write(executor, tx, dbname, "INSERT INTO fresh (id) VALUES (1)");
+        Assert.IsTrue(tx.SchemaChanges!.HoldsDdlLock);
 
         Assert.CatchAsync(async () =>
         {
@@ -476,6 +477,10 @@ internal sealed class TestTransactionalDdlRaces : BaseTest
                 await transactions.RollbackAsync(tx);
         });
         Assert.AreEqual(KvTransactionStatus.Finalizing, tx.Status, "the transaction has no outcome yet");
+
+        // The transaction keeps its schema changes for a retry, and SHOW TRANSACTIONS reads this flag.
+        Assert.IsNotNull(tx.SchemaChanges);
+        Assert.IsFalse(tx.SchemaChanges!.HoldsDdlLock, "the cut-off finalize freed the DDL lock");
 
         await using (TransactionalDdlLock? ddlLock = await TransactionalDdlLock.TryAcquireAsync(database, logger: null))
             Assert.IsNotNull(ddlLock, "nobody holds the DDL lock");

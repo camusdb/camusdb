@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
+using Kahuna;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -39,6 +40,7 @@ using CamusDB.App.Models;
 using CamusDB.App.Services;
 using CamusDB.Grpc;
 using CamusDB.Tests.Grpc;
+using CamusDB.Tests.Storage;
 using CamusDB.Tests.Utils;
 
 using ColumnType = CamusDB.Core.Catalogs.Models.ColumnType;
@@ -957,6 +959,59 @@ internal sealed class TestKillTransaction : SharedNodeBaseTest
         {
             await database.Transactions.RollbackIfNotCompletedAsync(read);
         }
+    }
+
+    /// <summary>Test-only: answers every rollback request with no outcome until <see cref="Healthy"/> is set.</summary>
+    private sealed class UnresolvedRollbackKahuna(IKahuna inner) : DelegatingKahuna(inner)
+    {
+        private volatile bool healthy;
+
+        public bool Healthy
+        {
+            get => healthy;
+            set => healthy = value;
+        }
+
+        public override Task<KeyValueResponseType> LocateAndRollbackTransaction(TransactionHandle handle, CancellationToken cancellationToken) =>
+            healthy ? base.LocateAndRollbackTransaction(handle, cancellationToken) : Task.FromResult(KeyValueResponseType.MustRetry);
+    }
+
+    /// <summary>
+    /// A rollback with no outcome frees the DDL lock, and the transaction stays listed so that its client
+    /// can send ROLLBACK again. Its row reports that it holds no DDL lock, and a schema statement of
+    /// another transaction runs at once.
+    /// </summary>
+    [Test]
+    public async Task RollbackWithNoOutcome_OfATransactionWithPendingDdl_IsListedWithoutTheDdlLock()
+    {
+        await SetUpEngineAsync(Options with { TransactionalDdlEnabled = true });
+
+        UnresolvedRollbackKahuna kahuna = new(database.Kahuna.Kahuna);
+        using KvTransactionsManager transactions = new(kahuna, options with { TransactionFinalizeRetryBudgetMs = 0 });
+
+        KvTransaction tx = await transactions.BeginAsync();
+        tx.MarkSessionOwned();
+        tx.Activity = new TransactionActivity(db, origin: null, principal: null);
+        await coordinator.RegisterForTestAsync(transactions, tx, isExplicit: true);
+
+        await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, db, "CREATE TABLE fresh (id OID PRIMARY KEY)", null));
+        Assert.IsTrue((await RowOfAsync(tx))["holds_ddl_lock"].BoolValue);
+
+        CamusDBException unresolved = Assert.ThrowsAsync<CamusDBException>(() => coordinator.RollbackAsync(tx))!;
+        Assert.AreEqual(CamusDBErrorCodes.TransactionFinalizeUnresolved, unresolved.Code, unresolved.Message);
+        Assert.AreEqual(KvTransactionStatus.Finalizing, tx.Status);
+
+        Assert.IsFalse((await RowOfAsync(tx))["holds_ddl_lock"].BoolValue, "the rollback with no outcome freed the DDL lock");
+
+        await DdlAsync("CREATE TABLE other (id OID PRIMARY KEY)").WaitAsync(Deadline);
+        Assert.IsTrue(database.Schema.Tables.ContainsKey("other"));
+
+        // The client sends ROLLBACK again, and it ends the transaction.
+        kahuna.Healthy = true;
+        await coordinator.RollbackAsync(tx);
+        Assert.AreEqual(KvTransactionStatus.RolledBack, tx.Status);
+        Assert.IsFalse(database.Schema.Tables.ContainsKey("fresh"));
+        Assert.AreEqual(0, coordinator.ActiveCount);
     }
 
     /// <summary>

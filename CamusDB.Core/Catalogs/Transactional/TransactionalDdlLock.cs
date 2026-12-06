@@ -168,6 +168,15 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
     /// </summary>
     internal bool IsLost => Volatile.Read(ref lost) != 0;
 
+    /// <summary>
+    /// True from the take of the lock until <see cref="ReleaseAsync"/> starts, unless the lock is known to be
+    /// lost (<see cref="IsLost"/>). Reads local state only and asks Kahuna nothing, so a lease that lapsed
+    /// while the node was stopped counts as held until the renewer or <see cref="ConfirmHeldAsync"/> sees
+    /// it. For a report such as <c>SHOW TRANSACTIONS</c>; work that only the holder may do calls
+    /// <see cref="ConfirmHeldAsync"/>.
+    /// </summary>
+    internal bool IsHeld => Volatile.Read(ref released) == 0 && !IsLost;
+
     private bool IsStatementHolder => ReferenceEquals(owner, StatementOwner);
 
     /// <summary>The Kahuna lock resource of a database's DDL lock.</summary>
