@@ -49,7 +49,12 @@ public sealed class TestSQLParserInlineTriggers
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, Code("CREATE TRIGGER t ON posts BEFORE INSERT DIALECT csharp AS $$ x(); $$"));
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, Code("CREATE TRIGGER t ON posts DURING INSERT LANGUAGE csharp AS $$ x(); $$"));
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, Code("CREATE TRIGGER t ON posts BEFORE INSERT, INSERT LANGUAGE csharp AS $$ x(); $$"));
-        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, Code("CREATE TRIGGERS t ON posts BEFORE INSERT LANGUAGE csharp AS $$ x(); $$"));
+
+        // TRIGGERS names no statement, so the error names it and does not give the CREATE TRIGGER form.
+        CamusDBException unknownObject = Assert.Throws<CamusDBException>(() =>
+            SQLParserProcessor.Parse("CREATE TRIGGERS t ON posts BEFORE INSERT LANGUAGE csharp AS $$ x(); $$"))!;
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, unknownObject.Code);
+        Assert.AreEqual("CREATE TRIGGERS is not a supported statement", unknownObject.Message);
     }
 
     [Test]

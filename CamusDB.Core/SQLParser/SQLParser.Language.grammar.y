@@ -172,6 +172,7 @@ stat    : select_stmt { $$.n = $1.n; }
         | analyze_stmt { $$.n = $1.n; }
         | evict_cache_stmt { $$.n = $1.n; }
         | flush_stmt { $$.n = $1.n; }
+        | one_word_stmt { $$.n = $1.n; }
         | cancel_stmt { $$.n = $1.n; }
         | kill_stmt { $$.n = $1.n; }
         | comment_stmt { $$.n = $1.n; }
@@ -1458,8 +1459,9 @@ evict_cache_stmt : TEVICT TIDENTIFIER TSTRING
    in the action, exactly as EVICT CACHE does above, so neither word is reserved. TPRIVILEGES is an
    existing token, which is why the two forms have different token shapes and cannot conflict.
 
-   No other statement begins with a bare TIDENTIFIER, so admitting one at statement level costs
-   nothing elsewhere. */
+   Any statement of two plain words reaches the second production. RequireFlushWord refuses a first
+   word other than FLUSH: SAVEPOINT sp1 is an unsupported statement, and an incomplete CANCEL QUERY
+   gets the form of CANCEL QUERY. */
 flush_stmt : TIDENTIFIER TPRIVILEGES
            {
              RequireFlushWord($1.s);
@@ -1469,12 +1471,17 @@ flush_stmt : TIDENTIFIER TPRIVILEGES
            {
              RequireFlushWord($1.s);
              if (!string.Equals($2.s, "sessions", System.StringComparison.OrdinalIgnoreCase))
-                 throw new CamusDB.Core.CamusDBException(
-                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                     "Expected: FLUSH PRIVILEGES or FLUSH SESSIONS");
+                 throw new CamusDB.Core.CamusDBException(CamusDB.Core.CamusDBErrorCodes.InvalidInput, FlushGuidance);
              $$.n = new(NodeType.FlushSessions, null, null, null, null, null, null, null, null);
            }
            ;
+
+/* A statement of one plain word, such as VACUUM. No CamusDB statement is one plain word, so this
+   production only refuses it: by name, or with the form of FLUSH, CANCEL, KILL, CALL or UPSERT when
+   the word is one of those. It reduces on the end of the statement, and every other production that
+   starts with TIDENTIFIER shifts a second token, so the two cannot conflict. */
+one_word_stmt : TIDENTIFIER { $$.n = RefuseOneWordStatement($1.s); }
+              ;
 
 /* CANCEL QUERY '<id>' or CANCEL QUERY @param. "cancel" and "query" stay plain identifiers and are
    validated in the action, as FLUSH does above, so neither word is reserved. It shares the
@@ -1483,11 +1490,9 @@ flush_stmt : TIDENTIFIER TPRIVILEGES
    what tells them apart, and one token of lookahead settles that as a shift, so they cannot conflict. */
 cancel_stmt : TIDENTIFIER TIDENTIFIER activity_id
             {
-              if (!string.Equals($1.s, "cancel", System.StringComparison.OrdinalIgnoreCase) ||
-                  !string.Equals($2.s, "query", System.StringComparison.OrdinalIgnoreCase))
-                  throw new CamusDB.Core.CamusDBException(
-                      CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                      "Expected: CANCEL QUERY '<query_id>'");
+              RequireStatementWord($1.s, "cancel");
+              if (!string.Equals($2.s, "query", System.StringComparison.OrdinalIgnoreCase))
+                  throw new CamusDB.Core.CamusDBException(CamusDB.Core.CamusDBErrorCodes.InvalidInput, CancelGuidance);
               $$.n = new(NodeType.CancelQuery, $3.n, null, null, null, null, null, null, null);
             }
             ;
@@ -1498,10 +1503,7 @@ cancel_stmt : TIDENTIFIER TIDENTIFIER activity_id
    or CANCEL QUERY. */
 kill_stmt : TIDENTIFIER TTRANSACTION activity_id
           {
-            if (!string.Equals($1.s, "kill", System.StringComparison.OrdinalIgnoreCase))
-                throw new CamusDB.Core.CamusDBException(
-                    CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: KILL TRANSACTION '<transaction_id>'");
+            RequireStatementWord($1.s, "kill");
             $$.n = new(NodeType.KillTransaction, $3.n, null, null, null, null, null, null, null);
           }
           ;
@@ -1945,19 +1947,22 @@ fk_clause : fk_option { $$.n = $1.n; }
           ;
 
 /* The clauses a foreign key accepts in both positions. MATCH is not here: at column level it
-   shares its first token with STORAGE and GENERATED, so it rides their two-word production. */
-fk_option : TON TDELETE fk_action { $$.n = ForeignKeyOption("on_delete", $3.s); }
-          | TON TUPDATE fk_action { $$.n = ForeignKeyOption("on_update", $3.s); }
+   shares its first token with STORAGE and GENERATED, so it rides their two-word production.
+   The single-word actions (RESTRICT, CASCADE) are in fk_option, so their check knows whether they
+   follow ON DELETE or ON UPDATE. MySQL's column clause ON UPDATE CURRENT_TIMESTAMP gets its own error. */
+fk_option : TON TDELETE TIDENTIFIER { $$.n = ForeignKeyOption("on_delete", ForeignKeyActionWord($3.s)); }
+          | TON TDELETE fk_keyword_action { $$.n = ForeignKeyOption("on_delete", $3.s); }
+          | TON TUPDATE TIDENTIFIER { $$.n = ForeignKeyOption("on_update", ForeignKeyUpdateActionWord($3.s)); }
+          | TON TUPDATE fk_keyword_action { $$.n = ForeignKeyOption("on_update", $3.s); }
           | TDEFERRABLE { $$.n = ForeignKeyOption("deferrable", "true"); }
           | TNOT TDEFERRABLE { $$.n = ForeignKeyOption("deferrable", "false"); }
           | TINITIALLY TIDENTIFIER { $$.n = ForeignKeyInitiallyOption($2.s); }
           ;
 
-fk_action : TIDENTIFIER { $$.s = ForeignKeyActionWord($1.s); }
-          | TNOACTION { $$.s = "no_action"; }
-          | TSET TNULL { $$.s = "set_null"; }
-          | TSET TDEFAULT { $$.s = "set_default"; }
-          ;
+fk_keyword_action : TNOACTION { $$.s = "no_action"; }
+                  | TSET TNULL { $$.s = "set_null"; }
+                  | TSET TDEFAULT { $$.s = "set_default"; }
+                  ;
 
 create_table_item : any_identifier field_type { $$.n = new(NodeType.CreateTableItem, $1.n, $2.n, null, null, null, null, null, null); }
                   | any_identifier field_type create_table_field_constraint_list { $$.n = new(NodeType.CreateTableItem, $1.n, $2.n, $3.n, null, null, null, null, null); }

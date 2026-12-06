@@ -84,11 +84,19 @@ public sealed class TestSQLParserOnConflict
     [TestCase("INSERT INTO t (k) VALUES (1) ON CONFLICT DONT NOTHING")]
     [TestCase("INSERT INTO t (k) VALUES (1) ON CONFLICT DO NOTHINGS")]
     [TestCase("INSERT INTO t (k) VALUES (1) ON CONFLICT (k) MAKE UPDATE SET k = 1")]
-    [TestCase("UPSERTS INTO t (k) VALUES (1)")]
     public void MisspelledWordsAreRefused(string sql)
     {
         CamusDBException ex = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
+    }
+
+    [TestCase("UPSERTS INTO t (k) VALUES (1)", "UPSERTS")]
+    [TestCase("REPLACE INTO t (k) VALUES (1)", "REPLACE")]
+    public void AnotherWordBeforeIntoIsAnUnsupportedStatement(string sql, string word)
+    {
+        CamusDBException ex = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, ex.Code);
+        Assert.AreEqual(word + " is not a supported statement", ex.Message);
     }
 
     [TestCase("UPSERT INTO t (k, v) VALUES (1, 2) RETURNING k", NodeType.Insert, true)]

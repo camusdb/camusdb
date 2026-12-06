@@ -97,28 +97,115 @@ internal partial class sqlParser
     }
 
     /// <summary>
-    /// Validates the word that opens a <c>FLUSH</c> statement. FLUSH is matched as a plain identifier
-    /// so the word stays usable as a table and column name, which means a typo reaches this action
-    /// rather than the tokenizer and carries no positional hint of its own — hence the message names
-    /// both accepted statements.
+    /// The error for a statement whose opening words name no CamusDB statement, as a syntax error.
+    /// FLUSH, CANCEL, KILL, CALL and UPSERT open with a plain identifier, and EXTENSION, FUNCTION and
+    /// TRIGGER follow CREATE, ALTER or DROP as one. Their productions therefore accept any word in that
+    /// position, and the parse action checks it. A word that names none of those statements gets this
+    /// error, which names the words in upper case. The form of the statement whose production matched
+    /// is kept for a statement that starts with that statement's own words.
     /// </summary>
-    private static void RequireFlushWord(string? word)
+    private static CamusDBException UnsupportedStatement(string words) =>
+        new(CamusDBErrorCodes.SqlSyntaxError, words.ToUpperInvariant() + " is not a supported statement");
+
+    private const string FlushGuidance = "Expected: FLUSH PRIVILEGES or FLUSH SESSIONS";
+
+    private const string CancelGuidance = "Expected: CANCEL QUERY '<query_id>'";
+
+    private const string KillGuidance = "Expected: KILL TRANSACTION '<transaction_id>'";
+
+    private const string CallGuidance = "Expected: CALL <procedure>(<arguments>)";
+
+    private const string UpsertGuidance = "Expected: UPSERT INTO <table> ...";
+
+    /// <summary>
+    /// The error for a statement whose first word is a plain identifier that the reduced production
+    /// does not accept there. FLUSH, CANCEL, KILL, CALL and UPSERT share the plain-word statement
+    /// shapes, so one of these words can reach the production of another, as in an incomplete
+    /// <c>CALL p</c> or a lone <c>FLUSH</c>. Such a word gets the form of its own statement. Any
+    /// other word gets <see cref="UnsupportedStatement"/>.
+    /// </summary>
+    private static CamusDBException StatementWordError(string? word)
     {
-        if (!string.Equals(word, "flush", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput, "Expected: FLUSH PRIVILEGES or FLUSH SESSIONS");
+        string? guidance = word?.ToLowerInvariant() switch
+        {
+            "flush" => FlushGuidance,
+            "cancel" => CancelGuidance,
+            "kill" => KillGuidance,
+            "call" => CallGuidance,
+            "upsert" => UpsertGuidance,
+            _ => null
+        };
+
+        if (guidance is null)
+            return UnsupportedStatement(word ?? "");
+
+        return new CamusDBException(CamusDBErrorCodes.InvalidInput, guidance);
     }
 
     /// <summary>
+    /// Checks the plain identifier that opens a statement (FLUSH, CANCEL, KILL, CALL or UPSERT). These
+    /// words are not reserved, so they stay usable as table and column names, and any first word
+    /// reaches the action. A different word gets <see cref="StatementWordError"/>.
+    /// </summary>
+    private static void RequireStatementWord(string? word, string expected)
+    {
+        if (!string.Equals(word, expected, StringComparison.OrdinalIgnoreCase))
+            throw StatementWordError(word);
+    }
+
+    /// <summary>
+    /// The error for CREATE, ALTER or DROP followed by a plain identifier that the reduced production
+    /// does not accept there. EXTENSION, FUNCTION and TRIGGER are plain identifiers, so an unknown
+    /// object word such as SCHEMA, ROLE or POLICY reaches whichever of their productions its other
+    /// tokens match. A word that names one of the three statements gets that statement's form, for
+    /// example for an incomplete <c>CREATE TRIGGER t</c>. Any other word gets
+    /// <see cref="UnsupportedStatement"/>.
+    /// </summary>
+    /// <param name="verb">CREATE, ALTER or DROP, in upper case.</param>
+    /// <param name="objectWord">The word after the verb, as the user wrote it.</param>
+    private static CamusDBException ObjectStatementError(string verb, string? objectWord)
+    {
+        string? guidance = (verb, objectWord?.ToLowerInvariant()) switch
+        {
+            (_, "extension") => ExtensionGuidance,
+            ("CREATE", "function") => FunctionGuidance,
+            ("ALTER", "function") => AlterFunctionGuidance,
+            ("DROP", "function") => DropFunctionGuidance,
+            ("CREATE", "trigger") => CreateTriggerGuidance,
+            ("DROP", "trigger") => DropTriggerGuidance,
+            _ => null
+        };
+
+        if (guidance is null)
+            return UnsupportedStatement(verb + " " + objectWord);
+
+        return new CamusDBException(CamusDBErrorCodes.InvalidInput, guidance);
+    }
+
+    /// <summary>
+    /// The action of a statement of one plain word, such as <c>VACUUM</c>. No CamusDB statement is one
+    /// plain word, so it always throws <see cref="StatementWordError"/>: a lone FLUSH or CALL gets the
+    /// form of its statement, and any other word is an unsupported statement. It returns a node type
+    /// only so the grammar action can assign it.
+    /// </summary>
+    private static NodeAst RefuseOneWordStatement(string? word) => throw StatementWordError(word);
+
+    /// <summary>
+    /// Validates the word that opens a <c>FLUSH</c> statement. FLUSH is a plain identifier, and a
+    /// statement of two plain words matches the FLUSH SESSIONS production, so a statement such as
+    /// SAVEPOINT sp1 or LISTEN ch reaches this action. Only a statement that starts with FLUSH gets
+    /// the FLUSH form. Any other first word gets <see cref="StatementWordError"/>.
+    /// </summary>
+    private static void RequireFlushWord(string? word) => RequireStatementWord(word, "flush");
+
+    /// <summary>
     /// The <see cref="NodeType.OnConflict"/> node of <c>UPSERT INTO t …</c>, after checking that the
-    /// statement's first word is UPSERT. UPSERT is a plain identifier, so a misspelled statement reaches
-    /// this action and not the tokenizer.
+    /// statement's first word is UPSERT. UPSERT is a plain identifier, so a statement such as
+    /// <c>REPLACE INTO t …</c> reaches this action and gets <see cref="StatementWordError"/>.
     /// </summary>
     private static NodeAst UpsertClause(string? word)
     {
-        if (!string.Equals(word, "upsert", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput, "Expected: UPSERT INTO <table> ..., got '" + word + " INTO'");
+        RequireStatementWord(word, "upsert");
 
         return new NodeAst(NodeType.OnConflict, null, null, null, null, null, null, null, OnConflictUpsert);
     }
@@ -173,6 +260,12 @@ internal partial class sqlParser
         return new NodeAst(NodeType.OnConflict, null, setList, where, null, null, null, null, OnConflictUpdate);
     }
 
+    private const string CreateTriggerGuidance =
+        "Expected: CREATE TRIGGER <name> ON <table> {BEFORE|AFTER} {INSERT|UPDATE|DELETE}[, ...] " +
+        "{EXTERNAL NAME '<Namespace.Type>' | LANGUAGE csharp AS $$ <body> $$}";
+
+    private const string DropTriggerGuidance = "Expected: DROP TRIGGER <name> ON <table>";
+
     /// <summary>
     /// Builds a <see cref="NodeType.CreateTrigger"/> node after checking the plain-identifier words
     /// (TRIGGER, BEFORE or AFTER, EXTERNAL NAME) and refusing a repeated event. The timing travels
@@ -186,8 +279,10 @@ internal partial class sqlParser
         const string guidance =
             "Expected: CREATE TRIGGER <name> ON <table> {BEFORE|AFTER} {INSERT|UPDATE|DELETE}[, ...] EXTERNAL NAME '<Namespace.Type>'";
 
-        if (!string.Equals(triggerWord, "trigger", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(externalWord, "external", StringComparison.OrdinalIgnoreCase) ||
+        if (!string.Equals(triggerWord, "trigger", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("CREATE", triggerWord);
+
+        if (!string.Equals(externalWord, "external", StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(nameWord, "name", StringComparison.OrdinalIgnoreCase))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, guidance);
 
@@ -221,8 +316,10 @@ internal partial class sqlParser
         const string guidance =
             "Expected: CREATE TRIGGER <name> ON <table> {BEFORE|AFTER} {INSERT|UPDATE|DELETE}[, ...] LANGUAGE csharp AS $$ <body> $$";
 
-        if (!string.Equals(triggerWord, "trigger", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(languageWord, "language", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(triggerWord, "trigger", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("CREATE", triggerWord);
+
+        if (!string.Equals(languageWord, "language", StringComparison.OrdinalIgnoreCase))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, guidance);
 
         if (!string.Equals(language, "csharp", StringComparison.OrdinalIgnoreCase))
@@ -246,12 +343,14 @@ internal partial class sqlParser
         return new NodeAst(NodeType.CreateTrigger, name, table, eventNode, bodyNode, languageNode, null, null, normalizedTiming);
     }
 
-    /// <summary>Builds a <see cref="NodeType.DropTrigger"/> node after checking the word TRIGGER.</summary>
+    /// <summary>
+    /// Builds a <see cref="NodeType.DropTrigger"/> node after checking the word TRIGGER. Another word,
+    /// as in <c>DROP POLICY p ON t</c>, gets <see cref="ObjectStatementError"/>.
+    /// </summary>
     private static NodeAst DropTriggerStatement(string? triggerWord, NodeAst name, NodeAst table)
-
     {
         if (!string.Equals(triggerWord, "trigger", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Expected: DROP TRIGGER <name> ON <table>");
+            throw ObjectStatementError("DROP", triggerWord);
 
         return new NodeAst(NodeType.DropTrigger, name, table, null, null, null, null, null, null);
     }
@@ -263,12 +362,16 @@ internal partial class sqlParser
     /// Builds a <see cref="NodeType.CreateExtension"/> node after checking the plain-identifier words
     /// EXTENSION and VERSION. <c>leftAst</c> is the extension name and <c>rightAst</c> the version
     /// string literal, still quoted, or null when the statement names no version. <c>yytext</c> is
-    /// "if not exists" for the IF NOT EXISTS form.
+    /// "if not exists" for the IF NOT EXISTS form. This production takes <c>CREATE &lt;word&gt;
+    /// &lt;name&gt;</c> for any word, so <c>CREATE SCHEMA s1</c> reaches it and gets
+    /// <see cref="ObjectStatementError"/>.
     /// </summary>
     private static NodeAst CreateExtensionStatement(string? extensionWord, NodeAst name, string? versionWord, NodeAst? version, bool ifNotExists)
     {
-        if (!string.Equals(extensionWord, "extension", StringComparison.OrdinalIgnoreCase) ||
-            (version is not null && !string.Equals(versionWord, "version", StringComparison.OrdinalIgnoreCase)))
+        if (!string.Equals(extensionWord, "extension", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("CREATE", extensionWord);
+
+        if (version is not null && !string.Equals(versionWord, "version", StringComparison.OrdinalIgnoreCase))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, ExtensionGuidance);
 
         return new NodeAst(NodeType.CreateExtension, name, version, null, null, null, null, null, ifNotExists ? "if not exists" : null);
@@ -281,7 +384,7 @@ internal partial class sqlParser
     private static NodeAst AlterExtensionStatement(string? extensionWord, NodeAst name, NodeAst? version)
     {
         if (!string.Equals(extensionWord, "extension", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, ExtensionGuidance);
+            throw ObjectStatementError("ALTER", extensionWord);
 
         return new NodeAst(NodeType.AlterExtensionUpdate, name, version, null, null, null, null, null, null);
     }
@@ -290,6 +393,7 @@ internal partial class sqlParser
     /// Builds a <see cref="NodeType.DropExtension"/> node for the word EXTENSION, or a
     /// <see cref="NodeType.DropFunction"/> node for the word FUNCTION: the two statements have the same
     /// tokens, so one production parses both. <c>yytext</c> is "if exists" for the IF EXISTS form.
+    /// Any other word, as in <c>DROP SCHEMA s1</c>, gets <see cref="ObjectStatementError"/>.
     /// </summary>
     private static NodeAst DropExtensionStatement(string? word, NodeAst name, bool ifExists)
     {
@@ -297,7 +401,7 @@ internal partial class sqlParser
             return new NodeAst(NodeType.DropFunction, name, null, null, null, null, null, null, ifExists ? "if exists" : null);
 
         if (!string.Equals(word, "extension", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, ExtensionGuidance + ", or DROP FUNCTION [IF EXISTS] <name>");
+            throw ObjectStatementError("DROP", word);
 
         return new NodeAst(NodeType.DropExtension, name, null, null, null, null, null, null, ifExists ? "if exists" : null);
     }
@@ -305,6 +409,10 @@ internal partial class sqlParser
     private const string FunctionGuidance =
         "Expected: CREATE [OR REPLACE] FUNCTION <name>([<parameter> <type>, ...]) RETURNS <type> " +
         "[RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT] LANGUAGE csharp AS $$ <body> $$";
+
+    private const string AlterFunctionGuidance = "Expected: ALTER FUNCTION <name> OWNER TO <user>";
+
+    private const string DropFunctionGuidance = "Expected: DROP FUNCTION [IF EXISTS] <name>";
 
     /// <summary>The <c>yytext</c> of a <see cref="NodeType.CreateFunction"/> node whose body is called with NULL arguments.</summary>
     internal const string FunctionCalledOnNull = "called";
@@ -317,8 +425,10 @@ internal partial class sqlParser
     private static NodeAst CreateFunctionStatement(
         string? functionWord, string? replaceWord, NodeAst name, NodeAst? parameters, NodeAst returns, string? body)
     {
-        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase) ||
-            (replaceWord is not null && !string.Equals(replaceWord, "replace", StringComparison.OrdinalIgnoreCase)))
+        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("CREATE", functionWord);
+
+        if (replaceWord is not null && !string.Equals(replaceWord, "replace", StringComparison.OrdinalIgnoreCase))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, FunctionGuidance);
 
         NodeAst bodyNode = new(NodeType.FunctionBody, null, null, null, null, null, null, null, body ?? "");
@@ -359,12 +469,18 @@ internal partial class sqlParser
         return new NodeAst(NodeType.FunctionParameterList, type, languageNode, null, null, null, null, null, nullRule);
     }
 
-    /// <summary>Builds a <see cref="NodeType.AlterFunctionOwnerTo"/> node after checking the words FUNCTION and OWNER.</summary>
+    /// <summary>
+    /// Builds a <see cref="NodeType.AlterFunctionOwnerTo"/> node after checking the words FUNCTION and
+    /// OWNER. Another word after ALTER, as in <c>ALTER SCHEMA s OWNER TO u</c>, gets
+    /// <see cref="ObjectStatementError"/>.
+    /// </summary>
     private static NodeAst AlterFunctionOwnerStatement(string? functionWord, NodeAst name, string? ownerWord, NodeAst owner)
     {
-        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(ownerWord, "owner", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Expected: ALTER FUNCTION <name> OWNER TO <user>");
+        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("ALTER", functionWord);
+
+        if (!string.Equals(ownerWord, "owner", StringComparison.OrdinalIgnoreCase))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, AlterFunctionGuidance);
 
         return new NodeAst(NodeType.AlterFunctionOwnerTo, name, owner, null, null, null, null, null, null);
     }
@@ -401,12 +517,13 @@ internal partial class sqlParser
 
     /// <summary>
     /// Builds a <see cref="NodeType.Call"/> node after checking the word CALL. <c>leftAst</c> is the
-    /// procedure name identifier and <c>rightAst</c> the argument list, null for no arguments.
+    /// procedure name identifier and <c>rightAst</c> the argument list, null for no arguments. Any
+    /// statement of the shape <c>&lt;word&gt; &lt;word&gt;(...)</c> reaches this action, so a first
+    /// word other than CALL, as in <c>EXECUTE p1(1)</c>, gets <see cref="StatementWordError"/>.
     /// </summary>
     private static NodeAst CallStatement(string? callWord, string? procedure, NodeAst? arguments)
     {
-        if (!string.Equals(callWord, "call", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Expected: CALL <procedure>(<arguments>)");
+        RequireStatementWord(callWord, "call");
 
         NodeAst name = new(NodeType.Identifier, null, null, null, null, null, null, null, procedure);
         return new NodeAst(NodeType.Call, name, arguments, null, null, null, null, null, null);
@@ -598,6 +715,27 @@ internal partial class sqlParser
         throw new CamusDBException(
             CamusDBErrorCodes.InvalidInput,
             $"Expected NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT, got '{word}'");
+    }
+
+    /// <summary>
+    /// The single-word action of <c>ON UPDATE</c>. MySQL's column clause <c>ON UPDATE CURRENT_TIMESTAMP</c>
+    /// sets a column on each update. The column-level constraint list reads <c>ON UPDATE</c> as a
+    /// foreign-key clause, so that clause reaches this action. The CURRENT_TIMESTAMP family of words
+    /// can never be a referential action, so they get an error about the MySQL clause and the trigger
+    /// that replaces it. Any other word goes to <see cref="ForeignKeyActionWord"/>.
+    /// </summary>
+    private static string ForeignKeyUpdateActionWord(string? word)
+    {
+        string? lower = word?.ToLowerInvariant();
+
+        if (lower is "current_timestamp" or "localtimestamp" or "localtime" or "now")
+            throw new CamusDBException(
+                CamusDBErrorCodes.SqlSyntaxError,
+                $"ON UPDATE {word!.ToUpperInvariant()} is not supported: a column has no ON UPDATE clause, and " +
+                "ON UPDATE is valid only as a foreign-key action after REFERENCES. Use a BEFORE UPDATE trigger " +
+                "to set the column on each update");
+
+        return ForeignKeyActionWord(word);
     }
 
     /// <summary><c>MATCH SIMPLE | FULL | PARTIAL</c>, matched as two plain identifiers.</summary>

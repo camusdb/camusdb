@@ -92,7 +92,8 @@ public sealed class TestExtensionProcedures : ExtensionTestBase
         StringAssert.Contains("expects 3", arity.Message);
 
         CamusDBException notCall = Assert.ThrowsAsync<CamusDBException>(() => ExecNonQuery(executor, db, "RUN fx_noop()"))!;
-        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, notCall.Code);
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, notCall.Code);
+        Assert.AreEqual("RUN is not a supported statement", notCall.Message);
 
         Assert.AreEqual(0, await ExecNonQuery(executor, db, "CALL fx_noop()"));
     }

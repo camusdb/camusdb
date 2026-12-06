@@ -120,16 +120,13 @@ public sealed class TestSQLParserInlineFunctions
         Assert.AreEqual(NodeType.AlterExtensionUpdate, SQLParserProcessor.Parse("ALTER EXTENSION geo UPDATE").nodeType);
     }
 
-    [TestCase("CREATE PROCEDURE f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("CREATE FUNCTION f() GIVES INT64 LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("CREATE FUNCTION f() RETURNS INT64 DIALECT csharp AS $$ return 1; $$")]
     [TestCase("CREATE FUNCTION f() RETURNS INT64 CALLED ON NULL OUTPUT LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("CREATE FUNCTION f() RETURNS INT64 IGNORES NULL ON NULL INPUT LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("CREATE OR UPDATE FUNCTION f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("ALTER FUNCTION f RENAME TO g")]
-    [TestCase("ALTER PROCEDURE f OWNER TO g")]
     [TestCase("SHOW CREATE PROCEDURE f")]
-    [TestCase("DROP PROCEDURE f")]
     public void AWrongWord_IsRefusedWithTheExpectedForm(string sql)
     {
         CamusDBException wrong = Assert.Catch<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
@@ -137,6 +134,19 @@ public sealed class TestSQLParserInlineFunctions
         // A word that is a name in SQL gets the message of the statement; a word that is a keyword
         // (UPDATE, RENAME) gets the message of the grammar.
         Assert.That(wrong.Message, Does.Contain("Expected").Or.Contain("Syntax error"));
+    }
+
+    [TestCase("CREATE PROCEDURE f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$", "CREATE PROCEDURE")]
+    [TestCase("ALTER PROCEDURE f OWNER TO g", "ALTER PROCEDURE")]
+    [TestCase("DROP PROCEDURE f", "DROP PROCEDURE")]
+    public void AnUnknownObjectWord_IsRefusedAsAnUnsupportedStatement(string sql, string words)
+    {
+        // The object word decides the statement. A word that names no CamusDB statement does not get
+        // the form of CREATE FUNCTION, ALTER FUNCTION or DROP FUNCTION.
+        CamusDBException wrong = Assert.Catch<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, wrong.Code);
+        Assert.AreEqual(words + " is not a supported statement", wrong.Message);
     }
 
     [Test]

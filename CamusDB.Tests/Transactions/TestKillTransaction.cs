@@ -487,7 +487,8 @@ internal sealed class TestKillTransaction : SharedNodeBaseTest
 
         CamusDBException? wrongVerb = Assert.ThrowsAsync<CamusDBException>(() =>
             executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(null!, "", "STOP TRANSACTION 'x'", null)));
-        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, wrongVerb!.Code);
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, wrongVerb!.Code);
+        Assert.AreEqual("STOP is not a supported statement", wrongVerb.Message);
     }
 
     // ─── KILL TRANSACTION ─────────────────────────────────────────────────────
