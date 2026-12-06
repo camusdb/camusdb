@@ -558,7 +558,7 @@ internal sealed class KvRangeLockManager
                 if (Stopwatch.GetTimestamp() >= (replicationWait ? replicationDeadline : deadline))
                 {
                     string operation = $"{mode} range-lock acquisition on {messages.DescribeBucket(bucketPrefix)} over " +
-                                       $"[{KvConflictMessageBuilder.Printable(startKey ?? "-∞")}, {KvConflictMessageBuilder.Printable(endKey ?? "+∞")}]";
+                                       KvConflictMessageBuilder.DescribeBounds(bucketPrefix, startKey, startInclusive, endKey, endInclusive);
                     throw new CamusDBException(
                         CamusDBErrorCodes.TransactionMustRetry,
                         replicationWait ? messages.ReplicationWaitDeadlineMessage(tx, operation) : messages.LockWaitDeadlineMessage(tx, operation));
@@ -576,7 +576,8 @@ internal sealed class KvRangeLockManager
             if (type == KeyValueResponseType.Aborted)
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionMustRetry,
-                    $"{mode} range-lock acquisition on '{bucketPrefix}' was aborted by Kahuna (the transaction's session " +
+                    $"{mode} range-lock acquisition on {messages.DescribeBucket(bucketPrefix)} of table '{keys.DisplayTableName}' " +
+                    "was aborted by Kahuna (the transaction's session " +
                     "is closed or out of operation budget) — retry the operation from BeginAsync");
 
             // AlreadyLocked is a serialization conflict with a foreign holder: for Shared, another txn
@@ -613,7 +614,7 @@ internal sealed class KvRangeLockManager
 
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionConflict,
-                    $"Range '{bucketPrefix}' [{startKey ?? "-∞"},{endKey ?? "+∞"}] is locked by another transaction (conflict during {mode} acquire)");
+                    messages.HeldRangeLockMessage(tx, mode, bucketPrefix, startKey, startInclusive, endKey, endInclusive, waited: mayWait));
             }
 
             throw new CamusDBException(

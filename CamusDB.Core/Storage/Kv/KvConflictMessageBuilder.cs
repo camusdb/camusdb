@@ -6,6 +6,7 @@
  */
 
 using System.Text;
+using Kahuna.Shared.KeyValue;
 using CamusDB.Core.Transactions;
 
 namespace CamusDB.Core.Storage.Kv;
@@ -111,6 +112,46 @@ internal sealed class KvConflictMessageBuilder
 
         message.Append("Key '").Append(DescribeKey(key)).Append("' is locked by another transaction");
 
+        AppendHeldLockOutcome(message, tx, waited);
+
+        return message.ToString();
+    }
+
+    /// <summary>
+    /// Builds the message for a range lock that another transaction holds, when the requester stops
+    /// trying. It names the row space or index by its SQL name (<see cref="DescribeBucket"/>) and
+    /// escapes the bounds (<see cref="DescribeBounds"/>): an index bound is an encoded key, and
+    /// <see cref="KeyEncoder"/> puts control characters into it, which a JSON error body shows as
+    /// <c>\u0000</c> escapes. <paramref name="waited"/> has the meaning it has in
+    /// <see cref="HeldKeyLockMessage"/>.
+    /// </summary>
+    internal string HeldRangeLockMessage(
+        KvTransaction? tx,
+        RangeLockMode mode,
+        string bucketPrefix,
+        string? startKey, bool startInclusive,
+        string? endKey, bool endInclusive,
+        bool waited)
+    {
+        StringBuilder message = new();
+
+        message.Append("Range ")
+               .Append(DescribeBounds(bucketPrefix, startKey, startInclusive, endKey, endInclusive))
+               .Append(" of ")
+               .Append(DescribeBucket(bucketPrefix))
+               .Append(" is locked by another transaction (conflict during ")
+               .Append(mode)
+               .Append(" acquire)");
+
+        AppendHeldLockOutcome(message, tx, waited);
+
+        return message.ToString();
+    }
+
+    // The tail shared by the held-lock messages: whether the requester waited out the deadline or gave
+    // way at once under wait-die, the table and transaction context, and the retry advice.
+    private void AppendHeldLockOutcome(StringBuilder message, KvTransaction? tx, bool waited)
+    {
         if (waited)
             message.Append(", still after waiting ").Append(options.LockWaitDeadlineMs).Append(" ms (lock_wait_deadline_ms)");
         else
@@ -119,8 +160,6 @@ internal sealed class KvConflictMessageBuilder
         AppendConflictContext(message, tx, null, 0);
 
         message.Append(" — retry the transaction from BeginAsync");
-
-        return message.ToString();
     }
 
     /// <summary>
@@ -240,6 +279,40 @@ internal sealed class KvConflictMessageBuilder
 
         return bucketPrefix;
     }
+
+    /// <summary>
+    /// Renders the bounds of a range lock on <paramref name="bucketPrefix"/> for a human, as
+    /// <c>['a', 'b')</c>: a square bracket marks an inclusive bound, and a missing bound is
+    /// <c>-∞</c> or <c>+∞</c>. A bound keeps only the part after <c>{bucketPrefix}/</c>, because
+    /// <see cref="DescribeBucket"/> already names the bucket and the clip in <see cref="Printable"/>
+    /// would otherwise spend most of its length on the prefix.
+    /// </summary>
+    internal static string DescribeBounds(string bucketPrefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive)
+    {
+        StringBuilder bounds = new();
+
+        if (startKey is null)
+            bounds.Append("(-∞");
+        else
+            bounds.Append(startInclusive ? '[' : '(').Append('\'').Append(Printable(BoundTail(bucketPrefix, startKey))).Append('\'');
+
+        bounds.Append(", ");
+
+        if (endKey is null)
+            bounds.Append("+∞)");
+        else
+            bounds.Append('\'').Append(Printable(BoundTail(bucketPrefix, endKey))).Append('\'').Append(endInclusive ? ']' : ')');
+
+        return bounds.ToString();
+    }
+
+    // The part of a range bound after "{bucketPrefix}/", or the whole bound when it lies outside the bucket.
+    private static string BoundTail(string bucketPrefix, string bound)
+        => bound.Length > bucketPrefix.Length
+           && bound[bucketPrefix.Length] == '/'
+           && bound.StartsWith(bucketPrefix, StringComparison.Ordinal)
+            ? bound[(bucketPrefix.Length + 1)..]
+            : bound;
 
     // Escapes control characters and clips the result so one contended key stays readable on a log line.
     internal static string Printable(string value)
