@@ -2,6 +2,14 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- The server starts on the next major runtime when .NET 10 is not installed. A self-contained
+         publish (the release archives) ignores this setting. -->
+    <RollForward>Major</RollForward>
+    <!-- -p:CamusDBTestFramework=net11.0 builds the server for net11.0, on the net11.0 build of the
+         engine (runtime async). The Docker images use it, because they run on .NET 11. A test run
+         on net11.0 needs it: the test output holds one copy of each engine assembly, so the server
+         and the tests must reference the same build of it. -->
+    <TargetFramework Condition="'$(CamusDBTestFramework)' != ''">$(CamusDBTestFramework)</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -21,6 +29,12 @@
          ships 13 resource assemblies, and the server reports its diagnostics in English. -->
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);NU1903</NoWarn>
+  </PropertyGroup>
+
+  <!-- Runtime async for a net11.0 build of the server, the same as the engine. See
+       CamusDB.Core.csproj. -->
+  <PropertyGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))">
+    <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
 
   <!-- Ship the server as a .NET global tool: install it with `dotnet tool install`, then run `camusdb`.

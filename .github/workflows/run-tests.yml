@@ -14,9 +14,13 @@ jobs:
           fetch-depth: 2
 
       - name: Install .NET
+        # The .NET 11 SDK builds: the libraries also target net11.0, and only SDK 11 restores them.
+        # The .NET 10 runtime runs the tests, which target net10.0.
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Cache NuGet packages
         uses: actions/cache@v5
@@ -45,6 +49,32 @@ jobs:
             --blame-crash \
             -- NUnit.MaxParallelWorkers=4
 
+  Build-Net11:
+    # Compiles every project for net11.0, the libraries with runtime async. The other jobs build
+    # net10.0 only, so without this job a change that breaks the net11.0 build goes unseen. Only
+    # .NET 11 is installed. The job runs no tests: run a suite on net11.0 with
+    # -p:CamusDBTestFramework=net11.0.
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v6
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build for net11.0
+        run: dotnet build CamusDB.sln --configuration Debug -p:CamusDBTestFramework=net11.0
+
   Plan-Quality:
     # The plan-quality gate (docs/plan-quality-harness.md): a fixed corpus of tagged queries on seeded
     # data, compared with the committed baseline on counters that repeat between runs (storage reads,
@@ -59,9 +89,13 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install .NET
+        # The .NET 11 SDK builds: the libraries also target net11.0, and only SDK 11 restores them.
+        # The .NET 10 runtime runs the tests, which target net10.0.
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Cache NuGet packages
         uses: actions/cache@v5
@@ -105,9 +139,13 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install .NET
+        # The .NET 11 SDK builds: CamusDB.Core also targets net11.0, and only SDK 11 restores it.
+        # The playground stays on net10.0-browser.
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Install Node
         uses: actions/setup-node@v5

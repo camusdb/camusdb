@@ -187,7 +187,8 @@ run `camusdb` in a terminal. The node reads `%APPDATA%\camusdb\config.yml`, whic
 writes, and stores its data in `%LOCALAPPDATA%\camusdb`.
 
 CamusDB also ships as a .NET global tool. To install it, you need the
-[.NET 10 runtime or SDK](https://dotnet.microsoft.com/download).
+[.NET 10 runtime or SDK](https://dotnet.microsoft.com/download). If .NET 10 is not installed, the
+tool starts on the next major runtime, for example .NET 11.
 
 ```bash
 dotnet tool install -g CamusDB.Server
@@ -206,7 +207,7 @@ camusdb init          # writes ~/.camusdb/config.yml
 Running with Docker
 -------------------
 This command starts a single node from the published image. It maps the JSON/REST and gRPC
-ports and stores the data in a named volume.
+ports and stores the data in a named volume. The image runs the server on .NET 11.
 
 ```bash
 docker run --rm \
@@ -365,7 +366,8 @@ At startup, CamusDB reads the first configuration file that it finds in these lo
 If there is no file, CamusDB starts on built-in defaults. It merges CLI flags and environment variables into a single resolved configuration (precedence: CLI flag > environment variable > configuration file > built-in default). See [docs/configuration.md](docs/configuration.md) for the full reference, including the CLI ↔ YAML mapping and the validation errors.
 
 ## Requirements
-- .NET 10 SDK
+- .NET 11 SDK. The libraries also target `net11.0`, and only the .NET 11 SDK restores them.
+- .NET 10 runtime, to run the server and the tests, which target `net10.0`
 - Docker (optional, for cluster setup)
 
 ## Testing
@@ -384,6 +386,14 @@ The test suite is split into two assemblies that you run separately.
   ```sh
   dotnet test CamusDB.Cluster.Tests/CamusDB.Cluster.Tests.csproj
   ```
+
+The tests run on `net10.0`. To run a suite on `net11.0`, add `-p:CamusDBTestFramework=net11.0`. This
+builds the test project, the server and the engine for `net11.0`. The `net11.0` build of the engine
+compiles its async methods with runtime async: the runtime suspends and resumes them, and the compiler
+generates no state machines for them.
+```sh
+dotnet test CamusDB.Tests/CamusDB.Tests.csproj -p:CamusDBTestFramework=net11.0
+```
 
 ## License
 

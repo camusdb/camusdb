@@ -10,7 +10,12 @@
 # the image's architecture: crossgen2 cross-compiles ReadyToRun code for TARGETARCH
 # from the native SDK, so no emulation is needed. BuildKit runs this stage once per
 # target platform, and each run carries only that RID's native assets (RocksDB, SQLite).
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build-env
+#
+# The image runs on .NET 11, so the build stage uses the .NET 11 SDK and publishes the net11.0
+# build of the server (-p:CamusDBTestFramework=net11.0, the switch that also builds the tests for
+# net11.0). The .NET 11 runtime does not use the ReadyToRun code of a net10.0 build: it compiles
+# those methods again with the JIT. The net11.0 build also has runtime async.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0 AS build-env
 
 # Set by BuildKit to the architecture of the image being built (amd64, arm64).
 ARG TARGETARCH
@@ -38,9 +43,10 @@ RUN case "$TARGETARCH" in \
     esac \
   && cd /src/CamusDB/ \
   && dotnet publish --configuration Release --runtime "$RID" --no-self-contained \
-       -p:PublishReadyToRun=true -p:RunAnalyzers=false -o /app
+       -p:PublishReadyToRun=true -p:RunAnalyzers=false -p:CamusDBTestFramework=net11.0 -o /app
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+# The .NET 11 image is based on Ubuntu 26.04 (resolute).
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 WORKDIR /app
 
 # HTTP API

@@ -2,6 +2,11 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- -p:CamusDBTestFramework=net11.0 runs the suite on the net11.0 build of the engine, which
+         compiles with runtime async. The suite stays single-target by default: a multi-target
+         dotnet test runs the frameworks in parallel, and parallel runs of the embedded nodes
+         interfere. -->
+    <TargetFramework Condition="'$(CamusDBTestFramework)' != ''">$(CamusDBTestFramework)</TargetFramework>
     <Nullable>enable</Nullable>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <IsPackable>false</IsPackable>
@@ -12,7 +17,9 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" />
+    <!-- .NET 11 ships this assembly in Microsoft.NETCore.App, and the SDK warns (NU1510) when a
+         net11.0 build references the package. -->
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" Condition="!$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
     <PackageReference Include="NUnit" Version="3.14.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />

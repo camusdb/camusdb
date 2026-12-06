@@ -22,9 +22,11 @@ The host project is `CamusDB.Wasm/`.
 
 ## How it works
 
-`CamusDB.Core` has two target frameworks: `net10.0` and `net10.0-browser`. A project that references
-it builds the one target that matches its framework. The server and the tests therefore build
-`net10.0` only. The browser target differs from the server target in three ways.
+`CamusDB.Core` has three target frameworks: `net10.0`, `net11.0` and `net10.0-browser`. A project
+that references it builds the one target that matches its framework. The server and the tests
+therefore build `net10.0` only, or `net11.0` only with `-p:CamusDBTestFramework=net11.0`. The
+`net11.0` target compiles with runtime async. The browser target does not, because the Mono runtime
+of the browser has no runtime async. The browser target differs from the server target in three ways.
 
 - It resolves the browser build of `Kahuna.Core` (version 1.9.2 or later). That build leaves out
   ASP.NET Core and the gRPC transports. It also leaves out RocksDB and SQLite. Blake3 is not

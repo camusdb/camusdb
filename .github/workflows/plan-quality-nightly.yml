@@ -42,9 +42,13 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install .NET
+        # The .NET 11 SDK builds: the libraries also target net11.0, and only SDK 11 restores them.
+        # The .NET 10 runtime runs the tests, which target net10.0.
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Cache NuGet packages
         uses: actions/cache@v5
@@ -88,9 +92,13 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
 
       - name: Install .NET
+        # The .NET 11 SDK builds: the libraries also target net11.0, and only SDK 11 restores them.
+        # The .NET 10 runtime runs the tests, which target net10.0.
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       # The generator draws every value from Python's seeded random module; one pinned version keeps
       # the rows, and so the baseline, the same on every run.
