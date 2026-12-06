@@ -319,7 +319,11 @@ internal static class BytesScalarFunctions
 
     /// <summary>
     /// Reads RFC 4648 base64 with its <c>=</c> padding. White space anywhere is ignored, so text that
-    /// PostgreSQL wrote with line breaks decodes.
+    /// PostgreSQL wrote with line breaks decodes. The unused low bits of the last digit before the
+    /// padding are ignored, as PostgreSQL does: <c>QR==</c> decodes to the same byte as
+    /// <c>QQ==</c>. The .NET 10 decoder ignores them too, but the .NET 11 decoder rejects text where they
+    /// are not zero, so a failed decode clears them and decodes again. The result then does not depend
+    /// on the runtime the server runs on.
     /// </summary>
     private static byte[] DecodeBase64(string calledName, string text)
     {
@@ -333,7 +337,9 @@ internal static class BytesScalarFunctions
 
         try
         {
-            if (!Convert.TryFromBase64String(text, buffer, out int written))
+            if (!Convert.TryFromBase64String(text, buffer, out int written)
+                && !(ClearUnusedBase64Bits(text) is string canonical
+                     && Convert.TryFromBase64String(canonical, buffer, out written)))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInput,
                     $"Function '{calledName}' received text that is not valid base64");
@@ -346,6 +352,60 @@ internal static class BytesScalarFunctions
                 ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+    /// <summary>
+    /// Returns a copy of <paramref name="text"/> with the unused low bits of the last digit before the
+    /// <c>=</c> padding set to zero, or <c>null</c> when no such bit is set or the text does not end in
+    /// one or two padding characters. One padding character leaves 2 unused bits, two leave 4. White
+    /// space is skipped the same as the decoder skips it. Only the failure path of
+    /// <see cref="DecodeBase64"/> calls this, so valid text costs no extra work.
+    /// </summary>
+    private static string? ClearUnusedBase64Bits(string text)
+    {
+        int padding = 0;
+        int last = text.Length - 1;
+
+        for (; last >= 0; last--)
+        {
+            char c = text[last];
+
+            if (c == '=')
+                padding++;
+            else if (c is not (' ' or '\t' or '\r' or '\n'))
+                break;
+        }
+
+        if (last < 0 || padding is < 1 or > 2)
+            return null;
+
+        int value = Base64DigitValue(text[last]);
+        if (value < 0)
+            return null;
+
+        int unusedBits = padding == 1 ? 0b11 : 0b1111;
+        if ((value & unusedBits) == 0)
+            return null;
+
+        char canonicalDigit = Base64Digits[value & ~unusedBits];
+
+        return string.Create(text.Length, (text, last, canonicalDigit), static (span, state) =>
+        {
+            state.text.AsSpan().CopyTo(span);
+            span[state.last] = state.canonicalDigit;
+        });
+    }
+
+    private const string Base64Digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    private static int Base64DigitValue(char c) => c switch
+    {
+        >= 'A' and <= 'Z' => c - 'A',
+        >= 'a' and <= 'z' => c - 'a' + 26,
+        >= '0' and <= '9' => c - '0' + 52,
+        '+' => 62,
+        '/' => 63,
+        _ => -1,
+    };
 
     /// <summary>
     /// PostgreSQL's <c>escape</c> format: a zero byte and each byte with the high bit set become a

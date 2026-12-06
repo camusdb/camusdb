@@ -203,6 +203,24 @@ public sealed class TestInlineFunctionCompileLimits
             "var d0 = new Dictionary<long, long>();\n" + Lines(30, i => $"var d{i} = new[] {{ d{i - 1} }}.ToDictionary(k => k, v => v);\n") + "return d30.Count;",
             tooLarge);
 
+        // And through Zip and Unzip of the vector types (from .NET 11), which return a pair of the
+        // vector type of their first argument. 'default' gives the second argument with no size of its
+        // own, and Create takes any type, so each line doubles the type. The check reads syntax only,
+        // so it refuses these bodies on every runtime, also where the members do not exist.
+        Refused(
+            probe,
+            "var v0 = System.Runtime.Intrinsics.Vector128.Create(n);\n" +
+            Lines(40, i => $"var v{i} = System.Runtime.Intrinsics.Vector128.Create(System.Runtime.Intrinsics.Vector128.Zip(v{i - 1}, default));\n") +
+            "return n;",
+            tooLarge);
+
+        Refused(
+            probe,
+            "var v0 = System.Runtime.Intrinsics.Vector256.Create(n);\n" +
+            Lines(40, i => $"var v{i} = System.Runtime.Intrinsics.Vector256.Create(System.Runtime.Intrinsics.Vector256.Unzip(v{i - 1}, default));\n") +
+            "return n;",
+            tooLarge);
+
         // A written type stops the growth: the bound of a local is then what was written.
         Assert.AreEqual(
             7,

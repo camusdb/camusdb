@@ -138,6 +138,25 @@ public sealed class TestAsOfSystemTime : SharedNodeBaseTest
         Assert.AreEqual(CamusDBErrorCodes.InvalidAsOfSystemTime, ex.Code);
     }
 
+    /// <summary>
+    /// Hour 24 is refused on every runtime. From .NET 11 the parse of the framework reads '24:00:00' as
+    /// midnight of the next day, so this test fails on a net11.0 run (-p:CamusDBTestFramework=net11.0)
+    /// if the resolver does not refuse it.
+    /// </summary>
+    [Test]
+    public async Task HourTwentyFour_Rejected()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupLeaderboard();
+
+        foreach (string text in new[] { "2019-01-01 24:00:00+00:00", "2019-01-01T24:00:00Z" })
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await RunSelect(dbName, executor, $"SELECT score FROM leaderboard AS OF SYSTEM TIME '{text}'"))!;
+            Assert.AreEqual(CamusDBErrorCodes.InvalidAsOfSystemTime, ex.Code, text);
+            StringAssert.Contains("Invalid AS OF SYSTEM TIME value", ex.Message, text);
+        }
+    }
+
     [Test]
     public async Task MalformedValue_Rejected()
     {

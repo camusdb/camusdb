@@ -146,7 +146,11 @@ public sealed class TestInlineFunctionFrameworkShapes
 
         foreach ((Type type, MemberInfo member, Type result) in Members())
         {
-            if (Measure(result).MostUses > 1 && !IsNumericInterface(type))
+            // The checker bounds a call of a member with one of these names as twice what it is given,
+            // which covers two uses and no more.
+            int allowed = InlineFunctionTypeGrowthChecker.NamesATypeParameterTwice(member.Name) ? 2 : 1;
+
+            if (Measure(result).MostUses > allowed && !IsNumericInterface(type))
                 doubled.Add($"{type}.{member.Name} -> {result}");
         }
 

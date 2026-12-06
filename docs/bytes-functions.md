@@ -50,6 +50,10 @@ SELECT convert_from(X'C3A9', 'UTF8');        -- é
 encodings are an error, since all text in CamusDB is stored as UTF-8. `convert_from` returns an error for
 bytes that are not valid UTF-8. It does not put the replacement character U+FFFD in their place.
 
+`from_base64` and `decode(x, 'base64')` ignore the unused low bits of the last digit before the `=`
+padding, as PostgreSQL does. `from_base64('QR==')` returns `X'41'`, the same as
+`from_base64('QQ==')`. The result is the same when the server runs on .NET 10 and on .NET 11.
+
 ### Differences from PostgreSQL and MySQL
 
 - `encode(x, 'base64')` adds no line break. PostgreSQL adds a line break after each 76 characters.

@@ -268,6 +268,31 @@ internal sealed class TestBytesScalarFunctions : SharedNodeBaseTest
         await AssertInvalid(executor, db, "from_base64(X'01')", "argument 1 of type String");
     }
 
+    /// <summary>
+    /// The last digit before the <c>=</c> padding has unused low bits: 4 with two padding characters,
+    /// 2 with one. PostgreSQL ignores them, and so does the .NET 10 decoder. The .NET 11
+    /// decoder rejects text where they are not zero, so the assertions on non-canonical text fail on a
+    /// net11.0 run (-p:CamusDBTestFramework=net11.0) if the engine does not clear them.
+    /// </summary>
+    [Test]
+    public async Task Base64Decoding_IgnoresTheUnusedBitsOfTheLastDigit()
+    {
+        (_, DatabaseDescriptor db, CommandExecutor executor) = await CreateDatabase();
+
+        await AssertBytes(executor, db, "from_base64('QQ==')", "41");
+        await AssertBytes(executor, db, "from_base64('QR==')", "41");
+        await AssertBytes(executor, db, "from_base64('Qf==')", "41");
+        await AssertBytes(executor, db, "from_base64('QUI=')", "4142");
+        await AssertBytes(executor, db, "from_base64('QUJ=')", "4142");
+        await AssertBytes(executor, db, "decode('YR==', 'base64')", "61");
+        await AssertBytes(executor, db, "decode(@t, 'base64')", "61626361", Param("t", "YWJj\nYR=\n=\n"));
+
+        await AssertInvalid(executor, db, "from_base64('QR=')", "not valid base64");
+        await AssertInvalid(executor, db, "from_base64('QR===')", "not valid base64");
+        await AssertInvalid(executor, db, "from_base64('Q*==')", "not valid base64");
+        await AssertInvalid(executor, db, "decode('Q=R=', 'base64')", "not valid base64");
+    }
+
     // ── convert_to / convert_from ───────────────────────────────────────────
 
     [Test]

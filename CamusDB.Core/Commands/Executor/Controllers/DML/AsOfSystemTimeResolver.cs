@@ -9,6 +9,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.SQLParser;
 using Kommander.Time;
@@ -116,11 +117,14 @@ internal static class AsOfSystemTimeResolver
 
     private static HLCTimestamp ResolveAbsoluteString(string value)
     {
+        // Hour 24 is refused on every runtime: from .NET 11 the parse reads it as midnight of the next
+        // day (see CastScalarFunctions.HasHour24).
         if (!DateTimeOffset.TryParse(
                 value,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                out DateTimeOffset parsed))
+                out DateTimeOffset parsed)
+            || CastScalarFunctions.HasHour24(value))
         {
             throw Invalid(
                 $"Invalid AS OF SYSTEM TIME value '{value}'. Expected a negative duration such as '-10s' " +

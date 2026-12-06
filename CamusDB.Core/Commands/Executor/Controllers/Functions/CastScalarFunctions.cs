@@ -644,11 +644,33 @@ internal static class CastScalarFunctions
         }
 
         if (!DateTimeOffset.TryParseExact(text, DateTimeFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out DateTimeOffset instant))
+                DateTimeStyles.AssumeUniversal, out DateTimeOffset instant)
+            || HasHour24(text))
             return false;
 
         value = new ColumnValue(ColumnType.DateTime, instant.UtcTicks);
         return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="text"/> holds a time with hour 24, as in '2019-01-01T24:00:00Z'. From
+    /// .NET 11 the date and time parse of the framework reads that time as midnight of the next day
+    /// (the end of day of ISO 8601), and .NET 10 refuses it. CamusDB refuses it on every runtime, so a
+    /// value does not depend on the runtime of the node that parses it, and the error names the hour
+    /// (see <see cref="TemporalFieldOutOfRange"/>). Call it only on text that a parse accepted: there,
+    /// '24:' that does not come after a digit, ':', '.', '+' or '-' can only be the hour.
+    /// <see cref="DateTimeScalarFunctions"/> and the <c>AS OF SYSTEM TIME</c> resolver use it too.
+    /// </summary>
+    internal static bool HasHour24(string text)
+    {
+        for (int i = text.IndexOf("24:", StringComparison.Ordinal); i >= 0;
+             i = text.IndexOf("24:", i + 1, StringComparison.Ordinal))
+        {
+            if (i == 0 || text[i - 1] is not ((>= '0' and <= '9') or ':' or '.' or '+' or '-'))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>The text form <see cref="TryParseTemporalText"/> expects, for an error message.</summary>

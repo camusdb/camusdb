@@ -44,9 +44,12 @@ namespace CamusDB.Core.Extensions.Inline;
 /// so every type it can make is a framework type built by a framework member. In the assemblies the
 /// compiler gets, a member's result names each type parameter at most once and adds at most nine
 /// names of its own; a parameter of a delegate, an <c>out</c> parameter and a type argument of an
-/// implemented interface obey the same rule with a smaller constant. The only exceptions are three
-/// numeric members whose type parameter can only be a number. A test measures this on the running
-/// framework, so a framework that breaks the rule fails the test and not the node.</para>
+/// implemented interface obey the same rule with a smaller constant. The exceptions are three
+/// numeric members whose type parameter can only be a number, and, from .NET 11, <c>Zip</c> and
+/// <c>Unzip</c> of the vector types, which name it twice: a call of a member with one of those names
+/// is bounded as twice what it is given (see <see cref="NamesATypeParameterTwice"/>). A test measures
+/// this on the running framework, so a framework that breaks the rule fails the test and not the
+/// node.</para>
 ///
 /// <para><b>The bound is loose on purpose, and so are the limits.</b> The bound counts some calls as
 /// larger than they are (<c>OrderBy(x =&gt; x.Key)</c> returns the type of its receiver, whatever the
@@ -706,6 +709,17 @@ internal sealed class InlineFunctionTypeGrowthChecker
 
         int all = Add(given, results);
 
+        // The result of Zip or Unzip of a vector type names its type parameter twice, and its second
+        // argument can be target-typed ('default'), which counts as 1. Twice the sum bounds it.
+        if (invocation.Expression switch
+            {
+                MemberAccessExpressionSyntax member => NamesATypeParameterTwice(member.Name.Identifier.ValueText),
+                MemberBindingExpressionSyntax binding => NamesATypeParameterTwice(binding.Name.Identifier.ValueText),
+                SimpleNameSyntax simple => NamesATypeParameterTwice(simple.Identifier.ValueText),
+                _ => false,
+            })
+            all = Add(all, all);
+
         // "out var x": x has a type that the method builds from what it was given.
         foreach (ArgumentSyntax argument in arguments)
         {
@@ -719,6 +733,20 @@ internal sealed class InlineFunctionTypeGrowthChecker
 
         return Add(all, MemberOverhead);
     }
+
+    /// <summary>
+    /// True for the names of the framework members whose result can name a type parameter twice.
+    /// From .NET 11, <c>Zip</c> and <c>Unzip</c> of <c>Vector64</c>, <c>Vector128</c>, <c>Vector256</c>,
+    /// <c>Vector512</c> and <c>System.Numerics.Vector</c> return a pair of the vector type of their
+    /// first argument, and <c>Vector128.Create</c> accepts any type, so a chain of <c>Create</c> and
+    /// <c>Zip(v, default)</c> doubles a type with each step. A call of a member with one of these names
+    /// is bounded as twice what it is given, which is correct for a result that names each type
+    /// parameter at most twice. The check reads the name only, so it also doubles the bound of a call
+    /// of <c>Enumerable.Zip</c>, which needs no more than the sum. A test of the running framework
+    /// fails when a member with another name names a type parameter twice, or when a member with one
+    /// of these names names it three times.
+    /// </summary>
+    internal static bool NamesATypeParameterTwice(string memberName) => memberName is "Zip" or "Unzip";
 
     /// <summary>
     /// Bounds the body of a lambda. Returns the bound of the lambda's own delegate type, and gives in

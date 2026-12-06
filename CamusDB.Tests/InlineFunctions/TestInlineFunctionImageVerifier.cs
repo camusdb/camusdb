@@ -106,10 +106,24 @@ public sealed class TestInlineFunctionImageVerifier
     [Test]
     public void AnAssemblyOutsideTheList_IsFound()
     {
+        // ConcurrentBag is in System.Collections.Concurrent on .NET 10 and .NET 11. .NET 11 moved
+        // ConcurrentDictionary into System.Private.CoreLib, which is on the list; the type check still
+        // refuses it there.
+        IReadOnlyList<string> findings = InlineFunctionImageVerifier.Verify(Compile(Class(
+            "return new System.Collections.Concurrent.ConcurrentBag<string>().Count.ToString();")));
+
+        Assert.That(findings, Has.Some.EqualTo("assembly reference System.Collections.Concurrent"));
+    }
+
+    [Test]
+    public void ATypeThatMovedIntoAnAllowedAssembly_IsStillFound()
+    {
+        // From .NET 11 ConcurrentDictionary is in System.Private.CoreLib, so no assembly reference
+        // names it. The type is not on the allowed list, which refuses it on every runtime.
         IReadOnlyList<string> findings = InlineFunctionImageVerifier.Verify(Compile(Class(
             "return new System.Collections.Concurrent.ConcurrentDictionary<string, string>().Count.ToString();")));
 
-        Assert.That(findings, Has.Some.EqualTo("assembly reference System.Collections.Concurrent"));
+        Assert.That(findings, Has.Some.EqualTo("type System.Collections.Concurrent.ConcurrentDictionary`2"), string.Join("\n", findings));
     }
 
     [Test]

@@ -815,12 +815,15 @@ internal static class DateTimeScalarFunctions
                 $"Function '{calledName}' expects a UTC date/time string with an explicit offset but received '{value}'");
         }
 
+        // Hour 24 is refused on every runtime: from .NET 11 the parse reads it as midnight of the next
+        // day (see CastScalarFunctions.HasHour24).
         if (DateTimeOffset.TryParseExact(
                 value,
                 IsoDateTimeOffsetFormats,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.RoundtripKind,
-                out DateTimeOffset parsedWithOffset))
+                out DateTimeOffset parsedWithOffset)
+            && !CastScalarFunctions.HasHour24(value))
         {
             return parsedWithOffset.ToUniversalTime();
         }
@@ -831,7 +834,8 @@ internal static class DateTimeScalarFunctions
                 IsoUtcDateTimeFormats,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                out DateTimeOffset parsedUtc))
+                out DateTimeOffset parsedUtc)
+            && !CastScalarFunctions.HasHour24(value))
         {
             return parsedUtc.ToUniversalTime();
         }

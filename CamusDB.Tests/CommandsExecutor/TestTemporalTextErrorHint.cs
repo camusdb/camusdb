@@ -220,6 +220,33 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
         Assert.That(message, Does.Contain("hour 24 is out of range (0-23)"));
     }
 
+    /// <summary>
+    /// Hour 24 is out of range in every text form of a datetime. From .NET 11 the parse of the framework
+    /// reads '24:00:00' as midnight of the next day, so these assertions fail on a net11.0 run
+    /// (-p:CamusDBTestFramework=net11.0) if the engine does not refuse it. A minute or a second of 24
+    /// is in range.
+    /// </summary>
+    [Test]
+    public async Task HourTwentyFour_IsOutOfRangeInEveryForm()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateEmployees();
+
+        foreach (string text in new[] { "2019-01-01T24:00:00Z", "2019-01-01T24:00:00.000Z", "2019-01-01T24:00:00+02:00", "2019-01-01T24:00:00" })
+        {
+            string message = await QueryError(executor, database, dbname, $"SELECT CAST('{text}' AS datetime)");
+            Assert.That(message, Does.Contain("hour 24 is out of range (0-23)"), text);
+
+            message = await QueryError(executor, database, dbname, $"SELECT id FROM employees WHERE at = '{text}'");
+            Assert.That(message, Does.Contain("hour 24 is out of range (0-23)"), text);
+        }
+
+        string function = await QueryError(executor, database, dbname, "SELECT date_add('2019-01-01T24:00:00Z', 1, 'day')");
+        Assert.That(function, Does.Contain("2019-01-01T24:00:00Z"));
+
+        await ExecNonQuery(executor, database, dbname,
+            "INSERT INTO employees VALUES (3, 'Eva', '2019-01-01', '2019-01-01T10:24:24Z')");
+    }
+
     [Test]
     public async Task Comparison_NamesTheFieldOutOfRange()
     {
