@@ -36,6 +36,7 @@ using CamusDB.Core.Transactions;
 using CamusDB.App.Controllers;
 using CamusDB.App.Models;
 using CamusDB.App.Services;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -311,7 +312,8 @@ internal sealed class TestQueryActivityCluster
 
         CamusDBOptions options = CamusDBOptions.Default;
         return new DashboardController(executors[index], coordinator, Logger, options, nodes[index],
-            new ForegroundRequestGauge(), new PreparedStatementRegistry(options))
+            new ForegroundRequestGauge(), new PreparedStatementRegistry(options),
+            NodeStatsTestFactory.Create(executors[index], nodes[index]))
         {
             ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = http },
         };
@@ -319,6 +321,54 @@ internal sealed class TestQueryActivityCluster
 
     private static T Payload<T>(Microsoft.AspNetCore.Mvc.IActionResult result) where T : class =>
         (T)((Microsoft.AspNetCore.Mvc.JsonResult)result).Value!;
+
+    /// <summary>
+    /// Only the leader of a partition knows its followers. The dashboard of any other node must answer
+    /// null for them, never 0, and the leader answers a value once a follower has reported. Every node
+    /// lists every partition, and each partition is led by one of them.
+    /// </summary>
+    [Test]
+    public async Task Dashboard_PartitionsShowFollowerHealthOnTheLeaderOnly()
+    {
+        DashboardPartitionsResponse[] views = new DashboardPartitionsResponse[3];
+        long deadline = Environment.TickCount64 + 30_000;
+
+        // Leaders and the first follower reports arrive in their own time.
+        while (true)
+        {
+            for (int i = 0; i < 3; i++)
+                views[i] = Payload<DashboardPartitionsResponse>(
+                    await DashboardOf(i, new HttpTransactionCoordinator(executors[i])).GetPartitions());
+
+            bool settled = views[0].Partitions == 4
+                && views.All(v => v.Partitions == views[0].Partitions)
+                && views.Sum(v => v.Led) == views[0].Partitions
+                && views.All(v => v.Rows.All(r => !r.LeaderIsLocal || r.MaxFollowerLag is not null));
+
+            if (settled)
+                break;
+
+            if (Environment.TickCount64 >= deadline)
+                Assert.Fail("not settled: " + string.Join("; ", views.Select(v =>
+                    $"{v.Node} leads {v.Led} of {v.Partitions}, no lag yet on [{string.Join(",", v.Rows.Where(r => r.LeaderIsLocal && r.MaxFollowerLag is null).Select(r => r.Id))}]")));
+
+            await Task.Delay(100);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.IsTrue(views[i].ClusterMode);
+            Assert.AreEqual(nodes[i].Raft.GetLocalEndpoint(), views[i].Node);
+            CollectionAssert.AreEquivalent(new long[] { 0, 1, 2, 3 }, views[i].Rows.Select(r => r.Id));
+
+            foreach (DashboardPartitionRow row in views[i].Rows)
+            {
+                string where = $"{views[i].Node}, partition {row.Id}";
+                Assert.AreEqual(row.LeaderIsLocal, row.MaxFollowerLag is not null, where);
+                Assert.AreEqual(row.LeaderIsLocal, row.StalledFollowers is not null, where);
+            }
+        }
+    }
 
     /// <summary>
     /// Cluster scope on node 2 lists a transaction node 1 holds, labelled with node 1, and the kill sent
@@ -346,6 +396,43 @@ internal sealed class TestQueryActivityCluster
         Assert.That(Payload<DashboardActionResponse>(killed).Outcome, Is.EqualTo("killed"));
         Assert.That(tx.Status, Is.EqualTo(KvTransactionStatus.RolledBack));
         Assert.That(coordinator.ActiveCount, Is.EqualTo(0));
+    }
+
+    /// <summary>
+    /// Cluster scope on node 1 lists a connection that node 3 holds, labelled with node 3, and node
+    /// scope does not. A peer that does not answer is one error row, and the others are still listed.
+    /// </summary>
+    [Test]
+    public async Task Dashboard_ConnectionsOfEveryNode_AndAStoppedPeerAsOneErrorRow()
+    {
+        ClientConnection onNode2 = executors[1].QueryActivity.Connections.Open("kestrel-n2", "198.51.100.2");
+        ClientConnection onNode3 = executors[2].QueryActivity.Connections.Open("kestrel-n3", "198.51.100.3");
+        string node3 = nodes[2].Raft.GetLocalEndpoint();
+
+        async Task<DashboardConnectionsResponse> Read(string scope) => Payload<DashboardConnectionsResponse>(
+            await DashboardOf(0, new HttpTransactionCoordinator(executors[0])).GetConnections(scope));
+
+        Assert.That((await Read("node")).Connections.Rows, Is.Empty, "node 1 holds no connection");
+
+        DashboardConnectionsResponse cluster = await Read("cluster");
+        Assert.That(cluster.Scope, Is.EqualTo("cluster"));
+        Assert.That(cluster.Clients, Is.EqualTo(2));
+        DashboardConnectionRow remote = cluster.Connections.Rows.Single(r => r.ConnectionId == onNode3.Id);
+        Assert.That(remote.Node, Is.EqualTo(node3));
+        Assert.That(remote.ClientAddress, Is.EqualTo("198.51.100.3"));
+        Assert.That(cluster.Connections.Rows.Any(r => r.CarriedThisRequest), Is.False);
+
+        members.Unregister(node3);
+
+        DashboardConnectionsResponse withoutNode3 = await Read("cluster");
+        Assert.That(withoutNode3.Connections.Rows, Has.Count.EqualTo(2));
+        Assert.That(withoutNode3.Connections.Rows[0].Node, Is.EqualTo(node3), "the error row comes first");
+        Assert.That(withoutNode3.Connections.Rows[0].Error, Is.Not.Null);
+        Assert.That(withoutNode3.Connections.Rows[1].ConnectionId, Is.EqualTo(onNode2.Id));
+        Assert.That(withoutNode3.Clients, Is.EqualTo(1), "an error row is not a connection");
+
+        onNode2.Close();
+        onNode3.Close();
     }
 
     /// <summary>

@@ -39,6 +39,10 @@
                 <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" /><path d="M10 6v4l2.5 2.5" /></svg>
                 <span>Slow queries</span>
             </a>
+            <a href="#/top-statements" data-view="top-statements">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h9M3 15h5" /></svg>
+                <span>Top statements</span>
+            </a>
             <a href="#/metrics" data-view="metrics">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17V9M8 17V4M13 17v-6M18 17V7" /></svg>
                 <span>Metrics</span>
@@ -50,6 +54,10 @@
             <a href="#/databases" data-view="databases">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><ellipse cx="10" cy="5" rx="6" ry="2.2" /><path d="M4 5v10c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2V5M4 10c0 1.2 2.7 2.2 6 2.2s6-1 6-2.2" /></svg>
                 <span>Databases</span>
+            </a>
+            <a href="#/indexes" data-view="indexes">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="6.5" cy="10" r="3.5" /><path d="M10 10h8M15 10v3.5M18 10v2.5" /></svg>
+                <span>Indexes</span>
             </a>
             <a href="#/backups" data-view="backups">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="4" rx="1" /><path d="M4.5 8v7.5h11V8M8 11.5h4" /></svg>
@@ -98,6 +106,14 @@
                         <span class="tile-value" id="tile-cluster">—</span>
                         <span class="tile-note" id="tile-cluster-note"></span>
                     </a>
+                    @* The script fills this group: one tile per disk volume, then CPU and memory. *@
+                    <section class="node-resources" aria-labelledby="h-node-resources">
+                        <div class="tile-head">
+                            <span class="eyebrow" id="h-node-resources">Node resources</span>
+                            <span class="captured" id="node-resources-captured"></span>
+                        </div>
+                        <div class="resource-tiles" id="node-resources"></div>
+                    </section>
                     <section class="tile tile-wide" aria-labelledby="h-tile-slow">
                         <div class="tile-head">
                             <span class="eyebrow" id="h-tile-slow">Newest slow queries</span>
@@ -130,14 +146,16 @@
                 <div class="summary-line">
                     <span class="summary-stats" id="activity-stats"></span>
                     <span class="captured" id="activity-captured"></span>
+                    <span class="captured" id="connections-captured" hidden></span>
                     <label class="search">
-                        <span class="visually-hidden">Search transactions and statements</span>
-                        <input type="search" id="activity-search" placeholder="Search id, user, database, SQL" autocomplete="off" spellcheck="false" />
+                        <span class="visually-hidden">Search transactions, statements and connections</span>
+                        <input type="search" id="activity-search" placeholder="Search id, user, address, SQL" autocomplete="off" spellcheck="false" />
                     </label>
                 </div>
                 <div class="tabs" role="tablist" aria-label="Activity lists">
                     <a role="tab" id="tab-transactions" href="#/activity/transactions" aria-controls="panel-transactions">Transactions <span class="tab-count num" id="count-transactions"></span></a>
                     <a role="tab" id="tab-statements" href="#/activity/statements" aria-controls="panel-statements">Statements <span class="tab-count num" id="count-statements"></span></a>
+                    <a role="tab" id="tab-connections" href="#/activity/connections" aria-controls="panel-connections">Connections <span class="tab-count num" id="count-connections" hidden></span></a>
                 </div>
 
                 <div class="split" id="panel-transactions" role="tabpanel" aria-labelledby="tab-transactions">
@@ -161,6 +179,20 @@
                         </p>
                     </div>
                     <aside class="drawer" id="statements-drawer" aria-label="Statement details" hidden></aside>
+                </div>
+
+                <div class="split" id="panel-connections" role="tabpanel" aria-labelledby="tab-connections" hidden>
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="connections-table" tabindex="0" aria-label="Open connections"></div></div>
+                        <button class="btn-quiet table-control" id="connections-peers" type="button" hidden></button>
+                        <div class="view-notes" id="connections-notes"></div>
+                        <p class="view-note">
+                            One gRPC client with one channel is one row, however many statements it runs at once.
+                            Closing a connection does not end a transaction in CamusDB, so this tab has no action. To
+                            end a transaction, use the Transactions tab. Connections to the Raft port are not listed.
+                        </p>
+                    </div>
+                    <aside class="drawer" id="connections-drawer" aria-label="Connection details" hidden></aside>
                 </div>
             </div>
         </section>
@@ -191,6 +223,37 @@
                         </p>
                     </div>
                     <aside class="drawer" id="slow-drawer" aria-label="Slow query details" hidden></aside>
+                </div>
+            </div>
+        </section>
+
+        @* ── Top statements ───────────────────────────────────────────────── *@
+        <section class="view" id="view-top-statements" aria-labelledby="h-top" hidden>
+            <header class="view-head">
+                <h1 id="h-top">Top statements</h1>
+                <div class="view-tools"><span class="dim">Superuser only</span></div>
+            </header>
+            <div class="view-body" id="top-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="top-stats"></span>
+                    <span class="captured" id="top-captured"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search top statements</span>
+                        <input type="search" id="top-search" placeholder="Search SQL, database, kind, shape" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="top-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="top-table" tabindex="0" aria-label="Top statements"></div></div>
+                        <div class="view-notes" id="top-notes"></div>
+                        <p class="view-note">
+                            This node only, held in memory, and lost on restart. Statements that differ only in
+                            their literals are one row, with totals since the row was first seen. The text is the
+                            first statement seen, so it can hold values that another user sent. Run
+                            <code>SHOW STATEMENT STATS</code> for every row.
+                        </p>
+                    </div>
+                    <aside class="drawer" id="top-drawer" aria-label="Statement details" hidden></aside>
                 </div>
             </div>
         </section>
@@ -232,24 +295,43 @@
             </header>
             <div class="view-body" id="cluster-body">
                 <div class="summary-line">
-                    <span class="summary-stats" id="cluster-stats"></span>
-                    <span class="captured" id="cluster-captured"></span>
+                    <span class="summary-stats" id="members-stats"></span>
+                    <span class="captured" id="members-captured"></span>
+                    <span class="summary-stats" id="partitions-stats" hidden></span>
+                    <span class="captured" id="partitions-captured" hidden></span>
                     <label class="search">
-                        <span class="visually-hidden">Search members</span>
-                        <input type="search" id="cluster-search" placeholder="Search endpoint or role" autocomplete="off" spellcheck="false" />
+                        <span class="visually-hidden">Search members and partitions</span>
+                        <input type="search" id="cluster-search" placeholder="Search endpoint, role, partition" autocomplete="off" spellcheck="false" />
                     </label>
                 </div>
                 <div class="view-notes" id="cluster-stall"></div>
-                <div class="split" id="cluster-split">
+                <div class="tabs" role="tablist" aria-label="Cluster lists">
+                    <a role="tab" id="tab-members" href="#/cluster/members" aria-controls="panel-members">Members</a>
+                    <a role="tab" id="tab-partitions" href="#/cluster/partitions" aria-controls="panel-partitions">Partitions</a>
+                </div>
+                <div class="split" id="panel-members" role="tabpanel" aria-labelledby="tab-members">
                     <div class="split-main">
-                        <div class="panel"><div class="table-scroll" id="cluster-table" tabindex="0" aria-label="Cluster members"></div></div>
-                        <div class="view-notes" id="cluster-notes"></div>
+                        <div class="panel"><div class="table-scroll" id="members-table" tabindex="0" aria-label="Cluster members"></div></div>
                         <p class="view-note">
                             Each node reports only the partitions it leads. Open the dashboard on every node
                             for the whole cluster.
                         </p>
                     </div>
-                    <aside class="drawer" id="cluster-drawer" aria-label="Member details" hidden></aside>
+                    <aside class="drawer" id="members-drawer" aria-label="Member details" hidden></aside>
+                </div>
+                <div class="split" id="panel-partitions" role="tabpanel" aria-labelledby="tab-partitions" hidden>
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="partitions-table" tabindex="0" aria-label="Partitions"></div></div>
+                        <div class="view-notes" id="partitions-notes"></div>
+                        <p class="view-note">
+                            Every value is this node's view, and two nodes can differ during an election. Only the
+                            leader of a partition knows its followers, so open the dashboard on every node for the
+                            follower lag of the whole cluster. Write rate, WAL queue and commit wait describe the
+                            leader. For a partition this node does not lead they come from the leader's last
+                            load report, and a dimmed 0 means idle or no report.
+                        </p>
+                    </div>
+                    <aside class="drawer" id="partitions-drawer" aria-label="Partition details" hidden></aside>
                 </div>
             </div>
         </section>
@@ -279,6 +361,43 @@
                         </p>
                     </div>
                     <aside class="drawer" id="databases-drawer" aria-label="Database details" hidden></aside>
+                </div>
+            </div>
+        </section>
+
+        @* ── Indexes ──────────────────────────────────────────────────────── *@
+        <section class="view" id="view-indexes" aria-labelledby="h-indexes" hidden>
+            <header class="view-head">
+                <h1 id="h-indexes">Indexes</h1>
+                <div class="view-tools">
+                    <span class="dim fetched" id="indexes-fetched" hidden></span>
+                    <button class="btn-quiet" id="indexes-refresh" type="button" hidden>Refresh</button>
+                    <label class="picker">
+                        <span class="visually-hidden">Database</span>
+                        <select id="indexes-database"><option value="">Select a database</option></select>
+                    </label>
+                </div>
+            </header>
+            <div class="view-body" id="indexes-body">
+                <div class="summary-line">
+                    <span class="summary-stats" id="indexes-stats"></span>
+                    <label class="search">
+                        <span class="visually-hidden">Search indexes</span>
+                        <input type="search" id="indexes-search" placeholder="Search table or index" autocomplete="off" spellcheck="false" />
+                    </label>
+                </div>
+                <div class="split" id="indexes-split">
+                    <div class="split-main">
+                        <div class="panel"><div class="table-scroll" id="indexes-table" tabindex="0" aria-label="Indexes"></div></div>
+                        <div class="view-notes" id="indexes-notes"></div>
+                        <p class="view-note">
+                            Superuser only. Each node counts the statements it ran, in memory, and the counts are
+                            lost on restart. An index with no reads here can be in use through another node.
+                            Reading this list opens the database on this node, so it happens on a selection or a
+                            refresh and never on a timer.
+                        </p>
+                    </div>
+                    <aside class="drawer" id="indexes-drawer" aria-label="Index details" hidden></aside>
                 </div>
             </div>
         </section>

@@ -151,7 +151,7 @@ describe the state of their table.
 | metric | tells you |
 |---|---|
 | `statement_stats.shapes` | shapes held now (gauge) |
-| `statement_stats.dropped` | new shapes refused because the table was full (counter); a value that moves means `SHOW STATEMENT STATS` is incomplete |
+| `statement_stats.dropped` | executions that were not counted because their shape is new and the table was full (counter, one per execution); a value that moves means `SHOW STATEMENT STATS` is incomplete |
 
 ### Join fallbacks
 

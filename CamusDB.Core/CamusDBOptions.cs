@@ -416,8 +416,8 @@ public sealed record CamusDBOptions
 
     /// <summary>
     /// Statement shapes statement statistics hold at most. A shape that arrives when the table is
-    /// full is not admitted and is counted in <c>statement_stats.dropped</c>; the shapes already held
-    /// keep counting.
+    /// full is not admitted, and each of its executions is counted in <c>statement_stats.dropped</c>;
+    /// the shapes already held keep counting.
     ///
     /// <para>Restart-class: the recorder latches the capacity when it is constructed, and a table
     /// created later by a live enable still uses the boot value.</para>

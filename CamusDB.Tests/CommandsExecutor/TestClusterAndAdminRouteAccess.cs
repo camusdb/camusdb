@@ -21,6 +21,7 @@ using CamusDB.App.Controllers;
 using CamusDB.App.Middleware;
 using CamusDB.App.Models;
 using CamusDB.App.Services;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -94,7 +95,8 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
 
         return new DashboardController(
             ex, new HttpTransactionCoordinator(ex), logger, effective, TestNode!,
-            new ForegroundRequestGauge(), new PreparedStatementRegistry(effective))
+            new ForegroundRequestGauge(), new PreparedStatementRegistry(effective),
+            NodeStatsTestFactory.Create(ex, TestNode!))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };

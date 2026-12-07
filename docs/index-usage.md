@@ -120,6 +120,7 @@ the workload of all tables on the node, and a per-table grant cannot narrow them
 
 ## Related
 
+- [Operator dashboard](operator-dashboard.md#reading-the-indexes-view) — the Indexes view, which shows these counts for one database.
 - [Statement statistics](statement-stats.md) — `SHOW STATEMENT STATS`, the statements behind the reads.
 - [`SHOW STATISTICS FOR`](show-statistics.md) — index sizes and the optimizer's view of the data.
 - [`SHOW ENGINE STATS`](engine-stats.md) — node-level metrics.

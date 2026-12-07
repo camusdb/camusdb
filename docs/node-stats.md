@@ -192,6 +192,6 @@ correct in that case. This is because the probe reads the volume where the path 
 - The gRPC contract: [grpc-client-protocol.md](grpc-client-protocol.md) and
   [`camus_sql.proto`](../CamusDB.Grpc.Contracts/Protos/camus_sql.proto)
 - The .NET client: [grpc-dotnet-client.md](grpc-dotnet-client.md)
-- The browser dashboard, which shows a different view of the same node:
+- The browser dashboard, which shows the disk, CPU and memory values on its Overview:
   [operator-dashboard.md](operator-dashboard.md)
 - The same watermark applied to query spill files: [spill-to-disk.md](spill-to-disk.md)

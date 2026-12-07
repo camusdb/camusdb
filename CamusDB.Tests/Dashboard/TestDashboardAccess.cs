@@ -59,9 +59,14 @@ public class TestDashboardAccess
         foreach (string path in new[]
         {
             "/v1/dashboard/summary",
+            "/v1/dashboard/node-stats",
+            "/v1/dashboard/statement-stats",
             "/v1/dashboard/metrics",
             "/v1/dashboard/databases",
             "/v1/dashboard/databases/shop/tables",
+            "/v1/dashboard/databases/shop/index-usage",
+            "/v1/dashboard/partitions",
+            "/v1/dashboard/connections",
             "/v1/dashboard/config",
         })
         {

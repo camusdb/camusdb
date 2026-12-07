@@ -24,12 +24,14 @@ The page has a top bar, a sidebar of views, and the open view.
 
 | View | Content | Refresh |
 | --- | --- | --- |
-| Overview | The node band (endpoint, role, readiness, cluster mode, authentication, version, uptime, data directory, and the load strip), then tiles for open transactions, running statements, cluster status and the newest slow queries | 5 s (activity), 15 s (slow queries) |
-| Activity | Open transactions and running statements, with cancel and kill | 5 s on this node; on demand for the cluster |
+| Overview | The node band (endpoint, role, readiness, cluster mode, authentication, version, uptime, data directory, and the load strip), then tiles for open transactions, running statements, cluster status, node resources (disk, CPU, memory) and the newest slow queries | 5 s (activity, node resources), 15 s (slow queries) |
+| Activity | Open transactions and running statements, with cancel and kill, and the open client connections | 5 s on this node; on demand for the cluster |
 | Slow queries | The newest statements over the slow-query threshold | 15 s |
+| Top statements | The statements that used the most time in total, with calls, mean time, rows read, errors, and marks for full scans, spills and plan changes | 15 s |
 | Metrics | A curated slice of the node's instruments, with rates | 5 s |
-| Cluster | The committed membership roster | 10 s |
+| Cluster | Two tabs: the committed membership roster, and the Raft partitions with their leader, load and follower lag | 10 s, the open tab only |
 | Databases | The registry, and the relations of the selected database | 30 s; relations on selection |
+| Indexes | Reads and writes of each index of one selected database, with a mark on an index that only takes writes | on selection and on Refresh |
 | Backups | The backups this node lists | 60 s |
 | Settings | The resolved settings, and the live cluster-settings overlay | once |
 
@@ -43,7 +45,7 @@ Every view with a list has the same parts, in this order.
 2. **Summary line.** The count of rows, when they were read ("Captured 3 s ago"), and a search box.
    When a refresh fails, the time turns amber ("Not refreshing · last reading 40 s ago") and the
    rows stay as they were. The search filters the rows already loaded and sends no request.
-3. **Tabs**, where a view has two lists.
+3. **Tabs**, where a view has more than one list.
 4. **Table.** Select a column header to sort by it; select it again to reverse the order. Values
    that refresh are monospaced. An empty value is a dash.
 5. **Detail drawer.** Select a row to open its details beside the table (over the view on a narrow
@@ -67,15 +69,17 @@ labels a screen reader announces.
 
 ### Polling
 
-Only the open view polls, plus the top bar. Leaving a view stops its timers. A browser tab in the
+Only the open view polls, plus the top bar. Leaving a view stops its timers. The Indexes view has no
+timer. A browser tab in the
 background polls nothing. A view the session may not read (a 403) shows one line and stops asking,
 and the other views keep working.
 
 ## Activity
 
-The Activity view lists what this node, or the whole cluster, runs now. It reads
-`SHOW [CLUSTER] TRANSACTIONS` and `SHOW [CLUSTER] QUERIES` through the engine, so the rows, their
-privilege filter and the masking of credentials in SQL text are the statements' own. See
+The Activity view lists what this node, or the whole cluster, runs now, and which clients are
+connected. It reads `SHOW [CLUSTER] TRANSACTIONS`, `SHOW [CLUSTER] QUERIES` and
+`SHOW [CLUSTER] CONNECTIONS` through the engine, so the rows, their privilege filter and the masking
+of credentials in SQL text are the statements' own. See
 [Running queries, connections and transactions](query-activity.md) for every column.
 
 ### Transactions
@@ -106,19 +110,51 @@ time, the rows returned so far, the kind, the user, the database and the SQL. It
 time, longest first. The dashboard's own refreshes are not listed.
 
 The drawer shows every column, the statement's transaction (a link to its row on the Transactions
-tab when it is an open explicit transaction) and the full SQL.
+tab when it is an open explicit transaction), its connection (a link to the Connections tab) and the
+full SQL.
 
-With `query_activity_enabled` off the tab says the list is switched off. Open transactions are
-still listed.
+With `query_activity_enabled` off the tab says the list is switched off. Open transactions and
+connections are still listed.
+
+### Connections
+
+One row per open connection to the HTTP, HTTPS and gRPC client ports: the client address, the node
+(cluster scope only), the idle time, the active statements, the age, the user of the last statement,
+the requests, the protocol and the open streams. Connections that run statements come first, then
+the longest idle. An application that leaves connections open shows as many rows with one address and
+long idle times.
+
+- **This page.** The mark names the connection that carried the last reading of the list. A browser can
+  hold several connections to the node, and the others have no mark. The statement that reads the
+  list is not counted as active.
+- **Node-to-node connections.** Other nodes call this node on the same HTTP port. Those rows are
+  hidden, and they are not in the tab's count. The button under the table says how many there are and
+  shows them, with a Kind column.
+- **200 rows.** The list holds at most 200 rows, clients before node-to-node connections. A line under
+  the table says how many are missing. The counts cover all connections.
+
+The drawer shows every column and the connection's running statements, each with a link to its row on
+the Statements tab.
+
+With `query_activity_enabled` off the connections are still listed, but their running statements are
+not known. The Active statements column shows a dash, and Idle includes the time a statement runs.
+
+The list is read only while its tab is open, and the tab shows its count only then.
+
+One gRPC client with one channel is one row, however many statements it runs at once. The tab has no
+action: closing a connection does not end a transaction in CamusDB. To end one, use the Transactions
+tab. Connections to the Raft port are not listed.
 
 ### This node and Cluster
 
 **This node** reads the node's own lists, makes no call to a peer, and refreshes every 5 seconds.
 
-**Cluster** asks every peer for both lists on each refresh, and each refresh takes one slot of
-`cluster_activity_max_concurrent_fan_outs`. Several open tabs on a timer could take the slots that an
-operator's own `SHOW CLUSTER …` needs, so cluster scope refreshes on demand: when you select it,
-after a cancel or a kill, and when you press Refresh. The header shows when it was fetched. If the
+**Cluster** asks every peer for the transactions and the statements on each refresh, and for the
+connections only while the Connections tab is open. The lists are read one after the other, and each
+read takes one slot of `cluster_activity_max_concurrent_fan_outs`. Several open tabs on a timer could
+take the slots that an operator's own `SHOW CLUSTER …` needs, so cluster scope refreshes on demand:
+when you select it, after a cancel or a kill, and when you press Refresh. The connections are also
+read when you first open their tab in this scope. The header shows when it was fetched. If the
 node refuses a refresh because too many cluster lists run at once (`CADB0558`), the rows stay and
 are marked stale.
 
@@ -289,28 +325,98 @@ has all of it. The view also says when older entries have been overwritten. This
 list is not mistaken for a complete history.
 
 Polling this view does not disturb what it shows. `SHOW SLOW QUERIES` is not itself recorded. The
-Activity view's `SHOW QUERIES` and `SHOW TRANSACTIONS` are recorded only when they cross the
-threshold, as any statement is.
+Activity view's `SHOW QUERIES`, `SHOW TRANSACTIONS` and `SHOW CONNECTIONS` are recorded only when they
+cross the threshold, as any statement is.
+
+## Reading the Top statements view
+
+The slow query log shows single statements over a threshold. This view shows the statements that use
+the most time in total, which can be statements that are fast each time. It reads
+[`SHOW STATEMENT STATS`](statement-stats.md), so statements that differ only in their literals are one
+row.
+
+- **Recording is off by default.** The view then says so. `SET CLUSTER SETTING
+  statement_stats_enabled = true` starts recording with the next statement. When recording is turned
+  off again, the totals stay and the view says that recording has stopped.
+- **Every value is a total since the statement was first seen on this node.** The share compares a row
+  with all the statements the node holds, including the ones that are not shown.
+- **The view shows 200 rows**, the ones with the highest total time, and counts the rest.
+- **A full table counts no new statement.** The view then shows how many executions were not counted.
+  The number comes from [`SHOW ENGINE STATS`](engine-stats.md), so it is absent when
+  `engine_metrics_enabled` is off.
+
+Polling this view does not change it, because the `SHOW` statements are not recorded.
+
+## Reading the Indexes view
+
+Select a database to list its indexes with what this node counted for each. The view reads
+[`SHOW INDEX USAGE`](index-usage.md).
+
+- **The view reads on demand.** The read opens the database on this node, as reading its relations
+  does. It happens when you select a database, when you open a link that names one
+  (`#/indexes/shop`), and when you press Refresh. The header shows the time of the last read.
+- **The order** is the indexes with the "no reads" mark first, then the rest, each by writes. The view
+  shows 200 rows and counts the rest.
+- **The "no reads since" mark** is on an index that took writes and served no statement read and no
+  constraint read since the time it names. A unique index and the primary key never have the mark,
+  because they enforce a constraint. An index whose name starts with `~` never has it, because it
+  belongs to the engine.
+- **The counts are this node's.** Before you drop an index, check it on every node, and check that the
+  time in the mark covers the whole workload, including monthly jobs.
+- **With `index_usage_enabled` off**, the earlier counts stay, the view says that counting is off, and no
+  index has the mark. After counting is turned on again, the reads made in between are missing from the
+  counts, and the mark does not show that.
+
+## Reading the Partitions tab
+
+The Partitions tab of the Cluster view lists the Raft partitions as this node sees them. It reads
+[`SHOW PARTITIONS`](show-partitions.md), whose page describes every value.
+
+- **The order** is the partitions with stalled followers first, then the largest follower lag. The tab
+  shows 200 rows and counts the rest.
+- **Follower lag is known only to a partition's leader.** The summary line says how many partitions this
+  node leads. For the others the lag is a dash, and the drawer says that the leader reports it. Open the
+  tab on every node to see the lag of the whole cluster.
+- **The lag leaves out a follower that has not answered the current leader.** When a node stops, the
+  partitions that it led get a new leader, and that leader does not count the stopped node. The lag of
+  those partitions stays low while the node is down. The partitions that the node only followed show
+  the growing lag.
+- **The tab has no limit for a lag that is too large.** A lag of 1 is usual, also on an idle cluster. A
+  lag that grows between refreshes is a follower that falls behind.
+- **A dimmed 0** in write rate, WAL queue or commit wait is on a partition that another node leads. The
+  value comes from the leader's load report, and 0 means idle or no report. Load reports are off by
+  default, so these columns are 0 on every node but the leader until they are turned on
+  ([how to turn them on](show-partitions.md#leader-columns)).
+- **An unknown leader** means that this node does not know it, as during an election.
+
+Marks in the State column: **follower stalled**, **awaiting placement**, **splitting** and **draining**.
 
 ## What a non-superuser sees
 
-Four views need a superuser. Three of them need one because the statements behind them do.
+Six views need a superuser. Five of them need one because the statements behind them do.
 
 | View | Statement |
 | --- | --- |
 | **Metrics** | `SHOW ENGINE STATS` |
 | **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` |
 | **Slow queries** | `SHOW SLOW QUERIES` |
+| **Top statements** | `SHOW STATEMENT STATS` |
+| **Indexes** | `SHOW INDEX USAGE` |
 
 Those outputs describe the node's security posture, limits and workload volume. A per-database grant
-cannot scope this down. Also, the slow-query rows carry the literal SQL text of statements other
-users ran. This text can contain values from tables the reader is not granted access to. The fourth
+cannot scope this down. Also, the slow-query and top-statement rows carry the literal SQL text of statements other
+users ran. This text can contain values from tables the reader is not granted access to. The sixth
 view, **Cluster**, names each peer endpoint. This is the same kind of topology that `SHOW ENGINE STATS`
-is gated for. Its data comes from `/v1/dashboard/cluster`, which applies the same access rule as
-`/v1/cluster/membership`.
+is gated for. Its Members tab reads `/v1/dashboard/cluster`, which applies the same access rule as
+`/v1/cluster/membership`. Its Partitions tab runs `SHOW PARTITIONS`, which needs a superuser too.
 
-Any other authenticated user sees those four views replaced by one line of explanation. The Activity
-view lists their own transactions and statements only, and the Databases view lists the databases
+The **node resources** tiles on the Overview need a superuser or the `MONITOR` privilege
+(`GRANT MONITOR ON *.* TO <user>`), the rule of [node-stats.md](node-stats.md). Other users see one line
+in place of the tiles.
+
+Any other authenticated user sees those six views replaced by one line of explanation. The Indexes view
+shows its line after a database is selected. The Activity
+view lists their own transactions, statements and connections only, and the Databases view lists the databases
 that user may already reach.
 
 ## Settings

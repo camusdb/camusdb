@@ -88,6 +88,9 @@ gRPC client port), oldest first. QUIC connections require `http3_enabled`. The R
 HTTP/2 carries many calls on one connection. This means that one gRPC client with one channel is one
 row, however many of its statements are in flight at once.
 
+The [operator dashboard](operator-dashboard.md#connections) shows the same rows in a browser, on the
+Connections tab of its Activity view.
+
 ## `CANCEL QUERY`
 
 `CANCEL QUERY '<query_id>'` stops a running query and returns no rows. The client of the cancelled

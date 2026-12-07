@@ -449,6 +449,7 @@ tbody tr.selected { background: var(--primary-wash); }
 .view-body.refused > :not(.view-refusal) { display: none; }
 .view-note { color: var(--muted); font-size: .8rem; margin: .8rem 0 0; }
 .view-notes:empty { display: none; }
+.table-control { margin-top: .8rem; }
 .view-notes { display: grid; gap: .6rem; margin-top: .8rem; }
 
 .summary-line {
@@ -462,6 +463,17 @@ tbody tr.selected { background: var(--primary-wash); }
 .captured { color: var(--muted); font-size: .8rem; }
 .captured.stale { color: var(--warn); }
 .fetched { font-size: .8rem; }
+.fetched.stale { color: var(--warn); }
+
+.picker select {
+  max-width: 16rem;
+  font: inherit; font-size: .85rem; color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: .38rem .55rem;
+}
+.picker select:disabled { opacity: .55; }
 
 .search { margin-left: auto; flex: 0 1 18rem; min-width: 10rem; }
 .search input {
@@ -484,7 +496,7 @@ tbody tr.selected { background: var(--primary-wash); }
 .segmented button + button { border-left: 1px solid var(--border-strong); }
 .segmented button[aria-pressed="true"] { color: var(--primary); background: var(--primary-wash); }
 
-.tabs { display: flex; gap: 1.25rem; border-bottom: 1px solid var(--border); margin-bottom: .9rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: 0 1.25rem; border-bottom: 1px solid var(--border); margin-bottom: .9rem; }
 .tabs a {
   display: inline-flex; align-items: center; gap: .45rem;
   padding: .45rem 0 .55rem;
@@ -540,6 +552,7 @@ tbody tr.error-row td { color: var(--bad); }
 }
 .mark::before { content: "\25C6"; font-size: .6rem; }
 .mark-warn { color: var(--warn); }
+td.marks .mark:first-child { margin-left: 0; }
 .legend { list-style: none; padding: 0; display: grid; gap: .35rem; }
 .legend .mark { margin: 0 .4rem 0 0; }
 
@@ -639,6 +652,19 @@ a.tile:hover { border-color: var(--primary-light); text-decoration: none; }
 .tile-head { display: flex; align-items: baseline; gap: 1rem; margin-bottom: .4rem; }
 .tile-head a { margin-left: auto; font-size: .85rem; font-weight: 600; }
 
+/* Disk, CPU and memory. The group has three tiles, or four when the Raft log is
+   on its own volume, so its columns follow the number of tiles. */
+.node-resources { grid-column: 1 / -1; min-width: 0; }
+.node-resources .eyebrow { margin: 0; }
+.node-resources .captured { margin-left: auto; }
+.resource-tiles { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
+.resource-tiles > .notice-box { grid-column: 1 / -1; }
+/* A data directory path has no spaces to break at. */
+.resource-tiles .tile-note { overflow-wrap: anywhere; }
+.resource-tiles .state { align-items: flex-start; margin: .15rem 0; }
+.resource-tiles .state .dot { margin-top: .45rem; }
+.tile-value small { font-family: var(--font); font-size: .95rem; font-weight: 400; color: var(--muted); }
+
 .metric-name { color: var(--heading); font-weight: 600; }
 .metric-name small { display: block; color: var(--muted); font-weight: 400; font-family: var(--mono); font-size: .74rem; }
 .metric-value u { text-decoration: none; color: var(--muted); font-size: .74rem; }
@@ -674,6 +700,8 @@ td.sql { max-width: 26rem; overflow: hidden; text-overflow: ellipsis; white-spac
   .band-inner { padding: 0 1rem; }
   .search { margin-left: 0; flex: 1 1 100%; }
   .table-scroll { max-height: none; }
+  .tabs { column-gap: .8rem; }
+  .tabs a { gap: .3rem; font-size: .82rem; }
 
   /* The drawer covers the view. */
   .split.has-drawer { grid-template-columns: minmax(0, 1fr); }

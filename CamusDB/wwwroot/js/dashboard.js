@@ -5,7 +5,8 @@
  * file that was distributed with this source code.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * The dashboard: a hash router over eight views, each with its own poll loop.
+ * The dashboard: a hash router over ten views. Each has its own poll loop,
+ * except Indexes, which reads on a selection only.
  * Plain JavaScript, no framework, no bundler.
  *
  * Rules that shape everything below:
@@ -36,6 +37,14 @@
 
   var MAX_BACKOFF_MS = 30000;
   var ACTIVITY_INTERVAL_MS = 5000;
+
+  // The node samples its CPU and memory every 5 s, so a faster poll shows nothing new.
+  var NODE_STATS_INTERVAL_MS = 5000;
+
+  // Disk limits, the same as the web console's node panel. The write watermark is
+  // small (64 MiB by default), so both warn before writes are refused.
+  var LOW_SPACE_FACTOR = 4;
+  var DISK_USED_WARN_SHARE = 0.9;
 
   // ── Preferences ──────────────────────────────────────────────────────────
   // A private window can throw on storage access. A preference that does not
@@ -311,6 +320,17 @@
     return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
   }
 
+  /**
+   * A duration where the difference between 0.2 ms and 0.4 ms matters, as in the
+   * mean of a statement that runs thousands of times. `span` rounds to whole ms.
+   */
+  function fineSpan(ms) {
+    if (ms === null || ms === undefined) return '—';
+    if (ms < 10) return ms.toFixed(2) + ' ms';
+    if (ms < 100) return ms.toFixed(1) + ' ms';
+    return span(ms);
+  }
+
   /** Wall-clock time from an ISO-8601 UTC stamp, in the reader's zone. */
   function clockOf(isoUtc) {
     if (!isoUtc) return '—';
@@ -451,6 +471,7 @@
     this.columns = options.columns;
     this.rowId = options.rowId;
     this.searchText = options.searchText;
+    this.rowFilter = options.rowFilter || null;      // hides rows; a link to a hidden row still opens it
     this.sortKey = options.sort ? options.sort.key : null;
     this.sortDir = options.sort ? options.sort.dir : 'asc';
     this.isErrorRow = options.isErrorRow || function () { return false; };
@@ -463,6 +484,8 @@
     this.onRoute = options.onRoute || null;
     this.emptyTitle = options.emptyTitle;
     this.emptyText = options.emptyText;
+    this.goneText = options.goneText ||
+      'This ' + options.noun + ' is no longer listed: it has ended. The values below are the last ones read.';
 
     this.rows = [];
     this.visible = [];
@@ -528,9 +551,10 @@
   ListView.prototype.render = function () {
     var self = this;
     var query = this.query.trim().toLowerCase();
+    var listed = this.rowFilter ? this.rows.filter(this.rowFilter) : this.rows;
     var filtered = query
-      ? this.rows.filter(function (row) { return self.searchText(row).toLowerCase().indexOf(query) >= 0; })
-      : this.rows.slice();
+      ? listed.filter(function (row) { return self.searchText(row).toLowerCase().indexOf(query) >= 0; })
+      : listed.slice();
 
     var column = this.sortKey ? this.column(this.sortKey) : null;
     if (column) {
@@ -554,10 +578,10 @@
       this.host.appendChild(this.message);
     } else if (!this.hasData) {
       this.host.appendChild(element('p', 'loading', 'Reading…'));
-    } else if (this.rows.length === 0) {
+    } else if (listed.length === 0) {
       this.host.appendChild(box(this.emptyTitle, this.emptyText ? ' ' + this.emptyText : ''));
     } else if (filtered.length === 0) {
-      this.host.appendChild(box('No row matches the search', ' Clear the search to see all ' + this.rows.length + '.'));
+      this.host.appendChild(box('No row matches the search', ' Clear the search to see all ' + listed.length + '.'));
     } else {
       this.host.appendChild(this.buildTable(filtered));
     }
@@ -917,14 +941,14 @@
     }
 
     if (ended) {
-      this.noticeEl.appendChild(element('p', 'ended-line', 'This ' + this.noun + ' is no longer listed: it has ended. The values below are the last ones read.'));
+      this.noticeEl.appendChild(element('p', 'ended-line', this.goneText));
     }
   };
 
   // ── Router ───────────────────────────────────────────────────────────────
 
-  var VIEW_NAMES = ['overview', 'activity', 'slow-queries', 'metrics', 'cluster', 'databases', 'backups', 'settings'];
-  var TABS = { activity: ['transactions', 'statements'], settings: ['variables', 'overlay'] };
+  var VIEW_NAMES = ['overview', 'activity', 'slow-queries', 'top-statements', 'metrics', 'cluster', 'databases', 'indexes', 'backups', 'settings'];
+  var TABS = { activity: ['transactions', 'statements', 'connections'], cluster: ['members', 'partitions'], settings: ['variables', 'overlay'] };
 
   function parseHash() {
     var raw = (window.location.hash || '').replace(/^#\/?/, '');
@@ -935,9 +959,14 @@
     var view = parts[0];
     if (VIEW_NAMES.indexOf(view) < 0) return { view: 'overview', tab: null, id: null, unknown: raw !== '' && raw !== 'overview' };
 
+    // The database takes the place of a tab: #/indexes/{database}/{row}.
+    if (view === 'indexes') return { view: view, tab: parts[1] || null, id: parts[2] ? parts.slice(2).join('/') : null };
+
     var tabs = TABS[view];
     if (tabs) {
       var named = tabs.indexOf(parts[1]) >= 0;
+      // #/cluster/{endpoint} is a link to a member from before the view had tabs.
+      if (view === 'cluster' && !named && parts[1]) return { view: view, tab: 'members', id: parts.slice(1).join('/') };
       return { view: view, tab: named ? parts[1] : tabs[0], id: named && parts[2] ? parts.slice(2).join('/') : null };
     }
     return { view: view, tab: null, id: parts[1] ? parts.slice(1).join('/') : null };
@@ -945,7 +974,7 @@
 
   function hashFor(route) {
     var hash = '#/' + route.view;
-    if (route.tab) hash += '/' + route.tab;
+    if (route.tab) hash += '/' + encodeURIComponent(route.tab);
     if (route.id) hash += '/' + encodeURIComponent(route.id);
     return hash;
   }
@@ -1209,10 +1238,163 @@
     status.title = (failure && failure.message) || 'The node did not answer.';
   }
 
+  // ── Node resources ───────────────────────────────────────────────────────
+
+  /**
+   * Formats the values of one tile. The node sends -1 for a value it could not
+   * read, with the reason in `errors` under the field's path. Such a value is a
+   * dash, and its reason is kept once for the tile's last line: a failed disk
+   * probe gives the same reason for every size of the volume.
+   */
+  function ResourceReader(errors) {
+    this.errors = errors || [];
+    this.reasons = [];
+  }
+
+  ResourceReader.prototype.read = function (value, field, format) {
+    if (typeof value === 'number' && value >= 0) return format(value);
+    var reasons = this.reasons;
+    this.errors.forEach(function (error) {
+      if (error.field === field && reasons.indexOf(error.message) < 0) reasons.push(error.message);
+    });
+    return '—';
+  };
+
+  /** part / total, or null when either is unknown. */
+  function shareOf(part, total) { return part >= 0 && total > 0 ? part / total : null; }
+
+  function percentOf(share) { return number(share * 100, 1) + '%'; }
+
+  function resourceTile(label, value, unit, state, notes) {
+    var tile = element('div', 'tile');
+    tile.appendChild(element('span', 'eyebrow', label));
+    var headline = element('span', 'tile-value num', value);
+    if (unit && value !== '—') headline.appendChild(element('small', null, ' ' + unit));
+    tile.appendChild(headline);
+    if (state) tile.appendChild(state);
+    notes.forEach(function (note) { tile.appendChild(element('span', 'tile-note', note)); });
+    return tile;
+  }
+
+  /** The state of a volume in words, or null when there is nothing to act on. */
+  function diskState(disk, usedShare) {
+    if (disk.belowWatermark) {
+      return stateSpan('bad', 'Writes are blocked: below the free-space watermark (CADB0536)');
+    }
+    if (disk.minFreeDiskBytes > 0 && disk.availableBytes >= 0 &&
+        disk.availableBytes < disk.minFreeDiskBytes * LOW_SPACE_FACTOR) {
+      return stateSpan('warn', 'Low: less than ' + LOW_SPACE_FACTOR + '× the write watermark');
+    }
+    if (usedShare !== null && usedShare >= DISK_USED_WARN_SHARE) {
+      return stateSpan('warn', 'Nearly full');
+    }
+    return null;
+  }
+
+  function diskTile(disk, errors) {
+    var reader = new ResourceReader(errors);
+    var isWal = disk.role === 'wal';
+
+    function size(value, field) { return reader.read(value, 'disks[' + disk.role + '].' + field, bytes); }
+
+    var available = size(disk.availableBytes, 'available_bytes');
+    var used = size(disk.usedBytes, 'used_bytes');
+    var total = size(disk.totalBytes, 'total_bytes');
+    var engine = size(disk.engineBytes, 'engine_bytes');
+    var usedShare = shareOf(disk.usedBytes, disk.totalBytes);
+
+    // The write gate watches the data volume only.
+    var watermark = isWal ? 'no write watermark'
+      : 'write watermark ' + (disk.minFreeDiskBytes > 0 ? bytes(disk.minFreeDiskBytes) : 'off');
+
+    return resourceTile(isWal ? 'Disk (Raft log)' : 'Disk (data)', available, 'available', diskState(disk, usedShare), [
+      usedShare === null ? 'Used ' + used + ' of ' + total : percentOf(usedShare) + ' used of ' + total,
+      'Engine files ' + engine + ' · ' + watermark,
+      orDash(disk.path),
+    ].concat(reader.reasons));
+  }
+
+  function cpuTile(cpu, errors) {
+    var reader = new ResourceReader(errors);
+
+    function load(value, field) {
+      return reader.read(value, 'cpu.' + field, function (known) { return number(known, 2); });
+    }
+
+    var percent = reader.read(cpu.processCpuPercent, 'cpu.process_cpu_percent', function (known) { return number(known, 1) + '%'; });
+    var averaged = cpu.processCpuWindowMs >= 0 ? ', average over ' + span(cpu.processCpuWindowMs) : '';
+
+    return resourceTile('CPU', percent, 'of the node', null, [
+      number(cpu.processorCount) + (cpu.processorCount === 1 ? ' processor' : ' processors') + averaged,
+      'Host load ' + load(cpu.loadAverage1m, 'load_average_1m') + ' / ' +
+        load(cpu.loadAverage5m, 'load_average_5m') + ' / ' +
+        load(cpu.loadAverage15m, 'load_average_15m') + ' (1, 5, 15 min)',
+    ].concat(reader.reasons));
+  }
+
+  function memoryTile(memory, errors) {
+    var reader = new ResourceReader(errors);
+
+    function size(value, field) { return reader.read(value, 'memory.' + field, bytes); }
+
+    var workingSet = size(memory.processWorkingSetBytes, 'process_working_set_bytes');
+    var total = size(memory.hostTotalBytes, 'host_total_bytes');
+    var heap = size(memory.gcHeapBytes, 'gc_heap_bytes');
+    var share = shareOf(memory.processWorkingSetBytes, memory.hostTotalBytes);
+
+    // 0 is the node's value for "no limit is in force".
+    var limit = memory.gcMemoryLimitBytes === 0 ? 'no limit'
+      : 'limit ' + size(memory.gcMemoryLimitBytes, 'gc_memory_limit_bytes');
+
+    return resourceTile('Memory', workingSet, 'working set', null, [
+      share === null ? 'Of ' + total + ' total' : percentOf(share) + ' of ' + total,
+      'Managed heap ' + heap + ' · ' + limit,
+    ].concat(reader.reasons));
+  }
+
+  function createNodeResources() {
+    var host = document.getElementById('node-resources');
+    var captured = document.getElementById('node-resources-captured');
+    var drawn = false;
+
+    function replaceWith(nodes) {
+      host.innerHTML = '';
+      nodes.forEach(function (node) { host.appendChild(node); });
+    }
+
+    return new Poller({
+      url: '/v1/dashboard/node-stats',
+      intervalMs: NODE_STATS_INTERVAL_MS,
+      onData: function (body) {
+        var tiles = body.disks.map(function (disk) { return diskTile(disk, body.errors); });
+        tiles.push(cpuTile(body.cpu, body.errors), memoryTile(body.memory, body.errors));
+        replaceWith(tiles);
+        drawn = true;
+        setCaptured(captured, Date.now(), false);
+      },
+      onFail: function (failure) {
+        // MONITOR is enough here, and the summary's canReadPrivileged covers
+        // superusers only. The refusal itself is what tells the two apart.
+        if (failure.status === 403) {
+          replaceWith([box('Superuser or MONITOR only', ' Disk, CPU and memory of this node.')]);
+          captured.removeAttribute('data-at');
+          captured.textContent = '';
+          return;
+        }
+        if (drawn) {
+          setCaptured(captured, null, true);
+          return;
+        }
+        replaceWith([box('Not refreshing', ' ' + (failure.message || 'The node did not answer.'))]);
+      },
+    });
+  }
+
   // ── Overview ─────────────────────────────────────────────────────────────
 
   function createOverview() {
     var section = document.getElementById('view-overview');
+    var resources = createNodeResources();
 
     var activity = new Poller({
       url: '/v1/dashboard/activity?scope=node',
@@ -1249,7 +1431,7 @@
         var host = document.getElementById('tile-slow');
         host.innerHTML = '';
         if (!body.logEnabled) {
-          host.appendChild(box('The slow query log is switched off', ' Set slow_query_log_enabled to true and restart the node.'));
+          host.appendChild(box('The slow query log is switched off', ' Run SET CLUSTER SETTING slow_query_log_enabled = true to turn it on.'));
           return;
         }
         var rows = (body.rows || []).slice(0, 5);
@@ -1283,8 +1465,8 @@
       section: section,
       title: 'Overview',
       search: null,
-      activate: function () { activity.start(); slow.start(); },
-      deactivate: function () { activity.stop(); slow.stop(); },
+      activate: function () { activity.start(); resources.start(); slow.start(); },
+      deactivate: function () { activity.stop(); resources.stop(); slow.stop(); },
       applyRoute: function () { },
       list: function () { return null; },
     };
@@ -1317,8 +1499,13 @@
     var scope = 'node';
     var tab = 'transactions';
     var data = null;
-    var clusterBusy = false;
+    var clusterReads = 0;
+    var clusterQueue = Promise.resolve();
     var clusterFetchedAt = null;
+    var connectionData = null;
+    var connectionsBusy = false;
+    var connectionsFetchedAt = null;
+    var showPeers = false;
 
     function inCluster() { return scope === 'cluster'; }
 
@@ -1508,7 +1695,9 @@
           ['Database', row.database],
           ['Client address', row.clientAddress],
           ['Transport', row.transport],
-          ['Connection', row.connectionId],
+          ['Connection', row.connectionId
+            ? linkButton(shortId(row.connectionId), function () { goTo('connections', row.connectionId); })
+            : '—'],
           ['Isolation', row.isolation],
           ['Started', dateTimeOf(row.startedAt)],
           ['Cancellable', yesNo(row.cancellable)],
@@ -1571,7 +1760,110 @@
       onRoute: route,
     });
 
-    function list() { return tab === 'statements' ? statements : transactions; }
+    function isPeer(row) { return row.kind === 'peer'; }
+
+    function kindText(row) { return isPeer(row) ? 'node-to-node' : orDash(row.kind); }
+
+    function statementsCounted() { return !!connectionData && connectionData.statementsCounted; }
+
+    function activeText(row) { return statementsCounted() ? number(row.activeStatements) : '—'; }
+
+    function statementsOn(row) {
+      return data ? (data.statements.rows || []).filter(function (r) { return r.connectionId === row.connectionId; }) : [];
+    }
+
+    var connections = new ListView({
+      noun: 'connection',
+      table: document.getElementById('connections-table'),
+      drawer: document.getElementById('connections-drawer'),
+      rowId: function (row) { return row.error ? 'error:' + row.node : row.connectionId; },
+      isErrorRow: function (row) { return !!row.error; },
+      errorText: function (row) { return row.node + ' did not answer: ' + row.error; },
+      titleOf: function (row) { return row.error ? row.node : 'Connection ' + shortId(row.connectionId); },
+      searchText: function (row) {
+        return [row.connectionId, row.node, row.clientAddress, row.user, row.protocol, kindText(row), row.error].join(' ');
+      },
+      rowFilter: function (row) { return showPeers || !isPeer(row); },
+      // The node's order: running statements first, then the longest idle.
+      sort: null,
+      goneText: 'This connection is no longer listed: it closed, or it is below the rows shown. The values below are the last ones read.',
+      emptyTitle: 'No client connection',
+      emptyText: 'Connections to the HTTP, HTTPS and gRPC client ports appear here while they are open.',
+      bodyKey: function (row) {
+        return JSON.stringify(row) + '|' + statementsCounted() + '|' +
+          statementsOn(row).map(function (r) { return r.queryId + ':' + r.elapsedMs; }).join(',');
+      },
+      columns: [
+        // The figures an operator looks for lead the row: with the drawer open, and on a
+        // narrow screen, only the first columns are in view.
+        { key: 'address', label: 'Client address', value: function (r) { return r.clientAddress; },
+          cell: function (r) {
+            var cell = td('key', orDash(r.clientAddress) + ' ');
+            if (r.carriedThisRequest) cell.appendChild(element('span', 'pill', 'this page'));
+            return cell;
+          } },
+        { key: 'node', label: 'Node', visible: inCluster, value: function (r) { return r.node; },
+          cell: function (r) { return td('key dim', r.node); } },
+        { key: 'kind', label: 'Kind', visible: function () { return showPeers; }, value: kindText,
+          cell: function (r) { return td('dim', kindText(r)); } },
+        { key: 'idle', label: 'Idle', align: 'right', firstDir: 'desc', value: function (r) { return r.idleMs; },
+          cell: function (r) { return td('r num', span(r.idleMs)); } },
+        { key: 'active', label: 'Active statements', align: 'right', firstDir: 'desc', value: function (r) { return r.activeStatements; },
+          cell: function (r) { return td('r num', activeText(r)); } },
+        { key: 'age', label: 'Age', align: 'right', firstDir: 'desc', value: function (r) { return r.ageMs; },
+          cell: function (r) { return td('r num', span(r.ageMs)); } },
+        { key: 'user', label: 'User', value: function (r) { return r.user; },
+          cell: function (r) { return td('dim', orDash(r.user)); } },
+        { key: 'requests', label: 'Requests', align: 'right', firstDir: 'desc', value: function (r) { return r.requests; },
+          cell: function (r) { return td('r num', number(r.requests)); } },
+        { key: 'protocol', label: 'Protocol', value: function (r) { return r.protocol; },
+          cell: function (r) { return td('dim', orDash(r.protocol)); } },
+        { key: 'streams', label: 'Open streams', align: 'right', firstDir: 'desc', value: function (r) { return r.openStreams; },
+          cell: function (r) { return td('r num', number(r.openStreams)); } },
+      ],
+      renderBody: function (row, host) {
+        if (row.error) {
+          host.appendChild(kv([['Node', row.node]]));
+          host.appendChild(box('This node did not answer', ' ' + row.error));
+          return;
+        }
+        host.appendChild(kv([
+          ['Connection id', row.connectionId],
+          ['Client address', row.clientAddress],
+          row.carriedThisRequest ? ['This page', 'It carried the last reading of this list'] : null,
+          ['Node', row.node],
+          ['Kind', kindText(row)],
+          ['Protocol', row.protocol],
+          ['Last user', row.user],
+          ['Opened', dateTimeOf(row.openedAt)],
+          ['Age', span(row.ageMs)],
+          ['Idle', span(row.idleMs)],
+          ['Requests', number(row.requests)],
+          ['Active statements', activeText(row)],
+          ['Open streams', number(row.openStreams)],
+        ]));
+
+        host.appendChild(element('h3', 'drawer-sub', 'Running statements'));
+        var running = statementsOn(row);
+        if (!statementsCounted()) {
+          host.appendChild(element('p', 'dim', 'Not known while query_activity_enabled is off.'));
+        } else if (running.length > 0) {
+          host.appendChild(kv(running.map(function (statement) {
+            return [(statement.kind || 'statement') + ', ' + span(statement.elapsedMs),
+              linkButton(shortId(statement.queryId, '#'), function () { goTo('statements', statement.queryId); })];
+          })));
+        } else {
+          host.appendChild(element('p', 'dim', row.activeStatements > 0
+            ? 'Not in the last reading of the Statements tab.'
+            : 'None.'));
+        }
+      },
+      onRoute: route,
+    });
+
+    var lists = { transactions: transactions, statements: statements, connections: connections };
+
+    function list() { return lists[tab]; }
 
     function renderNotes(host, half, extra) {
       host.innerHTML = '';
@@ -1585,22 +1877,34 @@
     function renderStats() {
       var stats = document.getElementById('activity-stats');
       stats.innerHTML = '';
-      if (!data) return;
 
+      var onConnections = tab === 'connections' && connectionData !== null;
+      if (!data && !onConnections) return;
+
+      var errors = ((onConnections ? connectionData.connections : data.transactions).rows || [])
+        .filter(function (r) { return r.error; }).length;
+      stats.appendChild(element('span', 'dot ' + (errors > 0 ? 'dot-warn' : 'dot-ok')));
+
+      function stat(label, value) {
+        var item = element('span', 'stat');
+        item.appendChild(document.createTextNode(label + ': '));
+        item.appendChild(element('b', 'num', value));
+        stats.appendChild(item);
+      }
+
+      if (onConnections) {
+        stat(connectionData.rows === 'own' ? 'Your connections' : 'Client connections', number(connectionData.clients));
+      }
+      if (data) renderActivityStats(stat);
+      if (errors > 0) stats.appendChild(element('span', 'stat warn-text', errors + (errors === 1 ? ' node' : ' nodes') + ' did not answer'));
+    }
+
+    function renderActivityStats(stat) {
       var openCount = (data.transactions.rows || []).filter(function (r) { return !r.error; }).length + (data.transactions.omitted || 0);
       var runningCount = (data.statements.rows || []).filter(function (r) { return !r.error; }).length + (data.statements.omitted || 0);
-      var errors = (data.transactions.rows || []).filter(function (r) { return r.error; }).length;
 
-      stats.appendChild(element('span', 'dot ' + (errors > 0 ? 'dot-warn' : 'dot-ok')));
-      var first = element('span', 'stat');
-      first.appendChild(document.createTextNode((data.rows === 'own' ? 'Your open transactions: ' : 'Open transactions: ')));
-      first.appendChild(element('b', 'num', number(openCount)));
-      stats.appendChild(first);
-      var second = element('span', 'stat');
-      second.appendChild(document.createTextNode((data.rows === 'own' ? 'Your running statements: ' : 'Running statements: ')));
-      second.appendChild(element('b', 'num', data.statementsListed ? number(runningCount) : '—'));
-      stats.appendChild(second);
-      if (errors > 0) stats.appendChild(element('span', 'stat warn-text', errors + (errors === 1 ? ' node' : ' nodes') + ' did not answer'));
+      stat(data.rows === 'own' ? 'Your open transactions' : 'Open transactions', number(openCount));
+      stat(data.rows === 'own' ? 'Your running statements' : 'Running statements', data.statementsListed ? number(runningCount) : '—');
 
       document.getElementById('count-transactions').textContent = number(openCount);
       document.getElementById('count-statements').textContent = data.statementsListed ? number(runningCount) : '—';
@@ -1639,6 +1943,102 @@
         document.getElementById('transactions-notes').appendChild(box('Too many cluster lists ran at once',
           ' The node refused this refresh (CADB0558) to keep slots free for other operators. The rows above are the last reading.'));
       }
+
+      // The drawer of a connection links to its running statements.
+      connections.paintDrawer();
+    }
+
+    function renderConnections(response) {
+      var half = response.connections;
+      var read = !half.stale && !half.failure;
+
+      if (read) {
+        connectionData = response;
+        if (inCluster()) connectionsFetchedAt = Date.now();
+        connections.setRows(half.rows);
+      } else if (half.stale && connectionData) {
+        connectionData.connections.stale = true;
+        connections.markStale();
+      } else {
+        connectionData = null;
+        connections.setMessage(half.failure
+          ? box('This list could not be read', ' ' + half.failure.message)
+          : box('Too many cluster lists ran at once', ' The node refused this one (CADB0558) to keep slots free for other operators. Press Refresh to try again.'));
+      }
+
+      setCaptured(document.getElementById('connections-captured'), read ? Date.now() : null, !read);
+      paintConnections();
+    }
+
+    /** The parts of the Connections tab outside its table: the tab's count, the peer control and the notes. */
+    function paintConnections() {
+      // The list is read only while its tab is open. A count on a closed tab would be an
+      // old number beside two live ones.
+      var count = document.getElementById('count-connections');
+      count.hidden = tab !== 'connections' || !connectionData;
+      count.textContent = connectionData ? number(connectionData.clients) : '';
+
+      var peers = connectionData ? connectionData.peers : 0;
+      var control = document.getElementById('connections-peers');
+      control.hidden = peers === 0;
+      control.textContent = (showPeers ? 'Hide ' : 'Show ') + number(peers) + ' node-to-node ' + (peers === 1 ? 'connection' : 'connections');
+
+      var notes = [];
+      if (connectionData) {
+        var half = connectionData.connections;
+        var shown = half.rows.filter(function (r) { return !r.error && (showPeers || !isPeer(r)); }).length;
+        var missing = connectionData.clients + (showPeers ? peers : 0) - shown;
+
+        if (missing > 0) {
+          notes.push(box(number(missing) + ' more not shown',
+            ' Run SHOW ' + (inCluster() ? 'CLUSTER ' : '') + 'CONNECTIONS for all of them.'));
+        }
+        if (!connectionData.statementsCounted) {
+          notes.push(box('Running statements are not counted',
+            ' query_activity_enabled is off. Until it is on, Idle also includes the time a statement runs.'));
+        }
+        if (half.stale) {
+          notes.push(box('Too many cluster lists ran at once',
+            ' The node refused this refresh (CADB0558) to keep slots free for other operators. The rows above are the last reading.'));
+        }
+      }
+      setNotes('connections', notes);
+      renderStats();
+    }
+
+    function connectionsFailed(failure) {
+      setCaptured(document.getElementById('connections-captured'), null, true);
+      connections.markStale();
+      if (!connectionData) connections.setMessage(box('This view is not refreshing', ' ' + (failure.message || 'The node did not answer.')));
+    }
+
+    /** One reading of the connections in the scope that is picked now. */
+    function readConnections() {
+      var asked = scope;
+      return getJson('/v1/dashboard/connections?scope=' + asked).then(function (response) {
+        if (scope === asked) renderConnections(response);
+      }).catch(function (failure) {
+        if (scope !== asked || (failure && failure.handled)) return;
+        connectionsFailed(failure || {});
+      });
+    }
+
+    /**
+     * The connections of this node are read after each answer of the activity
+     * poller while their tab is open, and never beside it: a connection that ran
+     * the page's own SHOW QUERIES would count as busy.
+     */
+    function readNodeConnections() {
+      if (connectionsBusy || nodePoller.inFlight) return;
+      connectionsBusy = true;
+      readConnections().then(function () { connectionsBusy = false; });
+    }
+
+    /** Called when the Connections tab opens: reads the list now, unless cluster scope has it already. */
+    function openConnections() {
+      if (tab !== 'connections') return;
+      if (scope === 'node') readNodeConnections();
+      else if (!connectionsFetchedAt) queueClusterRead(function () { return connectionsFetchedAt ? null : readConnections(); });
     }
 
     function failed(failure) {
@@ -1646,6 +2046,8 @@
         refuseView(body, 'You do not have access to this', failure.message);
         return;
       }
+      // No answer of the activity poller, so no reading of the connections follows it.
+      if (tab === 'connections' && scope === 'node') connectionsFailed(failure);
       setCaptured(document.getElementById('activity-captured'), null, true);
       transactions.markStale();
       statements.markStale();
@@ -1657,34 +2059,49 @@
     var nodePoller = new Poller({
       url: '/v1/dashboard/activity?scope=node',
       intervalMs: ACTIVITY_INTERVAL_MS,
-      onData: render,
+      onData: function (response) {
+        render(response);
+        if (tab === 'connections') readNodeConnections();
+      },
       onFail: failed,
     });
 
     /**
-     * Cluster scope asks every peer twice per refresh and takes a slot of the
-     * node's cluster fan-out limit, so it is fetched on demand: when the scope is
-     * picked, after an action, and when Refresh is pressed. Never on a timer.
+     * Runs one cluster read after the ones before it. Each read takes a slot of the
+     * node's cluster fan-out limit, so a page holds one slot at a time.
      */
-    function fetchCluster() {
-      if (clusterBusy) return;
-      clusterBusy = true;
-      var refreshButton = document.getElementById('activity-refresh');
-      refreshButton.disabled = true;
-      refreshButton.textContent = 'Refreshing…';
+    function queueClusterRead(read) {
+      function done() {
+        clusterReads--;
+        paintScope();
+      }
+      clusterReads++;
+      clusterQueue = clusterQueue.then(function () { return scope === 'cluster' ? read() : null; }).then(done, done);
+      paintScope();
+    }
 
-      getJson('/v1/dashboard/activity?scope=cluster').then(function (response) {
-        clusterBusy = false;
+    function readClusterActivity() {
+      return getJson('/v1/dashboard/activity?scope=cluster').then(function (response) {
         if (scope !== 'cluster') return;
         clusterFetchedAt = Date.now();
         render(response);
-        paintScope();
       }).catch(function (failure) {
-        clusterBusy = false;
         if (scope !== 'cluster' || (failure && failure.handled)) return;
         failed(failure || {});
-        paintScope();
       });
+    }
+
+    /**
+     * Cluster scope asks every peer once per list and takes a slot of the node's
+     * cluster fan-out limit for each, so it is fetched on demand: when the scope is
+     * picked, after an action, and when Refresh is pressed. Never on a timer. The
+     * connections are read only for their own tab, and first, because a peer that
+     * does not answer delays each list by its timeout.
+     */
+    function fetchCluster() {
+      if (clusterReads > 0) return;
+      if (tab === 'connections') queueClusterRead(readConnections);
+      queueClusterRead(readClusterActivity);
     }
 
     function refresh() {
@@ -1697,26 +2114,38 @@
       document.getElementById('scope-cluster').setAttribute('aria-pressed', scope === 'cluster' ? 'true' : 'false');
       var refreshButton = document.getElementById('activity-refresh');
       var fetched = document.getElementById('activity-fetched');
+      var fetchedAt = tab === 'connections' ? connectionsFetchedAt : clusterFetchedAt;
       refreshButton.hidden = scope !== 'cluster';
-      fetched.hidden = scope !== 'cluster' || !clusterFetchedAt;
-      refreshButton.disabled = clusterBusy;
-      refreshButton.textContent = clusterBusy ? 'Refreshing…' : 'Refresh';
-      if (clusterFetchedAt) fetched.textContent = 'Fetched ' + new Date(clusterFetchedAt).toLocaleTimeString();
+      fetched.hidden = scope !== 'cluster' || !fetchedAt;
+      refreshButton.disabled = clusterReads > 0;
+      refreshButton.textContent = clusterReads > 0 ? 'Refreshing…' : 'Refresh';
+      if (fetchedAt) fetched.textContent = 'Fetched ' + new Date(fetchedAt).toLocaleTimeString();
     }
 
     function setScope(next) {
       if (next === scope) return;
       scope = next;
-      data = null;
-      transactions.hasData = statements.hasData = false;
-      transactions.rows = statements.rows = [];
-      transactions.render();
-      statements.render();
+      data = connectionData = connectionsFetchedAt = null;
+      connections.message = null;
+      Object.keys(lists).forEach(function (name) {
+        lists[name].hasData = false;
+        lists[name].rows = [];
+        lists[name].render();
+      });
+      // The last reading was of the other scope.
+      ['activity-captured', 'connections-captured'].forEach(function (id) {
+        var captured = document.getElementById(id);
+        delete captured.dataset.at;
+        setCaptured(captured, null, false);
+      });
+      paintConnections();
       if (scope === 'node') {
         nodePoller.start();
       } else {
         nodePoller.stop();
-        fetchCluster();
+        // A read that is still running from before brings the activity lists.
+        if (clusterReads === 0) fetchCluster();
+        else openConnections();
       }
       paintScope();
     }
@@ -1725,21 +2154,29 @@
     document.getElementById('scope-cluster').addEventListener('click', function () { setScope('cluster'); });
     document.getElementById('activity-refresh').addEventListener('click', fetchCluster);
     search.addEventListener('input', function () {
-      transactions.setQuery(search.value);
-      statements.setQuery(search.value);
+      Object.keys(lists).forEach(function (name) { lists[name].setQuery(search.value); });
+    });
+    document.getElementById('connections-peers').addEventListener('click', function () {
+      showPeers = !showPeers;
+      connections.render();
+      paintConnections();
     });
 
     function showTab(next) {
       tab = next;
-      var onTransactions = tab === 'transactions';
-      document.getElementById('panel-transactions').hidden = !onTransactions;
-      document.getElementById('panel-statements').hidden = onTransactions;
-      document.getElementById('tab-transactions').setAttribute('aria-selected', onTransactions ? 'true' : 'false');
-      document.getElementById('tab-statements').setAttribute('aria-selected', onTransactions ? 'false' : 'true');
+      Object.keys(lists).forEach(function (name) {
+        var open = name === tab;
+        document.getElementById('panel-' + name).hidden = !open;
+        document.getElementById('tab-' + name).setAttribute('aria-selected', open ? 'true' : 'false');
+      });
+      document.getElementById('activity-captured').hidden = tab === 'connections';
+      document.getElementById('connections-captured').hidden = tab !== 'connections';
+      paintScope();
+      paintConnections();
+      openConnections();
     }
 
-    transactions.render();
-    statements.render();
+    Object.keys(lists).forEach(function (name) { lists[name].render(); });
     paintScope();
 
     return {
@@ -1899,7 +2336,7 @@
       render: function (body, list) {
         if (!body.logEnabled) {
           list.setMessage(box('The slow query log is switched off',
-            ' Set slow_query_log_enabled to true and restart the node to collect statements.'));
+            ' Run SET CLUSTER SETTING slow_query_log_enabled = true to record slow statements from the next one on.'));
           setStats('slow', [['Not recording']]);
           setNotes('slow', []);
           return;
@@ -1924,6 +2361,132 @@
     if (entry.outcome === 'failed') return stateSpan('bad', entry.errorCode || 'failed');
     if (entry.outcome === 'abandoned') return stateSpan('warn', 'abandoned');
     return stateSpan('ok', 'completed');
+  }
+
+  // ── Top statements ───────────────────────────────────────────────────────
+
+  /** The words of a shape's marks, in the order the table and the drawer show them. */
+  function statementMarks(row) {
+    return [
+      row.fullScans > 0 ? 'full scan' : null,
+      row.spills > 0 ? 'spilled' : null,
+      row.planChanges > 0 ? 'plan changed' : null,
+    ].filter(function (word) { return word !== null; });
+  }
+
+  /** "12 of 340 calls", so a count of one in a thousand does not read as a habit. */
+  function ofCalls(count, row) {
+    return count > 0 ? number(count) + ' of ' + number(row.calls) + (row.calls === 1 ? ' call' : ' calls') : '0';
+  }
+
+  function createTopStatements() {
+    return createListView({
+      name: 'top-statements', prefix: 'top', title: 'Top statements',
+      url: '/v1/dashboard/statement-stats', intervalMs: 15000,
+      refusalTitle: 'Superuser only',
+      list: {
+        noun: 'statement',
+        // One shape can exist in two databases.
+        rowId: function (row) { return row.database + '/' + row.shapeId; },
+        titleOf: function (row) { return row.kind.toUpperCase() + ' ' + row.shapeId; },
+        searchText: function (row) { return [row.sql, row.database, row.kind, row.shapeId].join(' '); },
+        sort: { key: 'total', dir: 'desc' },
+        goneText: 'This statement is no longer listed: it is below the rows shown, or the node restarted. The values below are the last ones read.',
+        emptyTitle: 'Nothing recorded yet',
+        emptyText: 'A row appears when the first SELECT, INSERT, UPDATE or DELETE ends on this node.',
+        columns: [
+          // The ranking leads the row: with the drawer open, and on a narrow screen,
+          // only the first columns are in view.
+          { key: 'total', label: 'Total time', align: 'right', firstDir: 'desc', value: function (r) { return r.totalMs; },
+            cell: function (r) { return td('r num', fineSpan(r.totalMs)); } },
+          { key: 'share', label: 'Share', align: 'right', firstDir: 'desc', value: function (r) { return r.share; },
+            cell: function (r) { return td('r num', r.share === null ? '—' : percentOf(r.share)); } },
+          { key: 'sql', label: 'Statement', value: function (r) { return r.sql; },
+            cell: function (r) { return td('key sql', r.sql + (r.truncated ? ' …' : ''), r.sql); } },
+          { key: 'marks', label: 'Flags', firstDir: 'desc', value: function (r) { return statementMarks(r).length; },
+            cell: function (r) {
+              var cell = element('td', 'marks');
+              var words = statementMarks(r);
+              words.forEach(function (word) { cell.appendChild(mark(word)); });
+              if (words.length === 0) cell.textContent = '—';
+              return cell;
+            } },
+          { key: 'calls', label: 'Calls', align: 'right', firstDir: 'desc', value: function (r) { return r.calls; },
+            cell: function (r) { return td('r num', number(r.calls)); } },
+          { key: 'mean', label: 'Mean', align: 'right', firstDir: 'desc', value: function (r) { return r.meanMs; },
+            cell: function (r) { return td('r num', fineSpan(r.meanMs)); } },
+          { key: 'read', label: 'Rows read', align: 'right', firstDir: 'desc', value: function (r) { return r.rowsRead; },
+            cell: function (r) { return td('r num', number(r.rowsRead)); } },
+          { key: 'out', label: 'Rows returned', align: 'right', firstDir: 'desc', value: function (r) { return r.rowsReturned; },
+            cell: function (r) { return td('r num', number(r.rowsReturned)); } },
+          { key: 'errors', label: 'Errors', align: 'right', firstDir: 'desc', value: function (r) { return r.errors; },
+            cell: function (r) { return td('r num', number(r.errors)); } },
+          { key: 'database', label: 'Database', value: function (r) { return r.database; }, cell: function (r) { return td('key', orDash(r.database)); } },
+          { key: 'kind', label: 'Kind', value: function (r) { return r.kind; }, cell: function (r) { return td('dim', r.kind); } },
+        ],
+        renderBody: function (row, host) {
+          host.appendChild(kv([
+            ['Database', row.database],
+            ['Kind', row.kind],
+            ['Calls', number(row.calls)],
+            ['Total time', fineSpan(row.totalMs)],
+            ['Share of all statements', row.share === null ? '—' : percentOf(row.share)],
+            ['Mean', fineSpan(row.meanMs)],
+            ['Shortest', fineSpan(row.minMs)],
+            ['Longest', fineSpan(row.maxMs)],
+            ['Standard deviation', fineSpan(row.stddevMs)],
+            ['Deviation ÷ mean', number(row.cv, 2)],
+            ['Sum of squares', number(row.sumSqMs, 2) + ' ms²'],
+            ['Rows read', number(row.rowsRead)],
+            [row.kind === 'select' ? 'Rows returned' : 'Rows affected', number(row.rowsReturned)],
+            ['Read per row', row.rowsReturned > 0 ? number(row.rowsRead / row.rowsReturned, 1) : '—'],
+            ['Full scans', ofCalls(row.fullScans, row)],
+            ['Spills', ofCalls(row.spills, row)],
+            ['Errors', ofCalls(row.errors, row)],
+            ['Retryable errors', ofCalls(row.retries, row)],
+            ['Plan changes', number(row.planChanges)],
+            ['Last plan', row.lastPlan],
+            ['Shape', row.shapeId],
+            ['First seen', dateTimeOf(row.firstSeenAt)],
+            ['Last seen', dateTimeOf(row.lastSeenAt)],
+          ]));
+          host.appendChild(element('h3', 'drawer-sub', 'First statement seen'));
+          host.appendChild(sqlBlock(row.sql, row.truncated));
+          if (row.truncated) {
+            host.appendChild(element('p', 'dim', 'Cut to fit the page. SHOW STATEMENT STATS has up to slow_query_log_max_sql_length characters of it.'));
+          }
+        },
+      },
+      render: function (body, list) {
+        var rows = body.rows || [];
+
+        if (!body.recordingEnabled && rows.length === 0) {
+          list.setMessage(box('Statement statistics are switched off',
+            ' Run SET CLUSTER SETTING statement_stats_enabled = true to record them from the next statement on.'));
+          setStats('top', [['Not recording']]);
+          setNotes('top', []);
+          return;
+        }
+
+        rows.forEach(function (row) { row.share = shareOf(row.totalMs, body.totalMs); });
+        list.setRows(rows);
+        setStats('top', [
+          ['Statements', number(body.shapes)],
+          ['Total time', fineSpan(body.totalMs)],
+          ['Recording', body.recordingEnabled ? 'on' : 'off'],
+          ['Node ' + (body.node || 'this node')],
+        ]);
+        setNotes('top', [
+          body.recordingEnabled ? null : box('Recording has stopped',
+            ' These totals were taken before statement_stats_enabled was turned off.'),
+          // Null means the node cannot say, which is different from none.
+          body.uncountedExecutions > 0 ? box(number(body.uncountedExecutions) + ' executions were not counted',
+            ' The node holds ' + number(body.capacity) + ' statements and admits no new one. Raise statement_stats_max_shapes and restart it.') : null,
+          body.omitted > 0 ? box(number(body.omitted) + ' more not shown',
+            ' They have the lowest total time. Run SHOW STATEMENT STATS for the rest.') : null,
+        ]);
+      },
+    });
   }
 
   // ── Metrics ──────────────────────────────────────────────────────────────
@@ -2020,59 +2583,261 @@
 
   // ── Cluster ──────────────────────────────────────────────────────────────
 
+  /** What needs attention about a partition, in words. The state is one of them unless it is active. */
+  function partitionMarks(row) {
+    return [
+      row.stalledFollowers > 0 ? 'follower stalled' : null,
+      row.awaitingPlacement ? 'awaiting placement' : null,
+      row.state !== 'active' ? row.state : null,
+    ].filter(function (word) { return word !== null; });
+  }
+
+  /**
+   * A load value of a partition. On its leader a 0 is idle. On any other node a
+   * 0 can also mean that the leader's report has not arrived, and the node does
+   * not tell the two apart, so that 0 is dimmed.
+   */
+  function isUnsureZero(row, value) { return value === 0 && !row.leaderIsLocal; }
+
+  function loadCell(row, value, text) {
+    return isUnsureZero(row, value) ? td('r num dim', text, 'Idle, or no report from the leader') : td('r num', text);
+  }
+
+  function loadText(row, value, text) {
+    return isUnsureZero(row, value) ? text + ' · idle, or no report from the leader' : text;
+  }
+
+  /**
+   * Members and Partitions of the cluster. Each tab has its own endpoint and
+   * poller, and only the open tab polls. Both endpoints need a superuser, so a
+   * refusal of one is a refusal of the view.
+   */
   function createCluster() {
-    var view = createListView({
-      name: 'cluster', prefix: 'cluster', title: 'Cluster',
-      url: '/v1/dashboard/cluster', intervalMs: 10000,
-      refusalTitle: 'Superuser only',
-      list: {
-        noun: 'member',
-        rowId: function (row) { return row.endpoint; },
-        titleOf: function (row) { return row.endpoint; },
-        searchText: function (row) { return [row.endpoint, row.role, row.nodeId].join(' '); },
-        sort: { key: 'endpoint', dir: 'asc' },
-        emptyTitle: 'No member listed',
-        emptyText: 'A single node that has not formed a cluster has no roster.',
-        columns: [
-          { key: 'endpoint', label: 'Endpoint', value: function (r) { return r.endpoint; }, cell: function (r) { return td('key', r.endpoint); } },
-          { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
-          { key: 'role', label: 'Role', value: function (r) { return r.role; },
-            cell: function (r) { var cell = element('td'); cell.appendChild(memberRole(r)); return cell; } },
-          { key: 'joined', label: 'Joined at version', align: 'right', value: function (r) { return r.joinedVersion; },
-            cell: function (r) { return td('r num', orDash(r.joinedVersion)); } },
-        ],
-        renderBody: function (row, host) {
-          host.appendChild(kv([
-            ['Endpoint', row.endpoint],
-            ['Node id', String(row.nodeId)],
-            ['Role', memberRole(row)],
-            ['Joined at membership version', orDash(row.joinedVersion)],
-            ['This node', summary && summary.localEndpoint === row.endpoint ? 'yes' : 'no'],
-          ]));
-        },
-      },
-      render: function (body, list) {
-        list.setRows(body.members || []);
-        setStats('cluster', [
-          ['Members', number((body.members || []).length)],
-          ['Membership version', number(body.membershipVersion || 0)],
-          ['This node is ' + (body.localRole || 'not a member')],
-        ]);
+    var body = document.getElementById('cluster-body');
+    var search = document.getElementById('cluster-search');
+    var tab = 'members';
+    var clusterMode = true;
+
+    /** Why a follower value is a dash, or null when there is a value. */
+    function followerGap(row, value) {
+      if (value !== null) return null;
+      if (!row.leaderIsLocal) return 'reported by its leader';
+      if (!clusterMode) return 'a standalone node has no followers';
+      return row.stalledFollowers === null ? 'could not be read' : 'no follower has reported yet';
+    }
+
+    function followerCell(row, value) {
+      return td(value === null ? 'r num dim' : 'r num', number(value), followerGap(row, value));
+    }
+
+    function followerText(row, value) {
+      var gap = followerGap(row, value);
+      return gap ? '— · ' + gap : number(value);
+    }
+
+    function leaderText(row) {
+      if (!row.leader) return 'unknown';
+      return row.leader + (row.leaderIsLocal ? ' (this node)' : '');
+    }
+
+    function endpoints(joined) { return joined ? joined.split(',').join(', ') : null; }
+
+    var members = new ListView({
+      noun: 'member',
+      table: document.getElementById('members-table'),
+      drawer: document.getElementById('members-drawer'),
+      onRoute: function (id) { replaceRouteId('cluster', 'members', id); },
+      rowId: function (row) { return row.endpoint; },
+      titleOf: function (row) { return row.endpoint; },
+      searchText: function (row) { return [row.endpoint, row.role, row.nodeId].join(' '); },
+      sort: { key: 'endpoint', dir: 'asc' },
+      emptyTitle: 'No member listed',
+      emptyText: 'A single node that has not formed a cluster has no roster.',
+      columns: [
+        { key: 'endpoint', label: 'Endpoint', value: function (r) { return r.endpoint; }, cell: function (r) { return td('key', r.endpoint); } },
+        { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
+        { key: 'role', label: 'Role', value: function (r) { return r.role; },
+          cell: function (r) { var cell = element('td'); cell.appendChild(memberRole(r)); return cell; } },
+        { key: 'joined', label: 'Joined at version', align: 'right', value: function (r) { return r.joinedVersion; },
+          cell: function (r) { return td('r num', orDash(r.joinedVersion)); } },
+      ],
+      renderBody: function (row, host) {
+        host.appendChild(kv([
+          ['Endpoint', row.endpoint],
+          ['Node id', String(row.nodeId)],
+          ['Role', memberRole(row)],
+          ['Joined at membership version', orDash(row.joinedVersion)],
+          ['This node', summary && summary.localEndpoint === row.endpoint ? 'yes' : 'no'],
+        ]));
       },
     });
 
-    view.renderStall = function (body) {
-      setNotes('cluster', []);
-      var host = document.getElementById('cluster-stall');
-      host.innerHTML = '';
-      if (body.commitStalled) {
-        host.appendChild(box('Replication is stalled on a partition this node leads',
-          ' The partition still commits through its healthy quorum, but a follower is not catching up. ' +
-          'Check the backfill and snapshot status of the partitions this node leads.'));
-      }
+    var partitions = new ListView({
+      noun: 'partition',
+      table: document.getElementById('partitions-table'),
+      drawer: document.getElementById('partitions-drawer'),
+      onRoute: function (id) { replaceRouteId('cluster', 'partitions', id); },
+      rowId: function (row) { return String(row.id); },
+      titleOf: function (row) { return 'Partition ' + row.id; },
+      searchText: function (row) {
+        return [row.id, row.kind, row.leader, row.voters, row.learners, row.removing].concat(partitionMarks(row)).join(' ');
+      },
+      // The node's order: stalled followers first, then the largest lag.
+      sort: null,
+      goneText: 'This partition is no longer listed: it was merged or removed, or it is below the rows shown. The values below are the last ones read.',
+      emptyTitle: 'No partition listed',
+      emptyText: 'This node has not read the partition map yet.',
+      columns: [
+        // The lag leads the row: with the drawer open, and on a narrow screen, only the
+        // first columns are in view. A stalled follower also has a mark in State.
+        { key: 'id', label: 'Partition', align: 'right', value: function (r) { return r.id; }, cell: function (r) { return td('r num', r.id); } },
+        { key: 'lag', label: 'Follower lag', align: 'right', firstDir: 'desc', value: function (r) { return r.maxFollowerLag; },
+          cell: function (r) { return followerCell(r, r.maxFollowerLag); } },
+        { key: 'state', label: 'State', firstDir: 'desc', value: function (r) { return partitionMarks(r).length; },
+          cell: function (r) {
+            var cell = element('td', 'marks');
+            var words = partitionMarks(r);
+            words.forEach(function (word) { cell.appendChild(mark(word)); });
+            if (words.length === 0) cell.textContent = r.state;
+            return cell;
+          } },
+        { key: 'leader', label: 'Leader', value: function (r) { return r.leader; },
+          cell: function (r) { return td(r.leader ? 'key' : 'dim', leaderText(r)); } },
+        { key: 'rate', label: 'Write rate', align: 'right', firstDir: 'desc', value: function (r) { return r.logOpsPerSecond; },
+          cell: function (r) { return loadCell(r, r.logOpsPerSecond, perSecond(r.logOpsPerSecond)); } },
+        { key: 'queue', label: 'WAL queue', align: 'right', firstDir: 'desc', value: function (r) { return r.walQueueDepth; },
+          cell: function (r) { return loadCell(r, r.walQueueDepth, number(r.walQueueDepth)); } },
+        { key: 'wait', label: 'Commit wait', align: 'right', firstDir: 'desc', value: function (r) { return r.commitWaitMs; },
+          cell: function (r) { return loadCell(r, r.commitWaitMs, fineSpan(r.commitWaitMs)); } },
+        { key: 'stalled', label: 'Stalled followers', align: 'right', firstDir: 'desc', value: function (r) { return r.stalledFollowers; },
+          cell: function (r) { return followerCell(r, r.stalledFollowers); } },
+        { key: 'kind', label: 'Kind', value: function (r) { return r.kind; }, cell: function (r) { return td('dim', r.kind); } },
+      ],
+      renderBody: function (row, host) {
+        var words = partitionMarks(row);
+        var hosts = !row.voters ? 'all nodes' : endpoints(row.voters);
+        host.appendChild(kv([
+          ['Partition', String(row.id)],
+          ['Kind', row.kind],
+          ['State', row.state],
+          words.length ? ['Attention', words.join(', ')] : null,
+          ['Leader', leaderText(row)],
+          ['Leader known from', row.leaderSource === 'gossip' ? "a peer's load report" : row.leaderSource === 'local' ? 'this node' : null],
+          ['Hosted on this node', yesNo(row.hostedLocally)],
+          ['Follower lag', followerText(row, row.maxFollowerLag)],
+          ['Stalled followers', followerText(row, row.stalledFollowers)],
+          ['Write rate', loadText(row, row.logOpsPerSecond, perSecond(row.logOpsPerSecond))],
+          ['WAL queue', loadText(row, row.walQueueDepth, number(row.walQueueDepth))],
+          ['Commit wait', loadText(row, row.commitWaitMs, fineSpan(row.commitWaitMs))],
+          ['Routing', row.routing],
+          ['Hash range', row.hashStart === null ? null : row.hashStart + ' to ' + row.hashEnd],
+          ['Generation', row.generation],
+          ['Term', row.term],
+          ['Commit index', row.commitIndex === null ? null : number(row.commitIndex)],
+          ['Replication factor', row.replicationFactor === 0 ? 'all nodes' : row.replicationFactor],
+          ['Voters', hosts],
+          ['Learners', endpoints(row.learners)],
+          ['Removing', endpoints(row.removing)],
+        ]));
+      },
+    });
+
+    function perSecond(value) { return value === null ? '—' : number(value, 1) + '/s'; }
+
+    function renderMembers(response) {
+      var rows = response.members || [];
+      members.setRows(rows);
+      setStats('members', [
+        ['Members', number(rows.length)],
+        ['Membership version', number(response.membershipVersion || 0)],
+        ['This node is ' + (response.localRole || 'not a member')],
+      ]);
+    }
+
+    function renderPartitions(response) {
+      clusterMode = response.clusterMode;
+      partitions.setRows(response.rows || []);
+      setStats('partitions', [
+        ['Partitions', number(response.partitions)],
+        ['Leads ' + number(response.led) + ' of ' + number(response.partitions) +
+          (clusterMode ? '. Follower lag is shown for ' + (response.led === 1 ? 'that one.' : 'those ' + number(response.led) + '.') : '')],
+        response.unknownLeader > 0 ? ['Unknown leader', number(response.unknownLeader)] : null,
+      ].filter(function (part) { return part !== null; }));
+      setNotes('partitions', [
+        response.omitted > 0 ? box(number(response.omitted) + ' more not shown', ' Run SHOW PARTITIONS for the rest.') : null,
+      ]);
+    }
+
+    function tabOf(name, list, url, render) {
+      var captured = document.getElementById(name + '-captured');
+      return {
+        list: list,
+        poller: new Poller({
+          url: url,
+          intervalMs: 10000,
+          onData: function (response) {
+            render(response);
+            setCaptured(captured, Date.now(), false);
+          },
+          onFail: function (failure) {
+            if (failure.status === 403 || failure.status === 401) {
+              refuseView(body, 'Superuser only', failure.message);
+              return;
+            }
+            setCaptured(captured, null, true);
+            list.markStale();
+            if (!list.hasData) list.setMessage(box('This view is not refreshing', ' ' + (failure.message || 'The node did not answer.')));
+          },
+        }),
+      };
+    }
+
+    var tabs = {
+      members: tabOf('members', members, '/v1/dashboard/cluster', renderMembers),
+      partitions: tabOf('partitions', partitions, '/v1/dashboard/partitions', renderPartitions),
     };
 
-    return view;
+    function showTab(next) {
+      tab = next;
+      Object.keys(tabs).forEach(function (name) {
+        var open = name === tab;
+        ['panel-' + name, name + '-stats', name + '-captured'].forEach(function (id) {
+          document.getElementById(id).hidden = !open;
+        });
+        document.getElementById('tab-' + name).setAttribute('aria-selected', open ? 'true' : 'false');
+        if (!open) tabs[name].poller.stop();
+      });
+      tabs[tab].poller.start();
+    }
+
+    search.addEventListener('input', function () {
+      members.setQuery(search.value);
+      partitions.setQuery(search.value);
+    });
+    members.render();
+    partitions.render();
+
+    return {
+      section: document.getElementById('view-cluster'),
+      title: 'Cluster',
+      search: search,
+      activate: function () { },                       // applyRoute follows and starts the open tab
+      deactivate: function () { tabs.members.poller.stop(); tabs.partitions.poller.stop(); },
+      applyRoute: function (next) {
+        showTab(next.tab);
+        tabs[tab].list.applyRouteId(next.id);
+      },
+      list: function () { return tabs[tab].list; },
+      renderStall: function (response) {
+        var host = document.getElementById('cluster-stall');
+        host.innerHTML = '';
+        if (response.commitStalled) {
+          host.appendChild(box('Replication is stalled on a partition this node leads',
+            ' The partition still commits through its healthy quorum, but a follower is not catching up. ' +
+            'Check the backfill and snapshot status of the partitions this node leads.'));
+        }
+      },
+    };
   }
 
   function memberRole(member) {
@@ -2179,6 +2944,219 @@
    */
   function memoryState(database) {
     return database.resident ? stateSpan('info', 'Loaded') : stateSpan('idle', 'Not loaded');
+  }
+
+  // ── Indexes ──────────────────────────────────────────────────────────────
+
+  /**
+   * The use of each index of one selected database.
+   *
+   * This view has no timer. Reading the counts opens the database on the node,
+   * and a repeated read would keep it in memory for as long as the tab is open.
+   * The counts are read when a database is selected, when a link that names one
+   * is opened, and when Refresh is pressed. The list of databases opens nothing;
+   * it is read each time the view opens.
+   */
+  function createIndexes() {
+    var body = document.getElementById('indexes-body');
+    var search = document.getElementById('indexes-search');
+    var picker = document.getElementById('indexes-database');
+    var refreshButton = document.getElementById('indexes-refresh');
+    var fetched = document.getElementById('indexes-fetched');
+
+    var names = [];
+    var database = null;           // the database the rows belong to
+    var fetchedAt = null;
+    var stale = false;
+    var busy = false;
+    var refused = false;
+    var latest = 0;                // only the newest request may paint
+
+    // To the minute: the mark shares a row with the counts, and the drawer has the full time.
+    function noReadsText(row) {
+      return 'no reads since ' + new Date(row.trackedSince).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+    }
+
+    var list = new ListView({
+      noun: 'index',
+      table: document.getElementById('indexes-table'),
+      drawer: document.getElementById('indexes-drawer'),
+      onRoute: function (id) { replaceRouteId('indexes', database, id); },
+      rowId: function (row) { return row.table + '/' + row.index; },
+      titleOf: function (row) { return row.index; },
+      searchText: function (row) { return row.table + ' ' + row.index; },
+      // The node's order: the indexes that only take writes first, then by writes.
+      sort: null,
+      goneText: 'This index is no longer listed: it was dropped or renamed, or it is below the rows shown. The values below are the last ones read.',
+      emptyTitle: 'No index',
+      emptyText: 'This database has no table with an index that can be read.',
+      columns: [
+        { key: 'table', label: 'Table', value: function (r) { return r.table; }, cell: function (r) { return td('key', r.table); } },
+        { key: 'index', label: 'Index', value: function (r) { return r.index; }, cell: function (r) { return td('key', r.index); } },
+        { key: 'writes', label: 'Writes', align: 'right', firstDir: 'desc', value: function (r) { return r.writes; },
+          cell: function (r) { return td('r num', number(r.writes)); } },
+        { key: 'reads', label: 'Reads', align: 'right', firstDir: 'desc', value: function (r) { return r.reads; },
+          cell: function (r) { return td('r num', number(r.reads)); } },
+        { key: 'constraint', label: 'Constraint reads', align: 'right', firstDir: 'desc', value: function (r) { return r.constraintReads; },
+          cell: function (r) { return td('r num', number(r.constraintReads)); } },
+        { key: 'flags', label: 'Flags', firstDir: 'desc', value: function (r) { return r.noReads; },
+          cell: function (r) {
+            var cell = element('td', 'marks');
+            if (r.noReads) cell.appendChild(mark(noReadsText(r)));
+            else cell.textContent = '—';
+            return cell;
+          } },
+        { key: 'entries', label: 'Entries read', align: 'right', firstDir: 'desc', value: function (r) { return r.entriesRead; },
+          cell: function (r) { return td('r num', number(r.entriesRead)); } },
+        { key: 'unique', label: 'Unique', value: function (r) { return r.unique; }, cell: function (r) { return td('dim', yesNo(r.unique)); } },
+        { key: 'last', label: 'Last read', firstDir: 'desc', value: function (r) { return r.lastReadAt; },
+          cell: function (r) { return td('dim', dateTimeOf(r.lastReadAt)); } },
+        { key: 'since', label: 'Counting since', value: function (r) { return r.trackedSince; },
+          cell: function (r) { return td('dim', dateTimeOf(r.trackedSince)); } },
+      ],
+      renderBody: function (row, host) {
+        var allReads = row.reads + row.constraintReads;
+        host.appendChild(kv([
+          ['Table', row.table],
+          ['Index', row.index],
+          ['Unique', yesNo(row.unique)],
+          ['Reads', number(row.reads)],
+          ['Constraint reads', number(row.constraintReads)],
+          ['Entries read', number(row.entriesRead)],
+          ['Entries per read', allReads > 0 ? number(row.entriesRead / allReads, 1) : '—'],
+          ['Writes', number(row.writes)],
+          ['Last read', dateTimeOf(row.lastReadAt)],
+          ['Counting since', dateTimeOf(row.trackedSince)],
+        ]));
+        if (row.noReads) {
+          host.appendChild(element('p', null, 'Since ' + dateTimeOf(row.trackedSince) + ' this node counted ' + number(row.writes) +
+            ' writes to this index and no reads. Reads made while index_usage_enabled was off are not in the count.'));
+        }
+        host.appendChild(element('p', 'dim', 'Each node counts only the statements it ran. Check the index on every node before you drop it.'));
+      },
+    });
+
+    function paintTools() {
+      var options = names.slice();
+      // A link can name a database the list does not have: dropped, or created since.
+      if (database && options.indexOf(database) < 0) options.push(database);
+
+      picker.innerHTML = '';
+      [''].concat(options).forEach(function (name) {
+        var option = element('option', null, name || 'Select a database');
+        option.value = name;
+        picker.appendChild(option);
+      });
+      picker.value = database || '';
+      picker.disabled = refused;
+
+      refreshButton.hidden = !database || refused;
+      refreshButton.disabled = busy;
+      refreshButton.textContent = busy ? 'Reading…' : 'Refresh';
+
+      fetched.hidden = !fetchedAt || refused;
+      fetched.classList.toggle('stale', stale);
+      if (fetchedAt) fetched.textContent = (stale ? 'Not refreshed · read ' : 'Read ') + new Date(fetchedAt).toLocaleTimeString();
+    }
+
+    function render(response) {
+      list.setRows(response.rows || []);
+      setStats('indexes', [
+        ['Indexes', number(response.indexes)],
+        response.countingEnabled ? ['Without reads', number(response.withoutReads)] : ['Counting', 'off'],
+        ['Node ' + (response.node || 'this node')],
+      ]);
+      setNotes('indexes', [
+        response.countingEnabled ? null : box('Counting is off',
+          ' index_usage_enabled is false on this node. Counts taken before are kept and do not grow, so no index is marked.'),
+        response.omitted > 0 ? box(number(response.omitted) + ' more not shown',
+          ' They have the fewest writes. Run SHOW INDEX USAGE for the rest.') : null,
+      ]);
+    }
+
+    function failed(failure) {
+      if (failure.status === 403) {
+        refused = true;
+        refuseView(body, 'Superuser only', failure.message);
+        return;
+      }
+      if (fetchedAt) {
+        stale = true;
+        list.markStale();
+        setNotes('indexes', [box('Not refreshed', ' ' + (failure.message || 'The node did not answer.'))]);
+        return;
+      }
+      list.setMessage(box('These indexes could not be read', ' ' + (failure.message || 'The node did not answer.')));
+    }
+
+    function read(name) {
+      var request = ++latest;
+
+      if (name !== database) {
+        database = name;
+        fetchedAt = null;
+        list.hasData = false;
+        list.message = null;
+        list.rows = [];
+        list.selectedId = null;
+        list.lastRow = null;
+        setStats('indexes', []);
+        setNotes('indexes', []);
+        list.render();
+      }
+      busy = true;
+      paintTools();
+
+      getJson('/v1/dashboard/databases/' + encodeURIComponent(name) + '/index-usage').then(function (response) {
+        if (request !== latest) return;
+        busy = false;
+        stale = false;
+        fetchedAt = Date.now();
+        render(response);
+        paintTools();
+      }).catch(function (failure) {
+        if (request !== latest || (failure && failure.handled)) return;
+        busy = false;
+        failed(failure || {});
+        paintTools();
+      });
+    }
+
+    function readNames() {
+      getJson('/v1/dashboard/databases').then(function (response) {
+        names = (response.databases || []).map(function (row) { return row.name; }).sort();
+        paintTools();
+      }).catch(function () { /* the picker keeps the names it has, and a link still works */ });
+    }
+
+    picker.addEventListener('change', function () {
+      if (picker.value) window.location.hash = hashFor({ view: 'indexes', tab: picker.value });
+      else picker.value = database || '';
+    });
+    refreshButton.addEventListener('click', function () { if (database && !busy) read(database); });
+    search.addEventListener('input', function () { list.setQuery(search.value); });
+
+    list.setMessage(box('No database selected',
+      ' Select one to read its indexes. That opens the database on this node.'));
+
+    return {
+      section: document.getElementById('view-indexes'),
+      title: 'Indexes',
+      search: search,
+      activate: readNames,
+      deactivate: function () { },
+      applyRoute: function (next) {
+        if (refused) return;
+        if (!next.tab) {
+          // The sidebar link names no database. Keep the one already read.
+          if (database) replaceRouteId('indexes', database, list.open ? list.selectedId : null);
+          return;
+        }
+        if (next.tab !== database) read(next.tab);
+        list.applyRouteId(next.id);
+      },
+      list: function () { return list; },
+    };
   }
 
   // ── Backups ──────────────────────────────────────────────────────────────
@@ -2389,9 +3367,11 @@
     views.overview = createOverview();
     views.activity = createActivity();
     views['slow-queries'] = createSlowQueries();
+    views['top-statements'] = createTopStatements();
     views.metrics = createMetrics();
     views.cluster = createCluster();
     views.databases = createDatabases();
+    views.indexes = createIndexes();
     views.backups = createBackups();
     views.settings = createSettings();
 

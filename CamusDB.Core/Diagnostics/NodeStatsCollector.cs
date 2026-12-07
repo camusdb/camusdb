@@ -13,8 +13,9 @@ using CamusDB.Core.Storage.Kv;
 namespace CamusDB.Core.Diagnostics;
 
 /// <summary>
-/// Builds the node stats answer (<see cref="NodeStats"/>) for the gRPC <c>GetNodeStats</c> call and
-/// <c>GET /v1/admin/stats</c>, so both transports return the same fields from one place.
+/// Builds the node stats answer (<see cref="NodeStats"/>) for the gRPC <c>GetNodeStats</c> call,
+/// <c>GET /v1/admin/stats</c> and the dashboard's <c>GET /v1/dashboard/node-stats</c>, so all three
+/// return the same fields from one place.
 ///
 /// <para><b>Cost.</b> The call is meant to run every minute from several monitors, so nothing here
 /// probes, scans or sleeps beyond two bounded caches. The data volume comes from the engine's shared
@@ -74,7 +75,7 @@ public sealed class NodeStatsCollector
     /// <summary>
     /// Refuses a caller who may not read node stats: with authentication on, anyone who is neither a
     /// superuser nor a holder of <see cref="Privilege.Monitor"/> on <c>*.*</c>. With authentication off
-    /// everyone may, like the dashboard. The single copy of the rule both transports call.
+    /// everyone may, like the dashboard. The single copy of the rule that every surface calls.
     /// </summary>
     public static void EnsureAuthorized(Principal? principal, bool authenticationEnabled)
     {
