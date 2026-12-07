@@ -34,9 +34,11 @@ namespace CamusDB.Core.Catalogs.Meta;
 ///
 /// <para>A lock still contended when the budget runs out is reported as
 /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>: another writer holds the key, or its partition
-/// is briefly unavailable, and nothing is wrong with the store. Any other refusal is unexpected for a
-/// system key and is reported as <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>. Both are thrown
-/// before the caller's commit request.</para>
+/// is briefly unavailable, and nothing is wrong with the store. <c>Aborted</c> is reported with the same
+/// code and is not tried again: Kahuna aborted the caller's transaction, for example because the node of
+/// its coordinator session stopped, and a new transaction can take the lock. Any other refusal is
+/// unexpected for a system key and is reported as <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>.
+/// All of them are thrown before the caller's commit request.</para>
 /// </summary>
 internal static class CatalogKeyLock
 {
@@ -78,6 +80,11 @@ internal static class CatalogKeyLock
             throw new CamusDBException(
                 CamusDBErrorCodes.TransactionMustRetry,
                 $"The {keyKind} key '{key}' is still locked by another transaction after {maxAttempts} attempts ({lockType}); retry the statement");
+
+        if (lockType == KeyValueResponseType.Aborted)
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The lock of {keyKind} key '{key}' was refused because Kahuna aborted the transaction; retry the statement");
 
         throw new CamusDBException(
             CamusDBErrorCodes.SystemSpaceCorrupt,

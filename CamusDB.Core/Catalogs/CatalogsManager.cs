@@ -106,6 +106,9 @@ public sealed class CatalogsManager
     /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsThatClosedAGapForTesting"/>.</summary>
     internal int CheckpointsThatClosedAGapForTesting => checkpoints.CheckpointsThatClosedAGapForTesting;
 
+    /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.LostCheckpointsRepairedForTesting"/>.</summary>
+    internal int LostCheckpointsRepairedForTesting => checkpoints.LostCheckpointsRepairedForTesting;
+
     public CatalogsManager(ILogger<ICamusDB> logger)
     {
         this.logger = logger;
@@ -630,6 +633,13 @@ public sealed class CatalogsManager
     /// </summary>
     public async Task PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
         => await checkpoints.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false);
+
+    /// <summary>
+    /// Writes the full schema of a node whose checkpoint failed every attempt and ends its degraded state; see
+    /// <see cref="SchemaCheckpointWriter.RepairLostCheckpointAsync"/>.
+    /// </summary>
+    internal async Task<bool> RepairLostSchemaCheckpointAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+        => await checkpoints.RepairLostCheckpointAsync(database, cancellationToken).ConfigureAwait(false);
 
     // -----------------------------------------------------------------------
     // Delta application

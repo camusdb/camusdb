@@ -1058,7 +1058,8 @@ public sealed class TestClusterTransactionalDdlFaults
 
         // A degraded schema subsystem refuses the drop after the take-back recorded its intent.
         await leader.DdlGate.EnterAsync("other", null);
-        leader.MarkSchemaSubsystemDegraded();
+        // A version no checkpoint reaches, so the sweep's repair leaves the node degraded.
+        leader.MarkSchemaSubsystemDegraded(long.MaxValue);
         try
         {
             await coordinator.TakeBackIndexAsync(leader, job, index, coordinator.LeaderTerm, cause);

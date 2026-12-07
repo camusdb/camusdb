@@ -604,7 +604,9 @@ public sealed class CommandExecutor : IAsyncDisposable
         // The same sweep also does the work of published change sets that a crash left behind.
         databaseDroper = new(databaseDescriptors, logger, options);
         deferredPurges = new(databaseDroper, sequenceAllocator, logger);
-        coordinatorJobSweeper = new(databaseDescriptors, databaseOpener.ResumeCoordinator, logger, options.CoordinatorJobSweepIntervalMs, changeSetResolver, deferredPurges);
+        // The same sweep repairs the schema checkpoint of a node that could not write it and ends its
+        // degraded state, so the node accepts schema changes again without a restart.
+        coordinatorJobSweeper = new(databaseDescriptors, databaseOpener.ResumeCoordinator, logger, options.CoordinatorJobSweepIntervalMs, changeSetResolver, deferredPurges, catalogs);
         coordinatorJobSweeper.Start();
         databaseCreator = new(logger);
         indexUsage = new Diagnostics.IndexUsageRegistry(options);

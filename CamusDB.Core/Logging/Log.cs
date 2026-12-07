@@ -28,6 +28,12 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Critical, Message = "Schema checkpoint persist exhausted all {MaxAttempts} attempts for database {DbName} version {Version}; marking node degraded and scheduling schema partition step-down")]
     public static partial void LogSchemaCheckpointExhausted(ILogger logger, Exception ex, int maxAttempts, string dbName, long version);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Wrote the full schema checkpoint of database {DbName} at version {Version}, which holds the lost checkpoint of version {LostVersion}; the node accepts schema changes again")]
+    public static partial void LogLostSchemaCheckpointRepaired(ILogger logger, string dbName, long lostVersion, long version);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Repair of the lost schema checkpoint of database {DbName} (version {LostVersion}) failed; the node refuses schema changes until a later attempt succeeds")]
+    public static partial void LogLostSchemaCheckpointRepairFailed(ILogger logger, Exception exception, string dbName, long lostVersion);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "Schema loaded: {Tables} table(s), {Indexes} index object(s)")]
     public static partial void LogSchemaLoaded(ILogger logger, int tables, int indexes);
 

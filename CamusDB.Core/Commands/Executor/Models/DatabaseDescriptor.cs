@@ -228,17 +228,70 @@ public sealed record DatabaseDescriptor : IDisposable
 
     public SemaphoreSlim SystemSchemaSemaphore { get; } = new(1, 1);
 
-    // Set when persist-checkpoint exhausts all retries after a committed DDL.
-    // Gates further DDL proposals on this node until the node recovers via restart-replay.
-    private volatile int _schemaSubsystemDegraded;
+    // The highest schema version whose checkpoint this node failed to write, or 0 when it lost none.
+    private long _lostCheckpointVersion;
 
-    public bool SchemaSubsystemDegraded => _schemaSubsystemDegraded != 0;
+    /// <summary>
+    /// True while this node refuses schema changes because it could not write the checkpoint of a version it
+    /// proposed (<see cref="LostCheckpointVersion"/>). The coordinator job sweep writes the full schema under the
+    /// version key's lock and then clears it (<see cref="TryClearSchemaSubsystemDegraded"/>), and the full
+    /// checkpoint after a log replay clears it at the next open. A node never accepts its own schema changes
+    /// while a version it applied may be missing from the checkpoint.
+    /// </summary>
+    public bool SchemaSubsystemDegraded => Volatile.Read(ref _lostCheckpointVersion) != 0;
 
-    public void MarkSchemaSubsystemDegraded()
-        => Interlocked.Exchange(ref _schemaSubsystemDegraded, 1);
+    /// <summary>The highest schema version whose checkpoint this node failed to write; 0 when it lost none.</summary>
+    internal long LostCheckpointVersion => Volatile.Read(ref _lostCheckpointVersion);
 
+    /// <summary>
+    /// Records that this node failed to write the checkpoint of <paramref name="lostVersion"/>. Keeps the highest
+    /// version marked, so a repair that covers an earlier loss does not clear a later one.
+    /// </summary>
+    public void MarkSchemaSubsystemDegraded(long lostVersion)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(lostVersion, 1);
+
+        long current = Volatile.Read(ref _lostCheckpointVersion);
+
+        while (current < lostVersion)
+        {
+            long seen = Interlocked.CompareExchange(ref _lostCheckpointVersion, lostVersion, current);
+
+            if (seen == current)
+                return;
+
+            current = seen;
+        }
+    }
+
+    /// <summary>
+    /// Clears the degraded state whatever version was lost. Only the full checkpoint after a log replay calls
+    /// it: that checkpoint holds every version the replay reached.
+    /// </summary>
     public void ClearSchemaSubsystemDegraded()
-        => Interlocked.Exchange(ref _schemaSubsystemDegraded, 0);
+        => Interlocked.Exchange(ref _lostCheckpointVersion, 0);
+
+    /// <summary>
+    /// Clears the degraded state when every lost version is at or below <paramref name="persistedThrough"/>, the
+    /// version of a full checkpoint that was committed. A loss marked after that checkpoint read the schema
+    /// stays marked. Returns true when the state was cleared.
+    /// </summary>
+    internal bool TryClearSchemaSubsystemDegraded(long persistedThrough)
+    {
+        long current = Volatile.Read(ref _lostCheckpointVersion);
+
+        while (current != 0 && current <= persistedThrough)
+        {
+            long seen = Interlocked.CompareExchange(ref _lostCheckpointVersion, 0, current);
+
+            if (seen == current)
+                return true;
+
+            current = seen;
+        }
+
+        return false;
+    }
 
     // Step-down is deferred until the in-flight DDL transaction's CommitAsync completes,
     // so the KV commit succeeds before leadership changes (important when schema and KV share a

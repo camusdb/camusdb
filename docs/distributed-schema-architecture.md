@@ -1389,7 +1389,8 @@ and an `Attempts` counter. Three triggers run `ResumeJobsAsync` on the schema le
   the job records on the databases it leads, and a resume of whatever it finds. It backs up the two
   triggers above and is the only retry of a resume that failed on a transient (a peer down during
   the ack wait, a forward cut by the kill of its target). A statement waiting for a job it handed
-  over (`AnswerFromHandedOverJobAsync`) is a fourth caller, for the node that leads again.
+  over (`AnswerFromHandedOverJobAsync`) is a fourth caller, for the node that leads again. Before the
+  leadership check, the same tick repairs the lost checkpoint of a degraded database on any node (§10).
 
 One resume runs at a time per database on a node. The triggers overlap by design, and two resumes
 running together would each pick the same job up, bump its attempts twice and run two backfills over
@@ -2341,9 +2342,22 @@ those of another node run.
     election and takes over.
   - The committed DDL still returns success to the client. The degraded node does not ack any
     *new* version it cannot persist, because it refuses to propose while degraded.
-  - **The degraded node recovers by restart**: a fresh `DatabaseDescriptor` opens non-degraded,
-    replays the committed log from the checkpoint version to the head, and writes the full
-    checkpoint (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
+  - **The degraded node repairs its checkpoint without a restart.** The descriptor keeps the highest
+    version whose checkpoint was lost (`DatabaseDescriptor.LostCheckpointVersion`). On each tick of
+    `CoordinatorJobSweeper`, leader or not, the node takes the version key's lock, reads the persisted
+    version, and writes the whole in-memory schema at the version memory holds
+    (`SchemaCheckpointWriter.RepairLostCheckpointAsync`). After the commit it clears the degraded state,
+    unless a later loss was marked in the meantime (`TryClearSchemaSubsystemDegraded`). The write runs
+    even when the persisted version is already at or above the lost version, because an entry checkpoint
+    writes the version that memory holds when it runs, so a persisted version does not prove that every
+    version below it is on disk. A persisted version above the one in memory means the node has not
+    applied the latest entries yet; the pass writes nothing and the next tick tries again. A repair that
+    fails (the lock is still held, a partition has no leader) is logged and tried again on the next
+    tick. A stall of another node that holds the version key's lock for longer than the checkpoint's
+    attempts last therefore ends the degraded state one tick after the lock is free.
+  - **A restart also ends it**: a fresh `DatabaseDescriptor` opens non-degraded, replays the committed
+    log from the checkpoint version to the head, and writes the full checkpoint
+    (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
   - **The next checkpoint closes the gap.** An entry checkpoint locks the version key and reads
     it before it writes anything (`SchemaCheckpointWriter.PersistedVersionIsBehindAsync`). A
     persisted version below the entry's base version means that the checkpoint of an earlier
@@ -2530,7 +2544,8 @@ on an older layout decode with their own version and read `age` with current vis
   checkpoint version ahead of memory and reloads in place, without a restart, via the open-time,
   miss-triggered, and periodic-sweep probes. A checkpoint that is behind the committed log after
   persist exhaustion is repaired in place by the next checkpoint of a later entry, which writes the
-  whole schema (§10).
+  whole schema, and the degraded node writes the whole schema itself from the coordinator job sweep
+  and accepts schema changes again (§10).
 - **Auto-retry on schema-version conflict.** A DML/read transaction whose pin is invalidated by a
   concurrent `ALTER` is refused with the retryable `CADB0502` (§9); the client replays it. The
   server does not yet replay it transparently against the new version.

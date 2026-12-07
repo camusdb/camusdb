@@ -25,9 +25,9 @@ namespace CamusDB.Core.Catalogs.Meta;
 ///
 /// <para><b>The checkpoint is an optimization, not the source of truth.</b> The committed schema log
 /// is authoritative; the checkpoint exists so a node can open a database without replaying the whole
-/// log. That is why a failed persist is retried and then left for a later checkpoint or a restart to
-/// repair, rather than rolling anything back — the delta is already committed and cannot be
-/// un-committed.</para>
+/// log. That is why a failed persist is retried and then left for a later checkpoint, the coordinator job
+/// sweep (<see cref="RepairLostCheckpointAsync"/>) or a restart to repair, rather than rolling anything
+/// back — the delta is already committed and cannot be un-committed.</para>
 ///
 /// <para><b>A checkpoint never moves the persisted version past a lost entry.</b> A node that loads the
 /// checkpoint skips the log up to its version, so the version must not pass an entry whose objects are not
@@ -75,6 +75,14 @@ internal sealed class SchemaCheckpointWriter
     /// </summary>
     internal int CheckpointsThatClosedAGapForTesting => Volatile.Read(ref checkpointsThatClosedAGap);
 
+    private int lostCheckpointsRepaired;
+
+    /// <summary>
+    /// Test-only. How many times <see cref="RepairLostCheckpointAsync"/> wrote the full schema and ended the
+    /// degraded state of a database on this engine.
+    /// </summary>
+    internal int LostCheckpointsRepairedForTesting => Volatile.Read(ref lostCheckpointsRepaired);
+
     public SchemaCheckpointWriter(ILogger<ICamusDB> logger)
     {
         this.logger = logger;
@@ -93,7 +101,7 @@ internal sealed class SchemaCheckpointWriter
     /// How long a checkpoint starts further attempts after a transient failure. A checkpoint writes through
     /// the partition leaders, and one of them can be a node that died a moment ago: the write fails at once
     /// until the others elect a leader. Attempts that end before the election would mark a healthy node
-    /// degraded, and it refuses schema changes until it restarts.
+    /// degraded, and it refuses schema changes until a later sweep repairs its checkpoint.
     /// </summary>
     private const int TransientPersistWindowMs = 10_000;
 
@@ -144,9 +152,12 @@ internal sealed class SchemaCheckpointWriter
                 // down before CommitAsync would invalidate the in-flight KV transaction.
                 // The next checkpoint of a later entry, on this node or on the next leader, finds the
                 // persisted version behind it and writes the whole schema; a restart replays the log.
+                // The coordinator job sweep repairs this node's checkpoint and ends the degraded state
+                // (RepairLostCheckpointAsync), so a stall that outlasts these attempts does not leave the
+                // node refusing schema changes until it restarts.
                 Log.LogSchemaCheckpointExhausted(logger, ex, attempt, database.Name, entry.ToVersion);
 
-                database.MarkSchemaSubsystemDegraded();
+                database.MarkSchemaSubsystemDegraded(entry.ToVersion);
                 database.RequestDeferredSchemaStepDown();
 
                 return; // swallow: committed log is the source of truth; degraded flag gates future DDL
@@ -263,7 +274,14 @@ internal sealed class SchemaCheckpointWriter
     /// reads its record. An absent key reads as version 0, the version of a database that has persisted no
     /// schema.</para>
     /// </summary>
-    private static async Task<bool> PersistedVersionIsBehindAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry, KvTransaction tx)
+    private static async Task<bool> PersistedVersionIsBehindAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry, KvTransaction tx) =>
+        await LockAndReadPersistedVersionAsync(database, tx).ConfigureAwait(false) < entry.FromVersion;
+
+    /// <summary>
+    /// Locks the version key in <paramref name="tx"/> and reads the latest committed persisted version; see
+    /// <see cref="PersistedVersionIsBehindAsync"/>. An absent key reads as 0.
+    /// </summary>
+    private static async Task<long> LockAndReadPersistedVersionAsync(DatabaseDescriptor database, KvTransaction tx)
     {
         IKahuna kahuna = database.Kahuna.Kahuna;
         string versionKey = MetaKeys.VersionKey(database.Id);
@@ -275,11 +293,96 @@ internal sealed class SchemaCheckpointWriter
             KeyValueDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
         KahunaRetryPolicy.ThrowIfReadRefused(type);
 
-        long persisted = type == KeyValueResponseType.Get && stored?.Value is { Length: > 0 } bytes
+        return type == KeyValueResponseType.Get && stored?.Value is { Length: > 0 } bytes
             ? MetaJsonSerializer.DeserializeCompat(bytes, MetaJsonContext.Default.Int64)
             : 0;
+    }
 
-        return persisted < entry.FromVersion;
+    /// <summary>
+    /// Writes the whole in-memory schema of a node whose checkpoint failed every attempt
+    /// (<see cref="DatabaseDescriptor.SchemaSubsystemDegraded"/>), then ends the degraded state. The coordinator
+    /// job sweep calls it on each tick while the node is degraded, so a node recovers once the cause is gone: a
+    /// stalled node that held the version key's lock runs again, or a partition elects a leader. Returns true
+    /// when the degraded state ended.
+    ///
+    /// <para>The write takes the version key's lock and reads the persisted version first, as an entry
+    /// checkpoint does, so no other checkpoint moves the version until it commits. It writes at the version that
+    /// memory holds, which is at or above the lost version because this node applied the entry before it tried
+    /// its checkpoint. The full write runs even when the persisted version is already at or above the lost
+    /// version: an entry checkpoint writes the version that memory holds when it runs, so a persisted version
+    /// does not prove that the checkpoint of every version below it is on disk.</para>
+    ///
+    /// <para>A persisted version above the one in memory means this node has not applied the latest entries
+    /// yet. The pass writes nothing, because the write would move the version back, and the next tick tries
+    /// again.</para>
+    ///
+    /// <para>A failure (the lock is still held, a partition has no leader) leaves the node degraded and throws;
+    /// the sweep logs it and tries again on its next tick. Runs without the schema lock, like every checkpoint
+    /// (see the class summary).</para>
+    /// </summary>
+    internal async Task<bool> RepairLostCheckpointAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+    {
+        long lostVersion = database.LostCheckpointVersion;
+
+        if (lostVersion == 0)
+            return false;
+
+        if (TestPersistCheckpointException is { } fault)
+            throw fault;
+
+        System.Diagnostics.Debug.Assert(
+            !database.Schema.IsHeldByCurrentFlow,
+            $"RepairLostCheckpointAsync called while Schema lock is held on database '{database.Name}' — no replicated write may run under a schema lock"
+        );
+
+        // Read before the transaction opens: the version the full write stores, and the bound of the clear.
+        long schemaVersion = database.Schema.SchemaVersion;
+
+        if (schemaVersion < lostVersion)
+            return false;
+
+        // Before the transaction opens, never inside it; see PersistSchemaCheckpointAsync.
+        await SchemaHistoryStore.PreloadContentsRetirementHistoriesAsync(database).ConfigureAwait(false);
+
+        // High priority for the reason PersistSchemaCheckpointAsync gives: schema changes of this node wait for it.
+        KvTransaction tx = await database.Transactions.BeginAsync(
+            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite,
+            priority: TransactionPriority.High,
+            cancellationToken: cancellationToken
+        ).ConfigureAwait(false);
+
+        try
+        {
+            long persisted = await LockAndReadPersistedVersionAsync(database, tx).ConfigureAwait(false);
+
+            if (persisted > schemaVersion)
+                return false;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            (IReadOnlyList<ContentsRetirementIntent> retirements, IReadOnlyList<DroppedTableIntent> drops, bool stagedPurge) =
+                await StageFullSchemaAsync(database, tx, schemaVersion, handledEntry: null).ConfigureAwait(false);
+
+            using CancellationTokenSource cts = new(CheckpointCommitTimeout);
+            await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
+
+            database.CompleteContentsRetirements(retirements);
+            database.CompleteDroppedTables(drops);
+
+            if (stagedPurge)
+                database.MarkDeferredPurgesDue();
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+        }
+
+        if (!database.TryClearSchemaSubsystemDegraded(schemaVersion))
+            return false;
+
+        Interlocked.Increment(ref lostCheckpointsRepaired);
+        Log.LogLostSchemaCheckpointRepaired(logger, database.Name, lostVersion, schemaVersion);
+        return true;
     }
 
     /// <summary>True for a <c>DropTable</c> entry whose checkpoint writes a purge record.</summary>

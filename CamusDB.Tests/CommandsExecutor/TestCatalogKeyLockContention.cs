@@ -20,6 +20,7 @@ using CamusDB.Core.Auth;
 using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.Transactions;
+using CamusDB.Tests.Storage;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -35,7 +36,8 @@ namespace CamusDB.Tests.CommandsExecutor;
 ///
 /// <para>A lock that is still held when the budget runs out must surface as the retryable
 /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>, never as
-/// <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>: nothing is wrong with the store.</para>
+/// <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>: nothing is wrong with the store. So must a lock
+/// that Kahuna refuses because it aborted the caller's transaction.</para>
 /// </summary>
 [NonParallelizable]
 internal sealed class TestCatalogKeyLockContention : BaseTest
@@ -177,6 +179,42 @@ internal sealed class TestCatalogKeyLockContention : BaseTest
         finally
         {
             await transactions.RollbackIfNotCompletedAsync(holder);
+        }
+    }
+
+    /// <summary>Answers every exclusive lock with <c>Aborted</c>, as Kahuna does for a transaction it aborted.</summary>
+    private sealed class AbortingLockKahuna(Kahuna.IKahuna inner) : DelegatingKahuna(inner)
+    {
+        public int LockCalls;
+
+        public override Task<(KeyValueResponseType, string, KeyValueDurability, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireExclusiveLock(
+            HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
+            string coordinatorKey = "", TransactionOperationId operationId = default)
+        {
+            Interlocked.Increment(ref LockCalls);
+            return Task.FromResult((KeyValueResponseType.Aborted, key, durability, HLCTimestamp.Zero));
+        }
+    }
+
+    [Test]
+    public async Task MetaWriteReportsALockRefusedForAnAbortedTransactionAsRetryable()
+    {
+        using KvTransactionsManager transactions = NewTransactions();
+        AbortingLockKahuna kahuna = new(TestNode!.Kahuna);
+
+        KvTransaction writer = await transactions.BeginAsync(CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite);
+
+        try
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(
+                () => MetaKeyWriter.WriteMetaKey(kahuna, writer, UniqueMetaKey(), [1]))!;
+
+            Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex.Code, ex.Message);
+            Assert.AreEqual(1, kahuna.LockCalls, "the aborted transaction cannot take the lock, so the lock is not asked again");
+        }
+        finally
+        {
+            await transactions.RollbackIfNotCompletedAsync(writer);
         }
     }
 }

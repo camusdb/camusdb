@@ -37,10 +37,17 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// removes the data of published change sets that their committing node did not finish
 /// (<see cref="DeferredPurgeRunner"/>).</para>
 ///
+/// <para><b>Lost checkpoints.</b> Before the leadership check, the tick repairs the checkpoint of every open
+/// database whose schema subsystem is degraded on this node, leader or not: a degraded node gave up the
+/// leadership and refuses its own schema changes until the repair succeeds
+/// (<see cref="CatalogsManager.RepairLostSchemaCheckpointAsync"/>). A repair that fails is logged and tried
+/// again on the next tick.</para>
+///
 /// <para><b>Shutdown.</b> <see cref="DisposeAsync"/> awaits the loop, so a sweep in progress receives the
 /// loop's token: the leadership check, the read of the job records and the purge scan all wait for a
 /// partition leader, which a node whose peers stopped first never gets. The resolution of a pending change
-/// set and a job that is already being driven take no token and run to their own end.</para>
+/// set and a job that is already being driven take no token and run to their own end, as do the lock wait
+/// (about five seconds) and the commit of a checkpoint repair once its transaction began.</para>
 /// </summary>
 internal sealed class CoordinatorJobSweeper : IAsyncDisposable
 {
@@ -64,6 +71,12 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
     /// </summary>
     private readonly DeferredPurgeRunner? deferredPurges;
 
+    /// <summary>
+    /// Repairs the checkpoint of a degraded database before anything else of the tick. Null on an engine built
+    /// without one.
+    /// </summary>
+    private readonly CatalogsManager? catalogs;
+
     private readonly CancellationTokenSource cts = new();
 
     private Task? loop;
@@ -74,7 +87,8 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
         ILogger<ICamusDB> logger,
         int intervalMs,
         Catalogs.Transactional.PendingChangeSetResolver? changeSetResolver = null,
-        DeferredPurgeRunner? deferredPurges = null)
+        DeferredPurgeRunner? deferredPurges = null,
+        CatalogsManager? catalogs = null)
     {
         this.databaseDescriptors = databaseDescriptors;
         this.coordinator = coordinator;
@@ -82,6 +96,7 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
         this.intervalMs = intervalMs;
         this.changeSetResolver = changeSetResolver;
         this.deferredPurges = deferredPurges;
+        this.catalogs = catalogs;
     }
 
     /// <summary>Number of sweeps that ran to the end, for diagnostics and tests.</summary>
@@ -151,6 +166,9 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
             if (descriptor.IsDropped)
                 continue;
 
+            if (catalogs is not null && descriptor.SchemaSubsystemDegraded)
+                await RepairLostCheckpointAsync(descriptor, ct).ConfigureAwait(false);
+
             try
             {
                 if (!await descriptor.Kahuna.AmISchemaLeaderAsync(descriptor.Id, ct).ConfigureAwait(false))
@@ -184,6 +202,31 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
 
         Interlocked.Increment(ref SweepCount);
         return swept;
+    }
+
+    /// <summary>
+    /// One attempt to repair the lost checkpoint of <paramref name="descriptor"/>. A failure is logged and
+    /// leaves the database degraded for the next tick; it does not stop the rest of the tick.
+    /// </summary>
+    private async Task RepairLostCheckpointAsync(DatabaseDescriptor descriptor, CancellationToken ct)
+    {
+        try
+        {
+            await catalogs!.RepairLostSchemaCheckpointAsync(descriptor, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ObjectDisposedException)
+        {
+            // Idle eviction or a drop released the descriptor; the next open replays the log and writes the
+            // full checkpoint.
+        }
+        catch (Exception ex)
+        {
+            Log.LogLostSchemaCheckpointRepairFailed(logger, ex, descriptor.Name, descriptor.LostCheckpointVersion);
+        }
     }
 
     /// <summary>1 once <see cref="DisposeAsync"/> ran; a second call returns at once.</summary>

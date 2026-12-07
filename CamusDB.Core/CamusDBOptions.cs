@@ -562,9 +562,12 @@ public sealed record CamusDBOptions
     /// trigger. Each tick, on every open database this node leads, the sweep reads the job records
     /// (one small KV scan per database) and drives any job that no statement is driving here, so an
     /// interrupted change completes within a tick of becoming resumable instead of waiting for the next
-    /// leadership change. A failed attempt is retried with a backoff that doubles per attempt. A value
-    /// <c>&lt;= 0</c> disables the sweep (used by tests that drive it by hand). Runs in both modes.
-    /// Default is 10 seconds.
+    /// leadership change. A failed attempt is retried with a backoff that doubles per attempt. The same
+    /// tick, on every open database whose schema checkpoint this node could not write, writes the full
+    /// schema and ends the degraded state that refuses the node's schema changes, so the interval also
+    /// bounds how long such a node waits after the cause is gone. A value <c>&lt;= 0</c> disables the
+    /// sweep (used by tests that drive it by hand); a degraded node then recovers only at a restart.
+    /// Runs in both modes. Default is 10 seconds.
     /// </summary>
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
     public int CoordinatorJobSweepIntervalMs { get; init; } = 10_000;

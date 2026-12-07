@@ -245,7 +245,8 @@ internal abstract class StagedIndexLifecycleScenarios : SharedNodeBaseTest
         executor.TestInterceptAfterBackfillCheckpoint = () =>
         {
             indexId = Index(database, "items_val")!.KvId;
-            database.MarkSchemaSubsystemDegraded();
+            // A version no checkpoint reaches, so the sweep's repair leaves the node degraded.
+            database.MarkSchemaSubsystemDegraded(long.MaxValue);
             return Task.CompletedTask;
         };
 
