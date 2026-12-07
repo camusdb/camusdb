@@ -114,6 +114,77 @@ public sealed class TestDatePatternFunctions : SharedNodeBaseTest
     }
 
     [Test]
+    public async Task ToChar_TranslationModePrintsUnpaddedNames()
+    {
+        (DatabaseDescriptor database, CommandExecutor executor) = await SetupEvents();
+
+        List<QueryResultRow> rows = await Query(executor, database,
+            "SELECT to_char(created, 'TMDay DD TMMonth YYYY') AS label FROM events ORDER BY id");
+
+        Assert.AreEqual(
+            new[] { "Sunday 16 June 2024", "Monday 17 June 2024", "Sunday 31 December 2023" },
+            rows.Select(r => r.Row["label"].StrValue).ToArray());
+
+        List<QueryResultRow> parsed = await Query(executor, database,
+            "SELECT id FROM events WHERE day = to_date('Monday 17 June 2024', 'TMDay DD TMMonth YYYY')");
+        Assert.AreEqual(new[] { 2L }, parsed.Select(r => r.Row["id"].LongValue).ToArray());
+    }
+
+    [Test]
+    public async Task ToChar_OrdinalSuffixIsAnError()
+    {
+        (DatabaseDescriptor database, CommandExecutor executor) = await SetupEvents();
+
+        CamusDBException ex = await AssertQueryThrows(executor, database,
+            "SELECT to_char(created, 'YYYY-MM-DDTHH24:MI:SS') FROM events");
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
+        StringAssert.Contains("'TH' at position 11, right after 'DD'", ex.Message);
+
+        CamusDBException parse = await AssertQueryThrows(executor, database,
+            "SELECT to_timestamp('2024-06-16T10:30:45', 'YYYY-MM-DDTHH24:MI:SS')");
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, parse.Code);
+
+        List<QueryResultRow> rows = await Query(executor, database,
+            "SELECT to_char(created, 'YYYY-MM-DD\"T\"HH24:MI:SS') AS iso FROM events WHERE id = 1");
+        Assert.AreEqual("2024-06-16T10:30:45", rows[0].Row["iso"].StrValue);
+    }
+
+    [Test]
+    public async Task ToChar_PrintsTheOtherPostgreSqlCodes()
+    {
+        (DatabaseDescriptor database, CommandExecutor executor) = await SetupEvents();
+
+        List<QueryResultRow> rows = await Query(executor, database,
+            "SELECT to_char(created, 'CC Y,YYY J RM W SSSS FF3 A.M. AD TZH:TZM') AS label FROM events WHERE id = 1");
+        Assert.AreEqual("21 2,024 2460478 VI   3 37845 123 A.M. AD +00:00", rows[0].Row["label"].StrValue);
+
+        Assert.AreEqual("+05:30", (await Scalar(executor, database, "to_char('2026-03-15T20:10:00Z', 'TZH:TZM', 'Asia/Kolkata')")).StrValue);
+        Assert.AreEqual("-03 30", (await Scalar(executor, database, "to_char('2026-01-15T12:00:00Z', 'TZH TZM', 'America/St_Johns')")).StrValue);
+
+        // The Julian day and the seconds past midnight read back to the instant of row 1, to the second.
+        List<QueryResultRow> parsed = await Query(executor, database,
+            "SELECT id FROM events WHERE created >= to_timestamp('2460478 37845', 'J SSSS') " +
+            "AND created < to_timestamp('2460478 37846', 'J SSSS') ORDER BY id");
+        Assert.AreEqual(1, parsed.Count);
+        Assert.AreEqual(1, parsed[0].Row["id"].LongValue);
+
+        List<QueryResultRow> byRoman = await Query(executor, database,
+            "SELECT id FROM events WHERE day = to_date('XII 31 2023', 'RM DD YYYY')");
+        Assert.AreEqual(1, byRoman.Count);
+        Assert.AreEqual(3, byRoman[0].Row["id"].LongValue);
+    }
+
+    [Test]
+    public async Task ToChar_SpellModeSuffixIsAnError()
+    {
+        (DatabaseDescriptor database, CommandExecutor executor) = await SetupEvents();
+
+        CamusDBException ex = await AssertQueryThrows(executor, database, "SELECT to_char(created, 'DDSP') FROM events");
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
+        StringAssert.Contains("'SP' at position 3, right after 'DD', is the PostgreSQL spell-mode suffix", ex.Message);
+    }
+
+    [Test]
     public async Task DateFormat_InAProjection()
     {
         (DatabaseDescriptor database, CommandExecutor executor) = await SetupEvents();
