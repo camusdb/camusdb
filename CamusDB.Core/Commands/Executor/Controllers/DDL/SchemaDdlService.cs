@@ -1326,9 +1326,9 @@ internal sealed partial class SchemaDdlService
 
             database.Cache?.InvalidateByTableId(database.Id, gated.Id);
 
-            // The step to Public evicted the table's descriptor. Opened again here, so a reader of the
-            // descriptor cache, such as the statistics and the planners, finds it with the new index.
-            await context.TableOpener.Open(database, gated.Name).ConfigureAwait(false);
+            // The step to Public evicted the table's descriptor, so a reader of the descriptor cache, such
+            // as the statistics and the planners, would not find it.
+            await ReloadDescriptorAfterChangeAsync(database, gated.Name, "CREATE INDEX").ConfigureAwait(false);
 
             return true;
         }
@@ -1676,7 +1676,9 @@ internal sealed partial class SchemaDdlService
 
         return RunOwnedStagedChangeAsync(database, overlay, table, "CREATE INDEX", async () =>
         {
-            TableDescriptor shared = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
+            // Under the gate, which the statement entered with its private schema, where no change set is
+            // pending. The shared one can have one, and the publish of that change set needs the gate.
+            TableDescriptor shared = await context.TableOpener.Open(database, ticket.TableName, waitForPendingChangeSet: false).ConfigureAwait(false);
 
             if (BuildStagedIndexInfo(shared, ticket, options) is not { } indexInfo)
                 return null;
@@ -1842,13 +1844,21 @@ internal sealed partial class SchemaDdlService
     /// index the engine built for it from inside its own staged job, which holds the table
     /// (<see cref="DropIndexWithinGateAsync"/>). Every other caller entered the gate for the table, and
     /// entering waits for every hold on it, so a hold seen here is the caller's own.</para>
+    ///
+    /// <para><b>No wait for a committing transaction's change set.</b> The publish of a pending change set
+    /// needs the DDL gate this holds. The open before the drop refuses the statement with the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/> when one changes the table, which is rare once
+    /// the gate entry waited for it, and the statement has changed nothing then. The open after the drop
+    /// is best effort (<see cref="ReloadDescriptorAfterChangeAsync"/>): the index is gone by then, and a
+    /// refusal would tell the client that it is not. The drop releases the gate between its steps, so a
+    /// change set can be announced on the table before that open.</para>
     /// </summary>
     private async Task<bool> DropIndexStagedWithinGateAsync(DatabaseDescriptor database, AlterIndexTicket ticket, string expectedTableId)
     {
         TableDescriptor table;
         try
         {
-            table = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
+            table = await context.TableOpener.Open(database, ticket.TableName, waitForPendingChangeSet: false).ConfigureAwait(false);
         }
         catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.TableDoesntExist && ticket.IfExists)
         {
@@ -1886,12 +1896,41 @@ internal sealed partial class SchemaDdlService
 
         database.Cache?.InvalidateByTableId(database.Id, table.Id);
 
-        // The deltas evicted the table's descriptor. Opened again here, so a reader of the descriptor
-        // cache, such as the statistics and the planners, finds it without the index.
-        if (catalogs.TableExists(database, table.Name))
-            await context.TableOpener.Open(database, table.Name).ConfigureAwait(false);
+        // The deltas evicted the table's descriptor, so a reader of the descriptor cache, such as the
+        // statistics and the planners, would not find it.
+        await ReloadDescriptorAfterChangeAsync(database, table.Name, "DROP INDEX").ConfigureAwait(false);
 
         return true;
+    }
+
+    /// <summary>
+    /// Loads the descriptor of <paramref name="tableName"/> again after <paramref name="statement"/> changed
+    /// the table, so that a reader of the descriptor cache finds it. The caller holds the DDL gate.
+    ///
+    /// <para><b>Best effort.</b> The change has taken effect when this runs. A retryable refusal here would
+    /// tell the client that nothing happened, and a client that does not retry would believe it still has
+    /// what it dropped. So the open never waits and never fails the statement. A staged change releases the
+    /// gate between its steps, and the change set of a committing transaction can be announced on the table
+    /// meanwhile. The publish of that change set needs the gate this holds, so the open does not wait for it
+    /// and leaves the descriptor to the first statement after the publish. On a node whose schema is
+    /// catching up, the first statement after the catch-up loads it.</para>
+    /// </summary>
+    private async Task ReloadDescriptorAfterChangeAsync(DatabaseDescriptor database, string tableName, string statement)
+    {
+        if (!catalogs.TableExists(database, tableName))
+            return;
+
+        try
+        {
+            await context.TableOpener.Open(database, tableName, waitForPendingChangeSet: false).ConfigureAwait(false);
+        }
+        catch (CamusDBException ex) when (ex.Code is CamusDBErrorCodes.TransactionMustRetry or CamusDBErrorCodes.SchemaCatchingUp)
+        {
+            if (context.Logger.IsEnabled(LogLevel.Debug))
+                context.Logger.LogDebug(
+                    "The descriptor of table {Table} of database {Database} was not loaded again after {Statement}: {Reason}",
+                    tableName, database.Name, statement, ex.Message);
+        }
     }
 
     /// <summary>
@@ -1919,7 +1958,9 @@ internal sealed partial class SchemaDdlService
         if (!catalogs.TableExists(database, tableName))
             return;
 
-        TableDescriptor table = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
+        // The caller can be a job of the constraint, which took the gate again after its validation without
+        // the wait for a change set that the gate entry does.
+        TableDescriptor table = await context.TableOpener.Open(database, tableName, waitForPendingChangeSet: false).ConfigureAwait(false);
         if (!table.AllIndexes.ContainsKey(indexName))
             return;
 

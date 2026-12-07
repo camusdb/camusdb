@@ -1008,7 +1008,7 @@ public sealed record DatabaseDescriptor : IDisposable
         this.tableDescriptors = tableDescriptors;
         Ancestors = ancestors ?? [];
         SnapshotProtection = snapshotProtection;
-        DdlGate = new SchemaDdlGate(name);
+        DdlGate = new SchemaDdlGate(this);
     }
 
     public void SetSchemaReplicationSubscription(IDisposable subscription)

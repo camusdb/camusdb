@@ -356,6 +356,20 @@ matter:
   build an index that its client was told does not exist.
 - **An idle database is not evicted under a staged change.** The evictor reads the table holds
   besides the semaphore, because a job that a resume drives holds no reference to the descriptor.
+- **No wait for a committing transaction's change set under the semaphore.** The publish and the
+  abort of a pending change set take the semaphore of the node that decides and of the schema leader,
+  and the resolver decides on the schema leader under the same semaphore (§9.2, "Commit"). A statement
+  that waited for a change set while it held the semaphore stopped the publish it waited for, and the
+  resolver behind it, until its own wait gave up after the resolver delay plus 15 seconds. So
+  `EnterAsync` also waits, with the semaphore released, while a pending change set changes one of the
+  named tables (`PendingChangeSetWait`), and gives up with the retryable `CADB0504` at the same
+  deadline. On the schema leader no change set can be announced while a flow holds the semaphore, so
+  a statement that got in finds none. A flow that holds the semaphore and opens a table of a pending
+  change set anyway is refused at once with `CADB0504` (`TableOpener.Open(…, waitForPendingChangeSet:
+  false)`). This covers a staged change that took the gate back between its steps, and a staged step
+  of a transaction, whose gate entry read the private schema. The open that loads the table's
+  descriptor again after a staged `CREATE INDEX` or `DROP INDEX` finished is best effort. The change
+  took effect by then, and a refusal would tell the client that it had not.
 
 The gate is observable: the leader logs `DDL on table X of database D waits for the staged change
 to index 'ix' in progress on that table` (Information) when a statement waits for a hold, and
@@ -1963,7 +1977,8 @@ needs `ALTER` on the child and `SELECT` on the parent, and the `SELECT` was chec
    that planned against the old shape is refused at its commit, and the node reports the commits in
    flight that wrote one of them as a fence on those tables until they ended (§6.2). A new statement that
    opens an affected table waits in `TableOpener` until the change set is published or aborted, then
-   resolves the name again. The commit goes on only when **every live node** reported the pending entry
+   resolves the name again. A DDL statement waits at the DDL gate instead, before it takes the
+   semaphore that the publish needs (§4.1). The commit goes on only when **every live node** reported the pending entry
    applied and no fence on an affected table, with no quorum backstop (§6.3). A change set with no
    affected table (views, sequences, functions, tables the transaction created) needs the entry applied
    only: a commit with no outcome on some table of the database does not concern it. A node that does not
@@ -2278,7 +2293,9 @@ node that hold it, whoever waits, also when it stood in line before they got the
 statement of a node stands in line like a transaction while a transaction holds the lock. The background attempts that do not wait (`TryAcquireAsync`: the resume of a
 staged job, and the rollback of a transaction that lost the lock) ask at once and do not stand in line.
 
-Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. A lost lock costs
+Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. No flow waits for a
+pending change set while it holds the DDL gate semaphore, because the publish and the abort take it
+(§4.1). A lost lock costs
 serialization only: the base-version check of the pending entry still refuses a change set whose base
 moved, with `CADB0502`, and the next holder of the lock removes the elements that the transaction staged
 on shared tables (see "A transaction that lost the DDL lock" under the staged changes).
@@ -2291,7 +2308,10 @@ that works on a job it read before the owner's commit, a branch during a commit,
 off, a removal slower than the commit, and the sharing of unchanged tables),
 `TestStagedElementsAfterALostDdlLock` (single node: an element staged by a transaction that lost the DDL
 lock, the same element added by another transaction or by a statement outside one, and a staging
-statement or step of a transaction without the lock), `TestTransactionalDdlObjects`
+statement or step of a transaction without the lock), `TestSchemaStatementBesideCommittingChangeSet`
+(single node: a staged `CREATE INDEX` or `DROP INDEX` with no DDL lock beside a transaction that commits
+a change of the same table, before the statement enters the gate and after the last step of a drop),
+`TestTransactionalDdlObjects`
 (single node: each kind of object with commit and rollback, the isolation of functions and compiled code,
 the counters of sequences, the recovery of pending objects, what a dump reads, and the refusals of
 autocommit inside a transaction) and
@@ -2492,6 +2512,10 @@ on an older layout decode with their own version and read `age` with current vis
     runs under it** (§4.1). A staged change holds its table instead; a DDL that names a table enters
     the gate for that table. A new long-running phase inside a DDL statement must release the
     semaphore and hold the table, never hold the semaphore across rows.
+13. **No flow waits for a pending change set while it holds the DDL gate's semaphore** (§4.1). The
+    publish, the abort and the resolver of the change set need that semaphore. A table open under the
+    gate passes `waitForPendingChangeSet: false`, and an open after a change that took effect is best
+    effort.
 
 ---
 
