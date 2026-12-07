@@ -104,6 +104,8 @@ TTypeNumeric    (N|n)(U|u)(M|m)(E|e)(R|r)(I|i)(C|c)
 TTypeDecimal    (D|d)(E|e)(C|c)(I|i)(M|m)(A|a)(L|l)
 TTypeArray      (A|a)(R|r)(R|r)(A|a)(Y|y)
 TInterval       (I|i)(N|n)(T|t)(E|e)(R|r)(V|v)(A|a)(L|l)
+TTrim           (T|t)(R|r)(I|i)(M|m)
+TTrimSide       (B|b)(O|o)(T|t)(H|h)|(L|l)(E|e)(A|a)(D|d)(I|i)(N|n)(G|g)|(T|t)(R|r)(A|a)(I|i)(L|l)(I|i)(N|n)(G|g)
 TCast           (C|c)(A|a)(S|s)(T|t)
 TCase           (C|c)(A|a)(S|s)(E|e)
 TWhen           (W|w)(H|h)(E|e)(N|n)
@@ -470,6 +472,12 @@ TSequence       (S|s)(E|e)(Q|q)(U|u)(E|e)(N|n)(C|c)(E|e)
    an identifier, so a column named interval keeps working, as in PostgreSQL. The trailing context makes
    this rule longer than {Identifier}, so it wins. */
 {TInterval}/[ \t\r\n]*['0-9@] { return (int)Token.TINTERVAL; }
+
+/* TRIM(BOTH, TRIM(LEADING and TRIM(TRAILING open the SQL-standard form TRIM(BOTH 'x' FROM s), as one token.
+   The three words are not reserved: they are read as the side only right after TRIM( and only when a value
+   or FROM follows, so trim(leading) on a column named leading keeps working. The rule also matches the
+   first character of what follows, to know that the word ends there; ReadTrimSide gives that character back. */
+{TTrim}[ \t\r\n]*\([ \t\r\n]*({TTrimSide})([ \t\r\n]*['\"@(]|[ \t\r\n]+[a-zA-Z_0-9`]) { return ReadTrimSide(); }
 
 {TCast} { return (int)Token.TCAST; }
 

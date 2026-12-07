@@ -75,6 +75,7 @@ values, both must have the same type: `contains(bytes, string)` is an error. To 
 | `strpos(x, part)` | `int64` | The 1-based position of the first `part` in `x`, or `0`. An empty `part` gives `1`. |
 | `position(part IN x)` | `int64` | The SQL-standard form of `strpos(x, part)`. |
 | `trim(x [, set])`, `ltrim`, `rtrim` | `bytes` | With `set`, remove each byte in `set`. If `set` is omitted, remove `0x00` bytes. |
+| `TRIM([BOTH \| LEADING \| TRAILING] [set] FROM x)` | `bytes` | The SQL-standard form of `trim`, `ltrim` and `rtrim`. See [The SQL-standard `TRIM` form](sql-expression-syntax.md#the-sql-standard-trim-form). |
 | `starts_with(x, part)`, `ends_with`, `contains` | `bool` | |
 
 ```sql
@@ -83,6 +84,7 @@ SELECT position(X'03' IN X'010203');          -- 3
 SELECT trim(X'0000410000');                   -- X'41'
 SELECT trim(X'0102030201', X'0102');          -- X'03'
 SELECT trim('xyaxy', 'yx');                   -- a
+SELECT TRIM(LEADING X'00' FROM X'000041');    -- X'41'
 ```
 
 `substring` and the trims return the type of their first argument. The query planner knows the result

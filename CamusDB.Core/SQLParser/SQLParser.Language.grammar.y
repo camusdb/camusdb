@@ -70,6 +70,9 @@
 %nonassoc TIDENTIFIER
 
 %token TBYTESLIT LBRACKET RBRACKET TMOD TCOLONCOLON TINTERVAL
+/* The opening TRIM(BOTH, TRIM(LEADING or TRIM(TRAILING of the SQL-standard TRIM form. Its value is the side
+   in lowercase. The lexer returns it only when a value or FROM follows the side word. */
+%token TTRIM_SPEC
 %token TDIGIT TFLOAT TSTRING TIDENTIFIER TPLACEHOLDER LPAREN RPAREN TCOMMA TMULT TADD TMINUS TDIV TSELECT TFROM TWHERE 
 %token TEQUALS TNOTEQUALS TLESSTHAN TGREATERTHAN TLESSTHANEQUALS TGREATERTHANEQUALS TAND TOR TORDER TBY TASC TDESC
 %token TTRUE TFALSE TUPDATE TSET TDELETE TINSERT TINTO TVALUES TCREATE TTABLE TNOT TNULL
@@ -2171,7 +2174,8 @@ expr       : equals_expr { $$.n = $1.n; }
            | fcall_expr { $$.n = $1.n; }
            | window_call_expr { $$.n = $1.n; }
            | cast_expr { $$.n = $1.n; }
-           | extract_expr { $$.n = $1.n; }
+           | from_argument_expr { $$.n = $1.n; }
+           | trim_expr { $$.n = $1.n; }
            | position_expr { $$.n = $1.n; }
            | case_expr { $$.n = $1.n; }
            | projection_all { $$.n = $1.n; }
@@ -2490,13 +2494,21 @@ window_frame_bound : TIDENTIFIER TIDENTIFIER { $$.n = WindowAst.Bound($1.s, $2.s
                    | string TIDENTIFIER { $$.n = WindowAst.OffsetBound($1.n, $2.s); }
                    ;
 
-/* EXTRACT(field FROM x) and EXTRACT('field' FROM x). EXTRACT is matched as a plain identifier, not a
-   keyword, so a table or column named extract keeps working; the FROM inside the parentheses is what
-   tells this form apart from an ordinary call. ExtractCall checks the name and builds the same call
-   node as extract('field', x). */
-extract_expr : identifier LPAREN identifier TFROM condition RPAREN { $$.n = ExtractCall.Build($1.n, $3.n.yytext, $5.n); }
-             | identifier LPAREN string TFROM condition RPAREN { $$.n = ExtractCall.Build($1.n, SqlStringLiteral.Decode($3.n.yytext ?? ""), $5.n); }
-             ;
+/* name(x FROM y) and name(FROM y): EXTRACT(field FROM x), EXTRACT('field' FROM x), TRIM('x' FROM s) and
+   TRIM(FROM s). Neither EXTRACT nor TRIM is a keyword, so a table or column with either name keeps
+   working; the FROM inside the parentheses is what tells this form apart from an ordinary call.
+   FromArgumentCall checks the name: EXTRACT builds the call extract('field', x) and TRIM builds trim(s, 'x').
+   The first operand is any expression, so TRIM takes a column or a parameter as its characters. */
+from_argument_expr : identifier LPAREN condition TFROM condition RPAREN { $$.n = FromArgumentCall($1.n, $3.n, $5.n); }
+                   | identifier LPAREN TFROM condition RPAREN { $$.n = FromArgumentCall($1.n, null, $4.n); }
+                   ;
+
+/* TRIM(BOTH 'x' FROM s), TRIM(LEADING FROM s) and the other SQL-standard forms that name a side. TTRIM_SPEC
+   is the whole opening TRIM(BOTH, TRIM(LEADING or TRIM(TRAILING, and its value is the side. TrimCall builds
+   the call trim, ltrim or rtrim, so TRIM(LEADING 'x' FROM s) is ltrim(s, 'x'). */
+trim_expr : TTRIM_SPEC condition TFROM condition RPAREN { $$.n = TrimCall.Build($1.s, $2.n, $4.n); }
+          | TTRIM_SPEC TFROM condition RPAREN { $$.n = TrimCall.Build($1.s, null, $3.n); }
+          ;
 
 /* POSITION(needle IN haystack). POSITION is matched as a plain identifier, not a keyword, for the same
    reason as EXTRACT; PositionCall checks the name and builds the call strpos(haystack, needle).
@@ -2577,7 +2589,7 @@ simple_expr : any_identifier { $$.n = $1.n; $$.s = $1.s; }
 
 /* JSONB '{"a": 1}' (also JSON '…'): the PostgreSQL typed literal for a type whose name is a plain
    identifier. It builds the same ExprCast node as '…'::jsonb, so the text is parsed by the cast. */
-identifier_typed_literal : TIDENTIFIER string { $$.n = new(NodeType.ExprCast, $2.n, TypeFromWord($1.s), null, null, null, null, null, null); }
+identifier_typed_literal : TIDENTIFIER string { $$.n = IdentifierTypedLiteral($1.s, $2.n); }
                          ;
 
 /* INTERVAL '1 day 2 hours' (PostgreSQL), INTERVAL '3' HOUR (SQL standard) and INTERVAL 3 HOUR (MySQL).

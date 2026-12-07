@@ -644,6 +644,47 @@ internal partial class sqlParser
     }
 
     /// <summary>
+    /// The typed literal <c>word '…'</c>, such as <c>JSONB '{"a": 1}'</c>: a cast of the text to the type
+    /// that <see cref="TypeFromWord"/> names. BOTH, LEADING and TRAILING get their own error. The lexer
+    /// reads them as the side of TRIM only right after <c>TRIM(</c>, so here the TRIM form was written
+    /// in a way the lexer does not read, such as with a comment between TRIM and its parenthesis, or
+    /// outside TRIM. A message about column types would hide that.
+    /// </summary>
+    private static NodeAst IdentifierTypedLiteral(string? word, NodeAst text)
+    {
+        if (TrimCall.IsSide(word))
+        {
+            string side = word!.ToUpperInvariant();
+            throw new CamusDBException(
+                CamusDBErrorCodes.SqlSyntaxError,
+                $"{side} is valid only right after TRIM(, as in TRIM({side} 'x' FROM value). " +
+                $"The same call is {TrimCall.FunctionFor(word)}(value, 'x')");
+        }
+
+        return new NodeAst(NodeType.ExprCast, text, TypeFromWord(word), null, null, null, null, null, null);
+    }
+
+    /// <summary>
+    /// Builds the call for <c>name(first FROM source)</c> and <c>name(FROM source)</c>. Two functions take
+    /// this form: EXTRACT, whose first operand is a field name (<see cref="ExtractCall"/>), and TRIM, whose
+    /// first operand is the set of characters to remove from both sides (<see cref="TrimCall"/>). Neither
+    /// name is a keyword, so the grammar rule matches any name and every other name is refused here.
+    /// </summary>
+    private static NodeAst FromArgumentCall(NodeAst name, NodeAst? first, NodeAst source)
+    {
+        if (string.Equals(name.yytext, ExtractCall.FunctionName, StringComparison.OrdinalIgnoreCase))
+            return ExtractCall.Build(name, first, source);
+
+        if (string.Equals(name.yytext, TrimCall.FunctionName, StringComparison.OrdinalIgnoreCase))
+            return TrimCall.Build(null, first, source);
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.SqlSyntaxError,
+            $"FROM is not valid in the arguments of '{name.yytext}'. Only EXTRACT(field FROM value) " +
+            "and TRIM([BOTH | LEADING | TRAILING] [characters] FROM value) take this form");
+    }
+
+    /// <summary>
     /// The type node of the interval type: an <see cref="NodeType.Identifier"/> node, the node that
     /// <c>CAST(x AS interval)</c> builds. An interval is an expression value only, so there is no type
     /// token, and <see cref="TypeFromWord"/> refuses the word for a column.
