@@ -43,6 +43,12 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// (<see cref="CatalogsManager.RepairLostSchemaCheckpointAsync"/>). A repair that fails is logged and tried
 /// again on the next tick.</para>
 ///
+/// <para><b>Checkpoint behind the leader.</b> On a database this node leads, the tick first compares the stored
+/// schema checkpoint version with the version this node applied, and writes the full schema when the stored one
+/// is below it (<see cref="CatalogsManager.CatchUpSchemaCheckpointAsync"/>). That is the checkpoint of an entry
+/// whose proposer stopped after the commit. No other node writes it, and a node that missed the entry cannot
+/// repair until it exists. One KV read per tick when the checkpoint is current.</para>
+///
 /// <para><b>Shutdown.</b> <see cref="DisposeAsync"/> awaits the loop, so a sweep in progress receives the
 /// loop's token: the leadership check, the read of the job records and the purge scan all wait for a
 /// partition leader, which a node whose peers stopped first never gets. The resolution of a pending change
@@ -174,6 +180,9 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
                 if (!await descriptor.Kahuna.AmISchemaLeaderAsync(descriptor.Id, ct).ConfigureAwait(false))
                     continue;
 
+                if (catalogs is not null)
+                    await CatchUpCheckpointAsync(descriptor, ct).ConfigureAwait(false);
+
                 if (changeSetResolver is not null)
                     await changeSetResolver.ResolveAsync(descriptor).ConfigureAwait(false);
 
@@ -226,6 +235,31 @@ internal sealed class CoordinatorJobSweeper : IAsyncDisposable
         catch (Exception ex)
         {
             Log.LogLostSchemaCheckpointRepairFailed(logger, ex, descriptor.Name, descriptor.LostCheckpointVersion);
+        }
+    }
+
+    /// <summary>
+    /// One attempt to bring the checkpoint of <paramref name="descriptor"/>, which this node leads, up to the
+    /// version this node applied. A failure is logged and tried again on the next tick; it does not stop the
+    /// rest of the tick.
+    /// </summary>
+    private async Task CatchUpCheckpointAsync(DatabaseDescriptor descriptor, CancellationToken ct)
+    {
+        try
+        {
+            await catalogs!.CatchUpSchemaCheckpointAsync(descriptor, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ObjectDisposedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.LogSchemaCheckpointCatchUpFailed(logger, ex, descriptor.Name);
         }
     }
 

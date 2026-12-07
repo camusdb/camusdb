@@ -40,7 +40,8 @@ namespace CamusDB.Core.Catalogs;
 ///
 /// Restart-replay durability: <see cref="OnSchemaRestoreFinishedAsync"/> re-persists the
 /// KV checkpoint after WAL replay so a node whose checkpoint was behind (e.g. after
-/// checkpoint-persist exhaustion during a prior run) recovers without manual intervention. The callback reaches <see cref="OnSchemaRestoreFinishedAsync"/>
+/// checkpoint-persist exhaustion during a prior run) recovers without manual intervention. It never moves
+/// the stored version back: a replay that ends below it installs the stored checkpoint instead. The callback reaches <see cref="OnSchemaRestoreFinishedAsync"/>
 /// via <see cref="EmbeddedKahuna.RegisterSchemaApply"/>'s late-subscriber buffer: Raft WAL restore
 /// fires <c>OnLogRestored</c>/<c>OnRestoreFinished</c> during <c>StartAsync</c> before any
 /// <c>OpenDatabase</c> subscriber exists; <see cref="EmbeddedKahuna"/> buffers those entries and
@@ -147,6 +148,19 @@ public sealed class SchemaReplicator
                     // stopped before the purge ended. Only the node that wrote it knew; the next purge
                     // run of this node looks for it.
                     database.MarkDeferredPurgesDue();
+
+                    // The previous leader can have stopped between the commit of an entry and its checkpoint,
+                    // and no other node writes that checkpoint. A node that missed the entry repairs only from
+                    // the checkpoint, and until it does no later schema change can be proposed. When this node
+                    // has not applied the inherited entries yet, the coordinator job sweep does it later.
+                    try
+                    {
+                        await catalogs.CatchUpSchemaCheckpointAsync(database, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception catchUpEx)
+                    {
+                        Log.LogSchemaCheckpointCatchUpFailed(logger, catchUpEx, database.Name);
+                    }
 
                     try
                     {
@@ -620,9 +634,14 @@ public sealed class SchemaReplicator
     /// (delivered either in real-time during startup if the subscription was registered before
     /// <c>OnRestoreFinished</c> fired, or via the late-subscriber buffer in
     /// <see cref="EmbeddedKahuna.RegisterSchemaApply"/> otherwise). Re-persists the full
-    /// in-memory schema to bring the KV checkpoint up to the committed WAL head, then clears
+    /// in-memory schema to bring the KV checkpoint up to the version the replay reached, then clears
     /// <see cref="DatabaseDescriptor.SchemaSubsystemDegraded"/> so nodes that degraded due to
     /// checkpoint-persist exhaustion recover on the next open without manual intervention.
+    ///
+    /// <para>The replay reaches only what this node's own log holds. When the stored checkpoint is ahead of it,
+    /// because entries were committed while the node was down, the write is skipped
+    /// (<see cref="CatalogsManager.PersistFullSchemaCheckpointAsync"/>) and the node installs the stored
+    /// checkpoint instead.</para>
     /// </summary>
     private async Task OnSchemaRestoreFinishedAsync(DatabaseDescriptor database)
     {
@@ -664,12 +683,23 @@ public sealed class SchemaReplicator
         Diagnostics.SchemaDiag.Log($"RESTORE-FIN-ENTER node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name} localVer={restoredVersion}");
         try
         {
-            await catalogs.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false);
-            Diagnostics.SchemaDiag.Log($"RESTORE-FIN-PERSISTED node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name}");
+            if (await catalogs.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false))
+            {
+                Diagnostics.SchemaDiag.Log($"RESTORE-FIN-PERSISTED node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name}");
 
-            database.ClearSchemaSubsystemDegraded();
+                database.ClearSchemaSubsystemDegraded();
 
-            Log.LogSchemaCheckpointRepersisted(logger, database.Schema.SchemaVersion, database.Name);
+                Log.LogSchemaCheckpointRepersisted(logger, database.Schema.SchemaVersion, database.Name);
+            }
+            else
+            {
+                // The stored checkpoint holds changes that were committed while this node was down and that its
+                // own log lacks. They are not delivered again, so the node installs the checkpoint now instead
+                // of waiting for a miss or a freshness tick.
+                Log.LogSchemaReplayBehindCheckpoint(logger, database.Name, database.Schema.SchemaVersion);
+
+                await Meta.SchemaFreshnessReconciler.TryReconcileAsync(database, 0, logger, waitForTurn: true).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {

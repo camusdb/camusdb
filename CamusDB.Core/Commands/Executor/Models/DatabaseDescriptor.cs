@@ -320,6 +320,22 @@ public sealed record DatabaseDescriptor : IDisposable
         await Kahuna.StepDownSchemaPartitionAsync(Id, CancellationToken.None).ConfigureAwait(false);
     }
 
+    private int _schemaProposalsInFlight;
+
+    /// <summary>
+    /// How many schema-log proposals of this node are between their send and the end of their entry checkpoint.
+    /// While one is, the stored checkpoint can be below the applied version because that checkpoint is still
+    /// being written, and the schema leader's catch-up of the checkpoint
+    /// (<see cref="CatalogsManager.CatchUpSchemaCheckpointAsync"/>) leaves it to the proposal.
+    /// </summary>
+    internal int SchemaProposalsInFlight => Volatile.Read(ref _schemaProposalsInFlight);
+
+    /// <summary>Counts a proposal in <see cref="SchemaProposalsInFlight"/>; pair with <see cref="ExitSchemaProposal"/> in a finally block.</summary>
+    internal void EnterSchemaProposal() => Interlocked.Increment(ref _schemaProposalsInFlight);
+
+    /// <summary>Ends a proposal counted by <see cref="EnterSchemaProposal"/>.</summary>
+    internal void ExitSchemaProposal() => Interlocked.Decrement(ref _schemaProposalsInFlight);
+
     // Schema freshness reconciliation gate: makes the checkpoint-staleness probe single-flight
     // per descriptor and rate-limits repeated probes. A probe is one KV read of the version key;
     // the gate exists so a burst of misses against a nonexistent table cannot multiply that read.

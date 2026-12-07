@@ -31,11 +31,15 @@ namespace CamusDB.Core.Catalogs.Meta;
 /// if the snapshot is still ahead. The version-check-under-lock makes the install monotonic: a
 /// concurrent live apply that raced past the snapshot wins and the snapshot is discarded.</para>
 ///
-/// <para><b>What it cannot repair.</b> A checkpoint that is itself behind the committed log
-/// (persist exhaustion on the proposer) is repaired by the next checkpoint of a later entry, which
-/// writes the whole schema, or by WAL replay on restart, not here — this reconciler never reads the
-/// log. It also must not run inside the schema apply pipeline: it takes the schema lock, and the
-/// apply callback yields on that same lock.</para>
+/// <para><b>What it cannot repair.</b> This reconciler never reads the log, so it installs nothing newer
+/// than the checkpoint. A checkpoint that is itself behind the committed log is written by others: a
+/// degraded node rewrites its own lost checkpoint, the schema leader writes the checkpoint of an entry
+/// whose proposer stopped after the commit (<see cref="SchemaCheckpointWriter.CatchUpCheckpointAsync"/>),
+/// and a restart writes the version its replay reached. Until one of them does, a node that missed the
+/// entry finds its memory equal to the checkpoint here. The next entry cannot close the gap, because the
+/// leader waits for every live node to acknowledge the previous version before it proposes. It also must
+/// not run inside the schema apply pipeline: it takes the schema lock, and the apply callback yields on
+/// that same lock.</para>
 /// </summary>
 internal static class SchemaFreshnessReconciler
 {

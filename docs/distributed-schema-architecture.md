@@ -864,10 +864,14 @@ Three triggers, all funnelled through the same reconciler:
 
 A delayed live delivery that arrives *after* a reconcile jumped past it is absorbed by
 `ApplyAsync`'s idempotency: the structural `WasSchemaDeltaApplied` check recognizes the entry's
-effect in the reloaded schema and re-acks. The reconciler deliberately does **not** repair a
-checkpoint that is itself behind the committed log (persist exhaustion, §10). The next checkpoint
-of a later entry repairs it by writing the whole schema, and a restart repairs it by replaying the
-log.
+effect in the reloaded schema and re-acks. The reconciler does **not** repair a checkpoint that
+is itself behind the committed log: it reads the checkpoint, so it can install nothing newer than
+the checkpoint holds. Three writers repair such a checkpoint (§10). A degraded node rewrites its own lost
+checkpoint. The schema leader writes the checkpoint of an entry whose proposer stopped after the
+commit. A restart writes the version its log replay reached. A node that missed an entry repairs
+only after one of them wrote it. Until then its freshness checks compare equal versions and find
+nothing, and no later entry can close the gap: the leader proposes only after every live node
+acknowledged the previous version, and that node never does.
 
 ### 6.5 Replica placement — nodes outside a control partition's replica set
 
@@ -1405,6 +1409,9 @@ and an `Attempts` counter. Three triggers run `ResumeJobsAsync` on the schema le
   the ack wait, a forward cut by the kill of its target). A statement waiting for a job it handed
   over (`AnswerFromHandedOverJobAsync`) is a fourth caller, for the node that leads again. Before the
   leadership check, the same tick repairs the lost checkpoint of a degraded database on any node (§10).
+  After it, on a database this node leads, the tick writes the full checkpoint when the stored version
+  is below the version this node applied, the checkpoint of an entry whose proposer stopped after the
+  commit (§10).
 
 One resume runs at a time per database on a node. The triggers overlap by design, and two resumes
 running together would each pick the same job up, bump its attempts twice and run two backfills over
@@ -2378,6 +2385,29 @@ those of another node run.
   - **A restart also ends it**: a fresh `DatabaseDescriptor` opens non-degraded, replays the committed
     log from the checkpoint version to the head, and writes the full checkpoint
     (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
+  - **The write after a log replay never moves the stored version back.** The checkpoint is shared by
+    the cluster, and a node replays only its own log. A node that was down while entries committed ends
+    its replay below the stored checkpoint that another node wrote. The write locks the version key,
+    reads it, and writes nothing when the stored version is above the replayed one
+    (`SchemaCheckpointWriter.PersistFullSchemaCheckpointAsync` returns false). The node then installs
+    the stored checkpoint through `SchemaFreshnessReconciler`, since those entries are not delivered to
+    it again. A write at the replayed version would have replaced the newer schema with the older one,
+    and the node's freshness checks would then compare its version with itself and find nothing.
+- **Proposer stopped between the commit and the checkpoint:** the entry is committed and the other
+  nodes applied it, but its checkpoint is not on disk, and the proposer is the only writer of an entry
+  checkpoint. A node that missed the entry (its database was closed or not yet subscribed when the entry
+  was delivered) loads the older checkpoint and cannot repair. The next schema change of the database
+  waits for that node's acknowledgement before it is proposed (§6.2), so the next entry's checkpoint
+  never comes. The schema leader closes the gap: when it wins the leadership, and on each tick of
+  `CoordinatorJobSweeper`, it compares the stored version with the version it applied and writes the
+  whole in-memory schema at its version when the stored one is below it
+  (`SchemaCheckpointWriter.CatchUpCheckpointAsync`). The write locks the version key and writes only
+  forward. It skips while a proposal of this node is between its send and the end of its checkpoint
+  (`DatabaseDescriptor.SchemaProposalsInFlight`) or a schema change holds the DDL gate, because that
+  gap is a checkpoint still being written. The node that missed the entry then repairs on its next
+  freshness check: a miss, the periodic sweep, or the schema lease. A leader that has not applied the
+  inherited entries when it wins writes them on a later sweep tick. The catch-up also repairs a stored
+  version that a late entry checkpoint of a former leader moved back.
   - **The next checkpoint closes the gap.** An entry checkpoint locks the version key and reads
     it before it writes anything (`SchemaCheckpointWriter.PersistedVersionIsBehindAsync`). A
     persisted version below the entry's base version means that the checkpoint of an earlier
@@ -2516,6 +2546,12 @@ on an older layout decode with their own version and read `age` with current vis
     publish, the abort and the resolver of the change set need that semaphore. A table open under the
     gate passes `waitForPendingChangeSet: false`, and an open after a change that took effect is best
     effort.
+14. **A full-schema checkpoint write never moves the stored version back** (§10). It locks the version
+    key and reads it first, and writes nothing when the stored version is above the one in memory. The
+    checkpoint is shared by the cluster, and a node's memory can be behind it.
+15. **A committed entry whose proposer never wrote its checkpoint gets one from the schema leader**
+    (§10). A node that missed the entry repairs only from the checkpoint, and no later entry is proposed
+    until it does.
 
 ---
 
@@ -2540,6 +2576,9 @@ on an older layout decode with their own version and read `age` with current vis
   `TestInProcessSchemaCluster.cs` — cluster create-table, paused-node catch-up, force-leader-
   change convergence, and staged `ADD/DROP INDEX` + column-backfill convergence.
 - `CamusDB.Tests/Cluster/TestMultiPartitionRouting.cs` — partition routing.
+- `CamusDB.Cluster.Tests/TestClusterCheckpointOfAMissedSchemaChange.cs` — a node that missed a
+  committed change whose checkpoint is missing: the next schema leader writes it, and a full write of a
+  node behind the stored version writes nothing.
 
 ### Known limitations & future work
 

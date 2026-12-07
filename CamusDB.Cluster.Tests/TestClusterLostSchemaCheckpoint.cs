@@ -31,10 +31,11 @@ namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
 /// A schema change whose checkpoint the schema leader could not write. The leader marks itself degraded and
-/// gives up the leadership, and the next leader writes the checkpoint of a later change. A node that opens the
-/// database after that loads the KV checkpoint and skips the schema log up to its version, so that checkpoint
-/// must hold the lost change too. Each test reopens the database on a third node, which reads only the KV
-/// checkpoint, and checks that the lost change is there.
+/// gives up the leadership. The node that leads next writes the whole schema when it takes the leadership, or,
+/// when that did not run, the checkpoint of its first change does. A node that opens the database after that
+/// loads the KV checkpoint and skips the schema log up to its version, so that checkpoint must hold the lost
+/// change too. Each test reopens the database on a third node, which reads only the KV checkpoint, and checks
+/// that the lost change is there.
 /// </summary>
 [TestFixture]
 [NonParallelizable]
@@ -42,12 +43,20 @@ public sealed class TestClusterLostSchemaCheckpoint
 {
     private sealed record Setup(InProcessSchemaCluster Cluster, string Db, InProcessSchemaCluster.Node Leader, InProcessSchemaCluster.Node Next, InProcessSchemaCluster.Node Reader);
 
-    private static async Task<Setup> StartAsync()
+    /// <summary>
+    /// Starts the cluster. With <paramref name="leaderCatchesUp"/> false, no node writes a lost checkpoint when
+    /// it takes the schema leadership, so the checkpoint of the next leader's first change finds the gap and
+    /// writes the whole schema; with true, the node that takes the leadership usually gets there first.
+    /// </summary>
+    private static async Task<Setup> StartAsync(bool leaderCatchesUp)
     {
         InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
             nodeCount: 3,
             wireLeaderForwarder: true,
             options: CamusDBOptions.Default with { CoordinatorJobSweepIntervalMs = 0, TransactionalDdlEnabled = true });
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            node.Executor.Catalogs.TestSkipCheckpointCatchUp = !leaderCatchesUp;
 
         string db = cluster.NextSchemaLogDatabaseName();
         await cluster.OpenDatabaseOnAllNodesAsync(db);
@@ -58,6 +67,8 @@ public sealed class TestClusterLostSchemaCheckpoint
         await AutocommitAsync(leader, db, "CREATE TABLE base (id int64 PRIMARY KEY, name string)", ddl: true);
         await AutocommitAsync(leader, db, "INSERT INTO base (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')", ddl: false);
         await cluster.WaitForSchemaConvergenceAsync(db, leader.Database!.Schema.SchemaVersion);
+
+        Assert.AreEqual(0, FullWritesOf(cluster), "no checkpoint was lost yet");
 
         return new Setup(cluster, db, leader, others[0], others[1]);
     }
@@ -84,8 +95,9 @@ public sealed class TestClusterLostSchemaCheckpoint
 
     /// <summary>
     /// Moves the schema leadership to <paramref name="next"/>, which runs <paramref name="laterSql"/> and writes
-    /// its checkpoint, and then reopens the database on <paramref name="reader"/>. Returns how many checkpoints
-    /// of <paramref name="next"/> found the persisted version behind them.
+    /// its checkpoint, and then reopens the database on <paramref name="reader"/>. Returns how many times a node
+    /// of the cluster found the persisted version behind the version it applied and wrote the full schema since
+    /// the cluster started (<see cref="FullWritesOf"/>).
     /// </summary>
     private static async Task<int> CheckpointOnTheNextLeaderAndReopenAsync(
         Setup setup, InProcessSchemaCluster.Node lostOn, InProcessSchemaCluster.Node next, InProcessSchemaCluster.Node reader,
@@ -94,12 +106,10 @@ public sealed class TestClusterLostSchemaCheckpoint
         await setup.Cluster.WaitForSchemaConvergenceAsync(setup.Db, lostOn.Database!.Schema.SchemaVersion);
         await setup.Cluster.TransferSchemaLeadershipAsync(setup.Db, next);
 
-        int gapsBefore = next.Executor.Catalogs.CheckpointsThatClosedAGapForTesting;
-
         await AutocommitAsync(next, setup.Db, laterSql, ddl: true);
         await setup.Cluster.WaitForSchemaConvergenceAsync(setup.Db, next.Database!.Schema.SchemaVersion);
 
-        int gapsClosed = next.Executor.Catalogs.CheckpointsThatClosedAGapForTesting - gapsBefore;
+        int gapsClosed = FullWritesOf(setup.Cluster);
 
         await setup.Cluster.ReopenDatabaseAsync(reader.Index, setup.Db);
 
@@ -109,8 +119,32 @@ public sealed class TestClusterLostSchemaCheckpoint
         return gapsClosed;
     }
 
+    /// <summary>
+    /// The full-schema writes of every node that close a gap below the version the node applied: those of a node
+    /// that takes the schema leadership (<c>CatchUpSchemaCheckpointAsync</c>) and those of an entry checkpoint that
+    /// finds the persisted version behind its base version. Both write forward only, so one gap is closed once,
+    /// whichever node and path gets there first.
+    /// </summary>
+    private static int FullWritesOf(InProcessSchemaCluster cluster) =>
+        cluster.Nodes.Sum(node => node.Executor.Catalogs.CheckpointsThatClosedAGapForTesting + node.Executor.Catalogs.CheckpointsCaughtUpForTesting);
+
     private static void AssertTheGapWasClosedOnce(int gapsClosed) =>
-        Assert.AreEqual(1, gapsClosed, "the first checkpoint of the next leader found the persisted version behind it and wrote the full schema");
+        Assert.AreEqual(1, gapsClosed, "a later leader found the persisted version behind it and wrote the full schema once");
+
+    /// <summary>Waits until the persisted schema version is at least <paramref name="version"/>.</summary>
+    private static async Task WaitForPersistedVersionAsync(InProcessSchemaCluster.Node node, long version)
+    {
+        long deadline = Environment.TickCount64 + 15_000;
+        long persisted = await SchemaLoader.TryReadPersistedVersionAsync(node.Database!) ?? 0;
+
+        while (persisted < version && Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(50);
+            persisted = await SchemaLoader.TryReadPersistedVersionAsync(node.Database!) ?? 0;
+        }
+
+        Assert.GreaterOrEqual(persisted, version, "the node that leads now wrote the lost checkpoint");
+    }
 
     private static bool IsPublishOf(SchemaChangeLogEntry entry, SchemaElementKind kind) =>
         entry.Op == SchemaOp.SetElementState
@@ -128,10 +162,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         return type == KeyValueResponseType.Get && entry?.Value is { Length: > 0 };
     }
 
-    [Test]
-    public async Task ALostCreateTable_IsInTheCheckpointOfTheNextLeader_WithItsRows()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostCreateTable_IsInTheCheckpointOfTheNextLeader_WithItsRows(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "CREATE TABLE lost (id int64 PRIMARY KEY, name string)", e => e.Op == SchemaOp.CreateTable);
@@ -149,10 +184,11 @@ public sealed class TestClusterLostSchemaCheckpoint
     /// layout of that step, and the next leader changes the layout again, so the reopened node decodes the row
     /// only if the checkpoint also holds the layout of the lost step.
     /// </summary>
-    [Test]
-    public async Task ALostAddColumn_IsInTheCheckpointOfTheNextLeader_WithTheLayoutOfItsRows()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostAddColumn_IsInTheCheckpointOfTheNextLeader_WithTheLayoutOfItsRows(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "ALTER TABLE base ADD COLUMN year int64", e => IsPublishOf(e, SchemaElementKind.Column));
@@ -168,10 +204,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         AssertTheGapWasClosedOnce(gapsClosed);
     }
 
-    [Test]
-    public async Task ALostCreateIndex_IsInTheCheckpointOfTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostCreateIndex_IsInTheCheckpointOfTheNextLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "CREATE INDEX name_idx ON base (name)", e => IsPublishOf(e, SchemaElementKind.Index));
@@ -184,10 +221,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         AssertTheGapWasClosedOnce(gapsClosed);
     }
 
-    [Test]
-    public async Task ALostCreateView_IsInTheCheckpointOfTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostCreateView_IsInTheCheckpointOfTheNextLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "CREATE VIEW v AS SELECT id FROM base WHERE id > 1", e => e.Op == SchemaOp.CreateView);
@@ -199,10 +237,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         AssertTheGapWasClosedOnce(gapsClosed);
     }
 
-    [Test]
-    public async Task ALostDropView_IsInTheCheckpointOfTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostDropView_IsInTheCheckpointOfTheNextLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await AutocommitAsync(setup.Leader, setup.Db, "CREATE VIEW v AS SELECT id FROM base", ddl: true);
@@ -214,10 +253,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         AssertTheGapWasClosedOnce(gapsClosed);
     }
 
-    [Test]
-    public async Task ALostCreateSequence_IsInTheCheckpointOfTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostCreateSequence_IsInTheCheckpointOfTheNextLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "CREATE SEQUENCE sq", e => e.Op == SchemaOp.CreateSequence);
@@ -228,10 +268,11 @@ public sealed class TestClusterLostSchemaCheckpoint
         AssertTheGapWasClosedOnce(gapsClosed);
     }
 
-    [Test]
-    public async Task ALostDropSequence_IsInTheCheckpointOfTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostDropSequence_IsInTheCheckpointOfTheNextLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await AutocommitAsync(setup.Leader, setup.Db, "CREATE SEQUENCE sq", ddl: true);
@@ -247,10 +288,11 @@ public sealed class TestClusterLostSchemaCheckpoint
     /// A transaction drops a table, and the checkpoint of its publish is lost. The next leader applied the
     /// publish live, so its first checkpoint deletes the table key and writes the orphan record of the drop.
     /// </summary>
-    [Test]
-    public async Task ALostPublishOfADropTable_IsInTheCheckpointOfTheNextLeader_WithItsOrphanRecord()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ALostPublishOfADropTable_IsInTheCheckpointOfTheNextLeader_WithItsOrphanRecord(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         string tableId = setup.Leader.Database!.Schema.Tables["base"].Id!;
@@ -288,19 +330,26 @@ public sealed class TestClusterLostSchemaCheckpoint
     }
 
     /// <summary>
-    /// Two leaders in a row lose the checkpoint of their change, so the persisted version is 2 entries behind
-    /// when the third leader writes its checkpoint.
+    /// Two leaders in a row lose the checkpoint of their change. When a new leader writes a lost checkpoint, the
+    /// test waits for the first one, so that the second loss leaves a gap of its own. When it does not, the
+    /// persisted version is 2 entries behind when the third leader writes its checkpoint. Either way the node
+    /// that reopens after the third leader's change holds both changes.
     /// </summary>
-    [Test]
-    public async Task TwoLostCheckpointsInARow_AreBothInTheCheckpointOfTheThirdLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task TwoLostCheckpointsInARow_AreBothInTheCheckpointOfTheThirdLeader(bool leaderCatchesUp)
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp);
         await using InProcessSchemaCluster _ = setup.Cluster;
 
         await LoseCheckpointAsync(setup.Leader, setup.Db, "CREATE TABLE first_lost (id int64 PRIMARY KEY)", e => e.Op == SchemaOp.CreateTable);
 
-        await setup.Cluster.WaitForSchemaConvergenceAsync(setup.Db, setup.Leader.Database!.Schema.SchemaVersion);
+        long firstLost = setup.Leader.Database!.Schema.SchemaVersion;
+        await setup.Cluster.WaitForSchemaConvergenceAsync(setup.Db, firstLost);
         await setup.Cluster.TransferSchemaLeadershipAsync(setup.Db, setup.Next);
+
+        if (leaderCatchesUp)
+            await WaitForPersistedVersionAsync(setup.Next, firstLost);
 
         await LoseCheckpointAsync(setup.Next, setup.Db, "CREATE TABLE second_lost (id int64 PRIMARY KEY)", e => e.Op == SchemaOp.CreateTable);
 
@@ -309,22 +358,23 @@ public sealed class TestClusterLostSchemaCheckpoint
 
         Assert.IsTrue(setup.Leader.Database!.Schema.Tables.ContainsKey("first_lost"));
         Assert.IsTrue(setup.Leader.Database.Schema.Tables.ContainsKey("second_lost"));
-        AssertTheGapWasClosedOnce(gapsClosed);
+        if (leaderCatchesUp)
+            Assert.AreEqual(2, gapsClosed, "each lost checkpoint was written once");
+        else
+            AssertTheGapWasClosedOnce(gapsClosed);
     }
 
     /// <summary>A checkpoint that finds the persisted version at its own base version writes only its own change.</summary>
     [Test]
     public async Task ACheckpointWithNoLostEntryBeforeIt_WritesOnlyItsOwnChange()
     {
-        Setup setup = await StartAsync();
+        Setup setup = await StartAsync(leaderCatchesUp: true);
         await using InProcessSchemaCluster _ = setup.Cluster;
-
-        int gapsBefore = setup.Leader.Executor.Catalogs.CheckpointsThatClosedAGapForTesting;
 
         await AutocommitAsync(setup.Leader, setup.Db, "CREATE TABLE plain (id int64 PRIMARY KEY)", ddl: true);
         await AutocommitAsync(setup.Leader, setup.Db, "CREATE VIEW pv AS SELECT id FROM plain", ddl: true);
 
-        Assert.AreEqual(gapsBefore, setup.Leader.Executor.Catalogs.CheckpointsThatClosedAGapForTesting);
+        Assert.AreEqual(0, FullWritesOf(setup.Cluster), "no node wrote the full schema");
         Assert.IsFalse(setup.Leader.Database!.SchemaSubsystemDegraded);
     }
 }

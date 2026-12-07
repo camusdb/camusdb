@@ -103,11 +103,23 @@ public sealed class CatalogsManager
         set => checkpoints.TestFailCheckpointOf = value;
     }
 
+    /// <summary>
+    /// Test hook, written through to <see cref="SchemaCheckpointWriter.TestSkipCatchUp"/>: the schema leader does
+    /// not write a checkpoint that is behind the version it applied. False in production.
+    /// </summary>
+    internal bool TestSkipCheckpointCatchUp {
+        get => checkpoints.TestSkipCatchUp;
+        set => checkpoints.TestSkipCatchUp = value;
+    }
+
     /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsThatClosedAGapForTesting"/>.</summary>
     internal int CheckpointsThatClosedAGapForTesting => checkpoints.CheckpointsThatClosedAGapForTesting;
 
     /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.LostCheckpointsRepairedForTesting"/>.</summary>
     internal int LostCheckpointsRepairedForTesting => checkpoints.LostCheckpointsRepairedForTesting;
+
+    /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsCaughtUpForTesting"/>.</summary>
+    internal int CheckpointsCaughtUpForTesting => checkpoints.CheckpointsCaughtUpForTesting;
 
     public CatalogsManager(ILogger<ICamusDB> logger)
     {
@@ -629,10 +641,19 @@ public sealed class CatalogsManager
 
     /// <summary>
     /// Re-persists the complete in-memory schema in a single transaction. Called after log replay
-    /// completes, to bring the on-disk checkpoint up to the committed head.
+    /// completes, to bring the on-disk checkpoint up to the version the replay reached. Returns false, and
+    /// writes nothing, when the stored version is above the one in memory; see
+    /// <see cref="SchemaCheckpointWriter.PersistFullSchemaCheckpointAsync"/>.
     /// </summary>
-    public async Task PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
+    public async Task<bool> PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
         => await checkpoints.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false);
+
+    /// <summary>
+    /// On the schema leader of a cluster, writes the full schema when the stored checkpoint is below the version
+    /// in memory; see <see cref="SchemaCheckpointWriter.CatchUpCheckpointAsync"/>.
+    /// </summary>
+    internal async Task<bool> CatchUpSchemaCheckpointAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+        => await checkpoints.CatchUpCheckpointAsync(database, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Writes the full schema of a node whose checkpoint failed every attempt and ends its degraded state; see

@@ -69,6 +69,11 @@ public sealed class TestClusterLostSchemaCheckpointRepair
             wireLeaderForwarder: true,
             options: CamusDBOptions.Default with { CoordinatorJobSweepIntervalMs = 0 });
 
+        // The node that takes the leadership from the degraded one would write the lost checkpoint itself. This
+        // test is about the degraded node's own repair, so no other node writes it.
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            node.Executor.Catalogs.TestSkipCheckpointCatchUp = true;
+
         string db = cluster.NextSchemaLogDatabaseName();
         await cluster.OpenDatabaseOnAllNodesAsync(db);
 
