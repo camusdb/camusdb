@@ -167,7 +167,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
     }
 
     /// <summary>
-    /// How many compiles of functions and triggers this instance ran to the end or to an error. For
+    /// How many compiles of functions, triggers and procedures this instance ran to the end or to an error. For
     /// tests and diagnostics. The count leaves out the compile of <see cref="WarmUp"/>: that compile
     /// runs in the background and ends at no fixed time, so a count that held it could change between
     /// two reads with no statement between them.
@@ -233,21 +233,9 @@ internal sealed class InlineFunctionCompiler : IDisposable
         CheckSignature(function);
         CheckText("Function", function.Name, function.Source);
 
-        if (function.Language != InlineFunctionDefinition.CSharp)
-            throw new CamusDBException(
-                CamusDBErrorCodes.InlineFunctionRefused,
-                $"Function '{function.Name}' is refused: the language '{function.Language}' is not supported; the only language is csharp");
-
-        if (function.LanguageVersion.Length > 0 && function.LanguageVersion != LanguageName)
-            throw new CamusDBException(
-                CamusDBErrorCodes.InlineFunctionRefused,
-                $"Function '{function.Name}' was created for C# language version '{function.LanguageVersion}', and this node compiles '{LanguageName}'");
+        CheckLanguage("Function", function.Name, function.Language, function.LanguageVersion);
 
         string unit = UnitKey(function)[..16];
-        string[] names = new string[function.Parameters.Count];
-
-        for (int i = 0; i < names.Length; i++)
-            names[i] = function.Parameters[i].Name;
 
         return Compile(new InlineUnitPlan
         {
@@ -258,7 +246,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             TypeName = WrapperNamespace + ".Fn_" + unit,
             CheckWrapper = WrapperSource(function, unit, withRun: false),
             FinalWrapper = WrapperSource(function, unit, withRun: true),
-            ParameterNames = names,
+            ParameterNames = NamesOf(function.Parameters),
             Counted = counted,
         }, cancellation);
     }
@@ -286,6 +274,74 @@ internal sealed class InlineFunctionCompiler : IDisposable
             FinalWrapper = wrapper,
             ParameterNames = [],
         }, cancellation);
+    }
+
+    /// <summary>
+    /// Compiles the body of an inline procedure into a class whose static <c>Run</c> runs it (see
+    /// <see cref="InlineProcedureWrapper"/>). The same limits, checks and errors as a function, with the
+    /// word "Procedure" in the messages. The caller owns the returned context and unloads it.
+    /// </summary>
+    public CompiledInlineFunction CompileProcedure(InlineProcedureSource source, CancellationToken cancellation) =>
+        CompileProcedure(source, reader: null, cancellation);
+
+    /// <summary>
+    /// Compiles the body of a new procedure and finds the functions it needs, in the same bounded work: the
+    /// size check comes before the first parse, and the parses run on the compile thread. The body sees the
+    /// inline functions of <paramref name="functions"/> that it calls.
+    /// </summary>
+    public CompiledInlineFunction CompileNewProcedure(
+        InlineProcedureDefinition procedure,
+        IReadOnlyDictionary<string, InlineFunctionDefinition> functions,
+        out InlineProcedureReferences references,
+        CancellationToken cancellation)
+    {
+        InlineProcedureReferenceReader reader = new(procedure, functions);
+        CompiledInlineFunction compiled = CompileProcedure(InlineProcedureSource.For(procedure, []), reader, cancellation);
+
+        references = reader.References;
+        return compiled;
+    }
+
+    private CompiledInlineFunction CompileProcedure(InlineProcedureSource source, InlineProcedureReferenceReader? reader, CancellationToken cancellation)
+    {
+        CheckParameters("Procedure", source.Name, source.Parameters);
+
+        foreach (InlineFunctionParameter parameter in source.Parameters)
+        {
+            if (InlineProcedureWrapper.RefuseParameterName(parameter.Name) is { } reason)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InlineFunctionRefused,
+                    $"Procedure '{source.Name}' is refused: '{parameter.Name}' cannot be a parameter name, because {reason}");
+        }
+
+        CheckText("Procedure", source.Name, source.Source);
+        CheckLanguage("Procedure", source.Name, source.Language, source.LanguageVersion);
+
+        string unit = InlineProcedureWrapper.UnitKey(source)[..16];
+        string wrapper = reader is null ? InlineProcedureWrapper.Source(source, unit) : "";
+
+        return Compile(new InlineUnitPlan
+        {
+            Kind = InlineUnitKind.Procedure,
+            Name = source.Name,
+            Source = source.Source,
+            Unit = unit,
+            TypeName = WrapperNamespace + "." + InlineProcedureWrapper.TypePrefix + unit,
+            CheckWrapper = wrapper,
+            FinalWrapper = wrapper,
+            ParameterNames = NamesOf(source.Parameters),
+            References = reader,
+        }, cancellation);
+    }
+
+    private static string[] NamesOf(IReadOnlyList<InlineFunctionParameter> parameters)
+    {
+        string[] names = new string[parameters.Count];
+
+        for (int i = 0; i < names.Length; i++)
+            names[i] = parameters[i].Name;
+
+        return names;
     }
 
     private CompiledInlineFunction Compile(InlineUnitPlan plan, CancellationToken cancellation)
@@ -443,7 +499,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
         // ── 1. Syntax ────────────────────────────────────────────────────────────────────────────
 
         List<InlineFunctionFinding> errors = [];
-        BlockSyntax? parsed = InlineFunctionSyntaxChecker.Parse(plan.Source, ParseOptions, errors, async: plan.Kind == InlineUnitKind.Trigger);
+        BlockSyntax? parsed = InlineFunctionSyntaxChecker.Parse(plan.Source, ParseOptions, errors, async: plan.Kind.RunsSql());
 
         if (parsed is null)
             throw CompileFailed(plan, errors);
@@ -473,7 +529,8 @@ internal sealed class InlineFunctionCompiler : IDisposable
         // ── 2. First compile and the allowed list ────────────────────────────────────────────────
 
         string unit = plan.Unit;
-        (SyntaxTree tree, MethodDeclarationSyntax bodyMethod) = Graft(plan.CheckWrapper, parsed);
+        string? found = plan.References?.Wrap(parsed, unit);
+        (SyntaxTree tree, MethodDeclarationSyntax bodyMethod) = Graft(found ?? plan.CheckWrapper, parsed);
 
         CSharpCompilation checkedCompilation = CSharpCompilation.Create(
             "camusdb-inline-check-" + unit, [tree], ReferencesFor(plan, final: false), CompilationOptions);
@@ -489,10 +546,12 @@ internal sealed class InlineFunctionCompiler : IDisposable
         if (report.Findings.Count > 0)
             throw Refused(plan, report.Findings);
 
+        plan.References?.ReadSql(report.SqlTexts, cancellation);
+
         // ── 3. Budget checks and the second compile ──────────────────────────────────────────────
 
         BlockSyntax budgeted = InlineFunctionBudgetRewriter.Rewrite(bodyMethod.Body!, report, plan.Kind);
-        (SyntaxTree finalTree, MethodDeclarationSyntax finalBody) = Graft(plan.FinalWrapper, budgeted);
+        (SyntaxTree finalTree, MethodDeclarationSyntax finalBody) = Graft(found ?? plan.FinalWrapper, budgeted);
 
         CSharpCompilation compilation = CSharpCompilation.Create(
             "camusdb-inline-" + unit, [finalTree], ReferencesFor(plan, final: true), CompilationOptions);
@@ -558,7 +617,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
     /// <summary>The references of a compile: the framework, and the budget and contract assemblies where the wrapper needs them.</summary>
     private static MetadataReference[] ReferencesFor(InlineUnitPlan plan, bool final)
     {
-        if (plan.Kind == InlineUnitKind.Trigger)
+        if (plan.Kind.RunsSql())
             return [.. FrameworkReferences.Value, BudgetReference.Value, ContractReference.Value, FacadeReference.Value];
 
 
@@ -573,14 +632,34 @@ internal sealed class InlineFunctionCompiler : IDisposable
                 $"Function '{function.Name}' is refused: the result type {InlineFunctionSignature.SqlTypeName(function.ReturnType, function.ReturnElementType)} " +
                 $"is not accepted; the accepted types are {InlineFunctionSignature.AcceptedTypes}");
 
+        CheckParameters("Function", function.Name, function.Parameters);
+    }
+
+    /// <summary>The language rules of a body: the only language, and the version this node compiles.</summary>
+    private static void CheckLanguage(string label, string name, string language, string languageVersion)
+    {
+        if (language != InlineFunctionDefinition.CSharp)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InlineFunctionRefused,
+                $"{label} '{name}' is refused: the language '{language}' is not supported; the only language is csharp");
+
+        if (languageVersion.Length > 0 && languageVersion != LanguageName)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InlineFunctionRefused,
+                $"{label} '{name}' was created for C# language version '{languageVersion}', and this node compiles '{LanguageName}'");
+    }
+
+    /// <summary>The rules for the parameters of a function and a procedure: an accepted type, a name that C# can write, and no name twice.</summary>
+    private static void CheckParameters(string label, string name, IReadOnlyList<InlineFunctionParameter> parameters)
+    {
         HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (InlineFunctionParameter parameter in function.Parameters)
+        foreach (InlineFunctionParameter parameter in parameters)
         {
             if (!InlineFunctionSignature.IsAccepted(parameter.Type, parameter.ElementType))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InlineFunctionRefused,
-                    $"Function '{function.Name}' is refused: parameter '{parameter.Name}' has the type " +
+                    $"{label} '{name}' is refused: parameter '{parameter.Name}' has the type " +
                     $"{InlineFunctionSignature.SqlTypeName(parameter.Type, parameter.ElementType)}, which is not accepted; " +
                     $"the accepted types are {InlineFunctionSignature.AcceptedTypes}");
 
@@ -588,12 +667,12 @@ internal sealed class InlineFunctionCompiler : IDisposable
                 parameter.Name.StartsWith(InlineFunctionSyntaxChecker.ReservedPrefix, StringComparison.Ordinal))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InlineFunctionRefused,
-                    $"Function '{function.Name}' is refused: '{parameter.Name}' cannot be a parameter name, because the body could not name it in C#");
+                    $"{label} '{name}' is refused: '{parameter.Name}' cannot be a parameter name, because the body could not name it in C#");
 
             if (!names.Add(parameter.Name))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InlineFunctionRefused,
-                    $"Function '{function.Name}' is refused: two parameters are named '{parameter.Name}'");
+                    $"{label} '{name}' is refused: two parameters are named '{parameter.Name}'");
         }
     }
 

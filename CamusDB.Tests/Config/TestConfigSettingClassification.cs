@@ -103,6 +103,7 @@ internal sealed class TestConfigSettingClassification
             // each compiled function keeps the budgets it was built with.
             nameof(CamusDBOptions.InlineFunctionsEnabled),
             nameof(CamusDBOptions.InlineTriggersEnabled),
+            nameof(CamusDBOptions.InlineProceduresEnabled),
             nameof(CamusDBOptions.InlineFunctionCallTimeoutMs),
             nameof(CamusDBOptions.InlineFunctionAllocationLimitBytes),
             nameof(CamusDBOptions.InlineFunctionArrayLimit),

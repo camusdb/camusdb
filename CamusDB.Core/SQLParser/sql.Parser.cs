@@ -98,8 +98,8 @@ internal partial class sqlParser
 
     /// <summary>
     /// The error for a statement whose opening words name no CamusDB statement, as a syntax error.
-    /// FLUSH, CANCEL, KILL, CALL and UPSERT open with a plain identifier, and EXTENSION, FUNCTION and
-    /// TRIGGER follow CREATE, ALTER or DROP as one. Their productions therefore accept any word in that
+    /// FLUSH, CANCEL, KILL, CALL and UPSERT open with a plain identifier, and EXTENSION, FUNCTION, PROCEDURE
+    /// and TRIGGER follow CREATE, ALTER or DROP as one. Their productions therefore accept any word in that
     /// position, and the parse action checks it. A word that names none of those statements gets this
     /// error, which names the words in upper case. The form of the statement whose production matched
     /// is kept for a statement that starts with that statement's own words.
@@ -155,9 +155,9 @@ internal partial class sqlParser
 
     /// <summary>
     /// The error for CREATE, ALTER or DROP followed by a plain identifier that the reduced production
-    /// does not accept there. EXTENSION, FUNCTION and TRIGGER are plain identifiers, so an unknown
+    /// does not accept there. EXTENSION, FUNCTION, PROCEDURE and TRIGGER are plain identifiers, so an unknown
     /// object word such as SCHEMA, ROLE or POLICY reaches whichever of their productions its other
-    /// tokens match. A word that names one of the three statements gets that statement's form, for
+    /// tokens match. A word that names one of the four kinds of object gets that statement's form, for
     /// example for an incomplete <c>CREATE TRIGGER t</c>. Any other word gets
     /// <see cref="UnsupportedStatement"/>.
     /// </summary>
@@ -171,6 +171,9 @@ internal partial class sqlParser
             ("CREATE", "function") => FunctionGuidance,
             ("ALTER", "function") => AlterFunctionGuidance,
             ("DROP", "function") => DropFunctionGuidance,
+            ("CREATE", "procedure") => ProcedureGuidance,
+            ("ALTER", "procedure") => AlterProcedureGuidance,
+            ("DROP", "procedure") => DropProcedureGuidance,
             ("CREATE", "trigger") => CreateTriggerGuidance,
             ("DROP", "trigger") => DropTriggerGuidance,
             _ => null
@@ -390,15 +393,19 @@ internal partial class sqlParser
     }
 
     /// <summary>
-    /// Builds a <see cref="NodeType.DropExtension"/> node for the word EXTENSION, or a
-    /// <see cref="NodeType.DropFunction"/> node for the word FUNCTION: the two statements have the same
-    /// tokens, so one production parses both. <c>yytext</c> is "if exists" for the IF EXISTS form.
+    /// Builds a <see cref="NodeType.DropExtension"/> node for the word EXTENSION, a
+    /// <see cref="NodeType.DropFunction"/> node for the word FUNCTION, or a
+    /// <see cref="NodeType.DropProcedure"/> node for the word PROCEDURE: the three statements have the same
+    /// tokens, so one production parses all of them. <c>yytext</c> is "if exists" for the IF EXISTS form.
     /// Any other word, as in <c>DROP SCHEMA s1</c>, gets <see cref="ObjectStatementError"/>.
     /// </summary>
     private static NodeAst DropExtensionStatement(string? word, NodeAst name, bool ifExists)
     {
         if (string.Equals(word, "function", StringComparison.OrdinalIgnoreCase))
             return new NodeAst(NodeType.DropFunction, name, null, null, null, null, null, null, ifExists ? "if exists" : null);
+
+        if (string.Equals(word, "procedure", StringComparison.OrdinalIgnoreCase))
+            return new NodeAst(NodeType.DropProcedure, name, null, null, null, null, null, null, ifExists ? "if exists" : null);
 
         if (!string.Equals(word, "extension", StringComparison.OrdinalIgnoreCase))
             throw ObjectStatementError("DROP", word);
@@ -414,6 +421,13 @@ internal partial class sqlParser
 
     private const string DropFunctionGuidance = "Expected: DROP FUNCTION [IF EXISTS] <name>";
 
+    private const string ProcedureGuidance =
+        "Expected: CREATE [OR REPLACE] PROCEDURE <name>([<parameter> <type>, ...]) LANGUAGE csharp AS $$ <body> $$";
+
+    private const string AlterProcedureGuidance = "Expected: ALTER PROCEDURE <name> OWNER TO <user>";
+
+    private const string DropProcedureGuidance = "Expected: DROP PROCEDURE [IF EXISTS] <name>";
+
     /// <summary>The <c>yytext</c> of a <see cref="NodeType.CreateFunction"/> node whose body is called with NULL arguments.</summary>
     internal const string FunctionCalledOnNull = "called";
 
@@ -425,6 +439,9 @@ internal partial class sqlParser
     private static NodeAst CreateFunctionStatement(
         string? functionWord, string? replaceWord, NodeAst name, NodeAst? parameters, NodeAst returns, string? body)
     {
+        if (string.Equals(functionWord, "procedure", StringComparison.OrdinalIgnoreCase))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, ProcedureGuidance + "; a procedure returns nothing, so it has no RETURNS clause");
+
         if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase))
             throw ObjectStatementError("CREATE", functionWord);
 
@@ -436,6 +453,29 @@ internal partial class sqlParser
         return new NodeAst(
             replaceWord is null ? NodeType.CreateFunction : NodeType.CreateOrReplaceFunction,
             name, parameters, returns.leftAst, bodyNode, returns.rightAst, null, null, returns.yytext);
+    }
+
+    /// <summary>
+    /// Builds a <see cref="NodeType.CreateProcedure"/> or <see cref="NodeType.CreateOrReplaceProcedure"/> node
+    /// after checking the plain-identifier words PROCEDURE, REPLACE and LANGUAGE. A <c>CREATE FUNCTION</c>
+    /// with no RETURNS clause has the same tokens and gets the form of its own statement.
+    /// </summary>
+    private static NodeAst CreateProcedureStatement(
+        string? procedureWord, string? replaceWord, NodeAst name, NodeAst? parameters, string? languageWord, string? language, string? body)
+    {
+        if (!string.Equals(procedureWord, "procedure", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("CREATE", procedureWord);
+
+        if ((replaceWord is not null && !string.Equals(replaceWord, "replace", StringComparison.OrdinalIgnoreCase)) ||
+            !string.Equals(languageWord, "language", StringComparison.OrdinalIgnoreCase))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, ProcedureGuidance);
+
+        NodeAst bodyNode = new(NodeType.FunctionBody, null, null, null, null, null, null, null, body ?? "");
+        NodeAst languageNode = new(NodeType.Identifier, null, null, null, null, null, null, null, language);
+
+        return new NodeAst(
+            replaceWord is null ? NodeType.CreateProcedure : NodeType.CreateOrReplaceProcedure,
+            name, parameters, null, bodyNode, languageNode, null, null, null);
     }
 
     /// <summary>
@@ -470,28 +510,36 @@ internal partial class sqlParser
     }
 
     /// <summary>
-    /// Builds a <see cref="NodeType.AlterFunctionOwnerTo"/> node after checking the words FUNCTION and
-    /// OWNER. Another word after ALTER, as in <c>ALTER SCHEMA s OWNER TO u</c>, gets
+    /// Builds a <see cref="NodeType.AlterFunctionOwnerTo"/> or a <see cref="NodeType.AlterProcedureOwnerTo"/>
+    /// node after checking the words FUNCTION or PROCEDURE, and OWNER. Another word after ALTER, as in <c>ALTER SCHEMA s OWNER TO u</c>, gets
     /// <see cref="ObjectStatementError"/>.
     /// </summary>
-    private static NodeAst AlterFunctionOwnerStatement(string? functionWord, NodeAst name, string? ownerWord, NodeAst owner)
+    private static NodeAst AlterFunctionOwnerStatement(string? word, NodeAst name, string? ownerWord, NodeAst owner)
     {
-        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase))
-            throw ObjectStatementError("ALTER", functionWord);
+        bool procedure = string.Equals(word, "procedure", StringComparison.OrdinalIgnoreCase);
+
+        if (!procedure && !string.Equals(word, "function", StringComparison.OrdinalIgnoreCase))
+            throw ObjectStatementError("ALTER", word);
 
         if (!string.Equals(ownerWord, "owner", StringComparison.OrdinalIgnoreCase))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, AlterFunctionGuidance);
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, procedure ? AlterProcedureGuidance : AlterFunctionGuidance);
 
-        return new NodeAst(NodeType.AlterFunctionOwnerTo, name, owner, null, null, null, null, null, null);
+        return new NodeAst(procedure ? NodeType.AlterProcedureOwnerTo : NodeType.AlterFunctionOwnerTo, name, owner, null, null, null, null, null, null);
     }
 
-    /// <summary>Builds a <see cref="NodeType.ShowCreateFunction"/> node after checking the word FUNCTION.</summary>
-    private static NodeAst ShowCreateFunctionStatement(string? functionWord, NodeAst name)
+    /// <summary>
+    /// Builds a <see cref="NodeType.ShowCreateFunction"/> or a <see cref="NodeType.ShowCreateProcedure"/> node
+    /// after checking the word FUNCTION or PROCEDURE.
+    /// </summary>
+    private static NodeAst ShowCreateFunctionStatement(string? word, NodeAst name)
     {
-        if (!string.Equals(functionWord, "function", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(word, "procedure", StringComparison.OrdinalIgnoreCase))
+            return new NodeAst(NodeType.ShowCreateProcedure, name, null, null, null, null, null, null, null);
+
+        if (!string.Equals(word, "function", StringComparison.OrdinalIgnoreCase))
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
-                "Expected: SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW CREATE MATERIALIZED VIEW, SHOW CREATE SEQUENCE or SHOW CREATE FUNCTION");
+                "Expected: SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW CREATE MATERIALIZED VIEW, SHOW CREATE SEQUENCE, SHOW CREATE FUNCTION or SHOW CREATE PROCEDURE");
 
         return new NodeAst(NodeType.ShowCreateFunction, name, null, null, null, null, null, null, null);
     }

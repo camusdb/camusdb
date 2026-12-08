@@ -151,6 +151,20 @@ public sealed class InlineFunctionDefinition
     }
 
     /// <summary>
+    /// A copy with the name, the types and the NULL rule, and nothing else. Compiled code that calls the
+    /// function keeps this copy, so it can compare signatures later without the source of a function that
+    /// was replaced or dropped.
+    /// </summary>
+    internal InlineFunctionDefinition SignatureOnly() => new()
+    {
+        Name = Name,
+        Parameters = Parameters,
+        ReturnType = ReturnType,
+        ReturnElementType = ReturnElementType,
+        NullInput = NullInput,
+    };
+
+    /// <summary>
     /// True when <paramref name="other"/> computes the same thing: the same signature, the same
     /// parameter names (the body reads them), the same NULL rule and the same source text. A replace
     /// that changes none of these leaves the result of every call as it was.

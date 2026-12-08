@@ -17,28 +17,34 @@ namespace CamusDB.Core.Extensions;
 
 /// <summary>
 /// The SQL session a trigger or a procedure receives: it runs SELECT, INSERT, UPDATE and DELETE inside
-/// the transaction of the statement that called the extension, as the user who ran that statement.
+/// the transaction of the statement that called the extension. It runs them as the principal it is given:
+/// the user who ran that statement for an extension from a file, and the owner for an inline body.
 ///
 /// <para><b>Same entry points as a client.</b> A nested statement goes through
 /// <see cref="CommandExecutor.ExecuteNonSQLQuery"/> or <see cref="CommandExecutor.ExecuteSQLQuery"/>
 /// with a ticket that carries the caller's <see cref="KvTransaction"/> and principal. It therefore
-/// meets the same validation, privilege checks (invoker rights), write pins, constraint checks and
+/// meets the same validation, privilege checks, write pins, constraint checks and
 /// triggers as any statement, and its writes are tracked mutations of the caller's transaction:
 /// they commit or roll back with it and count against its mutation limit. The authorization scope a
 /// nested statement sets is undone when it returns, because it is set inside an awaited method.</para>
 ///
-/// <para><b>Refused statements.</b> DDL and transaction control are refused before parsing goes any
-/// further (<see cref="CamusDBErrorCodes.ExtensionStatementRefused"/>): DDL inside a write has no
+/// <para><b>Refused statements.</b> DDL and transaction control are refused before they run
+/// (<see cref="CamusDBErrorCodes.ExtensionStatementRefused"/>): DDL inside a write has no
 /// schema-fence design, and a nested COMMIT would end the caller's transaction under it.</para>
 ///
 /// <para><b>A failure ends the calling statement.</b> There are no savepoints, and a failed statement
-/// can leave part of its writes staged (a foreign-key check runs after the row writes). So when SQL run
-/// through this session fails, the session marks the transaction rollback-only and records the failure.
-/// The caller of the extension (<see cref="StatementTriggers"/>, <see cref="ProcedureRunner"/>) checks
-/// <see cref="Failure"/> after the extension returns: an extension that caught the error and returned
-/// normally still fails its statement with <see cref="CamusDBErrorCodes.ExtensionCaughtSqlError"/>,
-/// and a commit of the marked transaction is refused. The session's own refusals (an empty or
-/// refused statement) are raised before anything runs and do not mark the transaction.</para>
+/// can leave part of its writes staged (a foreign-key check runs after the row writes). So when a call of
+/// this session fails, the session marks the transaction rollback-only and records the failure. That
+/// includes a text that does not parse and a statement the session refuses. Neither ran, but the writes
+/// that the extension made before it belong to work that did not complete. The caller of the extension
+/// (<see cref="StatementTriggers"/>, <see cref="ProcedureRunner"/>) checks <see cref="Failure"/> after the
+/// extension returns: an extension that caught the error and returned normally still fails its statement
+/// with <see cref="CamusDBErrorCodes.ExtensionCaughtSqlError"/>, and a commit of the marked transaction is
+/// refused.</para>
+///
+/// <para><b>A query result is bounded.</b> <see cref="QueryAsync"/> returns all rows in memory, so it stops
+/// at the limits of a buffered response (<see cref="BufferedResultCap"/>). The budget of an inline body does
+/// not count this memory, because it stands still while a statement runs.</para>
 ///
 /// <para><b>Schema fence.</b> The outer statement retries <see cref="CamusDBErrorCodes.SchemaCatchingUp"/>
 /// in the same transaction, which is safe only because the fence fires before the outer statement's
@@ -47,9 +53,9 @@ namespace CamusDB.Core.Extensions;
 /// transaction instead of repeating writes in this one.</para>
 ///
 /// <para><b>A refusing session.</b> A session made with a refusal text runs no statement: each call
-/// throws <see cref="CamusDBErrorCodes.TriggerOwnerMissing"/> with that text. It is the session of an
-/// inline trigger whose SQL has no rights to run with (see
-/// <see cref="StatementTriggers.StatementSessions"/>). The refusal is recorded as a
+/// throws that text with the code it was made with. It is the session of an inline trigger or procedure
+/// whose SQL has no rights to run with (see <see cref="StatementTriggers.StatementSessions"/> and
+/// <see cref="ProcedureRunner"/>). The refusal is recorded as a
 /// <see cref="Failure"/>, so a body that catches it and returns still fails its statement: an audit
 /// trigger cannot skip its write and let the statement commit.</para>
 /// </summary>
@@ -65,6 +71,8 @@ internal sealed class ExtensionSqlSession : ISqlSession
 
     private readonly string? refusal;
 
+    private readonly string refusalCode = CamusDBErrorCodes.InsufficientPrivilege;
+
     private long affectedRows;
 
     private string? failure;
@@ -76,28 +84,38 @@ internal sealed class ExtensionSqlSession : ISqlSession
     /// <c>CALL</c> reports as its own affected-row count.</summary>
     public long AffectedRows => Interlocked.Read(ref affectedRows);
 
-    /// <param name="refusal">Null for a session that runs SQL. Otherwise the reason every statement of
-    /// this session is refused; see the class summary.</param>
-    public ExtensionSqlSession(CommandExecutor executor, string databaseName, KvTransaction transaction, Principal? principal, string? refusal = null)
+    public ExtensionSqlSession(CommandExecutor executor, string databaseName, KvTransaction transaction, Principal? principal)
     {
         this.executor = executor;
         this.databaseName = databaseName;
         this.transaction = transaction;
         this.principal = principal;
+    }
+
+    private ExtensionSqlSession(CommandExecutor executor, string databaseName, KvTransaction transaction, string refusalCode, string refusal)
+        : this(executor, databaseName, transaction, principal: null)
+    {
+        this.refusalCode = refusalCode;
         this.refusal = refusal;
     }
+
+    /// <summary>
+    /// A session that runs no statement: each call throws <paramref name="refusal"/> with
+    /// <paramref name="refusalCode"/>. See the class summary.
+    /// </summary>
+    public static ExtensionSqlSession Refusing(
+        CommandExecutor executor, string databaseName, KvTransaction transaction, string refusalCode, string refusal) =>
+        new(executor, databaseName, transaction, refusalCode, refusal);
 
     public async Task<long> ExecuteAsync(string sql, IReadOnlyDictionary<string, object?>? parameters = null)
     {
         RefuseWithoutRights();
 
-        NodeType kind = Classify(sql);
-
-        if (kind is not (NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete))
-            throw Refused(sql, "ExecuteAsync runs INSERT, UPDATE or DELETE");
-
         try
         {
+            if (Classify(sql) is not (NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete))
+                throw Refused(sql, "ExecuteAsync runs INSERT, UPDATE or DELETE");
+
             ExecuteNonSQLResult result = await executor.ExecuteNonSQLQuery(
                 new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
 
@@ -114,20 +132,24 @@ internal sealed class ExtensionSqlSession : ISqlSession
     {
         RefuseWithoutRights();
 
-        if (Classify(sql) != NodeType.Select)
-            throw Refused(sql, "QueryAsync runs SELECT");
-
         try
         {
+            if (Classify(sql) != NodeType.Select)
+                throw Refused(sql, "QueryAsync runs SELECT");
+
             (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
                 new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
 
+            BufferedResultCap cap = new(executor.Options, "the result of one query of a C# extension", "Read fewer rows: add a WHERE clause or LIMIT.");
             List<IRow> rows = [];
 
             // Copied: a cursor row may be backed by a buffer the next row reuses, and the contract
             // promises rows that outlive the call.
             await foreach (QueryResultRow row in cursor.ConfigureAwait(false))
+            {
+                cap.Admit(row);
                 rows.Add(new TriggerRow(new Dictionary<string, ColumnValue>(row.Row, StringComparer.OrdinalIgnoreCase)));
+            }
 
             return rows;
         }
@@ -144,7 +166,7 @@ internal sealed class ExtensionSqlSession : ISqlSession
             return;
 
         Interlocked.CompareExchange(ref failure, refusal, null);
-        throw new CamusDBException(CamusDBErrorCodes.TriggerOwnerMissing, refusal);
+        throw new CamusDBException(refusalCode, refusal);
     }
 
     private NodeType Classify(string sql)
@@ -174,7 +196,7 @@ internal sealed class ExtensionSqlSession : ISqlSession
     }
 
     /// <summary>
-    /// Records a failure of a statement this session ran and marks the transaction rollback-only, then
+    /// Records a failure of a statement this session was given and marks the transaction rollback-only, then
     /// returns the exception to throw: the original one, except a schema fence error, which becomes
     /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/> (see the class summary).
     /// </summary>

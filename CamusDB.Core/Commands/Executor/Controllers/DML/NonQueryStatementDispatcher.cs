@@ -718,7 +718,7 @@ internal sealed class NonQueryStatementDispatcher
             case NodeType.Call:
                 {
                     // Runs inside this statement's transaction; the transport commits or rolls it back.
-                    int affected = await Extensions.ProcedureRunner.CallAsync(executor, database, ticket, ast).ConfigureAwait(false);
+                    int affected = await Extensions.ProcedureRunner.CallAsync(executor, statementAuthorizer, database, ticket, ast).ConfigureAwait(false);
                     return new(database, null!, affected);
                 }
 

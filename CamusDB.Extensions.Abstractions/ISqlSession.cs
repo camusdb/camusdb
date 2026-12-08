@@ -21,7 +21,12 @@ namespace CamusDB.Extensions;
 ///
 /// <para><b>Limits.</b> Writes count against the transaction's mutation limit. A trigger whose SQL
 /// fires more triggers is allowed, up to a fixed nesting depth of 16; deeper nesting fails the
-/// statement.</para>
+/// statement. A query whose result is over the server's row or byte limit for a buffered result
+/// fails.</para>
+///
+/// <para><b>Errors.</b> An error of the session ends the calling statement, also when your code catches it:
+/// a statement that fails, a text that does not parse, and a statement that is not allowed. Await each call
+/// before your code returns. The transaction can end when it returns.</para>
 ///
 /// <para><b>Parameters.</b> A placeholder <c>@name</c> in the SQL takes the value of the
 /// dictionary entry <c>name</c> (without the <c>@</c>). Values are plain CLR values of the value

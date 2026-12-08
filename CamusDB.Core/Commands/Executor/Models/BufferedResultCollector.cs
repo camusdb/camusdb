@@ -16,9 +16,10 @@ namespace CamusDB.Core.CommandsExecutor.Models;
 /// rows pass <see cref="CamusDBOptions.MaxBufferedResultRows"/> or their estimated memory passes
 /// <see cref="CamusDBOptions.MaxBufferedResultBytes"/>.
 ///
-/// <para>Why a transport bound and not an engine bound: the same cursor feeds the streaming
+/// <para>The cap is at the consumer, because the same cursor feeds the streaming
 /// transports, which hold one row at a time and must stay unbounded. Only a consumer that keeps
-/// every row can run the node out of memory, so the consumer enforces the cap. Without it, one
+/// every row can run the node out of memory. The SQL session of a C# trigger or procedure is such a
+/// consumer too, and enforces the same two settings (<see cref="BufferedResultCap"/>). Without the cap, one
 /// statement of a few bytes, such as <c>SELECT * FROM a, b</c> over two tables of 100,000 rows, grows
 /// the managed heap until the process dies, with no error to the caller and no rollback.</para>
 ///
@@ -43,35 +44,58 @@ public static class BufferedResultCollector
         CamusDBOptions options,
         CancellationToken cancellationToken = default)
     {
-        int maxRows = options.MaxBufferedResultRows;
-        long maxBytes = options.MaxBufferedResultBytes;
+        BufferedResultCap cap = new(
+            options, "one buffered response", "Use /execute-sql-query-stream or the gRPC query stream, or page the result with LIMIT.");
 
         List<QueryResultRow> rows = [];
-        long bytes = 0;
 
         await foreach (QueryResultRow row in cursor.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
-            if (maxRows > 0 && rows.Count >= maxRows)
-                throw new CamusDBException(
-                    CamusDBErrorCodes.ResultSetTooLarge,
-                    $"The result has more than {maxRows} rows, the most one buffered response may hold " +
-                    "(max_buffered_result_rows). Use /execute-sql-query-stream or the gRPC query stream, " +
-                    "or page the result with LIMIT.");
-
-            if (maxBytes > 0)
-            {
-                bytes += QueryResultCache.EstimateRowBytes(row);
-                if (bytes > maxBytes)
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.ResultSetTooLarge,
-                        $"The result needs more than {maxBytes} bytes, the most one buffered response may hold " +
-                        "(max_buffered_result_bytes). Use /execute-sql-query-stream or the gRPC query stream, " +
-                        "or page the result with LIMIT.");
-            }
-
+            cap.Admit(row);
             rows.Add(row);
         }
 
         return rows;
+    }
+}
+
+/// <summary>
+/// Counts the rows and the estimated bytes of one result that a consumer keeps in memory, and stops it at
+/// <see cref="CamusDBOptions.MaxBufferedResultRows"/> or <see cref="CamusDBOptions.MaxBufferedResultBytes"/>.
+/// The consumer calls <see cref="Admit"/> before it keeps a row, so it never holds more than the cap.
+/// </summary>
+/// <param name="options">The settings. Zero turns a cap off.</param>
+/// <param name="holder">What holds the rows, for the message.</param>
+/// <param name="advice">What the user can do, as whole sentences, for the message.</param>
+internal sealed class BufferedResultCap(CamusDBOptions options, string holder, string advice)
+{
+    private readonly int maxRows = options.MaxBufferedResultRows;
+
+    private readonly long maxBytes = options.MaxBufferedResultBytes;
+
+    private int rows;
+
+    private long bytes;
+
+    /// <summary>Counts <paramref name="row"/>, or refuses the result.</summary>
+    /// <exception cref="CamusDBException"><see cref="CamusDBErrorCodes.ResultSetTooLarge"/>.</exception>
+    public void Admit(QueryResultRow row)
+    {
+        if (maxRows > 0 && rows >= maxRows)
+            throw new CamusDBException(
+                CamusDBErrorCodes.ResultSetTooLarge,
+                $"The result has more than {maxRows} rows, the most {holder} may hold (max_buffered_result_rows). {advice}");
+
+        rows++;
+
+        if (maxBytes <= 0)
+            return;
+
+        bytes += QueryResultCache.EstimateRowBytes(row);
+
+        if (bytes > maxBytes)
+            throw new CamusDBException(
+                CamusDBErrorCodes.ResultSetTooLarge,
+                $"The result needs more than {maxBytes} bytes, the most {holder} may hold (max_buffered_result_bytes). {advice}");
     }
 }

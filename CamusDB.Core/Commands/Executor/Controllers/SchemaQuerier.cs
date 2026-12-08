@@ -1826,7 +1826,7 @@ internal sealed class SchemaQuerier
         foreach (InlineFunctionDefinition function in database.Schema.Functions.Values.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
         {
             System.Text.StringBuilder arguments = new();
-            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, function);
+            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, function.Parameters);
 
             yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
             {
@@ -1848,7 +1848,7 @@ internal sealed class SchemaQuerier
 
         string prefix = database.Name + ".";
 
-        foreach (string label in runtime.Unloading())
+        foreach (string label in runtime.Unloading(procedures: false))
         {
             if (!label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -1869,6 +1869,77 @@ internal sealed class SchemaQuerier
         }
     }
 
+
+    /// <summary>
+    /// Lists the procedures that <c>CALL</c> can run in a database: the inline procedures and the procedures of
+    /// the installed extensions, then the code of dropped or replaced inline procedures that is still in
+    /// memory. See <c>DerivedTableSchemaBuilder.ShowProceduresSchema</c>. The last column is node-local: each
+    /// node compiles a procedure at its own first <c>CALL</c>.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowProcedures(DatabaseDescriptor database, Extensions.Inline.InlineFunctionRuntime? runtime)
+    {
+        await Task.CompletedTask;
+
+        // One read of the schema, so the records and their states belong together.
+        Schema schema = database.Schema;
+        List<(string Name, QueryResultRow Row)> rows = [];
+
+        foreach (InlineProcedureDefinition procedure in schema.Procedures.Values)
+        {
+            System.Text.StringBuilder arguments = new();
+            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, procedure.Parameters);
+
+            rows.Add((procedure.Name, new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "name",          new ColumnValue(ColumnType.String, procedure.Name) },
+                { "arguments",     new ColumnValue(ColumnType.String, arguments.ToString()) },
+                { "form",          new ColumnValue(ColumnType.String, procedure.Language) },
+                { "extension",     ColumnValue.Null },
+                { "owner",         Text(procedure.Owner) },
+                { "generation",    new ColumnValue(ColumnType.Integer64, procedure.Generation) },
+                { "source_sha256", new ColumnValue(ColumnType.String, procedure.SourceSha256) },
+                { "rule_revision", new ColumnValue(ColumnType.Integer64, procedure.RuleRevision) },
+                { "created_at",    new ColumnValue(ColumnType.String, IsoFromUnixMs(procedure.CreatedAt.L)) },
+                { "state",         new ColumnValue(ColumnType.String, schema.ProcedureCatalog.CompileStateOf(procedure)) },
+            })));
+        }
+
+        foreach (ExtensionDefinition extension in schema.Extensions.Values)
+        {
+            foreach (string name in Members(extension, ExtensionMemberKind.Procedure))
+                rows.Add((name, ProcedureNameRow(name, form: "extension", extension.Name, state: null)));
+        }
+
+        foreach ((_, QueryResultRow row) in rows.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
+            yield return row;
+
+        if (runtime is null)
+            yield break;
+
+        string prefix = database.Name + ".";
+
+        foreach (string label in runtime.Unloading(procedures: true))
+        {
+            if (label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                yield return ProcedureNameRow(label[prefix.Length..], form: null, extension: null, state: "unloading");
+        }
+    }
+
+    /// <summary>A row of <c>SHOW PROCEDURES</c> that describes no inline record: every column that comes from one is NULL.</summary>
+    private static QueryResultRow ProcedureNameRow(string name, string? form, string? extension, string? state) =>
+        new(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "name",          new ColumnValue(ColumnType.String, name) },
+            { "arguments",     ColumnValue.Null },
+            { "form",          Text(form) },
+            { "extension",     Text(extension) },
+            { "owner",         ColumnValue.Null },
+            { "generation",    ColumnValue.Null },
+            { "source_sha256", ColumnValue.Null },
+            { "rule_revision", ColumnValue.Null },
+            { "created_at",    ColumnValue.Null },
+            { "state",         Text(state) },
+        });
 
     /// <summary>
     /// Lists the row triggers of a database, or of one table, in both forms. See

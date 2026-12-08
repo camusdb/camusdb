@@ -91,6 +91,10 @@ public sealed class TestExtensionProcedures : ExtensionTestBase
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, arity.Code);
         StringAssert.Contains("expects 3", arity.Message);
 
+        // The count decides alone: no argument is evaluated.
+        CamusDBException first = Assert.ThrowsAsync<CamusDBException>(() => ExecNonQuery(executor, db, "CALL fx_transfer(no_such_function(1))"))!;
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, first.Code, first.Message);
+
         CamusDBException notCall = Assert.ThrowsAsync<CamusDBException>(() => ExecNonQuery(executor, db, "RUN fx_noop()"))!;
         Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, notCall.Code);
         Assert.AreEqual("RUN is not a supported statement", notCall.Message);

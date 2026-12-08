@@ -33,9 +33,17 @@ internal delegate Task InlineTriggerRunner(
     CamusDB.Extensions.ITriggerContext context, TriggerBudget frame, InlineSqlSession sql, Func<object?[], object?>[] functions);
 
 /// <summary>
-/// The compiled code of one inline function source or one inline trigger source on this engine, shared
-/// by every record that compiles to it (see <c>InlineFunctionCompiler.UnitKey</c> and
-/// <c>InlineTriggerWrapper.UnitKey</c>) and counted by them.
+/// The static <c>Run</c> method of a compiled procedure class (see <see cref="InlineProcedureWrapper"/>): the
+/// name of the procedure, the converted arguments, the budget object of this call, the typed session, and one
+/// delegate per function the body calls, in the order of the unit's source.
+/// </summary>
+internal delegate Task InlineProcedureRunner(
+    string procedureName, object?[] arguments, TriggerBudget frame, InlineSqlSession sql, Func<object?[], object?>[] functions);
+
+/// <summary>
+/// The compiled code of one inline function, trigger or procedure source on this engine, shared by every
+/// record that compiles to it (see the <c>UnitKey</c> of <c>InlineFunctionCompiler</c>,
+/// <c>InlineTriggerWrapper</c> and <c>InlineProcedureWrapper</c>) and counted by them.
 /// </summary>
 internal sealed class InlineFunctionUnit(string key)
 {
@@ -45,11 +53,14 @@ internal sealed class InlineFunctionUnit(string key)
     /// <summary>The adapter over the compiled method, without the budgets. Null until the compile ended well.</summary>
     public ScalarFunctionEvaluatorDelegate? Evaluator { get; set; }
 
-    /// <summary>The compiled runner of a trigger unit; null for a function unit and until the compile ended well.</summary>
+    /// <summary>The compiled runner of a trigger unit; null for the other kinds and until the compile ended well.</summary>
     public InlineTriggerRunner? Trigger { get; set; }
 
-    /// <summary>True when the unit has code: a function evaluator or a trigger runner.</summary>
-    public bool IsBuilt => Evaluator is not null || Trigger is not null;
+    /// <summary>The compiled runner of a procedure unit; null for the other kinds and until the compile ended well.</summary>
+    public InlineProcedureRunner? Procedure { get; set; }
+
+    /// <summary>True when the unit has code: a function evaluator, a trigger runner or a procedure runner.</summary>
+    public bool IsBuilt => Evaluator is not null || Trigger is not null || Procedure is not null;
 
     /// <summary>Why this node cannot run the source. Kept, so the node compiles a bad source once.</summary>
     public CamusDBException? Failure { get; set; }
@@ -100,7 +111,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
 
     private readonly Dictionary<string, InlineFunctionUnit> units = new(StringComparer.Ordinal);
 
-    private readonly List<(string Label, WeakReference Context)> unloading = [];
+    private readonly List<(string Label, bool IsProcedure, WeakReference Context)> unloading = [];
 
     private readonly int callTimeoutMs;
 
@@ -122,6 +133,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
 
         Enabled = options.InlineFunctionsEnabled;
         TriggersEnabled = options.InlineTriggersEnabled;
+        ProceduresEnabled = options.InlineProceduresEnabled;
         MaxFunctionsPerDatabase = options.MaxInlineFunctionsPerDatabase;
         callTimeoutMs = options.InlineFunctionCallTimeoutMs;
         allocationLimitBytes = options.InlineFunctionAllocationLimitBytes;
@@ -135,7 +147,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
             options.InlineFunctionArrayLimit,
             logger);
 
-        if (Enabled || TriggersEnabled)
+        if (Enabled || TriggersEnabled || ProceduresEnabled)
             _ = Task.Run(Warm);
 
 #endif
@@ -147,7 +159,13 @@ internal sealed class InlineFunctionRuntime : IDisposable
     /// <summary>Whether <c>CREATE TRIGGER … LANGUAGE csharp</c> is accepted on this engine (<c>inline_triggers_enabled</c>).</summary>
     public bool TriggersEnabled { get; }
 
-    /// <summary>The most inline functions one database may hold; zero or less for no limit.</summary>
+    /// <summary>Whether <c>CREATE PROCEDURE … LANGUAGE csharp</c> is accepted on this engine (<c>inline_procedures_enabled</c>). Procedures that exist run either way.</summary>
+    public bool ProceduresEnabled { get; }
+
+    /// <summary>
+    /// The most inline functions one database may hold, and separately the most inline procedures; zero or
+    /// less for no limit.
+    /// </summary>
     public int MaxFunctionsPerDatabase { get; }
 
     /// <summary>The C# language version a new function record is stamped with.</summary>
@@ -159,7 +177,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
 #endif
 
     /// <summary>
-    /// How many compiles of functions and triggers this engine ran. For tests and diagnostics. The
+    /// How many compiles of functions, triggers and procedures this engine ran. For tests and diagnostics. The
     /// warm-up compile at start is not counted, so the count does not change in the background.
     /// </summary>
     public long Compilations =>
@@ -228,6 +246,31 @@ internal sealed class InlineFunctionRuntime : IDisposable
     }
 
     /// <summary>
+    /// Compiles and binds the body of a new procedure and unloads it again, as <see cref="Validate"/> does for
+    /// a function. <c>CREATE PROCEDURE</c> calls it on the proposing node. Returns the functions that the body
+    /// needs, which the same compile found among <paramref name="functions"/> and in the SQL of the body.
+    /// </summary>
+    public InlineProcedureReferences ValidateProcedure(
+        InlineProcedureDefinition procedure, IReadOnlyDictionary<string, InlineFunctionDefinition> functions, CancellationToken cancellation)
+    {
+#if CAMUSDB_BROWSER
+        throw NoCompiler();
+#else
+        CompiledInlineFunction compiled = compiler.CompileNewProcedure(procedure, functions, out InlineProcedureReferences references, cancellation);
+
+        try
+        {
+            compiled.Method.CreateDelegate<InlineProcedureRunner>();
+            return references;
+        }
+        finally
+        {
+            compiled.Context.Unload();
+        }
+#endif
+    }
+
+    /// <summary>
     /// Takes a reference on the unit of a trigger body, and compiles it when this is the first one; the
     /// same contract as <see cref="Acquire"/>. The unit is keyed by the body, the table's columns and the
     /// functions of the database, so a schema change or a new function makes a new unit.
@@ -237,7 +280,32 @@ internal sealed class InlineFunctionRuntime : IDisposable
 #if CAMUSDB_BROWSER
         return new InlineFunctionUnit("") { Failure = NoCompiler() };
 #else
-        string key = InlineTriggerWrapper.UnitKey(source);
+        return AcquireBody(InlineTriggerWrapper.UnitKey(source), unit => BuildTrigger(unit, source, label));
+#endif
+    }
+
+    /// <summary>
+    /// Takes a reference on the unit of a procedure body, and compiles it when this is the first one; the
+    /// same contract as <see cref="Acquire"/>. The unit is keyed by the parameters, the body and the
+    /// signatures of the functions the body calls.
+    /// </summary>
+    internal InlineFunctionUnit AcquireProcedure(InlineProcedureSource source, string label)
+    {
+#if CAMUSDB_BROWSER
+        return new InlineFunctionUnit("") { Failure = NoCompiler() };
+#else
+        return AcquireBody(InlineProcedureWrapper.UnitKey(source), unit => BuildProcedure(unit, source, label));
+#endif
+    }
+
+#if !CAMUSDB_BROWSER
+    /// <summary>
+    /// Takes a reference on the unit <paramref name="key"/> of a trigger or a procedure, and runs
+    /// <paramref name="build"/> when the unit has no code yet or when a failure that can pass is old enough.
+    /// Under the unit's lock, so statements that need a new unit at the same time compile it once.
+    /// </summary>
+    private InlineFunctionUnit AcquireBody(string key, Action<InlineFunctionUnit> build)
+    {
         InlineFunctionUnit unit;
 
         lock (units)
@@ -253,13 +321,13 @@ internal sealed class InlineFunctionRuntime : IDisposable
             lock (unit)
             {
                 if (!unit.IsBuilt && (unit.Failure is null || (unit.RetryAt != 0 && Environment.TickCount64 >= unit.RetryAt)))
-                    BuildTrigger(unit, source, label);
+                    build(unit);
             }
         }
 
         return unit;
-#endif
     }
+#endif
 
     /// <summary>
     /// Takes a reference on the unit of <paramref name="function"/>, and compiles it when this is the
@@ -331,7 +399,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
             unit.Context = null;
 
             if (context is not null)
-                unloading.Add((label, new WeakReference(context)));
+                unloading.Add((label, unit.Procedure is not null, new WeakReference(context)));
         }
 
         // Asks, does not force: the code stays until the last delegate into it is gone.
@@ -343,7 +411,8 @@ internal sealed class InlineFunctionRuntime : IDisposable
     /// The labels (<c>database.function</c>) of the units this engine asked to unload whose code is
     /// still in memory. A unit leaves the list when the garbage collector has taken its load context.
     /// </summary>
-    public IReadOnlyList<string> Unloading()
+    /// <param name="procedures">True for the procedures only, false for the other kinds only, null for all.</param>
+    public IReadOnlyList<string> Unloading(bool? procedures = null)
     {
         lock (units)
         {
@@ -352,10 +421,13 @@ internal sealed class InlineFunctionRuntime : IDisposable
             if (unloading.Count == 0)
                 return [];
 
-            string[] labels = new string[unloading.Count];
+            List<string> labels = new(unloading.Count);
 
-            for (int i = 0; i < labels.Length; i++)
-                labels[i] = unloading[i].Label;
+            foreach ((string label, bool isProcedure, _) in unloading)
+            {
+                if (procedures is null || procedures == isProcedure)
+                    labels.Add(label);
+            }
 
             return labels;
         }
@@ -545,15 +617,40 @@ internal sealed class InlineFunctionRuntime : IDisposable
     private static InlineTriggerRunner BindTrigger(CompiledInlineFunction compiled) =>
         compiled.Method.CreateDelegate<InlineTriggerRunner>();
 
-    private void BuildTrigger(InlineFunctionUnit unit, InlineTriggerSource source, string label)
+    private void BuildTrigger(InlineFunctionUnit unit, InlineTriggerSource source, string label) => BuildBody(
+        unit,
+        () => compiler.CompileTrigger(source, CancellationToken.None),
+        compiled => unit.Trigger = BindTrigger(compiled),
+        reason => TriggerUnavailable(source, reason),
+        "trigger", label, "Statements that write the table fail here until the trigger is dropped or created again");
+
+    private void BuildProcedure(InlineFunctionUnit unit, InlineProcedureSource source, string label) => BuildBody(
+        unit,
+        () => compiler.CompileProcedure(source, CancellationToken.None),
+        compiled => unit.Procedure = compiled.Method.CreateDelegate<InlineProcedureRunner>(),
+        reason => ProcedureUnavailable(source.Name, reason),
+        "procedure", label, "A CALL of it fails here until its owner replaces or drops it");
+
+    /// <summary>
+    /// Compiles a trigger or procedure unit and keeps the code or the reason why there is none. Runs under
+    /// the unit's lock. <paramref name="effect"/> tells the operator what stops working on this node.
+    /// </summary>
+    private void BuildBody(
+        InlineFunctionUnit unit,
+        Func<CompiledInlineFunction> compile,
+        Action<CompiledInlineFunction> bind,
+        Func<string, CamusDBException> unavailable,
+        string kind,
+        string label,
+        string effect)
     {
         try
         {
-            CompiledInlineFunction compiled = compiler.CompileTrigger(source, CancellationToken.None);
+            CompiledInlineFunction compiled = compile();
 
             try
             {
-                unit.Trigger = BindTrigger(compiled);
+                bind(compiled);
                 unit.Context = compiled.Context;
                 unit.Failure = null;
                 unit.RetryAt = 0;
@@ -566,23 +663,27 @@ internal sealed class InlineFunctionRuntime : IDisposable
         }
         catch (InlineFunctionCompileBusyException busy)
         {
-            unit.Failure = TriggerUnavailable(source, busy.Message);
+            unit.Failure = unavailable(busy.Message);
             unit.RetryAt = Environment.TickCount64 + BusyRetryMs;
         }
         catch (CamusDBException refused)
         {
             unit.RetryAt = 0;
-            unit.Failure = TriggerUnavailable(source, refused.Message);
-            logger?.LogError(
-                "Inline trigger {Trigger} cannot fire on this node: {Reason}. Statements that write the table fail here until the trigger is dropped or created again",
-                label, refused.Message);
+            unit.Failure = unavailable(refused.Message);
+            logger?.LogError("Inline {Kind} {Name} cannot run on this node: {Reason}. {Effect}", kind, label, refused.Message, effect);
         }
         catch (Exception unexpected)
         {
-            unit.Failure = TriggerUnavailable(source, unexpected.Message);
-            logger?.LogError(unexpected, "Inline trigger {Trigger} cannot fire on this node", label);
+            unit.RetryAt = 0;
+            unit.Failure = unavailable(unexpected.Message);
+            logger?.LogError(unexpected, "Inline {Kind} {Name} cannot run on this node. {Effect}", kind, label, effect);
         }
     }
+
+    private static CamusDBException ProcedureUnavailable(string name, string reason) =>
+        new(CamusDBErrorCodes.InlineFunctionUnavailableOnNode,
+            $"Procedure '{name}' cannot run on this node: {reason}. " +
+            "Its owner can replace it with CREATE OR REPLACE PROCEDURE, or drop it");
 
     private static CamusDBException TriggerUnavailable(InlineTriggerSource source, string reason) =>
         new(CamusDBErrorCodes.InlineFunctionUnavailableOnNode,
@@ -590,75 +691,123 @@ internal sealed class InlineFunctionRuntime : IDisposable
             "Drop it, or create it again with a body this node accepts");
 
     /// <summary>
-    /// Wraps the runner of a trigger unit with what every fire needs: the budget object, the typed
-    /// session over the session the engine built with the trigger's rights, the invariant culture, a
-    /// stack check before the body's frame is taken, and the error for an exhausted budget.
+    /// Wraps the runner of a trigger unit with what every fire needs; see <see cref="RunBodyAsync"/>.
     /// </summary>
     internal Func<CamusDB.Extensions.ITriggerContext, CamusDB.Extensions.ISqlSession, Task> GuardTrigger(
-        InlineTriggerRunner runner, Func<object?[], object?>[] functions, string triggerName)
+        InlineTriggerRunner runner, Func<object?[], object?>[] functions, string triggerName) =>
+        (context, session) => RunBodyAsync(
+            (runner, context, functions),
+            static (fire, frame, sql) => fire.runner(fire.context, frame, sql, fire.functions),
+            session, "Trigger", triggerName);
+
+    /// <summary>
+    /// Runs a procedure unit once with what every call needs; see <see cref="RunBodyAsync"/>.
+    /// </summary>
+    /// <param name="functions">The delegates of this call into the functions that the body calls (<see cref="FunctionStubs"/>).</param>
+    /// <param name="arguments">The converted arguments (<see cref="ProcedureArguments"/>).</param>
+    /// <param name="session">The session that the engine built with the rights of the procedure's owner.</param>
+    internal Task RunProcedureAsync(
+        InlineProcedureRunner runner, Func<object?[], object?>[] functions, string procedureName, object?[] arguments, CamusDB.Extensions.ISqlSession session) =>
+        RunBodyAsync(
+            (runner, procedureName, arguments, functions),
+            static (call, frame, sql) => call.runner(call.procedureName, call.arguments, frame, sql, call.functions),
+            session, "Procedure", procedureName);
+
+    /// <summary>
+    /// Runs a trigger or procedure body once with what every run needs: the budget object, the typed
+    /// session over the session the engine built with the body's rights, the invariant culture, a stack
+    /// check before the body's frame is taken, and the error for an exhausted budget.
+    /// </summary>
+    /// <param name="state">What <paramref name="body"/> needs, passed along so that a run allocates no closure.</param>
+    private async Task RunBodyAsync<TState>(
+        TState state, Func<TState, TriggerBudget, InlineSqlSession, Task> body, CamusDB.Extensions.ISqlSession session, string label, string name)
     {
         int timeout = callTimeoutMs;
-        long allocation = allocationLimitBytes;
-        int array = arrayLimit;
 
-        return async (context, session) =>
+        // A run never goes past the deadline of its statement (statement_timeout_ms), and does not start
+        // once that has passed: a statement fires a trigger once per row, so the budget of one fire alone
+        // does not bound the statement. Checked before the culture is pinned, which only the try below
+        // puts back.
+        StatementDeadline? statement = StatementDeadline.Current;
+        statement?.ThrowIfExpired();
+
+        CultureInfo culture = CultureInfo.CurrentCulture;
+        CultureInfo uiCulture = CultureInfo.CurrentUICulture;
+        bool pinned = culture.Name.Length != 0 || uiCulture.Name.Length != 0;
+
+        if (pinned)
         {
-            // A fire never runs past the deadline of the statement that fired it (statement_timeout_ms),
-            // and does not start once that has passed: a statement fires a trigger once per row, so the
-            // budget of one fire alone does not bound the statement. Checked before the culture is
-            // pinned, which only the try below puts back.
-            StatementDeadline? statement = StatementDeadline.Current;
-            statement?.ThrowIfExpired();
+            CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+            CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
+        }
 
-            CultureInfo culture = CultureInfo.CurrentCulture;
-            CultureInfo uiCulture = CultureInfo.CurrentUICulture;
-            bool pinned = culture.Name.Length != 0 || uiCulture.Name.Length != 0;
+        long statementDeadline = statement?.DeadlineTicks ?? long.MaxValue;
+        TriggerBudget frame = new(timeout, allocationLimitBytes, arrayLimit, statementDeadline);
+        long deadline = Math.Min(timeout > 0 ? Environment.TickCount64 + timeout : long.MaxValue, statementDeadline);
 
+        // As in Guard: a catch block keeps the cause and ends, and the error is thrown after the try.
+        Exception stopped;
+
+        try
+        {
+            System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+            await body(state, frame, new InlineSqlSession(session, frame)).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception failed) when (failed is not OperationCanceledException and not CamusDBException && CallBudget.IsBudgetException(failed))
+        {
+            stopped = failed;
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException timedOut) when (Environment.TickCount64 >= deadline)
+        {
+            stopped = new CallBudgetExceededException(CallBudgetKind.Time, timedOut.Message);
+        }
+        finally
+        {
             if (pinned)
             {
-                CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-                CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
+                CultureInfo.CurrentCulture = culture;
+                CultureInfo.CurrentUICulture = uiCulture;
             }
+        }
 
-            long statementDeadline = statement?.DeadlineTicks ?? long.MaxValue;
-            TriggerBudget frame = new(timeout, allocation, array, statementDeadline);
-            long deadline = Math.Min(timeout > 0 ? Environment.TickCount64 + timeout : long.MaxValue, statementDeadline);
+        if (stopped is CallBudgetExceededException { Kind: CallBudgetKind.Time } && statement is { IsExpired: true })
+            throw statement.Exceeded();
 
-            // As in Guard: a catch block keeps the cause and ends, and the error is thrown after the try.
-            Exception stopped;
-
-            try
-            {
-                System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-                await runner(context, frame, new InlineSqlSession(session, frame), functions).ConfigureAwait(false);
-                return;
-            }
-            catch (Exception failed) when (failed is not OperationCanceledException and not CamusDBException && CallBudget.IsBudgetException(failed))
-            {
-                stopped = failed;
-            }
-            catch (System.Text.RegularExpressions.RegexMatchTimeoutException timedOut) when (Environment.TickCount64 >= deadline)
-            {
-                stopped = new CallBudgetExceededException(CallBudgetKind.Time, timedOut.Message);
-            }
-            finally
-            {
-                if (pinned)
-                {
-                    CultureInfo.CurrentCulture = culture;
-                    CultureInfo.CurrentUICulture = uiCulture;
-                }
-            }
-
-            if (stopped is CallBudgetExceededException { Kind: CallBudgetKind.Time } && statement is { IsExpired: true })
-                throw statement.Exceeded();
-
-            throw BudgetExceeded("Trigger", triggerName, stopped, timeout, allocation);
-        };
+        throw BudgetExceeded(label, name, stopped, timeout, allocationLimitBytes);
     }
 
     /// <summary>
-    /// The delegates a trigger unit calls its function stubs through, one per function of
+    /// The arguments of one <c>CALL</c> as the boxed CLR values the body declares: <c>null</c> for NULL, and
+    /// otherwise the value in the type of its parameter, under the conversion rules of an inline function
+    /// call. The caller has checked the count.
+    /// </summary>
+    internal static object?[] ProcedureArguments(InlineProcedureDefinition procedure, IReadOnlyList<ColumnValue> values)
+    {
+        object?[] arguments = new object?[values.Count];
+
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            InlineFunctionParameter parameter = procedure.Parameters[i];
+
+            try
+            {
+                arguments[i] = ToClr(values[i], parameter.Type, parameter.ElementType, procedure.Name);
+            }
+            catch (CamusDBException wrong) when (wrong.Code == CamusDBErrorCodes.InvalidInput)
+            {
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"Procedure '{procedure.Name}' expects argument {i + 1} ({parameter.Name}) of type " +
+                    $"{InlineFunctionSignature.SqlTypeName(parameter.Type, parameter.ElementType)} but received {values[i].Type}");
+            }
+        }
+
+        return arguments;
+    }
+
+    /// <summary>
+    /// The delegates a trigger or procedure unit calls its function stubs through, one per function of
     /// <paramref name="functions"/> in that order: each maps the CLR arguments to values, calls the
     /// function through its own evaluator (with the function's NULL rule and budget), and maps the
     /// result back to the CLR type the stub declares.
@@ -696,7 +845,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
         return stubs;
     }
 
-    /// <summary>The boxed CLR value of a function result, in the nullable form the stub declares.</summary>
+    /// <summary>The boxed CLR value of <paramref name="value"/>, in the nullable form a stub or a body declares for the SQL type.</summary>
     private static object? ToClr(ColumnValue value, ColumnType type, ColumnType? elementType, string function)
     {
         if (value.Type == ColumnType.Null)

@@ -66,19 +66,19 @@ internal static class InlineFunctionImageVerifier
         BudgetAssemblyName,
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The assembly of the extension contract, which a trigger image refers to for its row and context types.</summary>
+    /// <summary>The assembly of the extension contract, which the image of a trigger or a procedure refers to for its row and session types.</summary>
     public const string ContractAssemblyName = "CamusDB.Extensions.Abstractions";
 
-    /// <summary>The assemblies a trigger image may refer to beyond <see cref="AllowedAssemblies"/>.</summary>
-    public static readonly FrozenSet<string> TriggerAssemblies = new[] { ContractAssemblyName, "netstandard" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The assemblies the image of a body that runs SQL may refer to beyond <see cref="AllowedAssemblies"/>.</summary>
+    public static readonly FrozenSet<string> SqlBodyAssemblies = new[] { ContractAssemblyName, "netstandard" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
 
     /// <summary>
-    /// Types whose every member a trigger image may refer to: the budget object the rewrite calls,
+    /// Types whose every member the image of a body that runs SQL may refer to: the budget object the rewrite calls,
     /// and what the compiler emits for an <c>async</c> method. The body cannot name any of them: the
     /// budget object sits in a reserved field, and the state machine types are not on the list.
     /// </summary>
-    internal static readonly FrozenSet<string> TriggerHelperTypes = new[]
+    internal static readonly FrozenSet<string> SqlBodyHelperTypes = new[]
     {
         "CamusDB.Extensions.Inline.TriggerBudget",
         "System.Runtime.CompilerServices.AsyncTaskMethodBuilder",
@@ -227,10 +227,10 @@ internal static class InlineFunctionImageVerifier
     /// </summary>
     public static IReadOnlyList<string> Verify(byte[] image) => Verify(image, InlineUnitKind.Function);
 
-    /// <summary>The check for an image of <paramref name="kind"/>: a trigger image may refer to the contract and the async helpers too.</summary>
+    /// <summary>The check for an image of <paramref name="kind"/>: the image of a trigger or a procedure may refer to the contract and the async helpers too.</summary>
     public static IReadOnlyList<string> Verify(byte[] image, InlineUnitKind kind)
     {
-        bool trigger = kind == InlineUnitKind.Trigger;
+        bool runsSql = kind.RunsSql();
         using PEReader pe = new(new MemoryStream(image, writable: false));
         MetadataReader reader = pe.GetMetadataReader();
 
@@ -247,7 +247,7 @@ internal static class InlineFunctionImageVerifier
         {
             string name = reader.GetString(reader.GetAssemblyReference(handle).Name);
 
-            if (!AllowedAssemblies.Contains(name) && !(trigger && TriggerAssemblies.Contains(name)))
+            if (!AllowedAssemblies.Contains(name) && !(runsSql && SqlBodyAssemblies.Contains(name)))
                 Add($"assembly reference {name}");
         }
 
@@ -283,7 +283,7 @@ internal static class InlineFunctionImageVerifier
                 : "";
 
             if (BudgetMembers.Contains(full) || HelperMembers.Contains(full) || HelperMembers.Contains(full + parameters) ||
-                HelperInterfaces.Contains(owner) || (trigger && TriggerHelperTypes.Contains(owner)))
+                HelperInterfaces.Contains(owner) || (runsSql && SqlBodyHelperTypes.Contains(owner)))
                 continue;
 
             if (InlineFunctionAllowList.DeniedEverywhere.Contains(memberName) ||
@@ -318,7 +318,7 @@ internal static class InlineFunctionImageVerifier
     private static bool IsAllowedType(string name, InlineUnitKind kind) =>
         InlineFunctionAllowList.IsListed(name, kind) || HelperTypes.Contains(name) ||
         name is "CamusDB.Extensions.Inline.CallBudget" or "CamusDB.Extensions.Inline.InlineValues" ||
-        (kind == InlineUnitKind.Trigger && TriggerHelperTypes.Contains(name));
+        (kind.RunsSql() && SqlBodyHelperTypes.Contains(name));
 
 
     /// <summary>

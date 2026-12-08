@@ -63,7 +63,7 @@ internal static class SchemaLoader
                 database.Schema.Views = snapshot.Views;
                 database.Schema.Sequences = snapshot.Sequences;
                 database.Schema.ExtensionCatalog.Publish(snapshot.Extensions, snapshot.SchemaVersion);
-                database.Schema.FunctionCatalog.Publish(snapshot.Functions, snapshot.SchemaVersion);
+                database.Schema.PublishInlineCode(snapshot.Functions, snapshot.SchemaVersion, snapshot.Procedures);
                 InstallPendingChangeSet(database.Schema, snapshot);
             }
 
@@ -204,7 +204,7 @@ internal static class SchemaLoader
                 // nothing decodes against it, so it needs no ordering of its own — and a third
                 // pass over the bucket would add a scan to every database open for a family most
                 // databases do not have.
-                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.PendingChangeSetRecord) = await LoadViewsAndSequencesAsync(database, tx, cancellationToken).ConfigureAwait(false);
+                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.Procedures, snapshot.PendingChangeSetRecord) = await LoadViewsAndSequencesAsync(database, tx, cancellationToken).ConfigureAwait(false);
             }
 
             (KeyValueResponseType systemType, ReadOnlyKeyValueEntry? systemEntry) =
@@ -326,6 +326,7 @@ internal static class SchemaLoader
         Dictionary<string, SequenceSchema> Sequences,
         Dictionary<string, ExtensionDefinition> Extensions,
         Dictionary<string, InlineFunctionDefinition> Functions,
+        Dictionary<string, InlineProcedureDefinition> Procedures,
         byte[]? PendingChangeSetRecord)>
         LoadViewsAndSequencesAsync(DatabaseDescriptor database, KvTransaction tx, CancellationToken cancellationToken)
     {
@@ -333,12 +334,14 @@ internal static class SchemaLoader
         Dictionary<string, SequenceSchema> sequences = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, ExtensionDefinition> extensions = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, InlineFunctionDefinition> functions = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, InlineProcedureDefinition> procedures = new(StringComparer.OrdinalIgnoreCase);
 
         IKahuna kahuna = database.Kahuna.Kahuna;
         string viewKeyPrefix = MetaKeys.ViewKeyPrefix(database.Id);
         string sequenceKeyPrefix = MetaKeys.SequenceKeyPrefix(database.Id);
         string extensionKeyPrefix = MetaKeys.ExtensionKeyPrefix(database.Id);
         string functionKeyPrefix = MetaKeys.FunctionKeyPrefix(database.Id);
+        string procedureKeyPrefix = MetaKeys.ProcedureKeyPrefix(database.Id);
         string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
         byte[]? pendingChangeSetRecord = null;
 
@@ -406,6 +409,20 @@ internal static class SchemaLoader
                 continue;
             }
 
+            // An inline procedure's record, with the same rules: source text only, compiled at its first CALL.
+            if (key.StartsWith(procedureKeyPrefix, StringComparison.Ordinal))
+            {
+                InlineProcedureDefinition procedure = MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.InlineProcedureDefinition);
+
+                if (string.IsNullOrWhiteSpace(procedure.Name))
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.SystemSpaceCorrupt,
+                        $"Procedure meta key '{key}' decoded without a name");
+
+                procedures[procedure.Name] = procedure;
+                continue;
+            }
+
             // The pending change set of a committing transaction. At most one exists, because the
             // schema apply refuses a second while one is pending; the checkpoint of its publish or abort
             // deletes it.
@@ -433,9 +450,9 @@ internal static class SchemaLoader
             sequences[sequence.Name!] = sequence;
         }
 
-        RequireCompleteMetaScan(database, sawVersionKey, "views, sequences, extensions and functions");
+        RequireCompleteMetaScan(database, sawVersionKey, "views, sequences, extensions, functions and procedures");
 
-        return (views, sequences, extensions, functions, pendingChangeSetRecord);
+        return (views, sequences, extensions, functions, procedures, pendingChangeSetRecord);
 
     }
 

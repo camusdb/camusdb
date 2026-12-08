@@ -50,6 +50,8 @@ internal sealed class DdlStatementDispatcher
 
     private readonly FunctionDdlService functionDdl;
 
+    private readonly ProcedureDdlService procedureDdl;
+
     private readonly SqlExecutor sqlExecutor;
 
     private readonly SqlParserCache sqlParserCache;
@@ -143,15 +145,17 @@ internal sealed class DdlStatementDispatcher
 
         this.context = context;
         this.catalogs = catalogs;
-        // One count per engine of the statements that compile inline C#, shared by functions and
-        // triggers, so a user cannot double the limit by alternating the two.
+        // One count per engine of the statements that compile inline C#, shared by functions, triggers
+        // and procedures, so a user cannot multiply the limit by alternating them.
         InlineDefinitionRateLimiter inlineDefinitions = new();
         triggerDdl = new TriggerDdlService(context, catalogs, inlineDefinitions);
         extensionDdl = new ExtensionDdlService(context, catalogs, sqlParserCache);
         this.sqlExecutor = sqlExecutor;
         this.sqlParserCache = sqlParserCache;
         this.statementAuthorizer = statementAuthorizer;
-        functionDdl = new FunctionDdlService(context, catalogs, sqlParserCache, statementAuthorizer, authService, inlineDefinitions);
+        InlineDefinitionDdl inlineDdl = new(context, authService, inlineDefinitions);
+        functionDdl = new FunctionDdlService(catalogs, sqlParserCache, statementAuthorizer, inlineDdl);
+        procedureDdl = new ProcedureDdlService(catalogs, statementAuthorizer, inlineDdl);
         this.userAdmin = userAdmin;
         this.serverLevelDispatcher = serverLevelDispatcher;
         this.databaseLifecycle = databaseLifecycle;
@@ -913,6 +917,24 @@ internal sealed class DdlStatementDispatcher
                     return new ExecuteDDLSQLResult(database, true);
                 }
 
+            case NodeType.CreateProcedure:
+            case NodeType.CreateOrReplaceProcedure:
+                {
+                    await procedureDdl.CreateAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
+
+            case NodeType.DropProcedure:
+                {
+                    await procedureDdl.DropAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
+
+            case NodeType.AlterProcedureOwnerTo:
+                {
+                    await procedureDdl.AlterOwnerAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
 
             case NodeType.CommentOnSequence:
                 {

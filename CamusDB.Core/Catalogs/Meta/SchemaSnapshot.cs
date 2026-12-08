@@ -44,6 +44,8 @@ internal sealed class SchemaSnapshot
     /// <summary>Inline SQL functions keyed by name, case-insensitive, matching <see cref="Schema.Functions"/>.</summary>
     public Dictionary<string, InlineFunctionDefinition> Functions = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Inline procedures keyed by name, case-insensitive, matching <see cref="Schema.Procedures"/>.</summary>
+    public Dictionary<string, InlineProcedureDefinition> Procedures = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The legacy system blob, or null when the key is absent.</summary>
     public SystemSchema? System;

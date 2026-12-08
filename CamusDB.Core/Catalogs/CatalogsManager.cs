@@ -84,6 +84,8 @@ public sealed class CatalogsManager
 
     private readonly InlineFunctionProposals functions;
 
+    private readonly InlineProcedureProposals procedures;
+
     /// <summary>
     /// Test hook, written through to <see cref="SchemaCheckpointWriter"/>: when non-null, every
     /// checkpoint persist throws it instead of writing, so a test can drive the exhausted-retry path
@@ -133,6 +135,7 @@ public sealed class CatalogsManager
         sequences = new(publisher);
         extensions = new(publisher);
         functions = new(publisher);
+        procedures = new(publisher);
     }
 
     // -----------------------------------------------------------------------
@@ -617,6 +620,24 @@ public sealed class CatalogsManager
     internal async Task SetFunctionOwnerAsync(
         DatabaseDescriptor database, string functionName, string? owner, string? ownerId, HLCTimestamp now, Action<Schema, InlineFunctionDefinition> check)
         => await functions.SetOwnerAsync(database, functionName, owner, ownerId, now, check).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>CREATE [OR REPLACE] PROCEDURE</c>; see <see cref="InlineProcedureProposals.CreateOrReplaceAsync"/>.</summary>
+    internal async Task<bool> CreateOrReplaceProcedureAsync(
+        DatabaseDescriptor database,
+        InlineProcedureDefinition procedure,
+        bool replace,
+        Action<Schema> checkNew,
+        Action<InlineProcedureDefinition> checkReplace)
+        => await procedures.CreateOrReplaceAsync(database, procedure, replace, checkNew, checkReplace).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>DROP PROCEDURE</c>; see <see cref="InlineProcedureProposals.DropAsync"/>.</summary>
+    internal async Task DropProcedureAsync(DatabaseDescriptor database, string procedureName, Action<InlineProcedureDefinition> check)
+        => await procedures.DropAsync(database, procedureName, check).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>ALTER PROCEDURE ... OWNER TO</c>; see <see cref="InlineProcedureProposals.SetOwnerAsync"/>.</summary>
+    internal async Task SetProcedureOwnerAsync(
+        DatabaseDescriptor database, string procedureName, string? owner, string? ownerId, HLCTimestamp now, Action<InlineProcedureDefinition> check)
+        => await procedures.SetOwnerAsync(database, procedureName, owner, ownerId, now, check).ConfigureAwait(false);
 
     /// <summary>Proposes <c>DROP TRIGGER</c>; see <c>SchemaElementReplicator.ReplicateDropTriggerAsync</c>.</summary>
 

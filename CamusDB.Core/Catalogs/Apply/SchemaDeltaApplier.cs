@@ -108,6 +108,10 @@ internal static class SchemaDeltaApplier
             SchemaOp.ReplaceFunction => InlineFunctionDeltaApplier.ApplyReplaceFunction(schema, SchemaDeltaApplier.DecodePayload<SchemaFunctionPayload>(entry), entry.ToVersion),
             SchemaOp.DropFunction => InlineFunctionDeltaApplier.ApplyDropFunction(schema, SchemaDeltaApplier.DecodePayload<SchemaDropFunctionPayload>(entry), entry.ToVersion),
             SchemaOp.SetFunctionOwner => InlineFunctionDeltaApplier.ApplySetFunctionOwner(schema, SchemaDeltaApplier.DecodePayload<SchemaSetFunctionOwnerPayload>(entry), entry.ToVersion),
+            SchemaOp.CreateProcedure => InlineProcedureDeltaApplier.ApplyCreateProcedure(schema, SchemaDeltaApplier.DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.ApplyReplaceProcedure(schema, SchemaDeltaApplier.DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.DropProcedure => InlineProcedureDeltaApplier.ApplyDropProcedure(schema, SchemaDeltaApplier.DecodePayload<SchemaDropProcedurePayload>(entry)),
+            SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.ApplySetProcedureOwner(schema, SchemaDeltaApplier.DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
             SchemaOp.PendingChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPending(schema, database, entry)),
             SchemaOp.PublishChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPublish(schema, database, entry)),
             SchemaOp.AbortChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyAbort(schema, entry)),
@@ -291,11 +295,15 @@ internal static class SchemaDeltaApplier
             SchemaOp.CreateExtension => ExtensionDeltaApplier.WasCreateApplied(schema, DecodePayload<SchemaExtensionPayload>(entry)),
             SchemaOp.UpdateExtension => ExtensionDeltaApplier.WasUpdateApplied(schema, DecodePayload<SchemaExtensionPayload>(entry)),
             SchemaOp.DropExtension => ExtensionDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropExtensionPayload>(entry)),
-            // Function ops touch no relation either; the function record is the proof.
+            // Function and procedure ops touch no relation either; the record is the proof.
             SchemaOp.CreateFunction => InlineFunctionDeltaApplier.WasCreateApplied(schema, DecodePayload<SchemaFunctionPayload>(entry)),
             SchemaOp.ReplaceFunction => InlineFunctionDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaFunctionPayload>(entry)),
             SchemaOp.DropFunction => InlineFunctionDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropFunctionPayload>(entry)),
             SchemaOp.SetFunctionOwner => InlineFunctionDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetFunctionOwnerPayload>(entry)),
+            SchemaOp.CreateProcedure => InlineProcedureDeltaApplier.WasCreateApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.DropProcedure => InlineProcedureDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropProcedurePayload>(entry)),
+            SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
             _ => schema.SchemaVersion >= entry.ToVersion
 
         };

@@ -110,6 +110,9 @@ public class ConfigDefinition
     /// <c>CamusDBOptions.InlineTriggersEnabled</c>. Default false.</summary>
     public bool InlineTriggersEnabled { get; set; }
 
+    /// <summary>Accept <c>CREATE PROCEDURE ... LANGUAGE csharp</c>. Maps to
+    /// <c>CamusDBOptions.InlineProceduresEnabled</c>. Default false.</summary>
+    public bool InlineProceduresEnabled { get; set; }
 
     /// <summary>Longest call of an inline function, in milliseconds. &lt;= 0 disables. Maps to
     /// <c>CamusDBOptions.InlineFunctionCallTimeoutMs</c>. Default 1000.</summary>

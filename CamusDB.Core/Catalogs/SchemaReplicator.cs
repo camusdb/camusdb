@@ -853,6 +853,10 @@ public sealed class SchemaReplicator
             SchemaOp.ReplaceFunction => InlineFunctionDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaFunctionPayload>(entry)),
             SchemaOp.DropFunction => InlineFunctionDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropFunctionPayload>(entry)),
             SchemaOp.SetFunctionOwner => InlineFunctionDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetFunctionOwnerPayload>(entry)),
+            SchemaOp.CreateProcedure => InlineProcedureDeltaApplier.WasCreateApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.DropProcedure => InlineProcedureDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropProcedurePayload>(entry)),
+            SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
             _ => schema.SchemaVersion >= entry.ToVersion
         };
     }
@@ -983,6 +987,9 @@ public sealed class SchemaReplicator
         // The function map is an immutable snapshot too. The copy also takes the names the live
         // catalog saw removed, which the proposer-side reference check reads from the clone.
         clone.FunctionCatalog.CopyFrom(schema.FunctionCatalog);
+
+        // The procedure map is an immutable snapshot. The copy holds no compiled code.
+        clone.ProcedureCatalog.Publish(schema.Procedures);
 
         // The clone holds the same view and materialized-view definitions, so it shares the immutable
         // reverse dependency index instead of rebuilding it from every definition.

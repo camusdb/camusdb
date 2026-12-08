@@ -318,11 +318,15 @@ With auth enabled, each statement is checked before it is executed.
   with the message "the request did not declare which privilege it needs", it is a server defect. A
   grant is not missing. Please report it.
 - **C# extensions** — `CREATE TRIGGER` and `DROP TRIGGER` need `ALTER` on the table, the same as
-  `ALTER TABLE`. `CALL` requires a superuser, because procedures do not have a grant model yet. SQL
-  that a trigger or a procedure executes is checked with the privileges of the user whose statement
-  fired or called it. `SHOW EXTENSIONS` and `CREATE`, `ALTER` and `DROP EXTENSION` require a
+  `ALTER TABLE`. `CALL` of a procedure of an extension requires a superuser, because procedures do not
+  have a grant model yet. SQL that a trigger or a procedure of an extension executes is checked with the
+  privileges of the user whose statement fired or called it. `SHOW EXTENSIONS` and `CREATE`, `ALTER` and `DROP EXTENSION` require a
   superuser. An installed extension decides which operator-deployed code the statements of the
   database may execute. For more information, see [csharp-extensions.md](csharp-extensions.md).
+- **Inline C#** — `CREATE FUNCTION` and `CREATE PROCEDURE` need `CREATE` on the database. To replace, drop or
+  change the owner of one, a user must be its owner or a superuser. `ALTER PROCEDURE … OWNER TO` another user
+  needs a superuser. Any user can call an inline function. Only the owner and superusers can `CALL` an
+  inline procedure. The SQL of an inline trigger or procedure is checked with the privileges of its owner.
 - **User / database administration** — `CREATE/ALTER/DROP USER`, `GRANT`/`REVOKE`, and database
   lifecycle DDL require superuser. So do the HTTP routes `/create-db`, `/drop-db` and `/close-db`.
   Closing is in that list because it rolls back all transactions that are active in that database on

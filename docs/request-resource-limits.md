@@ -10,8 +10,8 @@ them with `SET CLUSTER SETTING`, and the change applies to the next request. A r
 
 | Setting | Default | What it bounds | Refusal |
 |---|---|---|---|
-| `max_buffered_result_rows` | `1000000` | Rows in one buffered response | CADB0556, HTTP 400 |
-| `max_buffered_result_bytes` | `268435456` (256 MiB) | Estimated memory of one buffered response | CADB0556, HTTP 400 |
+| `max_buffered_result_rows` | `1000000` | Rows in one buffered response, or in one query of a C# trigger or procedure | CADB0556, HTTP 400 |
+| `max_buffered_result_bytes` | `268435456` (256 MiB) | Estimated memory of one buffered response, or of one query of a C# trigger or procedure | CADB0556, HTTP 400 |
 | `max_statement_bytes` | `8388608` (8 MiB) | Inline SQL text that one statement may send to the parser | CADB0557, HTTP 413 |
 | `max_tables_per_statement` | `64` | Relations that one statement reads, view bodies included | CADB0564, HTTP 400 |
 | `max_recursive_cte_iterations` | `10000` | Steps of one `WITH RECURSIVE` query that make rows | CADB0560, HTTP 400 |
@@ -113,11 +113,11 @@ an inline function apply to one call. Only a limit per statement can bound the w
   - At each row that its scans read.
   - At each row that an `UPDATE` or a `DELETE` writes.
   - At each row that the source of an `INSERT … SELECT` returns.
-  - In each inline function call and trigger that it calls.
+  - In each inline function, trigger and procedure that it calls.
 
   Work between two of these points finishes first. Examples are a sort or a join that the source
   query of the write has in memory, and the batch write of the rows of an `INSERT`.
-- **Inline code**: an inline function call or an inline trigger fire that is active when the time is
+- **Inline code**: a call of an inline function or procedure, or an inline trigger fire, that is active when the time is
   up stops at the deadline. It does not continue to the end of its budget.
 
 In all three cases the statement fails like any other failed statement. An autocommit statement is
@@ -142,8 +142,8 @@ and it can only be rolled back. The changes that the statement wrote are discard
 
 ## Inline C# compile rate
 
-`CREATE [OR REPLACE] FUNCTION ... LANGUAGE csharp` and `CREATE TRIGGER ... LANGUAGE csharp` compile
-C# on the node that executes them. Each other node compiles the new code again at its next call. The
+`CREATE [OR REPLACE] FUNCTION ... LANGUAGE csharp`, `CREATE [OR REPLACE] PROCEDURE ... LANGUAGE csharp` and
+`CREATE TRIGGER ... LANGUAGE csharp` compile C# on the node that executes them. Each other node compiles the new code again at its next call. The
 compile limits bound one compile. `max_inline_definitions_per_user_per_minute` bounds how many such
 statements one user can execute per minute on a node. The statement past it returns **CADB0848**
 (`InlineDefinitionRateExceeded`, HTTP 429, gRPC `RESOURCE_EXHAUSTED`) before it compiles. The
@@ -168,6 +168,11 @@ The streaming transports send one row at a time. They are not bounded by these c
 
 To read a large result, use a streaming transport. You can also page the result with `LIMIT` and
 `OFFSET`.
+
+The caps also bound each query that a C# trigger or procedure sends through its
+[SQL session](csharp-extensions.md#the-sql-session), on all transports. `QueryAsync` keeps the complete
+result in memory. A result over a cap fails the statement that fired the trigger or called the procedure, and
+its writes are discarded. The caps count each query alone.
 
 The byte estimate is the one the query result cache uses. It counts each string at two bytes per
 character plus fixed costs per value and per row. For this reason it is higher than the JSON size.

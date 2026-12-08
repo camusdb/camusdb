@@ -15,9 +15,9 @@ namespace CamusDB.Core.Extensions.Inline;
 
 /// <summary>
 /// Tells whether the C# body of an inline trigger names a column or an inline function, so that
-/// <c>DROP COLUMN</c>, <c>RENAME COLUMN</c>, <c>DROP FUNCTION</c> and a replace that changes a
-/// function's types can refuse while a trigger body uses the name. Without the check, those statements
-/// succeed and every later write to the table fails, because the body no longer compiles.
+/// <c>DROP COLUMN</c>, <c>RENAME COLUMN</c>, <c>DROP FUNCTION</c> and a replace that changes a function's
+/// types can refuse while a body uses the name. Without the check, those statements succeed and every
+/// later write to the table fails, because the body no longer compiles.
 ///
 /// <para><b>Syntax only, and on the safe side.</b> The check reads the parsed body and no semantic
 /// model, so it runs under the schema lock in microseconds and gives the same answer on every node. A
@@ -28,13 +28,18 @@ namespace CamusDB.Core.Extensions.Inline;
 /// local variable with the name of a column or a function therefore also matches; the refusal message
 /// names the trigger, and the user drops it or renames the local.</para>
 ///
+/// <para><b>Procedures are different.</b> The compile of <c>CREATE PROCEDURE</c> finds the functions of the
+/// body, with <c>CalledNames</c>, and the record keeps them
+/// (<see cref="CamusDB.Core.Catalogs.Models.InlineProcedureDefinition.CalledFunctions"/>). No check parses a
+/// procedure body under the schema lock.</para>
+///
 /// <para><b>Not covered.</b> A change of a column's type can also stop a body from compiling, and is
 /// not checked. A body that does not parse matches nothing: such a body was refused at
-/// <c>CREATE TRIGGER</c>.</para>
+/// <c>CREATE</c>.</para>
 ///
-/// <para>The browser build has no inline triggers, so there the check never matches.</para>
+/// <para>The browser build has no C# parser and runs no such body, so there the checks never match.</para>
 /// </summary>
-internal static class InlineTriggerBodyReferences
+internal static class InlineBodyReferences
 {
     /// <summary>True when <paramref name="body"/> names the column <paramref name="column"/>; see the class summary.</summary>
     public static bool NamesColumn(string body, string column)
@@ -79,6 +84,28 @@ internal static class InlineTriggerBodyReferences
     }
 
 #if !CAMUSDB_BROWSER
+    /// <summary>
+    /// The plain names in <paramref name="body"/> that can be a call of an inline function of the database:
+    /// every simple name in an expression that is neither side of <c>a.b</c> and not a type. A call
+    /// (<c>slugify(x)</c>) and a method passed as a value (<c>tags.Select(slugify)</c>) both match, and so
+    /// does a local variable. <c>Math.Abs(x)</c> gives no name, so a function called <c>Math</c> does not
+    /// change what that expression means. The names compare with case, as C# compares them.
+    /// </summary>
+    public static IReadOnlySet<string> CalledNames(BlockSyntax body)
+    {
+        HashSet<string> names = new(StringComparer.Ordinal);
+
+        foreach (IdentifierNameSyntax name in body.DescendantNodes().OfType<IdentifierNameSyntax>())
+        {
+            if (name.Parent is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax || SyntaxFacts.IsInTypeOnlyContext(name))
+                continue;
+
+            names.Add(name.Identifier.ValueText);
+        }
+
+        return names;
+    }
+
     private static readonly CSharpParseOptions ParseOptions = new(InlineFunctionCompiler.Language, DocumentationMode.None, SourceCodeKind.Regular);
 
     /// <summary>The body as the compiler parses it: the block of an async method. Null when it does not parse.</summary>

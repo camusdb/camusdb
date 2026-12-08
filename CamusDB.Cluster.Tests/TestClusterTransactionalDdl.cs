@@ -1381,7 +1381,7 @@ public sealed class TestClusterTransactionalDdl
     }
 
     /// <summary>
-    /// Functions, triggers and extensions have no statement forward: outside a transaction a follower refuses
+    /// Functions, procedures, triggers and extensions have no statement forward: outside a transaction a follower refuses
     /// them. Inside one, every object kind runs on the node that holds the transaction, and the commit
     /// publishes it on every node.
     /// </summary>
@@ -1392,7 +1392,7 @@ public sealed class TestClusterTransactionalDdl
         const string db = "txddlobjects";
 
         await using InProcessSchemaCluster cluster = await StartClusterAsync(
-            CamusDBOptions.Default with { TransactionalDdlEnabled = true, InlineFunctionsEnabled = true, InlineTriggersEnabled = true });
+            CamusDBOptions.Default with { TransactionalDdlEnabled = true, InlineFunctionsEnabled = true, InlineTriggersEnabled = true, InlineProceduresEnabled = true });
         (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower) = await PrepareAsync(cluster, db);
 
         await AutocommitAsync(leader, db, "ALTER TABLE base ADD CONSTRAINT named CHECK (name <> 'nobody')", ddl: true);
@@ -1409,12 +1409,15 @@ public sealed class TestClusterTransactionalDdl
         await Ddl(follower, tx, db, "ALTER SEQUENCE old_s INCREMENT BY 10");
         await Ddl(follower, tx, db, "COMMENT ON VIEW v IS 'ids'");
         await Ddl(follower, tx, db, "CREATE TABLE copy AS SELECT id, name FROM base");
+        await Ddl(follower, tx, db, "CREATE PROCEDURE add_base(id INT64) LANGUAGE csharp AS $$ await Sql.Set(\"id\", twice(id)).ExecuteAsync(\"INSERT INTO base (id, name) VALUES (@id, 'called')\"); $$");
         await Write(follower, tx, db, "INSERT INTO base (id, name) VALUES (2, 'nobody')");
+        await Write(follower, tx, db, "CALL add_base(1000)");
 
         foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
         {
             Schema schema = node.Database!.Schema;
             Assert.IsEmpty(schema.Functions, "no node sees the change set before the commit");
+            Assert.IsEmpty(schema.Procedures);
             Assert.IsFalse(schema.Sequences.ContainsKey("new_s"));
             Assert.IsFalse(schema.Tables.ContainsKey("copy"));
         }
@@ -1435,6 +1438,7 @@ public sealed class TestClusterTransactionalDdl
             Schema schema = node.Database!.Schema;
 
             Assert.AreEqual(commit, schema.Functions.ContainsKey("twice"));
+            Assert.AreEqual(commit, schema.Procedures.ContainsKey("add_base"));
             Assert.AreEqual(commit ? 1 : 0, schema.Tables["base"].Triggers?.Count ?? 0);
             Assert.AreEqual(commit ? 0 : 1, schema.Tables["base"].CheckConstraints?.Count ?? 0);
             Assert.AreEqual(commit ? "ids" : null, schema.Views["v"].Comment);
@@ -1448,10 +1452,16 @@ public sealed class TestClusterTransactionalDdl
             Assert.AreEqual(commit ? "X8" : "x", (await QueryAsync(node, db, $"SELECT name FROM base WHERE id = {row}"))[0]["name"].StrValue);
 
             if (commit)
+            {
                 Assert.AreEqual(1, (await QueryAsync(node, db, "SELECT id FROM copy")).Count);
+
+                await AutocommitAsync(node, db, $"CALL add_base({2000 + row})", ddl: false);
+                Assert.AreEqual("CALLED8", (await QueryAsync(node, db, $"SELECT name FROM base WHERE id = {2 * (2000 + row)}"))[0]["name"].StrValue);
+            }
         }
 
         Assert.AreEqual(commit ? 1 : 0, (await QueryAsync(leader, db, "SELECT id FROM base WHERE id = 2")).Count);
+        Assert.AreEqual(commit ? 1 : 0, (await QueryAsync(leader, db, "SELECT id FROM base WHERE id = 2000")).Count);
     }
 
     private static async Task<string> RefusalCode(Func<Task> action, string statement)

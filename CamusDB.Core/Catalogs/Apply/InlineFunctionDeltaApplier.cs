@@ -20,8 +20,8 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// a node compiles a function at its first call. A node whose compiler refuses a body still applies
 /// the delta, so a committed delta applies everywhere.</para>
 ///
-/// <para><b>Rules checked in log order.</b> A create is refused when the name is taken by a function
-/// or by a function, an aggregate or a table function of an installed extension. The proposer checks
+/// <para><b>Rules checked in log order.</b> A create is refused when the name is taken by a function, by
+/// an inline procedure, or by a function, an aggregate or a table function of an installed extension. The proposer checks
 /// the same rule (and, on its own build, the built-in names) before it proposes; checking the
 /// replicated part again here orders a <c>CREATE FUNCTION</c> against a concurrent
 /// <c>CREATE EXTENSION</c>. Every check runs before the first change.</para>
@@ -52,6 +52,7 @@ internal static class InlineFunctionDeltaApplier
         }
 
         RequireNameFreeOfExtensions(schema, function.Name);
+        RequireNameFreeOfProcedures(schema, function.Name);
         Publish(schema, function.Name, function, toVersion);
         return null;
     }
@@ -152,6 +153,15 @@ internal static class InlineFunctionDeltaApplier
             throw new CamusDBException(
                 CamusDBErrorCodes.FunctionAlreadyExists,
                 $"Cannot create function '{name}': the installed extension '{extension.Name}' defines a function of that name");
+    }
+
+    /// <summary>Refuses a function name that an inline procedure of the database has: the two share one name space.</summary>
+    internal static void RequireNameFreeOfProcedures(Schema schema, string name)
+    {
+        if (schema.Procedures.TryGetValue(name, out InlineProcedureDefinition? procedure))
+            throw new CamusDBException(
+                CamusDBErrorCodes.FunctionAlreadyExists,
+                $"Cannot create function '{name}': the database has a procedure '{procedure.Name}', and functions and procedures share their names");
     }
 
     /// <summary>

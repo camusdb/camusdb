@@ -55,7 +55,7 @@ internal sealed class InlineFunctionLoadContext : AssemblyLoadContext
         if (string.Equals(name, InlineFunctionImageVerifier.ContractAssemblyName, StringComparison.OrdinalIgnoreCase))
             return ContractAssembly;
 
-        if (name is null || !InlineFunctionImageVerifier.AllowedAssemblies.Contains(name) && !InlineFunctionImageVerifier.TriggerAssemblies.Contains(name))
+        if (name is null || !InlineFunctionImageVerifier.AllowedAssemblies.Contains(name) && !InlineFunctionImageVerifier.SqlBodyAssemblies.Contains(name))
             throw new CamusDBException(
                 CamusDBErrorCodes.ExtensionAssemblyRefused,
                 $"Inline function code '{unitName}' tried to load assembly '{assemblyName.FullName}', which an inline function may not use");

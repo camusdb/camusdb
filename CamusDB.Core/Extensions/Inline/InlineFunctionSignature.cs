@@ -11,7 +11,7 @@ using CamusDB.Core.Catalogs.Models;
 namespace CamusDB.Core.Extensions.Inline;
 
 /// <summary>
-/// The type rules of an inline function's signature: which SQL types a parameter or a result may
+/// The type rules of the signature of an inline function or procedure: which SQL types a parameter or a result may
 /// have, how each is written in SQL, and which C# type the server-written method declares for it.
 ///
 /// <para>The set is the scalar set of <see cref="ExtensionValueMapping"/> (<c>INT64</c>,
@@ -108,7 +108,7 @@ internal static class InlineFunctionSignature
     {
         StringBuilder text = new(function.Name.Length + 24 * (function.Parameters.Count + 1));
         text.Append(function.Name).Append('(');
-        AppendParameters(text, function);
+        AppendParameters(text, function.Parameters);
         return text.Append(") RETURNS ").Append(SqlTypeName(function.ReturnType, function.ReturnElementType)).ToString();
     }
 
@@ -117,11 +117,11 @@ internal static class InlineFunctionSignature
     /// SQL lexer does not read as a plain word (a name such as <c>text</c>, which is a type word) is
     /// written between backquotes, so the text parses again.
     /// </summary>
-    public static void AppendParameters(StringBuilder text, InlineFunctionDefinition function, bool quoteNames = false)
+    public static void AppendParameters(StringBuilder text, IReadOnlyList<InlineFunctionParameter> parameters, bool quoteNames = false)
     {
-        for (int i = 0; i < function.Parameters.Count; i++)
+        for (int i = 0; i < parameters.Count; i++)
         {
-            InlineFunctionParameter parameter = function.Parameters[i];
+            InlineFunctionParameter parameter = parameters[i];
 
             if (i > 0)
                 text.Append(", ");
@@ -145,11 +145,27 @@ internal static class InlineFunctionSignature
 
         StringBuilder text = new(function.Source.Length + 128);
         text.Append("CREATE FUNCTION ").Append(SqlName(function.Name)).Append('(');
-        AppendParameters(text, function, quoteNames: true);
+        AppendParameters(text, function.Parameters, quoteNames: true);
 
         text.Append(") RETURNS ").Append(SqlTypeName(function.ReturnType, function.ReturnElementType));
         text.Append(function.NullInput == InlineFunctionNullInput.Called ? " CALLED ON NULL INPUT" : " RETURNS NULL ON NULL INPUT");
         text.Append(" LANGUAGE ").Append(function.Language).Append(" AS ").Append(quote).Append(function.Source).Append(quote);
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// The <c>CREATE PROCEDURE</c> statement that creates <paramref name="procedure"/> again, for
+    /// <c>SHOW CREATE PROCEDURE</c> and a logical dump. The body is quoted as that of a function. The owner is
+    /// not part of the statement: whoever runs it owns the new procedure.
+    /// </summary>
+    public static string RenderCreate(InlineProcedureDefinition procedure)
+    {
+        string quote = DollarQuoteFor(procedure.Source);
+
+        StringBuilder text = new(procedure.Source.Length + 128);
+        text.Append("CREATE PROCEDURE ").Append(SqlName(procedure.Name)).Append('(');
+        AppendParameters(text, procedure.Parameters, quoteNames: true);
+        text.Append(") LANGUAGE ").Append(procedure.Language).Append(" AS ").Append(quote).Append(procedure.Source).Append(quote);
         return text.ToString();
     }
 

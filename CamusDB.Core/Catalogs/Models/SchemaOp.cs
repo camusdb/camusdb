@@ -341,6 +341,32 @@ public enum SchemaOp
     /// Removes a pending change set without applying it (payload:
     /// <c>SchemaChangeSetDecisionPayload</c>). A no-op for a change set that is no longer pending.
     /// </summary>
-    AbortChangeSet = 41
+    AbortChangeSet = 41,
+
+    /// <summary>
+    /// Add an inline procedure to the database (payload: <c>SchemaProcedurePayload</c>), from <c>CREATE
+    /// PROCEDURE ... LANGUAGE csharp</c>. As for <see cref="CreateFunction"/>, the payload carries the source
+    /// text and never compiled code, and the apply stores the record only.
+    /// </summary>
+    CreateProcedure = 42,
+
+    /// <summary>
+    /// Replace the record of an inline procedure with another body or other parameters (payload:
+    /// <c>SchemaProcedurePayload</c>), from <c>CREATE OR REPLACE PROCEDURE</c>. The procedure keeps its
+    /// creation time and its owner, and its generation goes up by one.
+    /// </summary>
+    ReplaceProcedure = 43,
+
+    /// <summary>
+    /// Remove an inline procedure from the database (payload: <c>SchemaDropProcedurePayload</c>), from
+    /// <c>DROP PROCEDURE</c>. No schema object can call a procedure, so nothing can depend on it.
+    /// </summary>
+    DropProcedure = 44,
+
+    /// <summary>
+    /// Give an inline procedure to another owner (payload: <c>SchemaSetProcedureOwnerPayload</c>), from
+    /// <c>ALTER PROCEDURE ... OWNER TO</c>. It also changes whose rights the SQL of the body runs with.
+    /// </summary>
+    SetProcedureOwner = 45
 }
 

@@ -1027,8 +1027,8 @@ What the transaction meets:
   has the new one, which takes about five seconds, as `ALTER SEQUENCE` does outside a transaction. A
   background sweep finishes it if the committing node fails. When other transactions drew past a new
   `MAXVALUE` before the commit, the sequence is exhausted after it.
-- **A function, a trigger and an extension run for the transaction only, until it commits.** The body of a
-  function or an inline trigger is compiled at the statement, and an invalid body fails the statement. In
+- **A function, a procedure, a trigger and an extension run for the transaction only, until it commits.** The
+  body of an inline function, procedure or trigger is compiled at the statement, and an invalid body fails the statement. In
   a cluster the statement runs on the node that holds the transaction, and not only on the schema leader.
 - **`CREATE TABLE … AS` is atomic.** The rows are writes of the transaction, within its limits
   (`docs/transaction-limits.md`), so one `COMMIT` publishes the table with its rows.

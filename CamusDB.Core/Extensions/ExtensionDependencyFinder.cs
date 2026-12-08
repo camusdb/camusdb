@@ -20,11 +20,13 @@ namespace CamusDB.Core.Extensions;
 /// call in their own definition: a column default names its function, a CHECK constraint and a view
 /// or materialized-view body keep their SQL text, and a trigger names its extension and type. Reading
 /// them when the statement runs, under the schema lock, gives the same answer a recorded edge list
-/// would, with no second copy that a replay or a crash could leave out of step.</para>
+/// would, with no second copy that a replay or a crash could leave out of step. An inline procedure keeps
+/// the names that its body calls in its own record, because the body is C# with SQL inside, and parsing
+/// every body under the schema lock would take time in proportion to their size.</para>
 ///
 /// <para><b>Names.</b> A call matches a function or aggregate member by its plain name or by the
 /// qualified form <c>extension.member</c>, and a table-function member by the same names in a
-/// <c>FROM</c> reference. A view body is the only stored object that can name a table function or an
+/// <c>FROM</c> reference. Only a view body and the SQL of a procedure can name a table function or an
 /// aggregate: a default and a CHECK refuse both. Plain names are unambiguous within a database: two installed extensions
 /// cannot define the same function name, and no extension can shadow a built-in.</para>
 /// </summary>
@@ -67,9 +69,10 @@ internal static class ExtensionDependencyFinder
 
     /// <summary>
     /// Describes each object that calls the function <paramref name="functionName"/>: a column default,
-    /// a CHECK constraint, a view, a materialized view, or an inline trigger whose C# body names it
-    /// (<see cref="Inline.InlineTriggerBodyReferences"/>; the body calls the function as a method whose
-    /// types come from the function, so the body would no longer compile). <c>DROP FUNCTION</c> refuses
+    /// a CHECK constraint, a view, a materialized view, an inline trigger whose C# body names it
+    /// (<see cref="Inline.InlineBodyReferences"/>; the body calls the function as a method whose types come
+    /// from the function, so the body would no longer compile), or an inline procedure that calls it in C#
+    /// or in the SQL of its body. <c>DROP FUNCTION</c> refuses
     /// while the list is not empty, and so does a <c>CREATE OR REPLACE FUNCTION</c> that changes the
     /// function's parameter types or result type. An inline function has no qualified name.
     /// </summary>
@@ -85,9 +88,16 @@ internal static class ExtensionDependencyFinder
 
             foreach (TriggerDefinition trigger in triggers)
             {
-                if (trigger.IsInline && Inline.InlineTriggerBodyReferences.NamesFunction(trigger.Source, functionName))
+                if (trigger.IsInline && Inline.InlineBodyReferences.NamesFunction(trigger.Source, functionName))
                     dependents.Add($"trigger {trigger.Name} on table {table.Name}");
             }
+        }
+
+        foreach (InlineProcedureDefinition procedure in schema.Procedures.Values)
+        {
+            // A procedure that calls the function in its SQL is in the list already.
+            if (procedure.CalledFunctions.Exists(functionNames.Contains) && !procedure.SqlFunctions.Exists(functionNames.Contains))
+                dependents.Add($"procedure {procedure.Name}");
         }
 
         return dependents;
@@ -123,8 +133,8 @@ internal static class ExtensionDependencyFinder
     }
 
     /// <summary>
-    /// The scan behind <see cref="Find"/> and <see cref="FindCallers"/>: every default, CHECK, view and
-    /// materialized view that calls one of the names, and every trigger of
+    /// The scan behind <see cref="Find"/> and <see cref="FindCallers"/>: every default, CHECK, view,
+    /// materialized view and SQL of an inline procedure that calls one of the names, and every trigger of
     /// <paramref name="extensionName"/> whose type is one of <paramref name="triggerTypes"/>.
     /// </summary>
     private static List<string> FindUsers(
@@ -195,6 +205,12 @@ internal static class ExtensionDependencyFinder
             {
                 if (view.Definition is { Sql.Length: > 0 } definition && Calls(parseStatement(definition.Sql)))
                     dependents.Add($"view {view.Name}");
+            }
+
+            foreach (InlineProcedureDefinition procedure in schema.Procedures.Values)
+            {
+                if (procedure.SqlFunctions.Exists(name => functionNames.Contains(name) || tableFunctionNames.Contains(name)))
+                    dependents.Add($"procedure {procedure.Name}");
             }
         }
 

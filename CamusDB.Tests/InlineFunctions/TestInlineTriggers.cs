@@ -245,14 +245,16 @@ public sealed class TestInlineTriggers : InlineFunctionTestBase
         Assert.AreEqual("v2:C D", await Text(executor, db, "SELECT slug FROM posts WHERE id = 2"));
     }
 
-    [Test]
-    public async Task ABodyThatCatchesItsSqlError_StillFailsTheStatement()
+    [TestCase("INSERT INTO no_such_table (x) VALUES (1)")]
+    [TestCase("INSERT INTO")]
+    [TestCase("DROP TABLE posts")]
+    public async Task ABodyThatCatchesItsSqlError_StillFailsTheStatement(string sql)
     {
         (string db, CommandExecutor executor) = await Start();
 
         await ExecDdl(executor, db,
             "CREATE TRIGGER swallow ON posts AFTER INSERT LANGUAGE csharp AS $$\n" +
-            "    try { await Sql.ExecuteAsync(\"INSERT INTO no_such_table (x) VALUES (1)\"); }\n" +
+            "    try { await Sql.ExecuteAsync(\"" + sql + "\"); }\n" +
             "    catch (Exception) { }\n" +
             "$$");
 

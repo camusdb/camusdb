@@ -34,6 +34,7 @@ public class ConfigReader
         "unsafe_extension_assemblies",
         "inline_functions_enabled",
         "inline_triggers_enabled",
+        "inline_procedures_enabled",
 
         "inline_function_call_timeout_ms",
         "inline_function_allocation_limit_bytes",

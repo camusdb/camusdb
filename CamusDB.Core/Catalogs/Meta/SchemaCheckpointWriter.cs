@@ -524,6 +524,11 @@ internal sealed class SchemaCheckpointWriter
             {
                 await SchemaMetaStore.PersistSchemaFunctionAsync(database, InlineFunctionDeltaApplier.GetFunctionName(entry), tx).ConfigureAwait(false);
             }
+            // Procedure ops write the procedure meta key family, and are checked first for the same reason.
+            else if (InlineProcedureDeltaApplier.IsProcedureOp(entry.Op))
+            {
+                await SchemaMetaStore.PersistSchemaProcedureAsync(database, InlineProcedureDeltaApplier.GetProcedureName(entry), tx).ConfigureAwait(false);
+            }
             else if (entry.Op is SchemaOp.CreateSequence or SchemaOp.RenameSequence or SchemaOp.AlterSequence)
             {
                 SequenceSchema? sequenceSchema = ResolveEntrySequence(database, entry);
@@ -938,10 +943,12 @@ internal sealed class SchemaCheckpointWriter
         // and a record of a change set that memory no longer holds pending is deleted.
         IReadOnlyDictionary<string, ExtensionDefinition> installed = database.Schema.Extensions;
         IReadOnlyDictionary<string, InlineFunctionDefinition> functions = database.Schema.Functions;
+        IReadOnlyDictionary<string, InlineProcedureDefinition> procedures = database.Schema.Procedures;
         PendingSchemaChangeSet? pendingChangeSet = database.Schema.PendingChangeSet;
 
         string extensionKeyPrefix = MetaKeys.ExtensionKeyPrefix(database.Id);
         string functionKeyPrefix = MetaKeys.FunctionKeyPrefix(database.Id);
+        string procedureKeyPrefix = MetaKeys.ProcedureKeyPrefix(database.Id);
         string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
         string viewKeyPrefix = MetaKeys.ViewKeyPrefix(database.Id);
         string sequenceKeyPrefix = MetaKeys.SequenceKeyPrefix(database.Id);
@@ -979,6 +986,7 @@ internal sealed class SchemaCheckpointWriter
 
             if (key.StartsWith(extensionKeyPrefix, StringComparison.Ordinal) && !installed.ContainsKey(key[extensionKeyPrefix.Length..])
                 || key.StartsWith(functionKeyPrefix, StringComparison.Ordinal) && !functions.ContainsKey(key[functionKeyPrefix.Length..])
+                || key.StartsWith(procedureKeyPrefix, StringComparison.Ordinal) && !procedures.ContainsKey(key[procedureKeyPrefix.Length..])
                 || key.StartsWith(changeSetKeyPrefix, StringComparison.Ordinal) && !string.Equals(pendingChangeSet?.ChangeSetId, key[changeSetKeyPrefix.Length..], StringComparison.Ordinal)
                 || key.StartsWith(viewKeyPrefix, StringComparison.Ordinal) && !viewIds.Contains(key[viewKeyPrefix.Length..]))
                 staleKeys.Add(key);
@@ -1002,6 +1010,12 @@ internal sealed class SchemaCheckpointWriter
         {
             byte[] functionBytes = MetaJsonSerializer.Serialize(function, MetaJsonContext.Default.InlineFunctionDefinition);
             await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.FunctionKey(database.Id, function.Name), functionBytes).ConfigureAwait(false);
+        }
+
+        foreach (InlineProcedureDefinition procedure in procedures.Values)
+        {
+            byte[] procedureBytes = MetaJsonSerializer.Serialize(procedure, MetaJsonContext.Default.InlineProcedureDefinition);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.ProcedureKey(database.Id, procedure.Name), procedureBytes).ConfigureAwait(false);
         }
 
         // Reconciled here, in the transaction that also rewrites the table blobs, and after them: a replay

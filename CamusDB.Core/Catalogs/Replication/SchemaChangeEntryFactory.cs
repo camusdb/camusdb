@@ -920,6 +920,70 @@ internal static class SchemaChangeEntryFactory
         };
     }
 
+    /// <summary>Adds an inline procedure: the complete record the proposer built and compiled.</summary>
+    internal static SchemaChangeLogEntry CreateProcedureEntry(DatabaseDescriptor database, InlineProcedureDefinition procedure)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = SchemaOp.CreateProcedure,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaProcedurePayload { Procedure = procedure })
+        };
+    }
+
+    /// <summary>Replaces the record of an inline procedure that is at <paramref name="fromGeneration"/>.</summary>
+    internal static SchemaChangeLogEntry ReplaceProcedureEntry(DatabaseDescriptor database, InlineProcedureDefinition procedure, long fromGeneration)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = SchemaOp.ReplaceProcedure,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaProcedurePayload { Procedure = procedure, FromGeneration = fromGeneration })
+        };
+    }
+
+    /// <summary>Removes an inline procedure, identified by the record the proposer saw.</summary>
+    internal static SchemaChangeLogEntry DropProcedureEntry(DatabaseDescriptor database, InlineProcedureDefinition procedure)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = SchemaOp.DropProcedure,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaDropProcedurePayload
+            {
+                ProcedureName = procedure.Name,
+                CreatedAt = procedure.CreatedAt
+            })
+        };
+    }
+
+    /// <summary>Gives an inline procedure to another owner.</summary>
+    internal static SchemaChangeLogEntry SetProcedureOwnerEntry(
+        DatabaseDescriptor database, InlineProcedureDefinition procedure, string? owner, string? ownerId, HLCTimestamp updatedAt)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = SchemaOp.SetProcedureOwner,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaSetProcedureOwnerPayload
+            {
+                ProcedureName = procedure.Name,
+                CreatedAt = procedure.CreatedAt,
+                Owner = owner,
+                OwnerId = ownerId,
+                UpdatedAt = updatedAt
+            })
+        };
+    }
+
     /// <summary>Removes a row trigger from a table, by name.</summary>
 
     internal static SchemaChangeLogEntry DropTriggerEntry(DatabaseDescriptor database, TableSchema table, string triggerName)

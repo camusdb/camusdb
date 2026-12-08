@@ -201,6 +201,7 @@ stat    : select_stmt { $$.n = $1.n; }
         | alter_extension_stmt { $$.n = $1.n; }
         | drop_extension_stmt { $$.n = $1.n; }
         | create_function_stmt { $$.n = $1.n; }
+        | create_procedure_stmt { $$.n = $1.n; }
         | alter_function_stmt { $$.n = $1.n; }
         /* WITH in front of a write, as in PostgreSQL. A CTE is never the target of the write: the
            target name always reads the table. A WITH in front of a SELECT is part of select_no_parens. */
@@ -1374,6 +1375,8 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
                 $$.n = new(NodeType.ShowExtensions, null, null, null, null, null, null, null, null);
             else if (string.Equals($2.s, "functions", System.StringComparison.OrdinalIgnoreCase))
                 $$.n = new(NodeType.ShowFunctions, null, null, null, null, null, null, null, null);
+            else if (string.Equals($2.s, "procedures", System.StringComparison.OrdinalIgnoreCase))
+                $$.n = new(NodeType.ShowProcedures, null, null, null, null, null, null, null, null);
             else if (string.Equals($2.s, "triggers", System.StringComparison.OrdinalIgnoreCase))
                 $$.n = new(NodeType.ShowTriggers, null, null, null, null, null, null, null, null);
             else if (string.Equals($2.s, "partitions", System.StringComparison.OrdinalIgnoreCase))
@@ -1381,7 +1384,7 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW VARIABLES [LIKE '<pattern>'], SHOW USERS [LIKE '<pattern>'], SHOW QUERIES [LIKE '<pattern>'], SHOW CONNECTIONS, SHOW TRANSACTIONS, SHOW EXTENSIONS, SHOW FUNCTIONS, SHOW TRIGGERS [ON <table>] or SHOW PARTITIONS");
+                    "Expected: SHOW VARIABLES [LIKE '<pattern>'], SHOW USERS [LIKE '<pattern>'], SHOW QUERIES [LIKE '<pattern>'], SHOW CONNECTIONS, SHOW TRANSACTIONS, SHOW EXTENSIONS, SHOW FUNCTIONS, SHOW PROCEDURES, SHOW TRIGGERS [ON <table>] or SHOW PARTITIONS");
           }
           /* SHOW TRIGGERS ON <table>: TRIGGERS is a plain identifier, checked in the action. */
           | TSHOW TIDENTIFIER TON any_identifier { $$.n = ShowTriggersOnStatement($2.s, $4.n); }
@@ -1577,7 +1580,8 @@ drop_extension_stmt : TDROP TIDENTIFIER any_identifier
 /* CREATE [OR REPLACE] FUNCTION <name>([<param> <type>, ...]) RETURNS <type>
        [RETURNS NULL ON NULL INPUT | CALLED ON NULL INPUT] LANGUAGE csharp AS $$ <body> $$
    and ALTER FUNCTION <name> OWNER TO <user>. DROP FUNCTION [IF EXISTS] <name> shares the two
-   productions of drop_extension_stmt, which dispatch on the word after DROP.
+   productions of drop_extension_stmt, which dispatch on the word after DROP. The PROCEDURE forms of
+   ALTER and DROP share the same productions.
 
    No word is reserved: FUNCTION, REPLACE, RETURNS, CALLED, INPUT, LANGUAGE, OWNER and the language
    name are plain identifiers that the helper methods check, so each stays usable as a table or
@@ -1611,6 +1615,17 @@ function_returns : TIDENTIFIER field_type TIDENTIFIER TIDENTIFIER
                    { $$.n = FunctionReturns($1.s, $2.n, $3.s, $6.s, $7.s, $8.s); }
                  ;
 
+/* CREATE [OR REPLACE] PROCEDURE <name>([<param> <type>, ...]) LANGUAGE csharp AS $$ <body> $$. PROCEDURE
+   is a plain identifier that CreateProcedureStatement checks. A procedure has no RETURNS clause: after the
+   closing parenthesis and one word (RETURNS or LANGUAGE), the next token is a type for a function and an
+   identifier, the language name, for a procedure. No form of field_type starts with an identifier, so one
+   token of lookahead tells the two apart. */
+create_procedure_stmt : TCREATE TIDENTIFIER any_identifier LPAREN function_params RPAREN TIDENTIFIER TIDENTIFIER TAS TDOLLARQUOTED
+                        { $$.n = CreateProcedureStatement($2.s, null, $3.n, $5.n, $7.s, $8.s, $10.s); }
+                      | TCREATE TOR TIDENTIFIER TIDENTIFIER any_identifier LPAREN function_params RPAREN TIDENTIFIER TIDENTIFIER TAS TDOLLARQUOTED
+                        { $$.n = CreateProcedureStatement($4.s, $3.s, $5.n, $7.n, $9.s, $10.s, $12.s); }
+                      ;
+
 alter_function_stmt : TALTER TIDENTIFIER any_identifier TIDENTIFIER TTO any_identifier
                       { $$.n = AlterFunctionOwnerStatement($2.s, $3.n, $4.s, $6.n); }
                     ;
@@ -1619,10 +1634,13 @@ alter_function_stmt : TALTER TIDENTIFIER any_identifier TIDENTIFIER TTO any_iden
 /* CALL <procedure>(<args>). CALL is a plain identifier checked in CallStatement, like FLUSH and
    CANCEL. The procedure name is a bare TIDENTIFIER, not any_identifier: after two identifiers the
    next token alone decides between FLUSH SESSIONS (end of input), CANCEL QUERY (a string) and CALL
-   (an opening parenthesis), with no reduction to choose first. The arguments reuse the function-call
+   (an opening parenthesis), with no reduction to choose first. No other statement has a quoted name as
+   its second token, so CALL `order`() takes escaped_identifier. The arguments reuse the function-call
    argument list. */
 call_stmt : TIDENTIFIER TIDENTIFIER LPAREN RPAREN { $$.n = CallStatement($1.s, $2.s, null); }
           | TIDENTIFIER TIDENTIFIER LPAREN fcall_argument_list RPAREN { $$.n = CallStatement($1.s, $2.s, $4.n); }
+          | TIDENTIFIER escaped_identifier LPAREN RPAREN { $$.n = CallStatement($1.s, $2.n.yytext, null); }
+          | TIDENTIFIER escaped_identifier LPAREN fcall_argument_list RPAREN { $$.n = CallStatement($1.s, $2.n.yytext, $4.n); }
           ;
 
 identifier_index_list : identifier_index_list TCOMMA identifier_index { $$.n = new(NodeType.IndexIdentifierList, $1.n, $3.n, null, null, null, null, null, null); }

@@ -332,7 +332,7 @@ internal static class ChangeSetDeltaApplier
     /// deltas created, which the caller adds.
     ///
     /// <para>For the deltas of a change set only. Each of them changes at most the table that
-    /// <see cref="TargetTableName"/> names, besides views, sequences, extensions and functions, which every
+    /// <see cref="TargetTableName"/> names, besides views, sequences, extensions, functions and procedures, which every
     /// copy of a schema owns; the publish relies on the same fact when it copies the affected tables.</para>
     /// </summary>
     internal static void CopyTableOnWrite(Schema schema, SchemaChangeLogEntry delta, HashSet<TableSchema> ownTables)
@@ -363,7 +363,8 @@ internal static class ChangeSetDeltaApplier
             SchemaOp.CreateView or SchemaOp.ReplaceView or SchemaOp.DropView or SchemaOp.RenameView or SchemaOp.SetViewDefinition
                 or SchemaOp.CreateSequence or SchemaOp.DropSequence or SchemaOp.RenameSequence or SchemaOp.AlterSequence
                 or SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension
-                or SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner => NoTable,
+                or SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner
+                or SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner => NoTable,
 
             // The pending entry and the publish work on copies of their own, and the abort changes no table.
             SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet or SchemaOp.AbortChangeSet => NoTable,

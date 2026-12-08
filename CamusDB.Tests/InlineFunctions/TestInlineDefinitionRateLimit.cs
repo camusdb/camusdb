@@ -151,8 +151,8 @@ internal sealed class TestInlineDefinitionRateLimiter
 
 /// <summary>
 /// The limit through the statements, with authentication on and a limit of one statement a minute,
-/// so a second statement within the test is always refused. <c>CREATE [OR REPLACE] FUNCTION</c> and
-/// <c>CREATE TRIGGER ... LANGUAGE csharp</c> add to one count; a statement refused before its compile
+/// so a second statement within the test is always refused. <c>CREATE [OR REPLACE] FUNCTION</c>,
+/// <c>CREATE [OR REPLACE] PROCEDURE</c> and <c>CREATE TRIGGER ... LANGUAGE csharp</c> add to one count; a statement refused before its compile
 /// adds nothing; a body that fails to compile still counts; superusers are not limited.
 /// </summary>
 [TestFixture]
@@ -167,6 +167,7 @@ internal sealed class TestInlineDefinitionRateLimit : BaseTest
     {
         InlineFunctionsEnabled = true,
         InlineTriggersEnabled = true,
+        InlineProceduresEnabled = true,
         AuthenticationEnabled = true,
         AccessTokenServerKey = "test-key-padded-to-meet-the-32-byte-secret-floor",
         BootstrapSuperuser = "root",
@@ -243,6 +244,33 @@ internal sealed class TestInlineDefinitionRateLimit : BaseTest
         await Ddl(ex, db, "DROP FUNCTION bump", dev);
         Assert.AreEqual(CamusDBErrorCodes.InlineDefinitionRateExceeded, Refused(() => Ddl(ex, db, $"CREATE FUNCTION bump(n INT64) {Body}", dev)).Code);
         Assert.IsFalse(database.Schema.Functions.ContainsKey("bump"));
+    }
+
+    [Test]
+    public async Task Procedures_ShareTheCountOfFunctions()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        const string procedure = "PROCEDURE p() LANGUAGE csharp AS $$ return; $$";
+
+        Principal procedureFirst = await Author(ex, db, root, "prfirst");
+        await Ddl(ex, db, "CREATE " + procedure, procedureFirst);
+
+        CamusDBException refused = Refused(() => Ddl(ex, db, "CREATE OR REPLACE " + procedure, procedureFirst));
+        Assert.AreEqual(CamusDBErrorCodes.InlineDefinitionRateExceeded, refused.Code, refused.Message);
+        StringAssert.Contains("CREATE OR REPLACE PROCEDURE can run again in", refused.Message);
+        Assert.AreEqual(CamusDBErrorCodes.InlineDefinitionRateExceeded, Refused(() => Ddl(ex, db, $"CREATE FUNCTION bump(n INT64) {Body}", procedureFirst)).Code);
+        Assert.AreEqual(0, (await ex.OpenDatabase(db)).Schema.Procedures["p"].Generation);
+
+        Principal functionFirst = await Author(ex, db, root, "fnfirstpr");
+        await Ddl(ex, db, $"CREATE FUNCTION bump(n INT64) {Body}", functionFirst);
+        refused = Refused(() => Ddl(ex, db, "CREATE PROCEDURE q() LANGUAGE csharp AS $$ return; $$", functionFirst));
+        Assert.AreEqual(CamusDBErrorCodes.InlineDefinitionRateExceeded, refused.Code, refused.Message);
+        StringAssert.Contains("CREATE PROCEDURE can run again in", refused.Message);
+
+        // A superuser is not limited, and a drop and a call compile nothing for the limit to count.
+        await Ddl(ex, db, "CREATE OR REPLACE " + procedure, root);
+        await Ddl(ex, db, "CREATE OR REPLACE " + procedure, root);
+        await Ddl(ex, db, "DROP PROCEDURE p", procedureFirst);
     }
 
     [Test]

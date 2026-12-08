@@ -236,7 +236,7 @@ internal static class InlineFunctionSyntaxChecker
     public static List<InlineFunctionFinding> Check(BlockSyntax block) => Check(block, InlineUnitKind.Function);
 
     /// <summary>
-    /// The refused forms for a body of <paramref name="kind"/>. A trigger body may <c>await</c> in its
+    /// The refused forms for a body of <paramref name="kind"/>. A trigger or procedure body may <c>await</c> in its
     /// own statements, where the server's asynchronous wrapper carries the budget object; not inside a
     /// lambda or a local function, which would need an <c>async</c> of its own.
     /// </summary>
@@ -278,12 +278,12 @@ internal static class InlineFunctionSyntaxChecker
                     Refuse(node, "stackalloc is not allowed; use an array");
                     break;
 
-                case AwaitExpressionSyntax when kind != InlineUnitKind.Trigger:
+                case AwaitExpressionSyntax when !kind.RunsSql():
                     Refuse(node, "await is not allowed: a body runs on one thread from start to end");
                     break;
 
                 case AwaitExpressionSyntax when IsInsideFunction(node, block):
-                    Refuse(node, "await is allowed in the statements of the trigger body only, not inside a lambda or a local function");
+                    Refuse(node, "await is allowed in the statements of the body itself only, not inside a lambda or a local function");
                     break;
 
                 case YieldStatementSyntax:

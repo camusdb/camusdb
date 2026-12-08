@@ -962,6 +962,38 @@ internal sealed class SelectStatementExecutor
                         })));
                 }
 
+            case NodeType.ShowProcedures:
+                {
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowProceduresSchema;
+
+                    return (database, schemaQuerier.ShowProcedures(database, context.ExtensionScopes.InlineFunctions));
+                }
+
+            case NodeType.ShowCreateProcedure:
+                {
+                    string shownProcedureName = ast.leftAst!.yytext!;
+
+                    if (!database.Schema.Procedures.TryGetValue(shownProcedureName, out InlineProcedureDefinition? shownProcedure))
+                        throw Catalogs.Apply.InlineProcedureDeltaApplier.ExtensionThatDefinesProcedure(database.Schema, shownProcedureName) is { } definedBy
+                            ? new CamusDBException(
+                                CamusDBErrorCodes.InvalidInput,
+                                $"Procedure '{shownProcedureName}' has no CREATE PROCEDURE statement: the installed extension '{definedBy.Name}' defines it")
+                            : new CamusDBException(
+                                CamusDBErrorCodes.ProcedureNotFound, $"Procedure '{shownProcedureName}' does not exist in database '{database.Name}'");
+
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowCreateProcedureSchema;
+
+                    return (database, QueryResultStream.FromRow(new QueryResultRow(
+                        default,
+                        new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            { "procedure", new ColumnValue(ColumnType.String, shownProcedure.Name) },
+                            { "create procedure", new ColumnValue(ColumnType.String, CamusDB.Core.Extensions.Inline.InlineFunctionSignature.RenderCreate(shownProcedure)) },
+                        })));
+                }
+
             case NodeType.ShowTriggers:
                 {
                     if (schemaOut is not null)

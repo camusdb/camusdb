@@ -16,7 +16,7 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace CamusDB.Core.Extensions.Inline;
 
 /// <summary>
-/// What the compiler needs to turn one body into one loaded unit, for either kind. A plan carries the
+/// What the compiler needs to turn one body into one loaded unit, for every kind. A plan carries the
 /// body, the two server-written wrappers the body is grafted into (one for the check compile and one
 /// for the final compile), the names the body sees as locals, and the identity of the unit.
 /// </summary>
@@ -24,10 +24,15 @@ internal sealed class InlineUnitPlan
 {
     public required InlineUnitKind Kind { get; init; }
 
-    /// <summary>"Function" or "Trigger", the first word of every message.</summary>
-    public string Label => Kind == InlineUnitKind.Trigger ? "Trigger" : "Function";
+    /// <summary>"Function", "Trigger" or "Procedure", the first word of every message.</summary>
+    public string Label => Kind switch
+    {
+        InlineUnitKind.Trigger => "Trigger",
+        InlineUnitKind.Procedure => "Procedure",
+        _ => "Function",
+    };
 
-    /// <summary>The SQL name of the function or trigger, for messages.</summary>
+    /// <summary>The SQL name of the function, trigger or procedure, for messages.</summary>
     public required string Name { get; init; }
 
     public required string Source { get; init; }
@@ -38,14 +43,21 @@ internal sealed class InlineUnitPlan
     /// <summary>The full name of the wrapper type in the loaded assembly.</summary>
     public required string TypeName { get; init; }
 
-    /// <summary>The wrapper source of the check compile: no budget code, and for a function no reference to the budget assembly.</summary>
-    public required string CheckWrapper { get; init; }
+    /// <summary>
+    /// The wrapper source of the check compile: no budget code, and for a function no reference to the budget
+    /// assembly. Empty when the plan has <see cref="References"/>.
+    /// </summary>
+    public string CheckWrapper { get; init; } = "";
 
-    /// <summary>The wrapper source of the final compile, with the public <c>Run</c> method.</summary>
-    public required string FinalWrapper { get; init; }
+    /// <summary>The wrapper source of the final compile, with the public <c>Run</c> method. Empty when the plan has <see cref="References"/>.</summary>
+    public string FinalWrapper { get; init; } = "";
 
-    /// <summary>Whether the check compile needs the budget assembly: a trigger wrapper holds a budget object in a field.</summary>
-    public bool CheckNeedsBudget => Kind == InlineUnitKind.Trigger;
+    /// <summary>
+    /// Set for the compile of <c>CREATE PROCEDURE</c>, and null for every other compile. It finds the functions
+    /// the body needs and writes the wrapper of both compiles, because the wrapper has a method for each
+    /// function the body calls and the parse of the body tells which ones.
+    /// </summary>
+    public InlineProcedureReferenceReader? References { get; init; }
 
     /// <summary>Names the body sees as values with small types, for the bound of the type growth check.</summary>
     public required IReadOnlyList<string> ParameterNames { get; init; }
@@ -78,21 +90,11 @@ internal static class InlineTriggerWrapper
 {
     public const string TypePrefix = "Tg_";
 
-    private const string Functions = InlineFunctionSyntaxChecker.ReservedPrefix + "_functions";
-
     private const string RowField = InlineFunctionSyntaxChecker.ReservedPrefix + "_row";
 
     private const string WritableField = InlineFunctionSyntaxChecker.ReservedPrefix + "_writable";
 
     private const string Writable = InlineFunctionSyntaxChecker.ReservedPrefix + "_Writable";
-
-    /// <summary>
-    /// The C# spelling of a property or stub name: a reserved keyword (<c>class</c>, <c>event</c>)
-    /// gets a verbatim <c>@</c>, so the body writes <c>NEW.@class</c>. A contextual keyword
-    /// (<c>value</c>, <c>var</c>) is a valid name as it is.
-    /// </summary>
-    private static string MemberName(string name) =>
-        SyntaxFacts.GetKeywordKind(name) != Microsoft.CodeAnalysis.CSharp.SyntaxKind.None ? "@" + name : name;
 
     /// <summary>
     /// The identity of a trigger unit: the body, the language version, the rule revision, the columns
@@ -110,13 +112,7 @@ internal static class InlineTriggerWrapper
 
         text.Append("--\n");
 
-        foreach (InlineFunctionDefinition function in source.Functions)
-        {
-            text.Append(function.Name).Append('(');
-            InlineFunctionSignature.AppendParameters(text, function);
-            text.Append("):").Append((int)function.ReturnType).Append(':').Append(function.ReturnElementType is { } r ? (int)r : -1)
-                .Append(':').Append(function.NullInput == InlineFunctionNullInput.Called ? "called" : "strict").Append('\n');
-        }
+        InlineFunctionStubs.AppendKey(text, source.Functions);
 
         text.Append("--\n").Append(source.Source);
 
@@ -156,8 +152,8 @@ internal static class InlineTriggerWrapper
         text.Append("        private readonly Row? NEW;\n");
         text.Append("        private readonly Row? OLD;\n");
         text.Append("        private readonly InlineSqlSession Sql;\n");
-        text.Append("        private readonly TriggerBudget ").Append(InlineFunctionBudgetRewriter.TriggerFrame).Append(";\n");
-        text.Append("        private readonly Func<object?[], object?>[] ").Append(Functions).Append(";\n\n");
+        text.Append("        private readonly TriggerBudget ").Append(InlineFunctionBudgetRewriter.FrameField).Append(";\n");
+        text.Append("        private readonly Func<object?[], object?>[] ").Append(InlineFunctionStubs.DelegatesField).Append(";\n\n");
         text.Append("        private TriggerOperation Operation => Context.Operation;\n");
         text.Append("        private TriggerTiming Timing => Context.Timing;\n");
         text.Append("        private string TableName => Context.TableName;\n");
@@ -165,8 +161,8 @@ internal static class InlineTriggerWrapper
 
         text.Append("        private ").Append(type).Append("(ITriggerContext context, TriggerBudget frame, InlineSqlSession sql, Func<object?[], object?>[] functions)\n        {\n");
         text.Append("            Context = context;\n            Sql = sql;\n");
-        text.Append("            ").Append(InlineFunctionBudgetRewriter.TriggerFrame).Append(" = frame;\n");
-        text.Append("            ").Append(Functions).Append(" = functions;\n");
+        text.Append("            ").Append(InlineFunctionBudgetRewriter.FrameField).Append(" = frame;\n");
+        text.Append("            ").Append(InlineFunctionStubs.DelegatesField).Append(" = functions;\n");
         text.Append("            NEW = context.New is null ? null : new Row(context.New, context.New);\n");
         text.Append("            OLD = context.Old is null ? null : new Row(context.Old, null);\n        }\n\n");
 
@@ -175,45 +171,11 @@ internal static class InlineTriggerWrapper
 
         text.Append("        private async Task Body()\n        {\n        }\n");
 
-        // A function whose name is a C# keyword gets no stub; the body reaches it through SQL.
-        for (int i = 0; i < source.Functions.Count; i++)
-        {
-            if (IsPropertyName(source.Functions[i].Name))
-                AppendStub(text, source.Functions[i], i);
-        }
-
-
+        InlineFunctionStubs.Append(text, source.Functions, IsPropertyName);
         AppendRowClass(text, source.Columns);
 
         text.Append("    }\n}\n");
         return text.ToString();
-    }
-
-    /// <summary>
-    /// <c>private string? slugify(string? s) => (string?)functions[0](new object?[] { s });</c>. The
-    /// parameters have the nullable CLR types of the function's SQL types; the engine's delegate maps
-    /// the values and applies the function's own NULL rule and budget.
-    /// </summary>
-    private static void AppendStub(StringBuilder text, InlineFunctionDefinition function, int index)
-    {
-        string result = InlineFunctionSignature.CSharpTypeName(function.ReturnType, function.ReturnElementType, nullable: true);
-
-        text.Append("\n        private ").Append(result).Append(' ').Append(MemberName(function.Name)).Append('(');
-
-        for (int i = 0; i < function.Parameters.Count; i++)
-        {
-            InlineFunctionParameter parameter = function.Parameters[i];
-            text.Append(i > 0 ? ", " : "")
-                .Append(InlineFunctionSignature.CSharpTypeName(parameter.Type, parameter.ElementType, nullable: true))
-                .Append(" p").Append(i);
-        }
-
-        text.Append(") => (").Append(result).Append(')').Append(Functions).Append('[').Append(index).Append("](new object?[] { ");
-
-        for (int i = 0; i < function.Parameters.Count; i++)
-            text.Append(i > 0 ? ", " : "").Append('p').Append(i);
-
-        text.Append(" });\n");
     }
 
     /// <summary>
@@ -241,7 +203,7 @@ internal static class InlineTriggerWrapper
             string clr = InlineFunctionSignature.CSharpTypeName(column.Type, column.ElementType, nullable: true);
             string literal = SymbolDisplay.FormatLiteral(column.Name, quote: true);
 
-            text.Append("\n            public ").Append(clr).Append(' ').Append(MemberName(column.Name)).Append("\n            {\n");
+            text.Append("\n            public ").Append(clr).Append(' ').Append(InlineFunctionStubs.MemberName(column.Name)).Append("\n            {\n");
             text.Append("                get => ").Append(Getter(column, literal)).Append(";\n");
             text.Append("                set { ").Append(Setter(column, literal)).Append(" }\n");
             text.Append("            }\n");

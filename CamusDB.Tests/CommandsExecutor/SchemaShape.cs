@@ -63,6 +63,9 @@ internal static class SchemaShape
         foreach (InlineFunctionDefinition function in schema.Functions.Values.OrderBy(f => f.Name, StringComparer.Ordinal))
             text.AppendLine($"function {function.Name} {function.Source}");
 
+        foreach (InlineProcedureDefinition procedure in schema.Procedures.Values.OrderBy(p => p.Name, StringComparer.Ordinal))
+            text.AppendLine($"procedure {procedure.Name} calls={string.Join(',', procedure.CalledFunctions)} sql={string.Join(',', procedure.SqlFunctions)} {procedure.Source}");
+
         return text.ToString();
     }
 }

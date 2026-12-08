@@ -22,20 +22,6 @@ internal static class ScalarFunctionArguments
         QueryRowNameResolver? rowNameResolver);
 
     /// <summary>
-    /// Evaluates the arguments of the argument list <paramref name="argumentAst"/> in source order. It
-    /// flattens the list on each call, so it suits a statement that runs one time, such as <c>CALL</c>.
-    /// The row evaluator uses <see cref="EvaluateArguments"/> with the cached argument nodes of
-    /// <see cref="NodeShapes.CallOf"/>.
-    /// </summary>
-    public static IReadOnlyList<ColumnValue> EvaluateArgumentList(
-        NodeAst? argumentAst,
-        IReadOnlyDictionary<string, ColumnValue> row,
-        Dictionary<string, ColumnValue>? parameters,
-        QueryRowNameResolver? rowNameResolver,
-        EvaluateExpressionDelegate evaluateExpression) =>
-        EvaluateArguments(NodeShapes.BuildArguments(argumentAst), row, parameters, rowNameResolver, evaluateExpression);
-
-    /// <summary>
     /// Evaluates <paramref name="argumentNodes"/> in source order into a new array. The array is the
     /// one allocation for each call: a function can keep its argument list, so the list is not reused.
     ///

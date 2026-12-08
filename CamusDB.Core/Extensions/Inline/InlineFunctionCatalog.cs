@@ -48,6 +48,13 @@ internal sealed class InlineFunctionCatalog : IDisposable
 
     private readonly object gate = new();
 
+    /// <summary>
+    /// The lock of this catalog, shared with the <see cref="InlineProcedureCatalog"/> of the same schema. A
+    /// change of both maps holds it for the two publishes, and a <c>CALL</c> holds it while it reads a
+    /// procedure and the functions of the same version. Nothing compiles and nothing awaits under it.
+    /// </summary>
+    internal object Gate => gate;
+
     private volatile IReadOnlyDictionary<string, InlineFunctionDefinition> functions = None;
 
     private volatile HashSet<string> removed = new(StringComparer.OrdinalIgnoreCase);

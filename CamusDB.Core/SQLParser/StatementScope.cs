@@ -98,7 +98,8 @@ public static class StatementScope
         NodeType.AlterSequence or NodeType.AlterSequenceRenameTo or
         NodeType.CreateTrigger or NodeType.DropTrigger or
         NodeType.CreateExtension or NodeType.AlterExtensionUpdate or NodeType.DropExtension or
-        NodeType.CreateFunction or NodeType.CreateOrReplaceFunction or NodeType.DropFunction or NodeType.AlterFunctionOwnerTo;
+        NodeType.CreateFunction or NodeType.CreateOrReplaceFunction or NodeType.DropFunction or NodeType.AlterFunctionOwnerTo or
+        NodeType.CreateProcedure or NodeType.CreateOrReplaceProcedure or NodeType.DropProcedure or NodeType.AlterProcedureOwnerTo;
 
     /// <summary>
     /// True for the row-returning statements the query executor answers <b>before</b> opening a
@@ -169,6 +170,7 @@ public static class StatementScope
         NodeType.ShowCreateView or NodeType.ShowCreateMaterializedView or
         NodeType.ShowSequences or NodeType.ShowCreateSequence or
         NodeType.ShowFunctions or NodeType.ShowCreateFunction or
+        NodeType.ShowProcedures or NodeType.ShowCreateProcedure or
         NodeType.ShowTriggers or NodeType.ShowCreateTrigger or
         NodeType.ShowOrphanTables or NodeType.ShowIndexUsage ||
 

@@ -334,11 +334,12 @@ internal sealed class TestSqlAuthEnforcement : BaseTest
     }
 
     /// <summary>
-    /// CALL runs extension code that issues SQL as its caller, and there is no grant model for
-    /// procedures yet, so it is superuser-only. The gate runs before the procedure is looked up.
+    /// Who may run a <c>CALL</c> depends on the procedure: the owner of an inline procedure, and a superuser for
+    /// every procedure. The check therefore runs after the name is resolved, and a name that no procedure has
+    /// gives every user the same error.
     /// </summary>
     [Test]
-    public async Task Call_RequiresSuperuser()
+    public async Task Call_OfANameWithNoProcedure_IsNotFoundForEveryUser()
     {
         (string dbname, CommandExecutor executor, Principal root) = await SetupWithSuperuser();
 
@@ -346,14 +347,12 @@ internal sealed class TestSqlAuthEnforcement : BaseTest
         await RunDdl(executor, "", $"GRANT SELECT, INSERT, UPDATE, DELETE ON {dbname}.* TO caller", root);
         Principal caller = await LoginAsync(executor, "caller", "caller-pw");
 
-        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
-            await RunNonQuery(executor, dbname, "CALL any_procedure(1)", caller))!;
-        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ex.Code);
-
-        // The superuser passes the gate and meets the next check: this engine loads no procedures.
-        CamusDBException missing = Assert.ThrowsAsync<CamusDBException>(async () =>
-            await RunNonQuery(executor, dbname, "CALL any_procedure(1)", root))!;
-        Assert.AreEqual(CamusDBErrorCodes.ProcedureNotFound, missing.Code);
+        foreach (Principal user in new[] { caller, root })
+        {
+            CamusDBException missing = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await RunNonQuery(executor, dbname, "CALL any_procedure(1)", user))!;
+            Assert.AreEqual(CamusDBErrorCodes.ProcedureNotFound, missing.Code);
+        }
     }
 
     [Test]

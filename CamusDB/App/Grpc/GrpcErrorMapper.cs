@@ -116,6 +116,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.TriggerAlreadyExists    => StatusCode.AlreadyExists,
         CamusDBErrorCodes.ExtensionAlreadyInstalled => StatusCode.AlreadyExists,
         CamusDBErrorCodes.FunctionAlreadyExists => StatusCode.AlreadyExists,
+        CamusDBErrorCodes.ProcedureAlreadyExists => StatusCode.AlreadyExists,
 
 
         // Failed precondition (non-retryable transaction state)
@@ -156,6 +157,7 @@ public static class GrpcErrorMapper
         // This node could not compile the function's source; another node can run the statement.
         CamusDBErrorCodes.InlineFunctionUnavailableOnNode => StatusCode.Unavailable,
         CamusDBErrorCodes.TriggerOwnerMissing => StatusCode.PermissionDenied,
+        CamusDBErrorCodes.ProcedureOwnerMissing => StatusCode.PermissionDenied,
 
         // Refused because of what the data or the schema holds right now, not because of the
         // statement text: the same statement succeeds once the dependent rows or objects are gone.

@@ -762,6 +762,51 @@ public sealed class SchemaSetFunctionOwnerPayload
 }
 
 /// <summary>
+/// Payload for <see cref="SchemaOp.CreateProcedure"/> and <see cref="SchemaOp.ReplaceProcedure"/>: the
+/// complete record of the procedure, as the proposer built it, and for a replace the generation it
+/// replaces. The same rules as <see cref="SchemaFunctionPayload"/>.
+/// </summary>
+public sealed class SchemaProcedurePayload
+{
+    public InlineProcedureDefinition? Procedure { get; set; }
+
+    /// <summary>For a replace, the generation of the record when the statement was proposed; null for a create.</summary>
+    public long? FromGeneration { get; set; }
+}
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.DropProcedure"/>: the procedure name and the creation time of the
+/// record the proposer saw, so a re-delivered drop cannot remove a later procedure of the same name.
+/// </summary>
+public sealed class SchemaDropProcedurePayload
+{
+    public string ProcedureName { get; set; } = "";
+
+    /// <summary>The creation time of the record, which tells two procedures of one name apart.</summary>
+    public HLCTimestamp CreatedAt { get; set; }
+}
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.SetProcedureOwner"/>: the procedure, by name and creation time, and its
+/// new owner. <see cref="UpdatedAt"/> is the time of this change; the apply stores it on the record, and a
+/// re-delivered delta is recognized by it.
+/// </summary>
+public sealed class SchemaSetProcedureOwnerPayload
+{
+    public string ProcedureName { get; set; } = "";
+
+    public HLCTimestamp CreatedAt { get; set; }
+
+    /// <summary>The name of the new owner, for display.</summary>
+    public string? Owner { get; set; }
+
+    /// <summary>The immutable id of the new owner, whose rights the SQL of the body runs with.</summary>
+    public string? OwnerId { get; set; }
+
+    public HLCTimestamp UpdatedAt { get; set; }
+}
+
+/// <summary>
 /// Payload for <see cref="SchemaOp.SetColumnStorage"/>: the target column and its new storage
 
 /// strategy. The column is matched by name, case-insensitively, like every other column delta.

@@ -140,6 +140,24 @@ Reading the triggers needs `SHOW TRIGGERS`, which requires `SELECT` or `ALTER` o
 taken by a user with neither carries no triggers and says so. `--add-drop-table` writes no
 `DROP TRIGGER`: a trigger goes with its table.
 
+**Inline procedures.** The dump writes the `CREATE PROCEDURE ... LANGUAGE csharp AS $$ ... $$` statement of
+each inline procedure of the database, as `SHOW CREATE PROCEDURE` prints it, after the tables and the
+triggers. A body can call the inline functions, and the dump creates those first. A procedure of an
+extension is part of the extension that the dump installs. The conditions are those of the inline
+functions, with two differences.
+
+- The target server must accept the statement: set `inline_procedures_enabled: true` on all nodes before
+  you load the dump (see [csharp-extensions.md](csharp-extensions.md#procedures-in-c)).
+- The SQL of a procedure is executed with its owner's rights. For each procedure with an owner, the dump also
+  writes `ALTER PROCEDURE name OWNER TO user`, so the rights do not depend on the user who loads the dump.
+  That statement needs the owner to exist on the target, and the loading user to be a superuser or that owner.
+  If it fails, the user who loaded the dump stays the owner. Create the missing user and run the statement
+  again, or drop the procedure.
+
+Reading the procedures needs `SHOW PROCEDURES`, which requires `SELECT` or `CREATE` on the database; a dump
+taken by a user with neither carries no procedures and says so. With `--add-drop-table` the dump also
+writes `DROP PROCEDURE IF EXISTS` for each one, before the `DROP FUNCTION` statements.
+
 **Foreign keys and the load order.** A `CREATE TABLE` with a foreign key fails when its parent table
 does not exist yet, and a child `INSERT` fails when its parent row is not loaded yet. The
 `WITHOUT INDEXES` form, which `--defer-indexes` uses, also includes the foreign keys. You can load a

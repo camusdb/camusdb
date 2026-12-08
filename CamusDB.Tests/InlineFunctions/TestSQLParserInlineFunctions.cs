@@ -126,7 +126,7 @@ public sealed class TestSQLParserInlineFunctions
     [TestCase("CREATE FUNCTION f() RETURNS INT64 IGNORES NULL ON NULL INPUT LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("CREATE OR UPDATE FUNCTION f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$")]
     [TestCase("ALTER FUNCTION f RENAME TO g")]
-    [TestCase("SHOW CREATE PROCEDURE f")]
+    [TestCase("SHOW CREATE AGGREGATE f")]
     public void AWrongWord_IsRefusedWithTheExpectedForm(string sql)
     {
         CamusDBException wrong = Assert.Catch<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
@@ -136,9 +136,9 @@ public sealed class TestSQLParserInlineFunctions
         Assert.That(wrong.Message, Does.Contain("Expected").Or.Contain("Syntax error"));
     }
 
-    [TestCase("CREATE PROCEDURE f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$", "CREATE PROCEDURE")]
-    [TestCase("ALTER PROCEDURE f OWNER TO g", "ALTER PROCEDURE")]
-    [TestCase("DROP PROCEDURE f", "DROP PROCEDURE")]
+    [TestCase("CREATE AGGREGATE f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$", "CREATE AGGREGATE")]
+    [TestCase("ALTER AGGREGATE f OWNER TO g", "ALTER AGGREGATE")]
+    [TestCase("DROP AGGREGATE f", "DROP AGGREGATE")]
     public void AnUnknownObjectWord_IsRefusedAsAnUnsupportedStatement(string sql, string words)
     {
         // The object word decides the statement. A word that names no CamusDB statement does not get

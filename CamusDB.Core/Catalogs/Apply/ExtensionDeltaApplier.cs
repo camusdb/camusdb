@@ -145,6 +145,13 @@ internal static class ExtensionDeltaApplier
                     CamusDBErrorCodes.ExtensionMemberConflict,
                     $"Extension '{extension.Name}' defines {ExtensionMemberKinds.Describe(member.Kind)} '{member.Name}', " +
                     "and this database has an inline function of that name; drop the function first");
+
+            // An inline procedure shares its name with every member that a statement can name.
+            if (InlineProcedureDeltaApplier.SharesNameSpace(member.Kind) && schema.Procedures.ContainsKey(member.Name))
+                throw new CamusDBException(
+                    CamusDBErrorCodes.ExtensionMemberConflict,
+                    $"Extension '{extension.Name}' defines {ExtensionMemberKinds.Describe(member.Kind)} '{member.Name}', " +
+                    "and this database has an inline procedure of that name; drop the procedure first");
         }
 
         foreach (ExtensionDefinition other in schema.Extensions.Values)

@@ -149,6 +149,7 @@ public class TestConfigurationDefaults
         Assert.AreEqual(1024, CamusDBOptions.Default.RegexCacheMaxEntries, nameof(CamusDBOptions.Default.RegexCacheMaxEntries));
         Assert.AreEqual(false, CamusDBOptions.Default.InlineFunctionsEnabled, nameof(CamusDBOptions.Default.InlineFunctionsEnabled));
         Assert.AreEqual(false, CamusDBOptions.Default.InlineTriggersEnabled, nameof(CamusDBOptions.Default.InlineTriggersEnabled));
+        Assert.AreEqual(false, CamusDBOptions.Default.InlineProceduresEnabled, nameof(CamusDBOptions.Default.InlineProceduresEnabled));
         Assert.AreEqual(1000, CamusDBOptions.Default.InlineFunctionCallTimeoutMs, nameof(CamusDBOptions.Default.InlineFunctionCallTimeoutMs));
         Assert.AreEqual(16L * 1024 * 1024, CamusDBOptions.Default.InlineFunctionAllocationLimitBytes, nameof(CamusDBOptions.Default.InlineFunctionAllocationLimitBytes));
         Assert.AreEqual(1_048_576, CamusDBOptions.Default.InlineFunctionArrayLimit, nameof(CamusDBOptions.Default.InlineFunctionArrayLimit));
