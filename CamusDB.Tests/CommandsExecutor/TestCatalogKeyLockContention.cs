@@ -124,6 +124,9 @@ internal sealed class TestCatalogKeyLockContention : BaseTest
                 () => MetaKeyWriter.WriteMetaKey(TestNode!.Kahuna, writer, key, [2]))!;
 
             Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, ex.Code, ex.Message);
+
+            // The refusal names the holder, so a key that stays locked can be traced to its transaction.
+            StringAssert.Contains($"locked by transaction {holder.TransactionId}", ex.Message);
         }
         finally
         {

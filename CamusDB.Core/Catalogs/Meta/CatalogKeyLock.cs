@@ -8,6 +8,7 @@
 using CamusDB.Core.Transactions;
 using Kahuna;
 using Kahuna.Shared.KeyValue;
+using Kommander.Time;
 
 namespace CamusDB.Core.Catalogs.Meta;
 
@@ -34,7 +35,9 @@ namespace CamusDB.Core.Catalogs.Meta;
 ///
 /// <para>A lock still contended when the budget runs out is reported as
 /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>: another writer holds the key, or its partition
-/// is briefly unavailable, and nothing is wrong with the store. <c>Aborted</c> is reported with the same
+/// is briefly unavailable, and nothing is wrong with the store. The message names the transaction that
+/// held the key at the last <c>AlreadyLocked</c> answer, by the timestamp Kahuna returns for it, so a key
+/// that stays locked can be traced to its holder. <c>Aborted</c> is reported with the same
 /// code and is not tried again: Kahuna aborted the caller's transaction, for example because the node of
 /// its coordinator session stopped, and a new transaction can take the lock. Any other refusal is
 /// unexpected for a system key and is reported as <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>.
@@ -53,6 +56,8 @@ internal static class CatalogKeyLock
         IKahuna kahuna, KvTransaction tx, string key, int maxAttempts, string keyKind, int leaseMs = 0)
     {
         KeyValueResponseType lockType;
+        HLCTimestamp holder;
+        HLCTimestamp lastHolder = HLCTimestamp.Zero;
         int attempts = 0;
         TransactionOperationId operationId = TransactionOperationId.NewRandom();
 
@@ -61,14 +66,17 @@ internal static class CatalogKeyLock
             if (attempts > 0)
                 await Task.Delay(attempts * 10).ConfigureAwait(false);
 
-            (lockType, _, _, _) = await kahuna.LocateAndTryAcquireExclusiveLock(
+            (lockType, _, _, holder) = await kahuna.LocateAndTryAcquireExclusiveLock(
                 tx.TransactionId, key, leaseMs,
                 KeyValueDurability.Persistent, CancellationToken.None,
                 coordinatorKey: tx.CoordinatorKey, operationId: operationId
             ).ConfigureAwait(false);
 
             if (lockType == KeyValueResponseType.AlreadyLocked)
+            {
                 operationId = TransactionOperationId.NewRandom();
+                lastHolder = holder;
+            }
         }
         while (lockType is KeyValueResponseType.AlreadyLocked or KeyValueResponseType.MustRetry
                && ++attempts < maxAttempts);
@@ -76,10 +84,19 @@ internal static class CatalogKeyLock
         if (lockType == KeyValueResponseType.Locked)
             return;
 
-        if (lockType is KeyValueResponseType.AlreadyLocked or KeyValueResponseType.MustRetry)
+        // The holder is the one of the last AlreadyLocked answer. Its timestamp gives the node that began
+        // the holding transaction and the time it began.
+        if (lockType == KeyValueResponseType.AlreadyLocked)
             throw new CamusDBException(
                 CamusDBErrorCodes.TransactionMustRetry,
-                $"The {keyKind} key '{key}' is still locked by another transaction after {maxAttempts} attempts ({lockType}); retry the statement");
+                $"The {keyKind} key '{key}' is still locked by transaction {lastHolder} after {maxAttempts} attempts ({lockType}); retry the statement");
+
+        if (lockType == KeyValueResponseType.MustRetry)
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                lastHolder == HLCTimestamp.Zero
+                    ? $"The {keyKind} key '{key}' could not be locked in {maxAttempts} attempts ({lockType}): its partition gave no answer; retry the statement"
+                    : $"The {keyKind} key '{key}' could not be locked in {maxAttempts} attempts ({lockType}); transaction {lastHolder} held it at the last answer; retry the statement");
 
         if (lockType == KeyValueResponseType.Aborted)
             throw new CamusDBException(
