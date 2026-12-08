@@ -1890,6 +1890,14 @@ A removal deletes the record only while it names the same owner, so it never tak
 statement on an element of the same name. After the last record of an owner, the resume deletes the
 decision key it wrote. A late commit of that owner is still refused: its commit needs every record it owns.
 
+**How a holder learns that it lost the DDL lock.** It asks Kahuna to extend the lease
+(`TransactionalDdlLock.ConfirmHeldAsync`), which it does before every step that only the holder may do.
+The lock is lost when Kahuna names another owner, no lock, or a busy lock. Any other answer says nothing
+about the holder: the extension is a replicated write, and it can wait for replication or find no
+confirmed leader for a moment. The holder asks again for up to 15 seconds, half of the lease. When no
+answer comes in that time, the step is refused as for a lost lock, the lock is not marked lost, and a
+warning names the last answer.
+
 **A transaction that lost the DDL lock.** The lease of the lock lapses when the node of its holder stops
 for longer than the lease, and the transaction can still be open when the node runs again. Its staged
 elements are in the shared schema, and a staged CHECK, NOT NULL or foreign key is in force. Nothing in the
