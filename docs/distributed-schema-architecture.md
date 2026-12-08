@@ -2066,6 +2066,16 @@ retryable `CADB0509`. The rows are committed. A `COMMIT` retried on the same tra
 publish, or confirms that the resolver completed it; the HTTP and gRPC transports keep such a
 transaction registered for that retry.
 
+**A COMMIT whose session node died has an outcome.** Kahuna answers a commit for a session that is gone
+from the record at the transaction's record anchor, the first persistent key the transaction wrote, and
+aborts the transaction there when no record exists. The commit of a schema transaction writes the
+decision key first, and every single-key write keeps the anchor that Kahuna answers
+(`KvTransaction.NoteWriteAnswer`), so the transaction has an anchor before its KV commit even when it
+wrote no row. Its `COMMIT` then ends as committed or as the retryable `CADB0502`, and the node that ran it
+publishes or aborts the change set at once. Without an anchor the answer is `CADB0501` with an
+unavailable outcome, and the change set stays pending, with every statement on its tables waiting, until
+the resolver ends it.
+
 **The DDL lock is freed before the work after the publish** (the removal of a dropped owned sequence's
 counter, the start of the purge of dropped data), so that work does not hold other DDL back.
 

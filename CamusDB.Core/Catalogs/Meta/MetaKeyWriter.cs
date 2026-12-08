@@ -70,12 +70,12 @@ internal static class MetaKeyWriter
             if (setRetries > 0)
                 await Task.Delay(setRetries * 10).ConfigureAwait(false);
 
-            (setType, _, _) = await kahuna.LocateAndTrySetKeyValue(
+            setType = tx.NoteWriteAnswer(await kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, key, value, null, -1,
                 KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, CancellationToken.None,
                 coordinatorKey: tx.CoordinatorKey, operationId: setOperationId
-            ).ConfigureAwait(false);
+            ).ConfigureAwait(false));
         }
         while (setType is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication
                && ++setRetries < MetaKeyMaxRetries);
@@ -125,10 +125,10 @@ internal static class MetaKeyWriter
             if (deleteRetries > 0)
                 await Task.Delay(deleteRetries * 10).ConfigureAwait(false);
 
-            (deleteType, _, _) = await kahuna.LocateAndTryDeleteKeyValue(
+            deleteType = tx.NoteWriteAnswer(await kahuna.LocateAndTryDeleteKeyValue(
                 tx.TransactionId, key, KeyValueDurability.Persistent, CancellationToken.None,
                 coordinatorKey: tx.CoordinatorKey, operationId: deleteOperationId
-            ).ConfigureAwait(false);
+            ).ConfigureAwait(false));
         }
         while (deleteType is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication
                && ++deleteRetries < MetaKeyMaxRetries);

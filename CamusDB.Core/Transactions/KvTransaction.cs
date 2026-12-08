@@ -184,6 +184,20 @@ public sealed class KvTransaction
             RecordAnchorKey = anchor;
     }
 
+    /// <summary>
+    /// Keeps the record anchor of the answer of one registered write of this transaction and returns the type
+    /// of the answer. Every write that Kahuna folds answers the anchor, a <c>MustRetry</c> included, and a write
+    /// path that reads only the type drops it. A transaction whose writes all go through such a path then has
+    /// no anchor until its close answers, and a commit whose session node dies before that is answered
+    /// "unknown transaction" with no outcome. The schema meta keys, the registry, the auth catalog and the
+    /// table statistics are written one key at a time through this method.
+    /// </summary>
+    internal KeyValueResponseType NoteWriteAnswer(KeyValueWriteAnswer answer)
+    {
+        CaptureRecordAnchor(answer.RecordAnchorKey);
+        return answer.Type;
+    }
+
     /// <summary>Current lifecycle state. Set by <see cref="KvTransactionsManager"/>.</summary>
     public KvTransactionStatus Status { get; internal set; } = KvTransactionStatus.Active;
 
