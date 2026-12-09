@@ -355,7 +355,10 @@ also the same token the REST `/login` route issues, and the two surfaces are int
   `"<="`, `"LIKE"`, etc. — and it mirrors the engine's filter operators exactly. This means that the
   operators match what the executor supports. Multiple filters combine as the engine defines (AND).
 - `OrderBy { column_name, direction }` where `direction` is `ORDER_ASCENDING` (0) or
-  `ORDER_DESCENDING` (1).
+  `ORDER_DESCENDING` (1). A key with an empty `column_name` returns `INVALID_ARGUMENT`
+  (`camus-error-code` = `CADB0400`, InvalidInput). A key on a column that the table does not have
+  returns `INVALID_ARGUMENT` (`camus-error-code` = `CADB0404`, UnknownColumn). The `orderBy` keys of the
+  HTTP `/query` endpoint, `{"columnName", "type"}`, follow the same rules, and `type` is 0 or 1.
 - **`UpdateRows` and `DeleteRows` need at least one filter.** A request that has an empty filter list
   returns `INVALID_ARGUMENT` (`camus-error-code` = `CADB0400`, InvalidInput), and no row is changed.
   SQL has the same safety rule: an `UPDATE` or `DELETE` must have a `WHERE` clause. The rule prevents

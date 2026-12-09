@@ -339,6 +339,7 @@ internal sealed class RowCommandService
             TableDescriptor table = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
             MaterializedViewAccessGuard.RequireReadable(table);
             SelectStatementExecutor.PinSchemaVersion(database, table, ticket.TxnState);
+            RequireOrderColumns(table, ticket.OrderBy);
 
             return (database, ticket.TxnState.AbortOnFailure(queryExecutor.Query(database, table, ticket)));
         }
@@ -347,6 +348,44 @@ internal sealed class RowCommandService
             ticket.TxnState.MarkRollbackOnly(ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Refuses an ORDER BY key on a column that <paramref name="table"/> does not have. SQL binds its
+    /// names before it makes a ticket, and a row request has no such step. Without this check the sort
+    /// finds the problem when it compares two rows: it reports an internal error, and a result of zero
+    /// or one row hides the problem.
+    ///
+    /// <para>A name matches as the sort resolves it: without regard to case, and by the part after the
+    /// last dot when the whole name is not a column.</para>
+    /// </summary>
+    private static void RequireOrderColumns(TableDescriptor table, List<QueryOrderBy>? orderBy)
+    {
+        if (orderBy is null)
+            return;
+
+        foreach (QueryOrderBy key in orderBy)
+        {
+            if (key.IsExpression || HasReadableColumn(table, key.ColumnName))
+                continue;
+
+            int dot = key.ColumnName.LastIndexOf('.');
+            if (dot >= 0 && HasReadableColumn(table, key.ColumnName[(dot + 1)..]))
+                continue;
+
+            throw new CamusDBException(CamusDBErrorCodes.UnknownColumn, $"Unknown column: {key.ColumnName}");
+        }
+    }
+
+    private static bool HasReadableColumn(TableDescriptor table, string name)
+    {
+        foreach (TableColumnSchema column in table.Schema.Columns ?? [])
+        {
+            if (string.Equals(column.Name, name, StringComparison.OrdinalIgnoreCase) && SchemaElementStateRules.IsReadable(column))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>

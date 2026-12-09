@@ -25,7 +25,7 @@ public sealed class QueryRequest
 
     public List<QueryFilter>? Filters { get; set; }
 
-    public List<QueryOrderBy>? OrderBy { get; set; }
+    public List<QueryRequestOrderBy?>? OrderBy { get; set; }
 
     public HLCTimestamp? CausalToken { get; set; }
 }
