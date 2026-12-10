@@ -207,13 +207,9 @@ public sealed class QueryActivityService
             if (tx.Activity is not { } activity || !activity.VisibleTo(viewer))
                 continue;
 
-            string? sql = activity.LastSql;
-            if (sql is not null)
-            {
-                sql = SqlCredentialRedactor.Redact(sql);
-                if (sql.Length > maxSql)
-                    sql = sql[..maxSql];
-            }
+            string? sql = activity.LastSqlFor(viewer);
+            if (sql is not null && sql.Length > maxSql)
+                sql = sql[..maxSql];
 
             rows.Add(new TransactionActivityRow(
                 TransactionIdOf(prefix, tx.ClientId),
@@ -347,6 +343,11 @@ public sealed class QueryActivityService
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionAlreadyCompleted,
                     $"A commit or rollback owns transaction '{transactionId}', and its outcome is not known yet; a kill cannot end it");
+
+            case TransactionKillOutcome.NotPermitted:
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InsufficientPrivilege,
+                    $"Transaction '{transactionId}' belongs to another user: MONITOR reads the activity lists, and only a superuser kills the transaction of another user");
 
             default:
                 if (unreachable is not null)
@@ -552,6 +553,11 @@ public sealed class QueryActivityService
                 throw new CamusDBException(
                     CamusDBErrorCodes.QueryNotCancellable,
                     $"Query '{queryId}' cannot be cancelled: it is a write or schema change, which a cancel cannot stop once it runs, or its parse has not ended yet");
+
+            case QueryCancelOutcome.NotPermitted:
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InsufficientPrivilege,
+                    $"Query '{queryId}' belongs to another user: MONITOR reads the activity lists, and only a superuser cancels the query of another user");
 
             default:
                 if (unreachable is not null)

@@ -17,12 +17,20 @@ namespace CamusDB.App.Grpc;
 /// full retryable family:
 ///   ABORTED + CADB0502/0504/0505 → replay from a fresh BEGIN.
 ///   ABORTED + CADB0509           → retry the SAME commit/rollback on the SAME handle.
+/// An error that says when to retry also carries the <c>camus-retry-after-ms</c> trailer.
 /// No stack trace is ever sent over the wire.
 /// </summary>
 public static class GrpcErrorMapper
 {
     private const string MetaCode    = "camus-error-code";
     private const string MetaMessage = "camus-error-message";
+
+    /// <summary>
+    /// The trailer that carries <see cref="CamusDBException.RetryAfter"/> in whole milliseconds, rounded
+    /// up. Absent when the server gives no time. A client that holds a refusal for this long does not
+    /// send requests that the server would refuse again.
+    /// </summary>
+    internal const string MetaRetryAfterMs = "camus-retry-after-ms";
 
     /// <summary>
     /// Converts a <see cref="CamusDBException"/> to an <see cref="RpcException"/> whose
@@ -33,6 +41,10 @@ public static class GrpcErrorMapper
     {
         StatusCode grpcStatus = GetGrpcStatus(ex.Code);
         Metadata trailers = BuildTrailers(ex.Code, ex.Message);
+
+        if (ex.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
+            trailers.Add(MetaRetryAfterMs, ((long)Math.Ceiling(retryAfter.TotalMilliseconds)).ToString(System.Globalization.CultureInfo.InvariantCulture));
+
         return new RpcException(new Status(grpcStatus, ex.Message), trailers);
     }
 

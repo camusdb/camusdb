@@ -53,6 +53,10 @@ public sealed record PlanTimeLeafKeys(int RowCount, IReadOnlyDictionary<string, 
 /// than twice the cap (the count was stale), or keeps more than <see cref="MaxKeys"/> rows, yields
 /// nothing for that leaf, and the search keeps its statistics. The reads count on the statement's
 /// probe as rows read, since the statement reads them.</para>
+///
+/// <para>A leaf whose table the statement opened on <c>MONITOR</c> alone is not read
+/// (<see cref="AuthorizationScope.LacksRowAccess"/>): the caller may not read its rows, and an
+/// estimate from them would show how many rows a value names.</para>
 /// </summary>
 internal static class PlanTimeLeafLookup
 {
@@ -86,6 +90,11 @@ internal static class PlanTimeLeafLookup
         foreach (BoundTableSource source in bound.Sources)
         {
             if (!pushdown.ScanFiltersByAlias.TryGetValue(source.Alias, out NodeAst? filter) || filter is null)
+                continue;
+
+            // A plain EXPLAIN by a holder of MONITOR opens a table it may not read. The lookup reads rows,
+            // and the plan would print what it found as an estimate, so the statistics price that leaf.
+            if (AuthorizationContext.Current.LacksRowAccess(database.Id, source.Table.Schema.Id))
                 continue;
 
             long? rows = stats.GetRowCountEstimate(database, source.Table);

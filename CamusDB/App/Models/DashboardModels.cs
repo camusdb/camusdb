@@ -85,8 +85,9 @@ public sealed class DashboardSummaryResponse
     public int RefreshSeconds { get; set; }
 
     /// <summary>
-    /// True when the caller is a superuser, or when authentication is off. The page uses it to skip
-    /// requesting the two privileged panels rather than provoking a 403 it already knows is coming.
+    /// True when the caller is a superuser or holds MONITOR, or when authentication is off. The two
+    /// privileged panels, metrics and slow queries, answer such a caller. The page can use it to skip
+    /// requesting them rather than provoking a 403 it already knows is coming.
     /// </summary>
     public bool CanReadPrivileged { get; set; }
 }
@@ -748,8 +749,10 @@ public sealed class DashboardActivityResponse
     public string Node { get; set; } = "";
 
     /// <summary>
-    /// <c>all</c> when the caller sees every user's rows (a superuser, or any caller with
-    /// authentication off), <c>own</c> when the statements filtered the rows to the caller's own.
+    /// <c>all</c> when the caller sees every user's rows (a superuser, a holder of <c>MONITOR</c>, or any
+    /// caller with authentication off), <c>own</c> when the statements filtered the rows to the caller's
+    /// own. A holder of <c>MONITOR</c> who is not a superuser sees the SQL text of other users with its
+    /// literals masked.
     /// </summary>
     public string Rows { get; set; } = "all";
 

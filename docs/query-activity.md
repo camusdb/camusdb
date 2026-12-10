@@ -267,12 +267,17 @@ by default), and every statement of the transaction restarts that time.
 - With authentication off, all callers see all rows and can cancel any query and kill any
   transaction.
 - A superuser sees all rows and can cancel any query and kill any transaction.
+- An account with the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege sees all rows. In the SQL text of another user,
+  each literal shows as `?` and the comments are removed. It can cancel and kill only its own work. A
+  cancel or kill of another user's id returns `InsufficientPrivilege` (`CADB0517`).
 - Any other user sees only their own statements, connections and transactions, and can cancel and kill
   only their own. A cancel or kill of another user's id returns `CADB0551` or `CADB0566`, the same as an
   unknown id. This means that the answer does not tell which ids other users own.
 
-The rows carry the literal SQL text of statements, which is why the filter is per user. The filter
-is applied on the node that owns the rows, and another user's text never leaves that node.
+The rows carry the literal SQL text of statements, which is why the filter is per user. The filter and
+the mask are applied on the node that owns the rows, and the text of another user leaves that node
+only for a superuser. A node of an older build does not know the `MONITOR` rule, and it shows such an
+account its own rows only.
 
 ## Cluster forms
 

@@ -225,7 +225,7 @@ public sealed class DashboardController : CommandsController
                 PreparedStatementBytes = preparedStatements.RetainedBytes,
 
                 RefreshSeconds = Math.Clamp(options.DashboardRefreshSeconds, MinRefreshSeconds, MaxRefreshSeconds),
-                CanReadPrivileged = !options.AuthenticationEnabled || principal?.IsSuperuser == true,
+                CanReadPrivileged = !options.AuthenticationEnabled || principal?.IsSuperuser == true || principal?.CanMonitorNode == true,
             });
         }
         catch (CamusDBException e)
@@ -1133,7 +1133,7 @@ public sealed class DashboardController : CommandsController
             {
                 Scope = cluster ? "cluster" : "node",
                 Node = ResolveLocalEndpoint(),
-                Rows = options.AuthenticationEnabled && principal?.IsSuperuser != true ? "own" : "all",
+                Rows = options.AuthenticationEnabled && principal?.CanMonitorNode != true ? "own" : "all",
                 StatementsListed = options.QueryActivityEnabled,
                 CapturedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };

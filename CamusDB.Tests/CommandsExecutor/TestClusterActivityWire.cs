@@ -194,6 +194,65 @@ internal sealed class TestClusterActivityWire : BaseTest
         Assert.That(tx.KillReason, Does.Contain("user 'alice'"));
     }
 
+    /// <summary>
+    /// A viewer with <see cref="ActivityViewer.MonitorsAll"/> crosses the wire: the peer lists the rows of
+    /// another user with the literals of their SQL text masked, and refuses to cancel or kill them. A body
+    /// from a node of an older build has no such field, and reads as a viewer that sees its own rows only.
+    /// </summary>
+    [Test]
+    public async Task MonitorViewerCrossesTheWire_SeesMaskedRows_AndActsOnlyOnItsOwn()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabase();
+        HttpTransactionCoordinator coordinator = new(executor);
+        HttpClusterActivityTransport transport = Transport(Handler(executor));
+
+        Principal alice = new("alice", isSuperuser: false, grants: [], userId: "u-alice");
+        ActivityViewer monitor = new(false, "mon", "u-mon", MonitorsAll: true);
+
+        (_, IAsyncEnumerable<QueryResultRow> held) = await executor.ExecuteSQLQuery(
+            new ExecuteSQLTicket(null!, "", "SHOW QUERIES LIKE '%alice-secret%'", null, alice));
+        await using IAsyncEnumerator<QueryResultRow> cursor = held.GetAsyncEnumerator();
+        Assert.That(await cursor.MoveNextAsync(), Is.True);
+        string queryId = cursor.Current.Row["query_id"].StrValue!;
+
+        QueryActivityRow queryRow = (await transport.ListQueriesAsync("peer:2070", monitor, default)).Single(r => r.QueryId == queryId);
+        Assert.That(queryRow.Sql, Is.EqualTo("SHOW QUERIES LIKE ?"));
+        Assert.That(await transport.CancelAsync("peer:2070", queryId, monitor, default), Is.EqualTo(QueryCancelOutcome.NotPermitted));
+
+        AuthorizationContext.Current = new AuthorizationScope(alice, null);
+        KvTransaction tx;
+        try
+        {
+            tx = await coordinator.StartAsync(db, isolationLevel: null, transactionMode: null, deferStart: true, sessionOwned: true);
+        }
+        finally
+        {
+            AuthorizationContext.Current = default;
+        }
+
+        tx.Activity!.NoteStatement("UPDATE items SET email = 'alice@example.com' WHERE id = 7", alice, maxSqlLength: 4096);
+
+        TransactionActivityRow txRow = (await transport.ListTransactionsAsync("peer:2070", monitor, default)).Single();
+        Assert.That(txRow.UserName, Is.EqualTo("alice"));
+        Assert.That(txRow.LastSql, Is.EqualTo("UPDATE items SET email = ? WHERE id = ?"));
+        Assert.That((await transport.ListTransactionsAsync("peer:2070", ActivityViewer.All, default)).Single().LastSql, Does.Contain("alice@example.com"));
+
+        TransactionKiller killer = new("mon", "198.51.100.1", "asking:2070");
+        Assert.That(await transport.KillTransactionAsync("peer:2070", txRow.TransactionId, monitor, killer, default),
+            Is.EqualTo(TransactionKillOutcome.NotPermitted));
+        Assert.That(tx.KillReason, Is.Null);
+        Assert.That(tx.Status, Is.Not.EqualTo(KvTransactionStatus.RolledBack));
+
+        // The body of a node that does not know the flag.
+        ActivityViewer old = JsonSerializer.Deserialize<ClusterActivityWire.ListRequest>(
+            "{\"viewer\":{\"seesAll\":false,\"userName\":\"mon\",\"userId\":\"u-mon\"}}", Web)!.Viewer;
+        Assert.That(old.MonitorsAll, Is.False);
+        Assert.That(await transport.ListTransactionsAsync("peer:2070", old, default), Is.Empty);
+
+        await transport.KillTransactionAsync("peer:2070", txRow.TransactionId, ActivityViewer.All, killer, default);
+        await transport.CancelAsync("peer:2070", queryId, ActivityViewer.All, default);
+    }
+
     /// <summary>A rollback that failed on the owner reaches the asking node as the owner's error, not as an unreachable peer.</summary>
     [Test]
     public async Task OwnerErrorCrossesTheWireAsItsCode()

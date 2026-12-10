@@ -10,6 +10,7 @@ using Grpc.Core;
 using CamusDB.Core;
 using CamusDB.Core.Auth;
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.App.Services;
 using CamusDB.Grpc;
 
 namespace CamusDB.App.Grpc;
@@ -26,7 +27,8 @@ namespace CamusDB.App.Grpc;
 /// credentials are read: refusing after deserializing would still have accepted the password in the
 /// clear. Failures are deliberately uniform — an unknown user, an account with no password, and a wrong
 /// password all surface as the same <c>UNAUTHENTICATED</c> with the same code, so replies cannot be used
-/// to enumerate accounts — and nothing derived from the credentials is ever logged.</para>
+/// to enumerate accounts. Each login is recorded through <see cref="AuthAudit"/>, as on the HTTP
+/// login: the account and the source address, and never anything derived from the password.</para>
 /// </summary>
 public sealed class CamusAuthService : CamusAuth.CamusAuthBase
 {
@@ -54,16 +56,25 @@ public sealed class CamusAuthService : CamusAuth.CamusAuthBase
     /// </summary>
     public override async Task<LoginReply> Login(LoginRequest request, ServerCallContext context)
     {
+        string source = SourceOf(context);
+
+        // Set only after the transport check: a request refused for travelling in the clear is not
+        // read for anything, its account name included.
+        string attemptedAccount = "";
+
         try
         {
             // Before touching the credentials: a password must never travel in the clear.
             GrpcTransportSecurity.EnsureSecureTransport(context, options);
 
+            attemptedAccount = request.User ?? "";
+
             if (string.IsNullOrEmpty(request.User) || request.Password is null)
                 throw new CamusDBException(CamusDBErrorCodes.AuthenticationFailed, "Authentication failed");
 
-            string source = SourceOf(context);
             LoginResult result = await executor.LoginAsync(request.User, request.Password, source).ConfigureAwait(false);
+
+            AuthAudit.LoginSucceeded(logger, request.User, source);
 
             return new LoginReply
             {
@@ -74,8 +85,9 @@ public sealed class CamusAuthService : CamusAuth.CamusAuthBase
         }
         catch (CamusDBException e)
         {
-            // Log the code only — never the user or anything derived from the password.
-            logger.LogWarning("Login failed: {Code}", e.Code);
+            // The same record as the HTTP login: the account and the source, never anything derived
+            // from the password. The message tells a per-source refusal from a per-account one.
+            AuthAudit.LoginFailed(logger, attemptedAccount, source, e.Code, e.Message);
             throw GrpcErrorMapper.ToRpcException(e);
         }
     }

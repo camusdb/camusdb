@@ -30,6 +30,32 @@ public readonly record struct AuthorizationScope(Principal? Principal, Privilege
     /// The statement's authority was already checked before this was set.
     /// </summary>
     public bool TableCheckSuspended { get; init; }
+
+    /// <summary>
+    /// True while the statement is one that a holder of <c>MONITOR</c> may run on a table it has no grant
+    /// on: <c>DESCRIBE</c>, <c>SHOW INDEXES</c>, <c>SHOW STATISTICS</c>, or a plain <c>EXPLAIN</c> with no
+    /// subquery. The per-table check in <c>TableOpener.Open</c> then accepts MONITOR in place of
+    /// <see cref="RequiredPrivilege"/>. <c>StatementAuthorizer.SetAuthorizationScope</c> sets it, and only
+    /// for a principal that holds MONITOR.
+    ///
+    /// <para><b>None of these statements reads a row of a table it opens this way.</b> A step that reads
+    /// rows to show them or to plan with them asks <see cref="LacksRowAccess"/> first: the bounds of
+    /// <c>SHOW STATISTICS</c>, and the plan-time leaf lookup of <c>EXPLAIN</c>. An <c>EXPLAIN</c> with a
+    /// subquery does not get the flag, because the bind stage runs the subquery and prints its
+    /// result.</para>
+    ///
+    /// <para>Every change of scope inside the statement clears it: a narrowed requirement
+    /// (<see cref="AuthorizationContext.WithRequiredPrivilege"/>) reads rows, a suspension opens objects the
+    /// statement itself made, and the body of a view runs on the authority of the view owner.</para>
+    /// </summary>
+    public bool MetadataReadUnderMonitor { get; init; }
+
+    /// <summary>
+    /// True when the statement opened the table through <see cref="MetadataReadUnderMonitor"/> and the
+    /// principal may not read its rows: no value of the table may then be read or shown.
+    /// </summary>
+    public bool LacksRowAccess(string databaseId, string? tableId) =>
+        MetadataReadUnderMonitor && Principal is { } principal && !principal.HasPrivilege(Privilege.Select, databaseId, tableId);
 }
 
 /// <summary>
@@ -69,9 +95,10 @@ public static class AuthorizationContext
     ///
     /// <para>The parameter is not nullable on purpose: a null requirement is refused by the per-table
     /// check, so it can never mean "skip". Narrowing also ends any suspension in effect, because a
-    /// phase that names a privilege is reading tables a user named.</para>
+    /// phase that names a privilege is reading tables a user named. It also ends
+    /// <see cref="AuthorizationScope.MetadataReadUnderMonitor"/>, because such a phase reads rows.</para>
     public static PrivilegeSwap WithRequiredPrivilege(Privilege required) =>
-        new(Current with { RequiredPrivilege = required, TableCheckSuspended = false });
+        new(Current with { RequiredPrivilege = required, TableCheckSuspended = false, MetadataReadUnderMonitor = false });
 
     /// <summary>
     /// Suspends the per-table privilege check, keeping the same principal, until the returned value is
@@ -85,7 +112,7 @@ public static class AuthorizationContext
     /// any such phase narrows again with <see cref="WithRequiredPrivilege"/>.</para>
     /// </summary>
     public static PrivilegeSwap SuspendTableCheck() =>
-        new(Current with { RequiredPrivilege = null, TableCheckSuspended = true });
+        new(Current with { RequiredPrivilege = null, TableCheckSuspended = true, MetadataReadUnderMonitor = false });
 
     /// <summary>Restores the previous <see cref="AuthorizationScope"/> when disposed.</summary>
     public readonly struct PrivilegeSwap : IDisposable

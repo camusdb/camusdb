@@ -154,10 +154,11 @@ the same caveat that applies to [`SHOW ENGINE STATS`](engine-stats.md).
 
 ## Permissions
 
-Requires a **superuser** when authentication is enabled. Even with the three secrets masked, the
-output describes the node's security posture and limits. This includes whether authentication and TLS
-are on, the password hashing cost, the data directory, and each rate-limit ceiling. A per-database grant
-cannot scope this down. A non-superuser gets `CADB0517` (HTTP 403).
+Requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege when authentication is enabled. Even with
+the three secrets masked, the output describes the node's security posture and limits. This includes
+whether authentication and TLS are on, the password hashing cost, the data directory, and each
+rate-limit ceiling. A per-database grant cannot scope this down. Any other account gets `CADB0517`
+(HTTP 403).
 
 With authentication disabled, as on a single-node development instance, any caller may run it.
 

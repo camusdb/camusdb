@@ -65,9 +65,10 @@ CREATE USER monitoring IDENTIFIED BY '...';
 GRANT MONITOR ON *.* TO monitoring;
 ```
 
-`MONITOR` is valid on `*.*` only. It is not part of `ALL PRIVILEGES`, and it gives no access to data.
-An account whose only privilege is `MONITOR` cannot read a table, and it sees no database in `SHOW
-DATABASES`. See [sql-authentication.md §4](sql-authentication.md#4-granting-privileges).
+`MONITOR` is valid on `*.*` only. It is not part of `ALL PRIVILEGES`, and it gives no access to rows.
+It also lets the account run the diagnostic views of the node and see every database and table in the
+catalog. An account whose only privilege is `MONITOR` cannot read a table. See
+[sql-authentication.md §4](sql-authentication.md#4-granting-privileges) for the full list.
 
 ## 3. The reply
 

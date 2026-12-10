@@ -148,7 +148,11 @@ internal sealed class TableOpener
                         $"Access to table '{database.Name}.{tableName}' was refused: the request did not declare " +
                         "which privilege it needs, so it cannot be authorized");
 
-                if (!scope.Principal.HasPrivilege(required, database.Id, tableSchema.Id))
+                // A statement that reads no row of the table (see AuthorizationScope.MetadataReadUnderMonitor)
+                // opens it on MONITOR alone. CanMonitorNode is asked again here, so the flag cannot open a
+                // table for a principal that does not hold the grant.
+                if (!scope.Principal.HasPrivilege(required, database.Id, tableSchema.Id)
+                    && !(scope.MetadataReadUnderMonitor && scope.Principal.CanMonitorNode))
                     throw new CamusDBException(
                         CamusDBErrorCodes.InsufficientPrivilege,
                         $"Missing {required} privilege on table '{database.Name}.{tableName}'");

@@ -141,9 +141,10 @@ The cost is a few interlocked additions per index access path and per write batc
 
 ## Privileges
 
-Both forms require a **superuser**, the same bar as `SHOW ENGINE STATS`. The counts describe the
-workload of all tables on the node, and a per-table grant cannot narrow them. The node that runs the
-cluster form checks the user. The peers accept the request on the node secret.
+Both forms require a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges)
+privilege, the same bar as `SHOW ENGINE STATS`. The counts describe the workload of all tables on the
+node, and a per-table grant cannot narrow them. The node that runs the cluster form checks the user. The
+peers accept the request on the node secret.
 
 ## Limits
 

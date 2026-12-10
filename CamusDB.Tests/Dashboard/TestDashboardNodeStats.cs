@@ -150,18 +150,18 @@ internal sealed class TestDashboardNodeStats : BaseTest
     }
 
     /// <summary>
-    /// The page decides from the 403 and not from the summary's flag. This pins why: a MONITOR account
-    /// is served here while the flag says it may not read the privileged panels.
+    /// A MONITOR account reads the node stats, and the summary's flag tells the page so: the flag covers
+    /// every holder of MONITOR, as the node stats route does.
     /// </summary>
     [Test]
-    public async Task AMonitorAccountIsServedAlthoughTheSummaryFlagIsFalse()
+    public async Task AMonitorAccountIsServed_AndTheSummaryFlagSaysSo()
     {
         (CommandExecutor ex, _, _, string mon) = await SetupAsync();
         DashboardController controller = Dashboard(ex, NodeStatsTestFactory.Create(ex, TestNode!), mon);
 
         DashboardSummaryResponse summary = (DashboardSummaryResponse)((JsonResult)await controller.GetSummary()).Value!;
 
-        Assert.IsFalse(summary.CanReadPrivileged);
+        Assert.IsTrue(summary.CanReadPrivileged);
         Assert.IsInstanceOf<AdminStatsResponse>(((JsonResult)await controller.GetNodeStats()).Value);
     }
 

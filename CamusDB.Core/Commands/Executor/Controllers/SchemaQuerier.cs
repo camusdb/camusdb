@@ -773,8 +773,13 @@ internal sealed class SchemaQuerier
     /// statistics?", which a reader judges against wall-clock time; the logical component carries
     /// no meaning for that question. It is a display-only rendering — nothing consumes it as a
     /// timestamp the way <c>fork_timestamp</c> is consumed, which is why that column stays HLC.</para>
+    ///
+    /// <para><c>min_value</c> and <c>max_value</c> are values stored in the table. With
+    /// <paramref name="showBounds"/> false they are NULL: the caller opened the table on <c>MONITOR</c>
+    /// alone and may not read its rows. The counts stay, as for a reader of the row count of a
+    /// table.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowStatistics(TableDescriptor table, TableStatisticsView? view)
+    internal async IAsyncEnumerable<QueryResultRow> ShowStatistics(TableDescriptor table, TableStatisticsView? view, bool showBounds = true)
     {
         await Task.CompletedTask;
 
@@ -816,8 +821,8 @@ internal sealed class SchemaQuerier
                 tableName, "column", new ColumnValue(ColumnType.String, column.Name),
                 estimatedRows: ColumnValue.Null,
                 distinctCount: hasNdv ? new ColumnValue(ColumnType.Integer64, ndv) : ColumnValue.Null,
-                minValue: RenderBound(minMax?.Min),
-                maxValue: RenderBound(minMax?.Max),
+                minValue: showBounds ? RenderBound(minMax?.Min) : ColumnValue.Null,
+                maxValue: showBounds ? RenderBound(minMax?.Max) : ColumnValue.Null,
                 histogramBuckets: hasHistogram
                     ? new ColumnValue(ColumnType.Integer64, histogram!.Buckets.Count)
                     : ColumnValue.Null,
@@ -1468,8 +1473,12 @@ internal sealed class SchemaQuerier
     /// <para>Node-local. The entries describe the statements this process served and are never
     /// gathered from peers, so a cluster is inspected one node at a time — which is the point, since
     /// an operator running this is usually asking why <em>this</em> node is slow.</para>
+    ///
+    /// <para>The text of the statement of another user is masked for a <paramref name="viewer"/> that may
+    /// not read it (<see cref="ActivityViewer.TextFor"/>), and the LIKE pattern matches the masked text,
+    /// so the pattern cannot test for a value that the mask hides.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowSlowQueries(SlowQueryLog? log, string? pattern)
+    internal async IAsyncEnumerable<QueryResultRow> ShowSlowQueries(SlowQueryLog? log, string? pattern, ActivityViewer viewer)
     {
         await Task.CompletedTask;
 
@@ -1478,7 +1487,10 @@ internal sealed class SchemaQuerier
 
         foreach (SlowQueryEntry entry in log.Snapshot())
         {
-            if (pattern is not null && !LikeMatch(entry.Sql, pattern))
+            // The entry keeps the user name and no user id, so ownership is decided by name.
+            string sql = viewer.TextFor(entry.Sql, entry.User, ownerId: null);
+
+            if (pattern is not null && !LikeMatch(sql, pattern))
                 continue;
 
             yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
@@ -1498,7 +1510,7 @@ internal sealed class SchemaQuerier
                 { "outcome",       new ColumnValue(ColumnType.String, entry.Outcome.ToString().ToLowerInvariant()) },
                 { "error_code",    entry.ErrorCode is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, entry.ErrorCode) },
                 { "truncated",     ColumnValue.FromBool(entry.SqlTruncated) },
-                { "sql",           new ColumnValue(ColumnType.String, entry.Sql) },
+                { "sql",           new ColumnValue(ColumnType.String, sql) },
             });
         }
     }
@@ -1516,8 +1528,13 @@ internal sealed class SchemaQuerier
     /// <para>A null <paramref name="stats"/> — the feature never enabled on this engine — contributes no
     /// rows, matching <see cref="ShowSlowQueries"/>, so a script polling a fleet gets one shape from
     /// every node.</para>
+    ///
+    /// <para>The sample text keeps the literals of whoever ran the shape first, and no owner is kept for
+    /// it. A <paramref name="viewer"/> that does not see every row as written (a holder of
+    /// <c>MONITOR</c> who is not a superuser) gets each sample masked, and the LIKE pattern matches the
+    /// masked text.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowStatementStats(StatementStatsTable? stats, string node, string? pattern)
+    internal async IAsyncEnumerable<QueryResultRow> ShowStatementStats(StatementStatsTable? stats, string node, string? pattern, ActivityViewer viewer)
     {
         await Task.CompletedTask;
 
@@ -1533,7 +1550,9 @@ internal sealed class SchemaQuerier
 
         foreach (StatementStatsSnapshot row in rows)
         {
-            if (pattern is not null && !LikeMatch(row.SampleSql, pattern))
+            string sampleSql = viewer.SeesAll ? row.SampleSql : SqlLiteralMasker.Apply(row.SampleSql);
+
+            if (pattern is not null && !LikeMatch(sampleSql, pattern))
                 continue;
 
             yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
@@ -1542,7 +1561,7 @@ internal sealed class SchemaQuerier
                 { "database",      new ColumnValue(ColumnType.String, row.Database) },
                 { "shape_id",      new ColumnValue(ColumnType.String, row.ShapeId) },
                 { "kind",          new ColumnValue(ColumnType.String, row.Kind) },
-                { "sample_sql",    new ColumnValue(ColumnType.String, row.SampleSql) },
+                { "sample_sql",    new ColumnValue(ColumnType.String, sampleSql) },
                 { "calls",         new ColumnValue(ColumnType.Integer64, row.Calls) },
                 { "errors",        new ColumnValue(ColumnType.Integer64, row.Errors) },
                 { "total_ms",      new ColumnValue(ColumnType.Float64, row.TotalMs) },

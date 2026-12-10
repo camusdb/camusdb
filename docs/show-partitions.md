@@ -154,10 +154,11 @@ partition 0 row only. The statement does not wait for the map.
 
 ## Privileges
 
-`SHOW PARTITIONS` requires a **superuser** when authentication is enabled. It has the same bar as
-`SHOW ENGINE STATS` and `GET /v1/cluster/placement`: leaders, replica sets, commit frontiers and write
-load describe the cluster topology and the workload of the node, and no per-database grant
-limits them. With authentication disabled, any client can run it.
+`SHOW PARTITIONS` requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege when authentication is
+enabled. It has the same bar as `SHOW ENGINE STATS`: leaders, replica sets, commit frontiers and write
+load describe the cluster topology and the workload of the node, and no per-database grant limits
+them. `GET /v1/cluster/placement` gives the same data and requires a superuser. With authentication
+disabled, any client can run it.
 
 The statement needs no database. It does not open a database or start a transaction.
 

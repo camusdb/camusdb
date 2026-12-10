@@ -598,7 +598,8 @@ internal sealed class SelectStatementExecutor
             if (schemaOut is not null)
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowSlowQueriesSchema;
 
-            return (null!, schemaQuerier.ShowSlowQueries(statementRecorder.Log, UnquoteLikePattern(ast.leftAst?.yytext)));
+            return (null!, schemaQuerier.ShowSlowQueries(
+                statementRecorder.Log, UnquoteLikePattern(ast.leftAst?.yytext), statementAuthorizer.ActivityViewerFor(ticket)));
         }
 
         // SHOW STATEMENT STATS reports this process's per-shape statement totals. Node-local for the
@@ -610,7 +611,7 @@ internal sealed class SelectStatementExecutor
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowStatementStatsSchema;
 
             return (null!, schemaQuerier.ShowStatementStats(
-                statementRecorder.Stats, LocalNodeLabel(), UnquoteLikePattern(ast.leftAst?.yytext)));
+                statementRecorder.Stats, LocalNodeLabel(), UnquoteLikePattern(ast.leftAst?.yytext), statementAuthorizer.ActivityViewerFor(ticket)));
         }
 
         // SHOW [CLUSTER] QUERIES and SHOW [CLUSTER] CONNECTIONS report what this node, or every member,
@@ -1211,7 +1212,11 @@ internal sealed class SelectStatementExecutor
                         .ReadForDisplayAsync(database, table, CancellationToken.None)
                         .ConfigureAwait(false);
 
-                    return (database, schemaQuerier.ShowStatistics(table, statisticsView));
+                    // A caller that opened the table on MONITOR alone gets no column bounds: they are
+                    // values stored in the table.
+                    bool showBounds = !AuthorizationContext.Current.LacksRowAccess(database.Id, table.Schema.Id);
+
+                    return (database, schemaQuerier.ShowStatistics(table, statisticsView, showBounds));
                 }
 
             case NodeType.ShowRanges:

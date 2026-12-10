@@ -438,6 +438,9 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
                 if (!killRecords.TryGetValue(key, out KillRecord? record) || !viewer.CanSee(record.OwnerName, record.OwnerId))
                     return TransactionKillOutcome.NotFound;
 
+                if (!viewer.CanActOn(record.OwnerName, record.OwnerId))
+                    return TransactionKillOutcome.NotPermitted;
+
                 if (record.RollbackFailure is not null)
                     throw new CamusDBException(CamusDBErrorCodes.TransactionKillRollbackFailed, record.RollbackFailure);
 
@@ -446,6 +449,10 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
 
             if (!entry.IsExplicit || entry.Transaction.Activity is not { } activity || !activity.VisibleTo(viewer))
                 return TransactionKillOutcome.NotFound;
+
+            // A holder of MONITOR sees the transactions of other users, and may kill only its own.
+            if (!activity.KillableBy(viewer))
+                return TransactionKillOutcome.NotPermitted;
 
             seen = entry.Transaction;
 

@@ -217,9 +217,11 @@ also writes the audit line every `KILL TRANSACTION` writes.
 ### Who sees what
 
 The same rules as the statements. With authentication off, or as a superuser, the view lists every
-user's rows and can act on any of them, and the summary line reads "Open transactions". Any other
-user sees and acts on their own rows only, and the summary line reads "Your open transactions". A
-cancel or kill of another user's id answers as an unknown id does.
+user's rows and can act on any of them, and the summary line reads "Open transactions". An account
+with [`MONITOR`](sql-authentication.md#4-granting-privileges) also sees every user's rows and the summary line "Open transactions". It
+reads the SQL text of another user with each literal shown as `?`, and it can act on its own rows
+only. Any other user sees and acts on their own rows only, and the summary line reads "Your open
+transactions". For such a user, a cancel or kill of another user's id answers as an unknown id does.
 
 ### Action routes and request forgery
 
@@ -458,31 +460,35 @@ Marks in the State column: **follower stalled**, **awaiting placement**, **split
 ## What a non-superuser sees
 
 Six views need a superuser. Five of them need one because the statements behind them do.
+[`MONITOR`](sql-authentication.md#4-granting-privileges) opens five of them, because it opens their
+statements.
 
-| View | Statement |
-| --- | --- |
-| **Metrics** | `SHOW ENGINE STATS` |
-| **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` |
-| **Slow queries** | `SHOW SLOW QUERIES` |
-| **Top statements** | `SHOW STATEMENT STATS` |
-| **Indexes** | `SHOW INDEX USAGE` |
+| View | Statement | Opens with `MONITOR` |
+| --- | --- | --- |
+| **Metrics** | `SHOW ENGINE STATS` | Yes |
+| **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` | No: `SHOW CLUSTER SETTINGS` needs a superuser |
+| **Slow queries** | `SHOW SLOW QUERIES` | Yes, with the literals of other users shown as `?` |
+| **Top statements** | `SHOW STATEMENT STATS` | Yes, with the literals of other users shown as `?` |
+| **Indexes** | `SHOW [CLUSTER] INDEX USAGE` | Yes, in both scopes |
+| **Cluster** | The roster, `SHOW PARTITIONS`, and the node stats of every member | Yes |
 
 Those outputs describe the node's security posture, limits and workload volume. A per-database grant
 cannot scope this down. Also, the slow-query and top-statement rows carry the literal SQL text of statements other
 users ran. This text can contain values from tables the reader is not granted access to. The sixth
 view, **Cluster**, names each peer endpoint. This is the same kind of topology that `SHOW ENGINE STATS`
-is gated for. Its Members tab reads `/v1/dashboard/cluster`, which applies the same access rule as
-`/v1/cluster/membership`. Its Partitions tab runs `SHOW PARTITIONS`, which needs a superuser too.
+is gated for. Its Members tab reads `/v1/dashboard/cluster`, which accepts a superuser or `MONITOR`, and
+its Partitions tab runs `SHOW PARTITIONS`, which has the same rule. The cluster admin route
+`/v1/cluster/membership` returns the same roster and still needs a superuser.
 
 The **node resources** tiles on the Overview need a superuser or the `MONITOR` privilege
 (`GRANT MONITOR ON *.* TO <user>`), the rule of [node-stats.md](node-stats.md). Other users see one line
-in place of the tiles. The same values of the other members are on the Members tab, which needs a
-superuser because of the roster.
+in place of the tiles. The same values of the other members are on the Members tab, under the same rule.
 
 Any other authenticated user sees those six views replaced by one line of explanation. The Indexes view
-shows its line after a database is selected. The Activity
-view lists their own transactions, statements and connections only, and the Databases view lists the databases
-that user may already reach.
+shows its line after a database is selected. The Activity view lists their own transactions, statements
+and connections only, and the Databases view lists the databases that user may already reach. An account
+with `MONITOR` sees the views that it opens, every row of the Activity view, and every database. It
+cancels and kills only its own statements and transactions.
 
 ## Settings
 

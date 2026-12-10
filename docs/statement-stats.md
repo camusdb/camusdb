@@ -130,8 +130,10 @@ same question.
 
 ## Privileges
 
-`SHOW STATEMENT STATS` requires a **superuser**, the same bar as `SHOW SLOW QUERIES`. The sample text
-contains the literals of the user who first executed the shape.
+`SHOW STATEMENT STATS` requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege, the same bar as
+`SHOW SLOW QUERIES`. The sample text contains the literals of the user who first executed the shape.
+A superuser reads it as written. An account with `MONITOR` reads it with each literal shown as `?` and
+the comments removed, and the `LIKE` filter matches that masked text.
 
 ## Reading the window correctly
 

@@ -651,6 +651,132 @@ internal sealed class TestSqlAuthEnforcement : BaseTest
     }
 
     /// <summary>
+    /// A login refused as busy verified no password, so it must not count against the rate limits.
+    ///
+    /// <para>When it counted, a burst of logins from one address (a pod with one account for each of many
+    /// databases, all logging in again after a restart) filled the per-source window with busy refusals
+    /// within seconds. The window then refused every account from that address until it started again,
+    /// and the clients' retries filled the next window the same way, for minutes. Here every login is
+    /// refused as busy, far more times than either ceiling allows, and the next login still gets in.</para>
+    /// </summary>
+    [Test]
+    public async Task BusyRefusals_DoNotCountAgainstTheRateLimits()
+    {
+        (_, CommandExecutor executor, Principal root) = await SetupWithSuperuser(
+            Options with { LoginKdfMaxConcurrency = 1, LoginMaxAttemptsPerMinute = 2, LoginMaxAttemptsPerSourcePerMinute = 3 });
+
+        await RunDdl(executor, "", "CREATE USER burst IDENTIFIED BY 'burst-pw-1234'", root);
+
+        AuthService auth = executor.AuthServiceForTests;
+        auth.KdfSlotWait = TimeSpan.FromMilliseconds(10);
+
+        // The only key-derivation slot is taken, so each login below waits for it and is refused.
+        await auth.KdfSlotsForTests.WaitAsync();
+        try
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                CamusDBException busy = Assert.ThrowsAsync<CamusDBException>(async () =>
+                    await executor.LoginAsync("burst", "burst-pw-1234", source: "10.0.0.5"))!;
+
+                Assert.AreEqual(CamusDBErrorCodes.TooManyAuthAttempts, busy.Code);
+                StringAssert.Contains("busy", busy.Message, "attempt " + i + " was refused by a rate limit");
+                Assert.IsNull(busy.RetryAfter);
+            }
+        }
+        finally
+        {
+            auth.KdfSlotsForTests.Release();
+        }
+
+        LoginResult ok = await executor.LoginAsync("burst", "burst-pw-1234", source: "10.0.0.5");
+        Assert.IsNotEmpty(ok.Token);
+    }
+
+    /// <summary>
+    /// A login past a ceiling is refused with the ceiling named in the message and with the time until
+    /// its window starts again, so a client can wait that long instead of sending logins the limiter
+    /// refuses again.
+    /// </summary>
+    [Test]
+    public async Task RateLimitRefusals_NameTheCeilingAndCarryTheTimeUntilTheNextWindow()
+    {
+        (_, CommandExecutor executor, Principal root) = await SetupWithSuperuser(
+            Options with { LoginMaxAttemptsPerMinute = 1, LoginMaxAttemptsPerSourcePerMinute = 2 });
+
+        await RunDdl(executor, "", "CREATE USER limited IDENTIFIED BY 'limited-pw-1234'", root);
+
+        await executor.LoginAsync("limited", "limited-pw-1234", source: "10.0.0.6");
+
+        CamusDBException perAccount = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await executor.LoginAsync("limited", "limited-pw-1234", source: "10.0.0.6"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TooManyAuthAttempts, perAccount.Code);
+        StringAssert.Contains("for this account", perAccount.Message);
+        Assert.IsNotNull(perAccount.RetryAfter);
+        Assert.That(perAccount.RetryAfter!.Value, Is.GreaterThan(TimeSpan.Zero).And.LessThanOrEqualTo(TimeSpan.FromSeconds(61)));
+
+        // The third attempt from the address passes the per-source ceiling of two.
+        CamusDBException perSource = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await executor.LoginAsync("someone-else", "x", source: "10.0.0.6"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TooManyAuthAttempts, perSource.Code);
+        StringAssert.Contains("from this address", perSource.Message);
+        Assert.IsNotNull(perSource.RetryAfter);
+        Assert.That(perSource.RetryAfter!.Value, Is.GreaterThan(TimeSpan.Zero).And.LessThanOrEqualTo(TimeSpan.FromSeconds(61)));
+    }
+
+    /// <summary>
+    /// A busy refusal does not count against the rate limits, so the limits do not bound how many logins
+    /// wait for a key-derivation slot. The cap of eight waiters for each slot does: a login past it is
+    /// refused as busy at once instead of after the wait.
+    /// </summary>
+    [Test]
+    public async Task LoginsPastTheWaiterCap_AreRefusedAsBusyAtOnce()
+    {
+        (_, CommandExecutor executor, _) = await SetupWithSuperuser(
+            Options with { LoginKdfMaxConcurrency = 1, LoginMaxAttemptsPerMinute = 1_000, LoginMaxAttemptsPerSourcePerMinute = 1_000 });
+
+        AuthService auth = executor.AuthServiceForTests;
+        auth.KdfSlotWait = TimeSpan.FromSeconds(30);
+
+        await auth.KdfSlotsForTests.WaitAsync();
+
+        List<Task> waiting = [];
+        try
+        {
+            for (int i = 0; i < 8; i++)
+                waiting.Add(executor.LoginAsync("nobody" + i, "x", source: "10.0.0.8"));
+
+            // Let the eight reach the wait for a slot.
+            DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+            while (auth.KdfWaitersForTests < 8 && DateTime.UtcNow < deadline)
+                await Task.Delay(10);
+
+            Assert.AreEqual(8, auth.KdfWaitersForTests);
+
+            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+            CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await executor.LoginAsync("nobody-past-the-cap", "x", source: "10.0.0.8"))!;
+
+            Assert.AreEqual(CamusDBErrorCodes.TooManyAuthAttempts, refused.Code);
+            StringAssert.Contains("busy", refused.Message);
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)), "the login past the cap waited for a slot");
+        }
+        finally
+        {
+            auth.KdfSlotsForTests.Release();
+        }
+
+        // The eight waiters get the slot in turn. Their accounts do not exist, so each fails as usual.
+        foreach (Task login in waiting)
+        {
+            CamusDBException failed = Assert.ThrowsAsync<CamusDBException>(async () => await login)!;
+            Assert.AreEqual(CamusDBErrorCodes.AuthenticationFailed, failed.Code);
+        }
+    }
+
+    /// <summary>
     /// Session records carry no storage TTL and are deleted only by an explicit logout or by dropping
     /// the owning user. With a short token lifetime and re-login as the only refresh, a client that
     /// reconnects on a timer leaves one dead key per reconnection, forever — and the drop-user path

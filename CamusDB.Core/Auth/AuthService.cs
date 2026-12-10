@@ -53,6 +53,49 @@ public sealed class AuthService
     private static readonly TimeSpan RateWindow = TimeSpan.FromMinutes(1);
 
     /// <summary>
+    /// How long a login waits for a key-derivation slot before it is refused as busy: two seconds.
+    /// <b>Test-only setter:</b> a test shortens it so that a busy refusal takes milliseconds. Engine code
+    /// never sets it.
+    /// </summary>
+    internal TimeSpan KdfSlotWait { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// <b>Test-only:</b> the key-derivation slots, so a test can take them and make the next login wait for
+    /// one. Engine code uses them only through <see cref="TryEnterKdfAsync"/>.
+    /// </summary>
+    internal SemaphoreSlim KdfSlotsForTests => kdfConcurrency;
+
+    /// <summary><b>Test-only:</b> how many logins wait for a key-derivation slot now.</summary>
+    internal int KdfWaitersForTests => Volatile.Read(ref kdfWaiters);
+
+    /// <summary>
+    /// How many logins can wait for a key-derivation slot at one time, as a multiple of the slots. A
+    /// login past this is refused as busy at once.
+    ///
+    /// <para>A busy refusal does not count against the rate limits (see <see cref="LoginAsync"/>), so the
+    /// rate limits do not bound how many logins wait. This cap does. It is far above the queue a slot
+    /// can clear within <see cref="KdfSlotWait"/>, so a login it refuses would be refused as busy after
+    /// the wait anyway.</para>
+    /// </summary>
+    private const int KdfWaitersPerSlot = 8;
+
+    private readonly int maxKdfWaiters;
+
+    // Logins that wait for a key-derivation slot now. Bounded by maxKdfWaiters.
+    private int kdfWaiters;
+
+    /// <summary>
+    /// Where one login attempt was counted, so that <see cref="Refund"/> can take it back from the same
+    /// windows. <see cref="AccountKey"/> is null when the per-(account, source) map was full and the
+    /// attempt was counted per source only.
+    /// </summary>
+    private readonly record struct AttemptReceipt(
+        string Source,
+        DateTime SourceWindowStart,
+        string? AccountKey,
+        DateTime AccountWindowStart);
+
+    /// <summary>
     /// One cached authorization decision, plus everything needed to tell whether it is still the right
     /// one without going back to storage.
     ///
@@ -80,6 +123,7 @@ public sealed class AuthService
 
         // Sized from the injected configuration rather than a field initializer, which cannot see it.
         kdfConcurrency = new SemaphoreSlim(options.LoginKdfMaxConcurrency, options.LoginKdfMaxConcurrency);
+        maxKdfWaiters = (int)Math.Min((long)options.LoginKdfMaxConcurrency * KdfWaitersPerSlot, int.MaxValue);
         DummyCredential = new Lazy<Credential>(() => PasswordHasher.Hash("camusdb-dummy-password", options.PasswordHashIterations));
     }
 
@@ -96,6 +140,15 @@ public sealed class AuthService
     /// <para>Returns the session's absolute expiry alongside the token: it is the same deadline
     /// <see cref="ResolvePrincipalAsync"/> later enforces, so a client can renew ahead of it instead of
     /// guessing a lifetime or waiting for a request to fail.</para>
+    ///
+    /// <para><b>A login refused as busy does not count against the rate limits.</b> It verified no
+    /// password, so it is not a guess, and it used no key-derivation time. When it counted, a burst of
+    /// logins from one address (a pod that holds one account for each of many databases, all logging in
+    /// again together) filled the per-source window with busy refusals within seconds. The window then
+    /// refused every account from that address until it started again, and the clients' retries filled
+    /// the next window the same way. A refusal by the rate limiter carries
+    /// <see cref="CamusDBException.RetryAfter"/>: the time until the window that refused it starts
+    /// again.</para>
     /// </summary>
     public async Task<LoginResult> LoginAsync(string user, string password, string source = "")
     {
@@ -108,14 +161,18 @@ public sealed class AuthService
             throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "Access token server key is not configured");
 
         string normalized = Normalize(user);
-        RegisterAttempt(normalized, source);
+        AttemptReceipt receipt = RegisterAttempt(normalized, source);
 
         AuthCatalog catalog = await catalogTask.ConfigureAwait(false);
         UserRecord? record = await catalog.TryGetUserAsync(normalized).ConfigureAwait(false);
 
         bool ok;
-        if (!await kdfConcurrency.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false))
+        if (!await TryEnterKdfAsync().ConfigureAwait(false))
+        {
+            Refund(receipt);
             throw new CamusDBException(CamusDBErrorCodes.TooManyAuthAttempts, "Authentication is busy; retry shortly");
+        }
+
         try
         {
             // Always run a verification (real or dummy) so timing does not reveal whether the account
@@ -661,9 +718,14 @@ public sealed class AuthService
     /// the per-source ceiling, which has already counted the attempt.</para>
     ///
     /// <para>Both counters advance on success as well as failure, so a valid credential replayed in a
-    /// loop is bounded too.</para>
+    /// loop is bounded too. A login later refused as busy is the one exception: <see cref="Refund"/>
+    /// takes it back with the receipt this returns.</para>
+    ///
+    /// <para>The two refusals have different messages, so a log line or a client tells which ceiling
+    /// refused the attempt. Both carry <see cref="CamusDBException.RetryAfter"/>: the time until the
+    /// window that refused it starts again.</para>
     /// </summary>
-    private void RegisterAttempt(string account, string source)
+    private AttemptReceipt RegisterAttempt(string account, string source)
     {
         DateTime now = DateTime.UtcNow;
 
@@ -672,8 +734,9 @@ public sealed class AuthService
         if (!TryPurgeToCapacity(sourceAttempts, now))
             throw new CamusDBException(CamusDBErrorCodes.TooManyAuthAttempts, "Authentication is saturated; retry later");
 
-        if (Count(sourceAttempts, source, now) > options.LoginMaxAttemptsPerSourcePerMinute)
-            throw new CamusDBException(CamusDBErrorCodes.TooManyAuthAttempts, "Too many authentication attempts; retry later");
+        (int sourceCount, DateTime sourceWindowStart) = Count(sourceAttempts, source, now);
+        if (sourceCount > options.LoginMaxAttemptsPerSourcePerMinute)
+            throw RateLimited("Too many authentication attempts from this address; retry later", sourceWindowStart, now);
 
         // A full per-(account, source) map sheds keys it is not already tracking, rather than refusing
         // the request. The attempt is counted above either way, so nothing goes unbounded — only the
@@ -682,23 +745,100 @@ public sealed class AuthService
         // an account that was being tracked before it started.
         string key = $"{account}\n{source}";
         if (!TryPurgeToCapacity(loginAttempts, now) && !loginAttempts.ContainsKey(key))
-            return;
+            return new AttemptReceipt(source, sourceWindowStart, null, default);
 
-        if (Count(loginAttempts, key, now) > options.LoginMaxAttemptsPerMinute)
-            throw new CamusDBException(CamusDBErrorCodes.TooManyAuthAttempts, "Too many authentication attempts; retry later");
+        (int accountCount, DateTime accountWindowStart) = Count(loginAttempts, key, now);
+        if (accountCount > options.LoginMaxAttemptsPerMinute)
+            throw RateLimited("Too many authentication attempts for this account; retry later", accountWindowStart, now);
+
+        return new AttemptReceipt(source, sourceWindowStart, key, accountWindowStart);
     }
 
     /// <summary>
-    /// Advances <paramref name="key"/>'s counter within the current window and returns the new count.
-    /// A window older than <see cref="RateWindow"/> restarts at one.
+    /// The refusal of a rate limiter, with <see cref="CamusDBException.RetryAfter"/> set to the time until
+    /// the window that refused it starts again. <see cref="Count"/> starts a new window only once more
+    /// than <see cref="RateWindow"/> has passed, so one millisecond is added.
     /// </summary>
-    private static int Count(
+    private static CamusDBException RateLimited(string message, DateTime windowStart, DateTime now)
+    {
+        TimeSpan untilNextWindow = windowStart + RateWindow - now;
+        if (untilNextWindow < TimeSpan.Zero)
+            untilNextWindow = TimeSpan.Zero;
+
+        return new CamusDBException(CamusDBErrorCodes.TooManyAuthAttempts, message)
+        {
+            RetryAfter = untilNextWindow + TimeSpan.FromMilliseconds(1),
+        };
+    }
+
+    /// <summary>
+    /// Advances <paramref name="key"/>'s counter within the current window and returns the new count
+    /// with the start of the window it was counted in. A window older than <see cref="RateWindow"/>
+    /// restarts at one.
+    /// </summary>
+    private static (int Count, DateTime WindowStart) Count(
         ConcurrentDictionary<string, (int Count, DateTime WindowStart)> map, string key, DateTime now)
     {
         return map.AddOrUpdate(
             key,
             _ => (1, now),
-            (_, existing) => now - existing.WindowStart > RateWindow ? (1, now) : (existing.Count + 1, existing.WindowStart)).Count;
+            (_, existing) => now - existing.WindowStart > RateWindow ? (1, now) : (existing.Count + 1, existing.WindowStart));
+    }
+
+    /// <summary>
+    /// Takes back an attempt that <see cref="RegisterAttempt"/> counted, for a login that was refused
+    /// as busy. See <see cref="LoginAsync"/> for why that refusal does not count.
+    /// </summary>
+    private void Refund(AttemptReceipt receipt)
+    {
+        Uncount(sourceAttempts, receipt.Source, receipt.SourceWindowStart);
+
+        if (receipt.AccountKey is not null)
+            Uncount(loginAttempts, receipt.AccountKey, receipt.AccountWindowStart);
+    }
+
+    /// <summary>
+    /// Decrements <paramref name="key"/>'s counter if it is still in the window the attempt was counted
+    /// in. A window that started again since then no longer holds the attempt, so it is left alone.
+    /// </summary>
+    private static void Uncount(
+        ConcurrentDictionary<string, (int Count, DateTime WindowStart)> map, string key, DateTime windowStart)
+    {
+        while (map.TryGetValue(key, out (int Count, DateTime WindowStart) current))
+        {
+            if (current.WindowStart != windowStart || current.Count <= 0)
+                return;
+
+            if (map.TryUpdate(key, (current.Count - 1, current.WindowStart), current))
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Takes a key-derivation slot, and waits up to <see cref="KdfSlotWait"/> for one when none is free.
+    /// Returns false when no slot came free in that time, and at once when
+    /// <see cref="maxKdfWaiters"/> logins already wait. A true return must be paired with a release of
+    /// <see cref="kdfConcurrency"/>.
+    /// </summary>
+    private async Task<bool> TryEnterKdfAsync()
+    {
+        if (kdfConcurrency.Wait(0))
+            return true;
+
+        if (Interlocked.Increment(ref kdfWaiters) > maxKdfWaiters)
+        {
+            Interlocked.Decrement(ref kdfWaiters);
+            return false;
+        }
+
+        try
+        {
+            return await kdfConcurrency.WaitAsync(KdfSlotWait).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref kdfWaiters);
+        }
     }
 
     /// <summary>
