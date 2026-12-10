@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 
 using CamusDB.Core;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Transactions;
 
@@ -187,6 +188,42 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
         }
 
         return null;
+    }
+
+    /// <summary>Names a node whose schema still has index <paramref name="index"/> of <c>busy</c>, or null when none has.</summary>
+    private static string? DescribeIndexLeft(InProcessSchemaCluster cluster, string index)
+    {
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            if (node.Database!.Schema.Tables["busy"].Indexes?.Exists(ix => ix.Name == index) == true)
+                return $"node {node.Index} still has index {index}";
+        }
+
+        return null;
+    }
+
+    private const string StageNotNull = "ALTER TABLE busy ALTER COLUMN v SET NOT NULL";
+
+    private const string StageCheck = "ALTER TABLE busy ADD CONSTRAINT busy_ck CHECK (v < 1000)";
+
+    /// <summary>
+    /// Stages <paramref name="constraintSql"/> on <c>busy</c> in a transaction on <paramref name="node"/>,
+    /// writes row <paramref name="calmId"/> of <c>calm</c>, and commits: the shape of a migration that adds
+    /// a constraint to a table that others write.
+    /// </summary>
+    private static async Task StageConstraintInATransactionAsync(InProcessSchemaCluster.Node node, string db, string constraintSql, int calmId)
+    {
+        KvTransaction tx = await BeginSessionAsync(node);
+        try
+        {
+            await Ddl(node, tx, db, constraintSql).WaitAsync(StatementLimit);
+            await Write(node, tx, db, $"INSERT INTO calm (id, v) VALUES ({calmId}, {calmId})").WaitAsync(StatementLimit);
+            await node.Database!.Transactions.CommitAsync(tx).WaitAsync(StatementLimit);
+        }
+        finally
+        {
+            await node.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
     }
 
     /// <summary>Runs <c>DROP INDEX busy_v</c> and a write in one transaction on <paramref name="node"/>.</summary>
@@ -431,11 +468,15 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
 
         Assert.Less(refusal.Elapsed + elsewhere, atOnce, "a schema change of another table waited behind the refused one");
 
-        // The same for a change outside a transaction that must read the table.
+        // The same for a change outside a transaction that must read the table. It takes its index back,
+        // so the refusal tells the client to run it again.
         Stopwatch build = Stopwatch.StartNew();
-        Assert.CatchAsync<CamusDBException>(async () =>
-            await AutocommitAsync(scenario.Leader, db, "CREATE INDEX busy_late ON busy (v)", ddl: true).WaitAsync(StatementLimit));
+        CamusDBException buildRefused = Assert.CatchAsync<CamusDBException>(async () =>
+            await AutocommitAsync(scenario.Leader, db, "CREATE INDEX busy_late ON busy (v)", ddl: true).WaitAsync(StatementLimit))!;
         Assert.Less(build.Elapsed, atOnce, "the index build waited for a commit that its client left");
+        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, buildRefused.Code, buildRefused.Message);
+        StringAssert.Contains("left without an outcome", buildRefused.Message);
+        await EventuallyAsync(EndsWithin, () => DescribeIndexLeft(cluster, "busy_late"));
 
         // A second attempt meets the fence of the first, which is stalled already.
         Stopwatch again = Stopwatch.StartNew();
@@ -519,6 +560,201 @@ public sealed class TestClusterSchemaChangeBesideUnsettledCommit
             Assert.AreEqual(3, (await ReadAsync(node, db, "SELECT * FROM busy")).Count, $"node {node.Index} reads the table");
 
         await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+    }
+
+    /// <summary>
+    /// An index build outside a transaction beside a commit in flight that has no outcome, with an attempt
+    /// still running: the wait for the earlier writers to settle runs out, and the refusal is retryable
+    /// and names the node that holds the commit. The build takes its index back, so the statement can run
+    /// again, and it does once the commit has an outcome. The quorum backstop is short here so that the
+    /// steps to <c>WriteOnly</c> pass on a majority, as they do in production before this wait.
+    /// </summary>
+    [Test]
+    public async Task IndexBuildBesideACommitInFlight_TimesOutWithARetryableCode_AndTakesItsIndexBack()
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(TimeSpan.FromSeconds(6));
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            node.Kahuna.SchemaAckQuorumBackstopDelay = TimeSpan.FromMilliseconds(500);
+
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        KvTransaction held = await HoldCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        CamusDBException timedOut = Assert.CatchAsync<CamusDBException>(async () =>
+            await AutocommitAsync(scenario.Leader, db, "CREATE INDEX busy_late ON busy (v)", ddl: true).WaitAsync(StatementLimit))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, timedOut.Code, timedOut.Message);
+        StringAssert.Contains("Timed out waiting for every live node to settle", timedOut.Message);
+        StringAssert.Contains("run the statement again", timedOut.Message);
+        StringAssert.Contains(scenario.Holder.Kahuna.Raft.GetLocalEndpoint(), timedOut.Message, "the refusal names the node that holds the commit");
+        await EventuallyAsync(EndsWithin, () => DescribeIndexLeft(cluster, "busy_late"));
+
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+
+        await RunAgainWhileRetryableAsync("the index build", () => AutocommitAsync(scenario.Leader, db, "CREATE INDEX busy_late ON busy (v)", ddl: true));
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Leader.Database!.Schema.SchemaVersion);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            Assert.AreEqual(1, (await ReadAsync(node, db, "SELECT id FROM busy@{FORCE_INDEX=busy_late} WHERE v = 60")).Count, $"node {node.Index}: the row of the held commit is in the index");
+    }
+
+    /// <summary>
+    /// Transactions stage a NOT NULL and a CHECK on <c>busy</c>, whose commit on another node was left by
+    /// its client. A staged constraint cannot be validated, so its statement is refused at once, and the
+    /// refusal is retryable: the transaction's rollback removes what it staged, so the constraint is not in
+    /// force afterwards, and the same transaction, run again, commits once the commit has an outcome. Each
+    /// refusal on the way is retryable.
+    /// </summary>
+    [Test]
+    public async Task StagedConstraintsBesideACommitLeftByItsClient_AreRefusedWithARetryableCode_AndLeaveNothing()
+    {
+        TimeSpan ackTimeout = TimeSpan.FromSeconds(40);
+        TimeSpan atOnce = TimeSpan.FromSeconds(15);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(ackTimeout);
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        KvTransaction held = await LeaveCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        foreach (string constraintSql in new[] { StageNotNull, StageCheck })
+        {
+            Stopwatch refusal = Stopwatch.StartNew();
+            CamusDBException refused = Assert.CatchAsync<CamusDBException>(async () =>
+                await StageConstraintInATransactionAsync(scenario.Driver, db, constraintSql, calmId: 600))!;
+            refusal.Stop();
+
+            Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, refused.Code, $"{constraintSql}: {refused.Message}");
+            StringAssert.Contains("left without an outcome", refused.Message);
+            StringAssert.Contains("roll it back and run it again", refused.Message);
+            StringAssert.Contains(scenario.Holder.Kahuna.Raft.GetLocalEndpoint(), refused.Message, "the refusal names the node that holds the commit");
+            Assert.Less(refusal.Elapsed, atOnce, $"the refusal waited: {refused.Message}");
+        }
+
+        // The rollback removed what the transaction staged: a NULL and a value the CHECK refuses are
+        // accepted on every node.
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            await AcceptedWithinAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({80 + node.Index}, NULL)");
+            await AcceptedWithinAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({90 + node.Index}, 5000)");
+        }
+
+        await AutocommitAsync(scenario.Leader, db, "DELETE FROM busy WHERE id >= 80 AND id < 100", ddl: false).WaitAsync(StatementLimit);
+
+        // The client asks again, and the commit gets its outcome.
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+
+        await RunAgainWhileRetryableAsync("the staged NOT NULL", () => StageConstraintInATransactionAsync(scenario.Driver, db, StageNotNull, calmId: 601));
+        await RunAgainWhileRetryableAsync("the staged CHECK", () => StageConstraintInATransactionAsync(scenario.Driver, db, StageCheck, calmId: 602));
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Leader.Database!.Schema.SchemaVersion);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            CamusDBException nullRefused = Assert.CatchAsync<CamusDBException>(async () =>
+                await AutocommitAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({80 + node.Index}, NULL)", ddl: false).WaitAsync(StatementLimit))!;
+            Assert.AreEqual(CamusDBErrorCodes.NotNullViolation, nullRefused.Code, $"node {node.Index}: {nullRefused.Message}");
+
+            CamusDBException checkRefused = Assert.CatchAsync<CamusDBException>(async () =>
+                await AutocommitAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({90 + node.Index}, 5000)", ddl: false).WaitAsync(StatementLimit))!;
+            Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, checkRefused.Code, $"node {node.Index}: {checkRefused.Message}");
+        }
+    }
+
+    /// <summary>
+    /// A foreign key added outside a transaction, beside a commit that its client left, is the one refusal
+    /// of the wait for earlier writers that is not retryable: the statement does not take the constraint
+    /// back, it stays enforced in <c>WriteOnly</c>, and its job validates and publishes it once the commit
+    /// has an outcome. The refusal says so, and the constraint is public on every node afterwards without
+    /// the statement running again.
+    /// </summary>
+    [Test]
+    public async Task ForeignKeyOutsideATransactionBesideACommitLeftByItsClient_StaysForItsJob_AndIsPublishedLater()
+    {
+        TimeSpan ackTimeout = TimeSpan.FromSeconds(40);
+
+        await using InProcessSchemaCluster cluster = await StartClusterAsync(ackTimeout);
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        // A parent row for every value of busy.v, the held commit's included.
+        await AutocommitAsync(scenario.Leader, db, "INSERT INTO calm (id, v) VALUES (3, 3), (60, 60)", ddl: false).WaitAsync(StatementLimit);
+
+        KvTransaction held = await LeaveCommitWithoutOutcomeAsync(scenario.Holder, db);
+
+        // busy_v covers busy.v, so the constraint needs no index build and its own job meets the fence.
+        CamusDBException refused = Assert.CatchAsync<CamusDBException>(async () =>
+            await AutocommitAsync(scenario.Leader, db, "ALTER TABLE busy ADD CONSTRAINT busy_fk FOREIGN KEY (v) REFERENCES calm (id)", ddl: true)
+                .WaitAsync(StatementLimit))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInternalOperation, refused.Code, refused.Message);
+        StringAssert.Contains("left without an outcome", refused.Message);
+        StringAssert.Contains("stays enforced in WriteOnly", refused.Message);
+
+        await scenario.Holder.Database!.Transactions.CommitAsync(held).WaitAsync(StatementLimit);
+
+        await EventuallyAsync(TimeSpan.FromSeconds(60), () =>
+        {
+            foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            {
+                ForeignKeySchema? foreignKey = node.Database!.Schema.Tables["busy"].ForeignKeys?.Find(fk => fk.Name == "busy_fk");
+                if (foreignKey?.State != SchemaElementState.Public)
+                    return $"node {node.Index}: busy_fk is {(foreignKey is null ? "absent" : foreignKey.State.ToString())}";
+            }
+
+            return null;
+        });
+    }
+
+    /// <summary>
+    /// Runs an autocommit write on <paramref name="node"/> until it is accepted. A constraint that a rolled
+    /// back transaction staged can be in force for a moment after the rollback returns, until every node
+    /// applied its removal; only its own violation is retried.
+    /// </summary>
+    private static async Task AcceptedWithinAsync(InProcessSchemaCluster.Node node, string db, string sql)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+
+        while (true)
+        {
+            try
+            {
+                await AutocommitAsync(node, db, sql, ddl: false).WaitAsync(StatementLimit);
+                return;
+            }
+            catch (CamusDBException ex) when (ex.Code is CamusDBErrorCodes.NotNullViolation or CamusDBErrorCodes.CheckConstraintViolation
+                                              && timer.Elapsed < EndsWithin)
+            {
+                await Task.Delay(200);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> as a client that follows the retry contract: again after a retryable
+    /// refusal, until it succeeds. Any other refusal fails the test.
+    /// </summary>
+    private static async Task RunAgainWhileRetryableAsync(string what, Func<Task> action)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+
+        while (true)
+        {
+            try
+            {
+                await action().WaitAsync(StatementLimit);
+                return;
+            }
+            catch (CamusDBException ex) when (SerializableRetryHelper.IsRetryable(ex) && timer.Elapsed < EndsWithin)
+            {
+                await Task.Delay(200);
+            }
+            catch (Exception ex)
+            {
+                Assert.Fail($"{what} failed after {timer.ElapsedMilliseconds} ms: {ex}");
+            }
+        }
     }
 
     /// <summary>

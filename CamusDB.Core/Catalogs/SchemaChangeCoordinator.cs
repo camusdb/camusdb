@@ -1148,14 +1148,24 @@ public sealed class SchemaChangeCoordinator
     /// <c>WriteOnly</c> step may have returned on a majority. A node outside that majority can still
     /// hold such a commit, so a majority is not enough to read.</para>
     ///
-    /// <para><b>A commit with no outcome fails this wait, and only this one.</b> A commit whose
-    /// coordinator died, and whose client never asks again, keeps its fence until its session can no
-    /// longer be alive. Until then a change that must read this table is refused here, while every
-    /// other schema change of the database goes on. Once the node marked the fence as stalled the
-    /// refusal comes at once (<see cref="SchemaAckOutcome.Stalled"/>); before that it comes at the timeout.</para>
+    /// <para><b>A commit with no outcome fails this wait, and only this one.</b> A commit that its
+    /// client left without an outcome keeps its fence until the node that holds it learns the outcome.
+    /// That node asks again itself about a second after the client's last attempt
+    /// (<c>KvTransactionsManager.FollowUpFinalizeAsync</c>), so once every node runs, the fence
+    /// usually ends within seconds. A change that must read this table is refused here meanwhile, while
+    /// every other schema change of the database goes on. Once the node marked the fence as stalled
+    /// the refusal comes at once (<see cref="SchemaAckOutcome.Stalled"/>), so the statement does not
+    /// hold the transaction's DDL lock for the whole timeout; before that it comes at the timeout.</para>
     ///
-    /// <para>On a timeout the element stays in <c>WriteOnly</c>, which is a safe resting state, and
-    /// the job stays persisted for a resume or for the caller's compensation.</para>
+    /// <para><b>The refusal is retryable</b> (<see cref="CamusDBErrorCodes.TransactionMustRetry"/>)
+    /// because the statement keeps nothing: each caller that answers a client takes the element back
+    /// on this failure (a column, an index, a CHECK or a NOT NULL), and the owner's rollback removes an
+    /// element that a transaction staged. Run again, the statement passes once the commit has its
+    /// outcome. A foreign key that no transaction owns is the exception
+    /// (<see cref="StaysForResumeWhenWritersUnsettled"/>), and its refusal says so.</para>
+    ///
+    /// <para>On a refusal the element stays in <c>WriteOnly</c>, which is a safe resting state, until
+    /// the caller's compensation or a resume of its persisted job.</para>
     /// </summary>
     private static async Task RequireEarlierWritersSettledAsync(DatabaseDescriptor database, SchemaChangeJob job)
     {
@@ -1175,22 +1185,45 @@ public sealed class SchemaChangeCoordinator
         if (gate.Passed)
             return;
 
+        string element = DescribeElement(job);
+        string nodes = gate.Laggards.Count == 0 ? "none named" : string.Join(", ", gate.Laggards);
+        bool staysForResume = StaysForResumeWhenWritersUnsettled(job);
+        string code = staysForResume ? CamusDBErrorCodes.InvalidInternalOperation : CamusDBErrorCodes.TransactionMustRetry;
+
+        string next = staysForResume
+            ? $". The {element} stays enforced in WriteOnly, and its job validates and publishes it once that commit has an outcome; do not run the statement again"
+            : job.OwnerChangeSetId is not null
+                ? ". The element is removed with the transaction: roll it back and run it again"
+                : ". The element is taken back: run the statement again";
+
         // The gate did not wait: the commits it needs an outcome of were left by their clients.
         if (gate.Outcome == SchemaAckOutcome.Stalled)
             throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInternalOperation,
-                $"Table '{job.TableName}' of database '{database.Name}' cannot be read for {job.ElementKind.ToString().ToLowerInvariant()} " +
-                $"'{job.ElementName}' yet (schema version {version}): a commit that wrote it before the element existed was left " +
-                "without an outcome, and that commit must end first (its client sends COMMIT or ROLLBACK again, or its session ends)"
+                code,
+                $"Table '{job.TableName}' of database '{database.Name}' cannot be read for {element} yet (schema version {version}): " +
+                "a commit that wrote it before the element existed was left without an outcome by its client, and the node that " +
+                $"holds it asks for the outcome again (nodes that hold such a commit: {nodes})" + next
             );
 
         throw new CamusDBException(
-            CamusDBErrorCodes.InvalidInternalOperation,
+            code,
             $"Timed out waiting for every live node to settle the transactions that wrote table '{job.TableName}' of database " +
-            $"'{database.Name}' before {job.ElementKind.ToString().ToLowerInvariant()} '{job.ElementName}' existed " +
-            $"(schema version {version}); a node has not applied the change, or a commit that began before it has no outcome yet"
+            $"'{database.Name}' before {element} existed (schema version {version}); a node has not applied the change, or a " +
+            $"commit that began before it has no outcome yet (nodes: {nodes})" + next
         );
     }
+
+    /// <summary>
+    /// Whether a refusal of <see cref="RequireEarlierWritersSettledAsync"/> leaves the element of
+    /// <paramref name="job"/> in place for a resume instead of having it removed. True only for a
+    /// foreign key that no transaction owns: its statement does not take it back, the constraint stays
+    /// enforced in <c>WriteOnly</c>, and the coordinator's resume of the persisted job validates and
+    /// publishes it later. A retryable code would send the client to run a statement whose change
+    /// still lands. Every other job has its element taken back by the statement, or removed by the
+    /// rollback of the transaction that owns it.
+    /// </summary>
+    private static bool StaysForResumeWhenWritersUnsettled(SchemaChangeJob job) =>
+        job.ElementKind == SchemaElementKind.ForeignKey && job.OwnerChangeSetId is null;
 
     /// <summary>
     /// Waits for the earlier writers, then fills the existing rows of a column that is in

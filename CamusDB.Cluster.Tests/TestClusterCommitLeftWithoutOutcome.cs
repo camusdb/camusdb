@@ -342,4 +342,78 @@ public sealed class TestClusterCommitLeftWithoutOutcome
             await transactions.RollbackAsync(tx).WaitAsync(StatementLimit);
         }
     }
+
+    /// <summary>
+    /// A write's commit on <c>busy</c> returns <c>CADB0509</c> while the node of its session is cut off, and
+    /// its client moves on. Right after the heal a transaction stages a NOT NULL and a CHECK on <c>busy</c>,
+    /// as a migration does on a table that others write. Its statements may be refused while the commit has
+    /// no outcome, and only with a retryable code; run again as the retry contract says, the transaction
+    /// commits within seconds of the heal, because the node ends the commit itself. Before, the commit
+    /// stayed without an outcome, each staged constraint waited out the acknowledgement timeout with the
+    /// DDL lock held, and the refusal was the internal <c>CADB0099</c>.
+    /// </summary>
+    [Test]
+    public async Task StagedConstraintsAfterTheHeal_CommitWithinSeconds_WithOnlyRetryableRefusals()
+    {
+        await using InProcessSchemaCluster cluster = await StartClusterAsync();
+        Scenario scenario = await PrepareAsync(cluster);
+        string db = scenario.Db;
+
+        KvTransaction left = await FinalizeWhileCutOffAsync(scenario, commit: true);
+
+        // The cut outlasts the grace, so the node already reports the fence on busy as stalled when the
+        // transaction below starts, as after the freeze of a node.
+        await Task.Delay(TimeSpan.FromSeconds(4));
+        Assert.IsTrue(left.IsCommitLeftWithoutOutcome(KvTransactionsManager.CommitLeftWithoutOutcomeGraceMs), "the commit must be left by its client");
+
+        cluster.SetKahunaLinksBlocked(scenario.Far.Index, blocked: false);
+        Stopwatch sinceHeal = Stopwatch.StartNew();
+
+        int refusals = 0;
+
+        // One staged constraint per transaction, run again after each retryable refusal; any other
+        // refusal ends the test.
+        async Task StageAsync(string constraintSql, int calmId)
+        {
+            while (true)
+            {
+                KvTransaction tx = await BeginSessionAsync(scenario.Driver);
+                try
+                {
+                    await Ddl(scenario.Driver, tx, db, constraintSql).WaitAsync(StatementLimit);
+                    await Write(scenario.Driver, tx, db, $"INSERT INTO calm (id, v) VALUES ({calmId}, {calmId})").WaitAsync(StatementLimit);
+                    await scenario.Driver.Database!.Transactions.CommitAsync(tx).WaitAsync(StatementLimit);
+                    return;
+                }
+                catch (CamusDBException ex) when (SerializableRetryHelper.IsRetryable(ex) && sinceHeal.Elapsed < EndsWithin)
+                {
+                    refusals++;
+                    await Task.Delay(200);
+                }
+                finally
+                {
+                    await scenario.Driver.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+                }
+            }
+        }
+
+        await StageAsync("ALTER TABLE busy ALTER COLUMN v SET NOT NULL", calmId: 600);
+        await StageAsync("ALTER TABLE busy ADD CONSTRAINT busy_ck CHECK (v < 1000)", calmId: 601);
+
+        Assert.Less(sinceHeal.Elapsed, EndsWithin, $"the staged constraints committed {sinceHeal.ElapsedMilliseconds} ms after the heal, after {refusals} refusal(s)");
+        Assert.AreNotEqual(KvTransactionStatus.Finalizing, left.Status, "the node ended the commit that its client left");
+
+        await cluster.WaitForSchemaConvergenceAsync(db, scenario.Driver.Database!.Schema.SchemaVersion);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            CamusDBException nullRefused = Assert.CatchAsync<CamusDBException>(async () =>
+                await AutocommitAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({80 + node.Index}, NULL)", ddl: false).WaitAsync(StatementLimit))!;
+            Assert.AreEqual(CamusDBErrorCodes.NotNullViolation, nullRefused.Code, $"node {node.Index}: {nullRefused.Message}");
+
+            CamusDBException checkRefused = Assert.CatchAsync<CamusDBException>(async () =>
+                await AutocommitAsync(node, db, $"INSERT INTO busy (id, v) VALUES ({90 + node.Index}, 5000)", ddl: false).WaitAsync(StatementLimit))!;
+            Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, checkRefused.Code, $"node {node.Index}: {checkRefused.Message}");
+        }
+    }
 }

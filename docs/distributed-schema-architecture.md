@@ -1693,6 +1693,13 @@ Limits of the fence:
   change set is aborted. The refusal comes at once when the client of the commit has left it for a
   second or more (the fence is stalled, §6.2), and at the gate timeout while an attempt of the commit
   still runs. Every other schema change of the database runs, and so does every statement on the table.
+  An index build, a column fill or a CHECK or NOT NULL validation that is refused this way answers the
+  retryable `CADB0504` and names the nodes that hold such a commit. The statement takes its element back,
+  and the rollback of a transaction removes the element it staged, so the statement can run again; it
+  passes once the commit has its outcome. `ADD FOREIGN KEY` outside a transaction is the exception: its
+  constraint stays enforced in `WriteOnly`, and the resume of its job validates and publishes it once
+  the commit has an outcome. That refusal answers the non-retryable `CADB0099` and says so
+  (`SchemaChangeCoordinator.RequireEarlierWritersSettledAsync`).
   The node drops the fence when the commit has an outcome, or when the transaction is older than the
   session ceiling plus the coordinator's reclaim grace (`KahunaSessionLifetime`): past that age nothing
   the session started can still arrive. The ceiling is the larger of `kahuna.max_transaction_timeout_ms`
