@@ -49,7 +49,7 @@ public sealed class InlineFunctionParameter
 /// bucket, so the schema load reads it and a database drop purges it with the rest of the bucket.
 /// Changes replicate through the schema log (<see cref="SchemaOp.CreateFunction"/>,
 /// <see cref="SchemaOp.ReplaceFunction"/>, <see cref="SchemaOp.DropFunction"/>,
-/// <see cref="SchemaOp.SetFunctionOwner"/>).
+/// <see cref="SchemaOp.SetFunctionOwner"/>, <see cref="SchemaOp.SetFunctionPublicExecute"/>).
 ///
 /// <para><b>Source, never code.</b> The record carries the source text and its SHA-256. Each node
 /// compiles the source itself, at the first call, and keeps the compiled code in memory only. The
@@ -128,6 +128,48 @@ public sealed class InlineFunctionDefinition
     /// recognized.
     /// </summary>
     public long Generation { get; set; }
+
+    /// <summary>
+    /// Whether every user may call the function: the <c>EXECUTE</c> privilege of <c>PUBLIC</c>. Null until a
+    /// <c>GRANT</c> or a <c>REVOKE</c> names <c>PUBLIC</c>, and then every user may call it. A replace and a
+    /// change of the owner keep it. It is on the record for the reason in
+    /// <see cref="ExtensionDefinition.PublicExecute"/>.
+    /// </summary>
+    public bool? PublicExecute { get; set; }
+
+    /// <summary>True when every user may call the function; see <see cref="PublicExecute"/>.</summary>
+    internal bool IsPublic => PublicExecute ?? true;
+
+    /// <summary>
+    /// A copy with another owner, for <c>ALTER FUNCTION ... OWNER TO</c>. The body, the generation and
+    /// <see cref="PublicExecute"/> stay.
+    /// </summary>
+    public InlineFunctionDefinition WithOwner(string? owner, string? ownerId, HLCTimestamp updatedAt) =>
+        With(owner, ownerId, PublicExecute, updatedAt);
+
+    /// <summary>A copy with another <see cref="PublicExecute"/>. The body, the generation and the owner stay.</summary>
+    public InlineFunctionDefinition WithPublicExecute(bool publicExecute, HLCTimestamp updatedAt) =>
+        With(Owner, OwnerId, publicExecute, updatedAt);
+
+    private InlineFunctionDefinition With(string? owner, string? ownerId, bool? publicExecute, HLCTimestamp updatedAt) => new()
+    {
+        Name = Name,
+        Parameters = Parameters,
+        ReturnType = ReturnType,
+        ReturnElementType = ReturnElementType,
+        NullInput = NullInput,
+        Language = Language,
+        Source = Source,
+        SourceSha256 = SourceSha256,
+        LanguageVersion = LanguageVersion,
+        RuleRevision = RuleRevision,
+        Owner = owner,
+        OwnerId = ownerId,
+        CreatedAt = CreatedAt,
+        UpdatedAt = updatedAt,
+        Generation = Generation,
+        PublicExecute = publicExecute,
+    };
 
     /// <summary>
     /// True when <paramref name="other"/> declares the same parameter types, in order, and the same

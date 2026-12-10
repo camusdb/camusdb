@@ -13,7 +13,8 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// <summary>
 /// Applies the committed deltas that add, replace, remove and give away an inline procedure
 /// (<see cref="SchemaOp.CreateProcedure"/>, <see cref="SchemaOp.ReplaceProcedure"/>,
-/// <see cref="SchemaOp.DropProcedure"/>, <see cref="SchemaOp.SetProcedureOwner"/>).
+/// <see cref="SchemaOp.DropProcedure"/>, <see cref="SchemaOp.SetProcedureOwner"/>,
+/// <see cref="SchemaOp.SetProcedurePublicExecute"/>).
 ///
 /// <para>The rules are those of <see cref="InlineFunctionDeltaApplier"/>: metadata only and never the
 /// compiler, because the apply runs inside the commit pipeline; every check before the first change; a
@@ -78,6 +79,15 @@ internal static class InlineProcedureDeltaApplier
         return null;
     }
 
+    internal static TableSchema? ApplySetPublicExecute(Schema schema, SchemaSetPublicExecutePayload payload)
+    {
+        if (!schema.Procedures.TryGetValue(payload.Name, out InlineProcedureDefinition? existing) || WasSetPublicExecuteApplied(schema, payload))
+            return null;
+
+        Publish(schema, existing.Name, existing.WithPublicExecute(payload.PublicExecute, payload.UpdatedAt));
+        return null;
+    }
+
     internal static bool WasCreateApplied(Schema schema, SchemaProcedurePayload payload) =>
         payload.Procedure is { } procedure
         && schema.Procedures.TryGetValue(procedure.Name, out InlineProcedureDefinition? existing)
@@ -103,6 +113,11 @@ internal static class InlineProcedureDeltaApplier
         || existing.CreatedAt != payload.CreatedAt
         || WasOwnerSet(existing, payload);
 
+    internal static bool WasSetPublicExecuteApplied(Schema schema, SchemaSetPublicExecutePayload payload) =>
+        !schema.Procedures.TryGetValue(payload.Name, out InlineProcedureDefinition? existing)
+        || existing.CreatedAt != payload.CreatedAt
+        || (existing.UpdatedAt == payload.UpdatedAt && existing.PublicExecute == payload.PublicExecute);
+
     /// <summary>The procedure a procedure delta targets, for the checkpoint that persists its key.</summary>
     internal static string GetProcedureName(SchemaChangeLogEntry entry) => entry.Op switch
     {
@@ -110,14 +125,16 @@ internal static class InlineProcedureDeltaApplier
             SchemaDeltaApplier.DecodePayload<SchemaProcedurePayload>(entry).Procedure?.Name ?? "",
         SchemaOp.DropProcedure => SchemaDeltaApplier.DecodePayload<SchemaDropProcedurePayload>(entry).ProcedureName,
         SchemaOp.SetProcedureOwner => SchemaDeltaApplier.DecodePayload<SchemaSetProcedureOwnerPayload>(entry).ProcedureName,
+        SchemaOp.SetProcedurePublicExecute => SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry).Name,
         _ => throw new CamusDBException(
             CamusDBErrorCodes.InvalidInternalOperation,
             $"Schema operation '{entry.Op}' does not target a procedure")
     };
 
-    /// <summary>True for the four operations this class applies.</summary>
+    /// <summary>True for the operations this class applies.</summary>
     internal static bool IsProcedureOp(SchemaOp op) =>
-        op is SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner;
+        op is SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner
+            or SchemaOp.SetProcedurePublicExecute;
 
     /// <summary>
     /// Refuses a procedure name that an inline function or a member of an installed extension has. Read

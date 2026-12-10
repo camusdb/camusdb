@@ -112,6 +112,9 @@ internal static class SchemaDeltaApplier
             SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.ApplyReplaceProcedure(schema, SchemaDeltaApplier.DecodePayload<SchemaProcedurePayload>(entry)),
             SchemaOp.DropProcedure => InlineProcedureDeltaApplier.ApplyDropProcedure(schema, SchemaDeltaApplier.DecodePayload<SchemaDropProcedurePayload>(entry)),
             SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.ApplySetProcedureOwner(schema, SchemaDeltaApplier.DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
+            SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.ApplySetPublicExecute(schema, SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry), entry.ToVersion),
+            SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.ApplySetPublicExecute(schema, SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry), entry.ToVersion),
+            SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.ApplySetPublicExecute(schema, SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.PendingChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPending(schema, database, entry)),
             SchemaOp.PublishChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPublish(schema, database, entry)),
             SchemaOp.AbortChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyAbort(schema, entry)),
@@ -304,6 +307,9 @@ internal static class SchemaDeltaApplier
             SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
             SchemaOp.DropProcedure => InlineProcedureDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropProcedurePayload>(entry)),
             SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
+            SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             _ => schema.SchemaVersion >= entry.ToVersion
 
         };

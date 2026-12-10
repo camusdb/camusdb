@@ -86,6 +86,8 @@ public sealed class CatalogsManager
 
     private readonly InlineProcedureProposals procedures;
 
+    private readonly PublicExecuteProposals publicExecute;
+
     /// <summary>
     /// Test hook, written through to <see cref="SchemaCheckpointWriter"/>: when non-null, every
     /// checkpoint persist throws it instead of writing, so a test can drive the exhausted-retry path
@@ -136,6 +138,7 @@ public sealed class CatalogsManager
         extensions = new(publisher);
         functions = new(publisher);
         procedures = new(publisher);
+        publicExecute = new(publisher);
     }
 
     // -----------------------------------------------------------------------
@@ -638,6 +641,11 @@ public sealed class CatalogsManager
     internal async Task SetProcedureOwnerAsync(
         DatabaseDescriptor database, string procedureName, string? owner, string? ownerId, HLCTimestamp now, Action<InlineProcedureDefinition> check)
         => await procedures.SetOwnerAsync(database, procedureName, owner, ownerId, now, check).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>GRANT</c> or <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>; see <see cref="PublicExecuteProposals.SetAsync"/>.</summary>
+    internal async Task<bool> SetPublicExecuteAsync(
+        DatabaseDescriptor database, ExecutableRoutine routine, bool isPublic, HLCTimestamp now, Action<ExecutableRoutine> check)
+        => await publicExecute.SetAsync(database, routine, isPublic, now, check).ConfigureAwait(false);
 
     /// <summary>Proposes <c>DROP TRIGGER</c>; see <c>SchemaElementReplicator.ReplicateDropTriggerAsync</c>.</summary>
 

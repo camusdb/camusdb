@@ -209,7 +209,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             bool writesRows = StatementScope.BeginsWritableTransaction(ast);
 
             // A server-level query needs no database context and no transaction.
-            if (StatementScope.IsServerLevelQuery(ast.nodeType))
+            if (StatementScope.IsServerLevelQuery(ast))
             {
                 ExecuteSQLTicket ticket = new(
                     txnState: null!,
@@ -536,8 +536,12 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                 ParseLevelMode(request);
 
             // Mirrors the REST non-query path: a database-scoped statement returns no descriptor, so
-            // it must bypass both the transaction and the commit rather than be handed a null.
-            if (StatementScope.IsDatabaseScopedMutation(executor.ParseSql(request.Sql ?? "").nodeType))
+            // it must bypass both the transaction and the commit rather than be handed a null. A GRANT on a
+            // function, sent in an open transaction, takes the path of that transaction.
+            NodeAst root = executor.ParseSql(request.Sql ?? "");
+
+            if (StatementScope.IsDatabaseScopedMutation(root.nodeType)
+                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(root)))
             {
                 ExecuteSQLTicket dbScopedTicket = new(
                     txnState: null!,
@@ -664,7 +668,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             string sql = request.Sql ?? "";
             NodeAst ast = executor.ParseSql(sql);
 
-            bool isDbManagement = StatementScope.IsDatabaseScopedMutation(ast.nodeType);
+            // A GRANT on a function resumes a transaction that is open, and starts none.
+            bool isDbManagement = StatementScope.IsDatabaseScopedMutation(ast.nodeType)
+                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(ast));
 
             KvTransaction? txnState = null;
             bool newTransaction = false;
@@ -1608,7 +1614,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         DatabaseDescriptor? routingDb = null;
 
         // A server-level query needs no database context and no transaction.
-        if (StatementScope.IsServerLevelQuery(resolved.RootType))
+        if (resolved.ServerLevel)
         {
             ExecuteSQLTicket ticket = new(
                 txnState: null!, database: resolved.Database, sql: sql,
@@ -1788,8 +1794,10 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         // The check precedes the transaction handle deliberately. One of these sent inside an
         // explicit transaction must bypass it too: the statement does not write through the
         // caller's transaction, so consuming it here would spend a transaction the statement never
-        // used and leave the caller's own work in an inconsistent state.
-        if (StatementScope.IsDatabaseScopedMutation(resolved.RootType))
+        // used and leave the caller's own work in an inconsistent state. A GRANT on a function is the
+        // exception: it belongs to the caller's transaction.
+        if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
+            && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(executor.ParseSql(resolved.Sql))))
         {
             ExecuteSQLTicket dbScopedTicket = new(
                 txnState: null!, database: resolved.Database, sql: resolved.Sql,
@@ -2458,7 +2466,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         string Database,
         string Sql,
         Dictionary<string, ColumnValue>? Parameters,
-        NodeType RootType);
+        NodeType RootType,
+        bool ServerLevel);
 
     /// <summary>Cached delegate so binding a prepared execution allocates no closure per op.</summary>
     private static readonly Func<Value, ColumnValue> FromProtoValue = GrpcValueCodec.FromProto;
@@ -2482,8 +2491,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                     "'positional_parameters' requires a 'statement_id'; an inline request binds by name");
 
             string sql = request.Sql ?? "";
+            NodeAst ast = executor.ParseSql(sql);
             return new ResolvedStatement(
-                request.Database, sql, ToColumnValueMap(request.Parameters), executor.ParseSql(sql).nodeType);
+                request.Database, sql, ToColumnValueMap(request.Parameters), ast.nodeType, StatementScope.IsServerLevelQuery(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -2497,7 +2507,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             statement.Database,
             statement.Sql,
             PreparedStatementBinder.Bind(statement, request.PositionalParameters, FromProtoValue),
-            statement.RootNodeType);
+            statement.RootNodeType,
+            statement.ServerLevel);
     }
 
     /// <summary>

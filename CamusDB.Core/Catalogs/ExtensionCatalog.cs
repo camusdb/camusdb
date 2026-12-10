@@ -84,8 +84,10 @@ internal sealed class ExtensionCatalog
 
             checkDependents(database.Schema, installed, extension);
 
-            // The install time stays with the extension across updates: a drop is matched on it.
+            // The install time stays with the extension across updates: a drop and a grant are matched on
+            // it. Who may execute the members changes only through GRANT and REVOKE.
             extension.InstalledAt = installed.InstalledAt;
+            extension.PublicExecute = installed.PublicExecute;
 
             entry = SchemaChangeEntryFactory.UpdateExtensionEntry(database, extension, installed.Version);
             SchemaDeltaApplier.ValidateSchemaDelta(database, entry);

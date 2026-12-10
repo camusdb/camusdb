@@ -364,7 +364,8 @@ internal static class ChangeSetDeltaApplier
                 or SchemaOp.CreateSequence or SchemaOp.DropSequence or SchemaOp.RenameSequence or SchemaOp.AlterSequence
                 or SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension
                 or SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner
-                or SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner => NoTable,
+                or SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner
+                or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute => NoTable,
 
             // The pending entry and the publish work on copies of their own, and the abort changes no table.
             SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet or SchemaOp.AbortChangeSet => NoTable,

@@ -538,7 +538,9 @@ earlier time returns `CADB0850`. Run the statement in the source database to rea
 
 **A new branch has no database or table grants.** A grant is keyed by the database id
 (`GrantScope.ScopeKey`), and a branch gets a new id. Global grants (`*.*`) and superusers apply as
-usual. Grant access to the branch after you create it. The branch copies the inline triggers
+usual. Grant access to the branch after you create it. The same applies to a grant of `EXECUTE` to a user.
+What `PUBLIC` can execute is part of the schema, so the branch has the same state as its source: a function
+that was closed with `REVOKE EXECUTE … FROM PUBLIC` is closed in the branch. The branch copies the inline triggers
 and procedures of the source with their owners. Until an owner has a grant on the branch, a write that
 fires its trigger, or a `CALL` of its procedure, returns `CADB0010` for the branch.
 

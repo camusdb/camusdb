@@ -36,8 +36,8 @@ internal sealed class InlineProcedureProposals
     /// <paramref name="replace"/> is true and the procedure exists, a <see cref="SchemaOp.ReplaceProcedure"/>
     /// delta, and waits for it to apply locally.
     ///
-    /// <para>A replace keeps the creation time and the owner of the current record and takes the next
-    /// generation. The owner stays because the body runs with the owner's rights: a superuser who replaces
+    /// <para>A replace keeps the creation time, the owner and <c>PUBLIC</c>'s <c>EXECUTE</c> of the current
+    /// record and takes the next generation. The owner stays because the body runs with the owner's rights: a superuser who replaces
     /// another user's procedure must not raise the rights of its SQL.</para>
     /// </summary>
     /// <returns>True when a procedure was replaced, false when one was created.</returns>
@@ -67,6 +67,7 @@ internal sealed class InlineProcedureProposals
                 procedure.CreatedAt = existing.CreatedAt;
                 procedure.Owner = existing.Owner;
                 procedure.OwnerId = existing.OwnerId;
+                procedure.PublicExecute = existing.PublicExecute;
                 procedure.Generation = existing.Generation + 1;
 
                 entry = SchemaChangeEntryFactory.ReplaceProcedureEntry(database, procedure, existing.Generation);

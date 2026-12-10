@@ -807,6 +807,25 @@ public sealed class SchemaSetProcedureOwnerPayload
 }
 
 /// <summary>
+/// Payload for <see cref="SchemaOp.SetExtensionPublicExecute"/>, <see cref="SchemaOp.SetFunctionPublicExecute"/>
+/// and <see cref="SchemaOp.SetProcedurePublicExecute"/>: the routine, by name and creation time, and whether
+/// every user may execute it. <see cref="UpdatedAt"/> is the time of this change; the apply stores it on the
+/// record, and a re-delivered delta is recognized by it.
+/// </summary>
+public sealed class SchemaSetPublicExecutePayload
+{
+    /// <summary>The name of the extension, the function or the procedure.</summary>
+    public string Name { get; set; } = "";
+
+    /// <summary>The creation time of the record (the install time of an extension), which tells two routines of one name apart.</summary>
+    public HLCTimestamp CreatedAt { get; set; }
+
+    public bool PublicExecute { get; set; }
+
+    public HLCTimestamp UpdatedAt { get; set; }
+}
+
+/// <summary>
 /// Payload for <see cref="SchemaOp.SetColumnStorage"/>: the target column and its new storage
 
 /// strategy. The column is matched by name, case-insensitively, like every other column delta.

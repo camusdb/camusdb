@@ -405,7 +405,10 @@ engine loads each extension into a separate load context.
 
 **Privileges.** `CREATE TRIGGER` and `DROP TRIGGER` need the `ALTER` privilege on the table, the same
 as `ALTER TABLE`. The owner of an inline trigger can also drop it when the owner does not have `ALTER`; see
-[Triggers in C#](#triggers-in-c).
+[Triggers in C#](#triggers-in-c). `CREATE TRIGGER` also needs `EXECUTE` on the extension of the trigger
+type, or on the inline functions that an inline body calls. Every user has that privilege by default. A
+writer of the table does not need it. See
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 
 **Cluster mode.** Trigger DDL replicates through the schema log to all nodes. It must be executed on
 the database's **schema leader**, the same as view and sequence DDL. On a follower, the statement
@@ -648,8 +651,11 @@ CALL transfer(@from, @to, 10 * 3);
   version.
 - `CALL` is a no-rows statement: send it to `/execute-sql-non-query` or to gRPC `ExecuteNonQuery`.
   It is not preparable.
-- `CALL` of a procedure of an extension requires a **superuser** in this version, because there is no
-  grant model for procedures yet. `CALL` is not a reserved word.
+- `CALL` of a procedure of an extension needs the `EXECUTE` privilege on the extension. Only superusers have it
+  by default. `GRANT EXECUTE ON EXTENSION geo TO app` gives it to a user; see
+  [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures). The SQL of
+  the procedure is executed with the rights of the caller.
+- `CALL` is not a reserved word.
 
 ### Procedures in C#
 
@@ -726,8 +732,18 @@ transaction after that. The session accepts
 `SELECT`, `INSERT`, `UPDATE` and `DELETE`. A body cannot `CALL` another procedure, execute DDL, or
 commit. Its SQL is part of the transaction of the `CALL` (see [The SQL session](#the-sql-session)).
 
-**Who can call it.** The owner of the procedure and superusers. Another user gets `CADB0517`. There is no
-`GRANT EXECUTE` in this version. A procedure of an extension DLL still needs a superuser.
+**Who can call it.** The owner of the procedure, superusers, and users with the `EXECUTE` privilege. Another
+user gets `CADB0517`. The owner or a superuser gives the privilege:
+
+```sql
+GRANT EXECUTE ON PROCEDURE transfer TO teller;
+GRANT EXECUTE ON PROCEDURE transfer TO PUBLIC;   -- every user
+```
+
+The body then changes the tables with the owner's rights, and the caller needs no grant on them. Grant a
+procedure only when its body limits what a caller can do. The owner also needs `EXECUTE` on the inline
+functions that the body calls. See
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 
 **Rights.** The SQL of the body is executed with the rights of the procedure's owner, for all callers.
 The author of an inline procedure is not always a superuser. If the caller's rights were used, a `CALL`
@@ -738,7 +754,7 @@ by a superuser would execute the author's SQL with superuser rights.
 - When the owner is dropped, the `CALL` returns `CADB0852`, also for a superuser and also when a new user
   has the old name. A superuser gives the procedure a new owner with `ALTER PROCEDURE … OWNER TO`.
 - A procedure that was created while authentication was off has no owner. After authentication is turned
-  on, only a superuser can call it, and each statement that its body sends through `Sql` returns
+  on, only a superuser or a user with `EXECUTE` can call it, and each statement that its body sends through `Sql` returns
   `CADB0852` until a superuser gives it an owner.
 - In a new branch, the owner has no grant until one is given.
 
@@ -847,6 +863,10 @@ The three statements are schema DDL. They replicate through the schema log. This
 nodes of a cluster change at the same schema version, and the change survives a restart. In cluster
 mode the statements are executed on the database's schema leader, the same as trigger DDL. Only a
 superuser may run them.
+
+After `CREATE EXTENSION`, every user can call the functions of the extension, and only superusers can `CALL`
+its procedures. `GRANT` and `REVOKE EXECUTE ON EXTENSION` change both; see
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 
 - **The IF forms.** `CREATE EXTENSION IF NOT EXISTS` is a no-op when the extension is installed. It
   does not change the installed version, even when it names another version; use
@@ -1257,8 +1277,12 @@ build, with the same globalization mode (the server image uses the invariant mod
   `ALTER FUNCTION ... OWNER TO` need the owner or a superuser. A replace changes the meaning of
   each view and CHECK that calls the function. This means that a grant is not enough. When the owner's account is
   dropped, only a superuser can change the function.
-- A function does not run with its owner's rights. It reads no table and no setting. This means that
-  any user who can run a statement can call a function in it.
+- A function does not run with its owner's rights. It reads no table and no setting. For this reason, any
+  user who can run a statement can call a function in it by default. To limit a function, its owner or a
+  superuser runs `REVOKE EXECUTE ON FUNCTION name FROM PUBLIC`, and then grants `EXECUTE` to users; see
+  [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
+- `EXECUTE` does not hide the body. A user with `SELECT` on the database can read it with
+  `SHOW CREATE FUNCTION`.
 - `SHOW FUNCTIONS` and `SHOW CREATE FUNCTION` need `SELECT` or `CREATE` on the database.
 - **Do not put a secret in a body.** The source text of an inline function, trigger or procedure is
   stored in the schema and written to the logical dump. `SHOW CREATE FUNCTION`, `SHOW CREATE TRIGGER` and

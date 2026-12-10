@@ -6,13 +6,15 @@
  */
 
 using System.Text;
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 
 namespace CamusDB.Core.CommandsValidator.Validators;
 
 /// <summary>
 /// Shape/bounds checks for <c>CREATE USER</c> — a valid identifier, a supported auth plugin, and a
-/// password within the byte cap. Existence (already-exists) is decided at execution time against the
+/// password within the byte cap. The name <c>public</c> is refused: <c>GRANT EXECUTE ... TO PUBLIC</c>
+/// means every user, so an account of that name could never get such a grant of its own. Existence (already-exists) is decided at execution time against the
 /// auth catalog, not here.
 /// </summary>
 internal sealed class CreateUserValidator : ValidatorBase
@@ -22,6 +24,11 @@ internal sealed class CreateUserValidator : ValidatorBase
     public void Validate(CreateUserTicket ticket)
     {
         ValidateIdentifier(ticket.UserName, "User");
+
+        if (ExecutableRoutine.IsPublicName(ticket.UserName))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"'{ticket.UserName}' is not a valid user name: PUBLIC stands for every user in GRANT and REVOKE");
 
         if (ticket.Password is not null)
             AuthClauseValidator.Validate(ticket.Plugin, ticket.Password);

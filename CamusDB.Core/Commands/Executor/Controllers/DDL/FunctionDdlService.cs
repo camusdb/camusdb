@@ -195,9 +195,12 @@ internal sealed class FunctionDdlService
 
         HLCTimestamp now = inlineDdl.Now();
 
-        await InlineDefinitionDdl.InDdlGateAsync(database, () => catalogs.SetFunctionOwnerAsync(
-            database, name, owner, ownerId, now,
-            (_, existing) => authorizer.RequireFunctionOwnership(database, existing, ticket, "change the owner of"))).ConfigureAwait(false);
+        ExecutableRoutine? routine = ExecutableRoutine.Find(database.Schema, GrantScopeKind.Function, name);
+
+        await inlineDdl.ChangeOwnerAsync(database, routine, ownerId, ticket, () =>
+            InlineDefinitionDdl.InDdlGateAsync(database, () => catalogs.SetFunctionOwnerAsync(
+                database, name, owner, ownerId, now,
+                (_, existing) => authorizer.RequireFunctionOwnership(database, existing, ticket, "change the owner of")))).ConfigureAwait(false);
     }
 
     // ─── The record ──────────────────────────────────────────────────────────────────────────────

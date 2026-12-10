@@ -584,6 +584,10 @@ internal sealed class QueryBinder
 
                 using OwnerScope _ = new(owner);
 
+                // The functions that a view body calls are the owner's too, as its tables are. A derived table
+                // the user wrote has no body here: its calls are in the statement, which was checked.
+                Auth.RoutineAuthorization.RequireCalls(database, derivedSource.ViewBody);
+
                 // The whole inner bind runs inside the scope, the subquery stages included: an IN or
                 // EXISTS in a view body reads its table as the view's owner, like the body's FROM.
                 (BoundSelectQuery innerBound, SubqueryBindProducts innerSubqueries) =

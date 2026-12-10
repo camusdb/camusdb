@@ -15,7 +15,7 @@ namespace CamusDB.Core.Catalogs.Models;
 /// <c>{dbId}/meta</c> bucket, so the schema load reads it and a database drop purges it with the rest
 /// of the bucket. Changes replicate through the schema log (<see cref="SchemaOp.CreateProcedure"/>,
 /// <see cref="SchemaOp.ReplaceProcedure"/>, <see cref="SchemaOp.DropProcedure"/>,
-/// <see cref="SchemaOp.SetProcedureOwner"/>).
+/// <see cref="SchemaOp.SetProcedureOwner"/>, <see cref="SchemaOp.SetProcedurePublicExecute"/>).
 ///
 /// <para><b>A record of its own, apart from the functions.</b> Every reader of the function map (the
 /// expression evaluator, the caches, the function stubs of a body) can treat each of its records as a
@@ -26,8 +26,9 @@ namespace CamusDB.Core.Catalogs.Models;
 /// source text and its SHA-256, and each node compiles the source itself at the first <c>CALL</c>.</para>
 ///
 /// <para><b>The owner decides the rights.</b> The SQL of the body runs with the privileges of
-/// <see cref="OwnerId"/>, whoever calls the procedure. The owner and superusers can call, replace and
-/// drop it.</para>
+/// <see cref="OwnerId"/>, whoever calls the procedure. The owner and superusers can replace and drop it.
+/// They can also call it, and so can each user with the <c>EXECUTE</c> privilege on it. A grant of
+/// <c>EXECUTE</c> therefore lends the caller the rights of the owner, for what the body does.</para>
 ///
 /// <para><b>The record names the functions it needs.</b> The proposer finds them once, when it compiles the
 /// body: <see cref="CalledFunctions"/> and <see cref="SqlFunctions"/>. <c>DROP FUNCTION</c> and the bind of
@@ -100,9 +101,28 @@ public sealed class InlineProcedureDefinition
     public long Generation { get; set; }
 
     /// <summary>
-    /// A copy with another owner, for <c>ALTER PROCEDURE ... OWNER TO</c>. The body and the generation stay.
+    /// Whether every user may call the procedure: the <c>EXECUTE</c> privilege of <c>PUBLIC</c>. Null until a
+    /// <c>GRANT</c> or a <c>REVOKE</c> names <c>PUBLIC</c>, and then no user gets it from <c>PUBLIC</c>: the
+    /// body runs with its owner's rights, so the owner decides who may use them. A replace and a change of the
+    /// owner keep it.
     /// </summary>
-    public InlineProcedureDefinition WithOwner(string? owner, string? ownerId, HLCTimestamp updatedAt) => new()
+    public bool? PublicExecute { get; set; }
+
+    /// <summary>True when every user may call the procedure; see <see cref="PublicExecute"/>.</summary>
+    internal bool IsPublic => PublicExecute ?? false;
+
+    /// <summary>
+    /// A copy with another owner, for <c>ALTER PROCEDURE ... OWNER TO</c>. The body, the generation and
+    /// <see cref="PublicExecute"/> stay.
+    /// </summary>
+    public InlineProcedureDefinition WithOwner(string? owner, string? ownerId, HLCTimestamp updatedAt) =>
+        With(owner, ownerId, PublicExecute, updatedAt);
+
+    /// <summary>A copy with another <see cref="PublicExecute"/>. The body, the generation and the owner stay.</summary>
+    public InlineProcedureDefinition WithPublicExecute(bool publicExecute, HLCTimestamp updatedAt) =>
+        With(Owner, OwnerId, publicExecute, updatedAt);
+
+    private InlineProcedureDefinition With(string? owner, string? ownerId, bool? publicExecute, HLCTimestamp updatedAt) => new()
     {
         Name = Name,
         Parameters = Parameters,
@@ -118,6 +138,7 @@ public sealed class InlineProcedureDefinition
         CreatedAt = CreatedAt,
         UpdatedAt = updatedAt,
         Generation = Generation,
+        PublicExecute = publicExecute,
     };
 
     /// <summary>True when the two records are the same version of the same procedure.</summary>

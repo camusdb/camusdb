@@ -375,6 +375,9 @@ internal sealed class NonQueryStatementDispatcher
         if (ddlTransaction is not null)
             Catalogs.Transactional.TransactionSchemaScope.Enter(ddlTransaction);
 
+        // On the statement as the caller wrote it, before a write to a view takes in the calls of the view.
+        Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
+
         // A schema statement this dispatcher runs itself holds the DDL lock for its length, as at the DDL
         // entry point. One that it hands to the DDL entry point takes the lock there instead.
         await using Catalogs.Transactional.StatementDdlLock.Share? statementLock =
@@ -718,7 +721,7 @@ internal sealed class NonQueryStatementDispatcher
             case NodeType.Call:
                 {
                     // Runs inside this statement's transaction; the transport commits or rolls it back.
-                    int affected = await Extensions.ProcedureRunner.CallAsync(executor, statementAuthorizer, database, ticket, ast).ConfigureAwait(false);
+                    int affected = await Extensions.ProcedureRunner.CallAsync(executor, database, ticket, ast).ConfigureAwait(false);
                     return new(database, null!, affected);
                 }
 

@@ -225,18 +225,21 @@ internal sealed class InlineFunctionRuntime : IDisposable
 
     /// <summary>
     /// Compiles and binds a trigger body and unloads it again, as <see cref="Validate"/> does for a
-    /// function. <c>CREATE TRIGGER … LANGUAGE csharp</c> calls it on the proposing node.
+    /// function. <c>CREATE TRIGGER … LANGUAGE csharp</c> calls it on the proposing node. Returns the inline
+    /// functions that the body uses, as the compiler bound them, so that the DDL can check <c>EXECUTE</c> on them.
     /// </summary>
-    public void ValidateTrigger(InlineTriggerSource source, CancellationToken cancellation)
+    public IReadOnlyList<InlineFunctionDefinition> ValidateTrigger(InlineTriggerSource source, CancellationToken cancellation)
     {
 #if CAMUSDB_BROWSER
         throw NoCompiler();
 #else
-        CompiledInlineFunction compiled = compiler.CompileTrigger(source, cancellation);
+        HashSet<string> stubs = new(StringComparer.Ordinal);
+        CompiledInlineFunction compiled = compiler.CompileTrigger(source, cancellation, stubs);
 
         try
         {
             BindTrigger(compiled);
+            return [.. source.Functions.Where(function => stubs.Contains(function.Name))];
         }
         finally
         {

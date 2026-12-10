@@ -204,9 +204,9 @@ internal sealed class SqlExecutor
     }
 
     /// <summary>Builds a ticket for <c>GRANT</c>/<c>REVOKE</c>.</summary>
-    internal GrantTicket CreateGrantTicket(NodeAst ast)
+    internal GrantTicket CreateGrantTicket(NodeAst ast, string contextDatabase, Principal? grantor)
     {
-        return sqlExecutorGrantCreator.CreateGrantTicket(ast);
+        return sqlExecutorGrantCreator.CreateGrantTicket(ast, contextDatabase, grantor);
     }
 
     /// <summary>

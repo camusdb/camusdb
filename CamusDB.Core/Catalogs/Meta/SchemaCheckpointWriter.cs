@@ -515,7 +515,7 @@ internal sealed class SchemaCheckpointWriter
             // first for the same reason the view arm is: GetEntryTableName has no answer for them.
             // Extension ops write the extension meta key family, not a table blob, and are checked
             // first for the same reason the sequence arm is.
-            if (entry.Op is SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension)
+            if (ExtensionDeltaApplier.IsExtensionOp(entry.Op))
             {
                 await SchemaMetaStore.PersistSchemaExtensionAsync(database, ExtensionDeltaApplier.GetExtensionName(entry), tx).ConfigureAwait(false);
             }

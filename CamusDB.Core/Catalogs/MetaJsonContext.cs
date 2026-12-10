@@ -68,6 +68,7 @@ namespace CamusDB.Core.Catalogs;
 [JsonSerializable(typeof(SchemaProcedurePayload))]
 [JsonSerializable(typeof(SchemaDropProcedurePayload))]
 [JsonSerializable(typeof(SchemaSetProcedureOwnerPayload))]
+[JsonSerializable(typeof(SchemaSetPublicExecutePayload))]
 [JsonSerializable(typeof(SchemaChangeSetPayload))]
 [JsonSerializable(typeof(List<byte[]>))]
 [JsonSerializable(typeof(SchemaChangeSetDecisionPayload))]

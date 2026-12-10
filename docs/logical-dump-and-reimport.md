@@ -158,6 +158,14 @@ Reading the procedures needs `SHOW PROCEDURES`, which requires `SELECT` or `CREA
 taken by a user with neither carries no procedures and says so. With `--add-drop-table` the dump also
 writes `DROP PROCEDURE IF EXISTS` for each one, before the `DROP FUNCTION` statements.
 
+**`EXECUTE` for every user.** What `PUBLIC` can execute is part of the schema of the database, so the dump of the
+database carries it and the grants of the accounts do not. The dump writes `REVOKE EXECUTE … FROM PUBLIC` or
+`GRANT EXECUTE … TO PUBLIC` for each extension, inline function and inline procedure whose state is not the
+default (see [sql-authentication.md](sql-authentication.md#execute-on-functions-and-procedures)). A procedure
+with no owner stays closed on the target, and the dump warns about it. A dump tool older than this release does
+not write these statements: each function is then open to every user on the target. Record the state with
+`SHOW GRANTS FOR PUBLIC;` in each database, and set it again after the load.
+
 **Foreign keys and the load order.** A `CREATE TABLE` with a foreign key fails when its parent table
 does not exist yet, and a child `INSERT` fails when its parent row is not loaded yet. The
 `WITHOUT INDEXES` form, which `--defer-indexes` uses, also includes the foreign keys. You can load a

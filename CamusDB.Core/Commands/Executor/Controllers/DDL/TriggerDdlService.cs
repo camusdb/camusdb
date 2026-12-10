@@ -45,7 +45,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// <para><b>Privileges.</b> The table is opened through <see cref="TableOpener"/>, which is where the
 /// per-table check of the ambient required privilege (<c>Alter</c>, mapped by the statement
 /// authorizer) runs, so trigger DDL needs the same grant as <c>ALTER TABLE</c>. One exception: the
-/// owner of an inline trigger drops it without that grant (see <see cref="DropAsync"/>).</para>
+/// owner of an inline trigger drops it without that grant (see <see cref="DropAsync"/>).
+/// <c>CREATE TRIGGER</c> also needs <c>EXECUTE</c> on the extension of the trigger type, or on the inline
+/// functions that the inline body calls. A trigger that fires needs nothing more from the writer of the
+/// table.</para>
 ///
 /// <para><b>Rate.</b> <c>CREATE TRIGGER ... LANGUAGE csharp</c> counts against the caller's limit of
 /// statements that compile inline C# (<see cref="InlineDefinitionRateLimiter"/>), the same count that
@@ -88,6 +91,12 @@ internal sealed class TriggerDdlService
 
         ExtensionTriggerType type = FindInstalledTriggerType(database, typeName);
 
+        // The trigger runs for every writer of the table with no check of its own, so the user who puts it
+        // there needs the privilege on its extension.
+        if (database.Schema.Extensions.TryGetValue(type.Source.Name, out ExtensionDefinition? extension))
+            Auth.RoutineAuthorization.RequireExtensionMember(
+                database, extension, ExtensionMemberKind.Trigger, type.FullName, ticket.Principal);
+
         List<string>? rowColumns = type.RowType is null ? null : CheckRowMapping(type, table);
 
         await RequireSchemaLeaderAsync(database, "CREATE TRIGGER").ConfigureAwait(false);
@@ -123,7 +132,12 @@ internal sealed class TriggerDdlService
         // Before the compile, which is the cost the limit bounds; this node compiles before the
         // schema-leader check, so a follower counts the statement too.
         definitionLimiter.Admit(database.Options, ticket.Principal, "CREATE TRIGGER");
-        runtime.ValidateTrigger(source, ticket.CancellationToken);
+
+        // A body calls an inline function as a method, which no SQL statement of the trigger names. The class of
+        // a trigger has a method for each function of the database, so the check uses the methods that the
+        // compiler bound: a call, a method group, and a call through `this`, and not a local of the same name.
+        IReadOnlyList<InlineFunctionDefinition> called = runtime.ValidateTrigger(source, ticket.CancellationToken);
+        Auth.RoutineAuthorization.RequireFunctions(database, called.Select(function => function.Name), ticket.Principal);
 
         await RequireSchemaLeaderAsync(database, "CREATE TRIGGER").ConfigureAwait(false);
 

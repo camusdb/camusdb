@@ -193,6 +193,11 @@ internal sealed class DatabaseOpener
             throw DatabaseVisibility.DoesNotExist(name);
         }
 
+        // A user who sees the database only through grants of EXECUTE needs one on a routine that still exists.
+        // The routines are known only now that the database is loaded.
+        if (IsSeenOnlyThroughDroppedRoutines(descriptor))
+            throw DatabaseVisibility.DoesNotExist(name);
+
         // Stamp before handing the descriptor out, not after the caller takes a use-reference. This
         // is what makes idle eviction safe: a descriptor being resolved right now cannot look idle to
         // a concurrent sweep, so the sweep can never dispose one in the instant between a caller
@@ -220,6 +225,58 @@ internal sealed class DatabaseOpener
     /// either: a suspension is only set inside a statement whose authority was already checked, and
     /// it opens objects of the database that statement runs in.
     /// </remarks>
+    /// <summary>
+    /// True when the caller sees the database only through grants of <c>EXECUTE</c>, and each of them names a
+    /// routine that was dropped. Such a grant gives nothing, so it does not make the database visible either.
+    /// </summary>
+    private bool IsSeenOnlyThroughDroppedRoutines(DatabaseDescriptor descriptor)
+    {
+        if (!options.AuthenticationEnabled)
+            return false;
+
+        AuthorizationScope scope = AuthorizationContext.Current;
+
+        return !scope.TableCheckSuspended && scope.Principal is { } principal
+            && principal.SeesDatabaseOnlyThroughRoutines(descriptor.Id)
+            && !principal.HasLiveRoutineGrant(descriptor.Id, descriptor.Schema);
+    }
+
+    /// <summary>
+    /// The schemas of the registered databases among <paramref name="databaseIds"/>, by id, opened by their names
+    /// of now, with no visibility check. For the listing of grants, which hold a database by its id. A database
+    /// that is not registered has no entry.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, Schema>> SchemasByIdAsync(IReadOnlySet<string> databaseIds)
+    {
+        Dictionary<string, Schema> schemas = new(StringComparer.Ordinal);
+
+        if (databaseIds.Count == 0)
+            return schemas;
+
+        DatabaseRegistry registry = await registryTask.ConfigureAwait(false);
+
+        // From storage, not from the cache: a rename on another node changes the name to open.
+        foreach (DatabaseRegistryEntry entry in await registry.ScanAllEntriesAsync().ConfigureAwait(false))
+        {
+            if (!databaseIds.Contains(entry.Id))
+                continue;
+
+            using (AuthorizationContext.SuspendTableCheck())
+            {
+                try
+                {
+                    schemas[entry.Id] = (await Open(entry.Name).ConfigureAwait(false)).SharedSchema;
+                }
+                catch (CamusDBException exception) when (exception.Code == CamusDBErrorCodes.DatabaseDoesntExist)
+                {
+                    // Dropped after the scan.
+                }
+            }
+        }
+
+        return schemas;
+    }
+
     private bool IsHiddenFromCaller(string databaseId)
     {
         if (!options.AuthenticationEnabled)

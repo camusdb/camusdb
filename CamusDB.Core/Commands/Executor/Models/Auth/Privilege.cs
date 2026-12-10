@@ -15,8 +15,8 @@ namespace CamusDB.Core.CommandsExecutor.Models;
 /// deliberately frozen: a grant of <c>ALL PRIVILEGES</c> is expanded to this mask at grant time and
 /// stored, so adding a new privilege bit later never silently widens an existing grant. A server-wide
 /// superuser is modeled as a separate explicit user attribute (enforcement phase), not as an
-/// <see cref="All"/> grant. The server-level <see cref="Monitor"/> bit sits outside
-/// <see cref="All"/>.</para>
+/// <see cref="All"/> grant. The server-level <see cref="Monitor"/> bit and the routine privilege
+/// <see cref="Execute"/> sit outside <see cref="All"/>.</para>
 /// </summary>
 [Flags]
 public enum Privilege
@@ -74,4 +74,18 @@ public enum Privilege
     /// visibility tests for that reason.</para>
     /// </summary>
     Monitor = 1 << 9,
+
+    /// <summary>
+    /// <c>EXECUTE</c> — call an inline function, an inline procedure, or a member of an installed extension.
+    ///
+    /// <para><b>A privilege on a routine, not on a relation.</b> It is valid only on
+    /// <c>EXTENSION</c>, <c>FUNCTION</c> and <c>PROCEDURE</c>, and it is the only privilege that is valid
+    /// there. The grant validator refuses every other pair.</para>
+    ///
+    /// <para><b>Deliberately outside <see cref="All"/>.</b> The SQL of an inline procedure runs with the
+    /// rights of its owner, so <c>EXECUTE</c> lends those rights to the caller. A stored
+    /// <c>ALL PRIVILEGES</c> grant on a database, and a <c>GRANT ALL PRIVILEGES</c> in a script or a dump
+    /// written before this privilege existed, must not start to give that away.</para>
+    /// </summary>
+    Execute = 1 << 10,
 }

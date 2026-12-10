@@ -59,6 +59,12 @@ internal sealed class InlineUnitPlan
     /// </summary>
     public InlineProcedureReferenceReader? References { get; init; }
 
+    /// <summary>
+    /// When set, the compile adds the names of the generated function stubs that the body uses
+    /// (<see cref="InlineFunctionSymbolReport.CalledStubs"/>). The DDL of a trigger sets it.
+    /// </summary>
+    public ISet<string>? CalledStubs { get; init; }
+
     /// <summary>Names the body sees as values with small types, for the bound of the type growth check.</summary>
     public required IReadOnlyList<string> ParameterNames { get; init; }
 

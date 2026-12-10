@@ -535,12 +535,13 @@ public sealed class SchemaReplicator
         // A change to the installed extensions changes what function calls mean. The result cache
         // keys on the extension stamp too, so this only frees the entries no lookup can reach any
         // more; it runs here, in the replicated apply, so every node frees its own.
-        if (entry.Op is SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension)
+        if (ExtensionDeltaApplier.IsExtensionOp(entry.Op))
             database.Cache?.InvalidateDatabase(database.Id);
 
         // The same for the inline functions: a new, replaced or dropped function changes what a call
-        // means, and the result cache keys on the stamp that moved with it. An owner change does not
-        // change a result, but it moves the stamp as well, so its entries are unreachable too.
+        // means, and the result cache keys on the stamp that moved with it. An owner change and a change
+        // of PUBLIC's EXECUTE do not change a result, but they move the stamp as well, so its entries
+        // are unreachable too.
         if (InlineFunctionDeltaApplier.IsFunctionOp(entry.Op))
             database.Cache?.InvalidateDatabase(database.Id);
 
@@ -857,6 +858,9 @@ public sealed class SchemaReplicator
             SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
             SchemaOp.DropProcedure => InlineProcedureDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropProcedurePayload>(entry)),
             SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
+            SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             _ => schema.SchemaVersion >= entry.ToVersion
         };
     }

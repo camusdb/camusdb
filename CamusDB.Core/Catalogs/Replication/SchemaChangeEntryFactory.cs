@@ -984,6 +984,29 @@ internal static class SchemaChangeEntryFactory
         };
     }
 
+    /// <summary>
+    /// Changes whether every user may execute a routine. <paramref name="op"/> is the operation for the kind
+    /// of the routine, and <paramref name="createdAt"/> the creation time of the record the proposer saw.
+    /// </summary>
+    internal static SchemaChangeLogEntry SetPublicExecuteEntry(
+        DatabaseDescriptor database, SchemaOp op, string name, HLCTimestamp createdAt, bool publicExecute, HLCTimestamp updatedAt)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = op,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaSetPublicExecutePayload
+            {
+                Name = name,
+                CreatedAt = createdAt,
+                PublicExecute = publicExecute,
+                UpdatedAt = updatedAt
+            })
+        };
+    }
+
     /// <summary>Removes a row trigger from a table, by name.</summary>
 
     internal static SchemaChangeLogEntry DropTriggerEntry(DatabaseDescriptor database, TableSchema table, string triggerName)

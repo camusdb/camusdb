@@ -13,7 +13,7 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// <summary>
 /// Applies the committed deltas that install, update and remove a C# extension in a database
 /// (<see cref="SchemaOp.CreateExtension"/>, <see cref="SchemaOp.UpdateExtension"/>,
-/// <see cref="SchemaOp.DropExtension"/>).
+/// <see cref="SchemaOp.DropExtension"/>, <see cref="SchemaOp.SetExtensionPublicExecute"/>).
 ///
 /// <para><b>Metadata only.</b> The apply never looks at the engine's loaded assemblies: the proposer
 /// resolved the build and recorded its version, hash and members. A node binds the record to its own
@@ -89,6 +89,15 @@ internal static class ExtensionDeltaApplier
         return null;
     }
 
+    internal static TableSchema? ApplySetPublicExecute(Schema schema, SchemaSetPublicExecutePayload payload, long toVersion)
+    {
+        if (!schema.Extensions.TryGetValue(payload.Name, out ExtensionDefinition? existing) || WasSetPublicExecuteApplied(schema, payload))
+            return null;
+
+        Publish(schema, existing.Name, existing.WithPublicExecute(payload.PublicExecute, payload.UpdatedAt), toVersion);
+        return null;
+    }
+
     internal static bool WasCreateApplied(Schema schema, SchemaExtensionPayload payload) =>
         payload.Extension is { } extension
         && schema.Extensions.TryGetValue(extension.Name, out ExtensionDefinition? existing)
@@ -109,12 +118,22 @@ internal static class ExtensionDeltaApplier
         !schema.Extensions.TryGetValue(payload.ExtensionName, out ExtensionDefinition? existing)
         || existing.InstalledAt != payload.InstalledAt;
 
+    internal static bool WasSetPublicExecuteApplied(Schema schema, SchemaSetPublicExecutePayload payload) =>
+        !schema.Extensions.TryGetValue(payload.Name, out ExtensionDefinition? existing)
+        || existing.InstalledAt != payload.CreatedAt
+        || (existing.UpdatedAt == payload.UpdatedAt && existing.PublicExecute == payload.PublicExecute);
+
+    /// <summary>True for the operations this class applies.</summary>
+    internal static bool IsExtensionOp(SchemaOp op) =>
+        op is SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension or SchemaOp.SetExtensionPublicExecute;
+
     /// <summary>The extension an extension delta targets, for the checkpoint that persists its key.</summary>
     internal static string GetExtensionName(SchemaChangeLogEntry entry) => entry.Op switch
     {
         SchemaOp.CreateExtension or SchemaOp.UpdateExtension =>
             SchemaDeltaApplier.DecodePayload<SchemaExtensionPayload>(entry).Extension?.Name ?? "",
         SchemaOp.DropExtension => SchemaDeltaApplier.DecodePayload<SchemaDropExtensionPayload>(entry).ExtensionName,
+        SchemaOp.SetExtensionPublicExecute => SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry).Name,
         _ => throw new CamusDBException(
             CamusDBErrorCodes.InvalidInternalOperation,
             $"Schema operation '{entry.Op}' does not target an extension")

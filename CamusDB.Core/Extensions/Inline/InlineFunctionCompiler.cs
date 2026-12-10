@@ -256,7 +256,8 @@ internal sealed class InlineFunctionCompiler : IDisposable
     /// <see cref="InlineTriggerWrapper"/>). The same limits, checks and errors as a function, with the
     /// word "Trigger" in the messages. The caller owns the returned context and unloads it.
     /// </summary>
-    public CompiledInlineFunction CompileTrigger(InlineTriggerSource source, CancellationToken cancellation)
+    /// <param name="calledStubs">When set, receives the names of the function stubs that the body uses.</param>
+    public CompiledInlineFunction CompileTrigger(InlineTriggerSource source, CancellationToken cancellation, ISet<string>? calledStubs = null)
     {
         CheckText("Trigger", source.Name, source.Source);
 
@@ -273,6 +274,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             CheckWrapper = wrapper,
             FinalWrapper = wrapper,
             ParameterNames = [],
+            CalledStubs = calledStubs,
         }, cancellation);
     }
 
@@ -547,6 +549,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             throw Refused(plan, report.Findings);
 
         plan.References?.ReadSql(report.SqlTexts, cancellation);
+        plan.CalledStubs?.UnionWith(report.CalledStubs);
 
         // ── 3. Budget checks and the second compile ──────────────────────────────────────────────
 

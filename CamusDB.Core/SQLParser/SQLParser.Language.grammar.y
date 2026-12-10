@@ -1034,16 +1034,20 @@ drop_user_stmt : TDROP TUSER any_identifier { $$.n = new(NodeType.DropUser, $3.n
                | TDROP TUSER TIF TEXISTS any_identifier { $$.n = new(NodeType.DropUserIfExists, $5.n, null, null, null, null, null, null, null); }
                ;
 
-/* Scope kind carried in yytext; extendedOne holds the object identifier node (db name, or dotted
-   db.table for the table form), null for the global *.* form. */
+/* Scope kind carried in yytext; extendedOne holds the object identifier node (db name, dotted
+   db.table for the table form, or the name of a routine with or without its database), null for the
+   global *.* form. */
 grant_stmt : TGRANT privilege_list TON TMULT TDOT TMULT TTO any_identifier { $$.n = new(NodeType.Grant, $2.n, $8.n, null, null, null, null, null, "global"); }
            | TGRANT privilege_list TON any_identifier TDOT TMULT TTO any_identifier { $$.n = new(NodeType.Grant, $2.n, $8.n, $4.n, null, null, null, null, "database"); }
            | TGRANT privilege_list TON any_identifier TTO any_identifier { $$.n = new(NodeType.Grant, $2.n, $6.n, $4.n, null, null, null, null, "table"); }
+           /* EXTENSION, FUNCTION or PROCEDURE, which are not keywords: the action checks the word. */
+           | TGRANT privilege_list TON TIDENTIFIER any_identifier TTO any_identifier { $$.n = new(NodeType.Grant, $2.n, $7.n, $5.n, null, null, null, null, GrantRoutineWord($4.s)); }
            ;
 
 revoke_stmt : TREVOKE privilege_list TON TMULT TDOT TMULT TFROM any_identifier { $$.n = new(NodeType.Revoke, $2.n, $8.n, null, null, null, null, null, "global"); }
             | TREVOKE privilege_list TON any_identifier TDOT TMULT TFROM any_identifier { $$.n = new(NodeType.Revoke, $2.n, $8.n, $4.n, null, null, null, null, "database"); }
             | TREVOKE privilege_list TON any_identifier TFROM any_identifier { $$.n = new(NodeType.Revoke, $2.n, $6.n, $4.n, null, null, null, null, "table"); }
+            | TREVOKE privilege_list TON TIDENTIFIER any_identifier TFROM any_identifier { $$.n = new(NodeType.Revoke, $2.n, $7.n, $5.n, null, null, null, null, GrantRoutineWord($4.s)); }
             ;
 
 privilege_list : privilege_list TCOMMA privilege { $$.n = new(NodeType.GrantPrivilegeList, $1.n, $3.n, null, null, null, null, null, null); }

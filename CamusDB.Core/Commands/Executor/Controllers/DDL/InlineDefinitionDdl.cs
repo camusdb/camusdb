@@ -179,6 +179,27 @@ internal sealed class InlineDefinitionDdl
     }
 
     /// <summary>
+    /// Runs <paramref name="change"/>, the schema change of <c>OWNER TO</c>, under the owner fence of the routine,
+    /// so that no grant of the former owner commits after it. In a DDL transaction the fence is a part of
+    /// <paramref name="ticket"/>'s transaction. With no auth service, or for a routine that does not exist, it
+    /// runs the change only: there is nobody to fence, or the change refuses the statement.
+    /// </summary>
+    public async Task ChangeOwnerAsync(
+        DatabaseDescriptor database, ExecutableRoutine? routine, string? newOwnerId, Models.Tickets.ExecuteSQLTicket ticket, Func<Task> change)
+    {
+        if (authService is null || routine is null)
+        {
+            await change().ConfigureAwait(false);
+            return;
+        }
+
+        Transactions.KvTransaction? transaction =
+            Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database) is not null ? ticket.TxnState : null;
+
+        await authService.ChangeRoutineOwnerAsync(routine.Value.ToScope(database), newOwnerId, transaction, change).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Runs a proposal under the database's DDL semaphore, as the table DDL does, so the dependency
     /// check of a drop or a replace and a concurrent <c>CREATE TABLE</c>, <c>CREATE VIEW</c> or
     /// <c>CREATE PROCEDURE</c> that calls the function are not built against the same schema.

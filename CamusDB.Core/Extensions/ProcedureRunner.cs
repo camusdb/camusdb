@@ -7,6 +7,7 @@
 
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.Core.CommandsExecutor.Controllers.Auth;
 using CamusDB.Core.CommandsExecutor.Controllers.DML;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -25,9 +26,10 @@ namespace CamusDB.Core.Extensions;
 ///
 /// <para><b>Privileges.</b> This is the only place that runs a procedure, and the privilege check is here,
 /// after the name is resolved and before an argument is evaluated. The statement gate runs before the
-/// database is open and cannot tell the two kinds apart. A procedure of an extension needs a superuser. An
-/// inline procedure needs its owner or a superuser. See
-/// <see cref="CamusDB.Core.CommandsExecutor.Controllers.Auth.StatementAuthorizer"/>.</para>
+/// database is open and cannot tell the two kinds apart. The caller needs the <c>EXECUTE</c> privilege: on
+/// the procedure for an inline one, and on the extension for a procedure of an extension. A user has it from a
+/// grant, as the owner of an inline procedure, or as a superuser. See
+/// <see cref="RoutineAuthorization"/>.</para>
 ///
 /// <para><b>Arguments</b> are evaluated like the arguments of a function call in a FROM-less SELECT:
 /// against no row, with the statement's parameters, so <c>CALL p(@x, 1 + 2, now())</c> works. The count is
@@ -41,11 +43,12 @@ namespace CamusDB.Core.Extensions;
 /// <see cref="CamusDBErrorCodes.ProcedureFailed"/>; the transport then rolls the transaction back. A
 /// <see cref="CamusDBException"/> raised by the procedure's own SQL keeps its code.</para>
 ///
-/// <para><b>Whose rights.</b> The SQL of an extension's procedure runs with the rights of the caller, a
-/// superuser. The SQL of an inline procedure runs with the rights of its owner, for every caller: the body is
+/// <para><b>Whose rights.</b> The SQL of an extension's procedure runs with the rights of the caller, so a
+/// grant of <c>EXECUTE</c> on the extension gives the caller no right on a table. The SQL of an inline procedure runs with the rights of its owner, for every caller: the body is
 /// text that a user wrote, and a superuser who calls it must not lend it superuser rights. An owner that no
 /// longer exists fails the <c>CALL</c> with <see cref="CamusDBErrorCodes.ProcedureOwnerMissing"/>, and the
-/// rights never fall back to the caller's. A procedure with no owner, created while authentication was off,
+/// rights never fall back to the caller's. The owner also needs <c>EXECUTE</c> on the inline functions that
+/// the body calls as methods, at each call, as the owner of a view does. A procedure with no owner, created while authentication was off,
 /// gets a session that refuses each statement; the body itself still runs. Without an auth service or a
 /// principal there are no rights to switch between, and the statement's own session is used.</para>
 ///
@@ -61,7 +64,6 @@ internal static class ProcedureRunner
 {
     public static async Task<int> CallAsync(
         CommandExecutor executor,
-        CommandsExecutor.Controllers.Auth.StatementAuthorizer authorizer,
         DatabaseDescriptor database,
         ExecuteSQLTicket ticket,
         NodeAst ast)
@@ -72,7 +74,7 @@ internal static class ProcedureRunner
         if (database.Schema.ProcedureCatalog is { } procedures &&
             procedures.TryCapture(name, executor.ExtensionScopes.InlineFunctions, database.Name, out InlineProcedureCapture? inline))
         {
-            authorizer.RequireProcedureOwnership(database, inline.Record, ticket, "call");
+            RoutineAuthorization.RequireProcedure(database, inline.Record, ticket.Principal);
             return await CallInlineAsync(executor, database, ticket, procedures, inline, arguments).ConfigureAwait(false);
         }
 
@@ -83,7 +85,7 @@ internal static class ProcedureRunner
                 CamusDBErrorCodes.ProcedureNotFound,
                 $"Database '{database.Name}' has no procedure '{name}': no CREATE PROCEDURE defined it, and no installed extension does");
 
-        authorizer.RequireExtensionProcedureCall(ticket, procedure.Name);
+        RequireExtensionProcedure(database, procedure, ticket.Principal);
 
         if (arguments.Length < procedure.MinArguments || arguments.Length > procedure.MaxArguments)
             throw new CamusDBException(
@@ -102,6 +104,21 @@ internal static class ProcedureRunner
         await RunAsync(procedure.Name, () => procedure.Instance.ExecuteAsync(context), session).ConfigureAwait(false);
 
         return AffectedRows(session);
+    }
+
+    /// <summary>
+    /// Requires <c>EXECUTE</c> on the extension that defines <paramref name="procedure"/>. The record of the
+    /// extension is read again after the name resolved, so a <c>DROP EXTENSION</c> can apply in between. The
+    /// call is then refused as a call of a procedure that does not exist.
+    /// </summary>
+    private static void RequireExtensionProcedure(DatabaseDescriptor database, ExtensionProcedure procedure, Principal? caller)
+    {
+        if (!database.Schema.Extensions.TryGetValue(procedure.Source.Name, out ExtensionDefinition? extension))
+            throw new CamusDBException(
+                CamusDBErrorCodes.ProcedureNotFound,
+                $"Database '{database.Name}' has no procedure '{procedure.Name}': its extension '{procedure.Source.Name}' was dropped");
+
+        RoutineAuthorization.RequireExtensionMember(database, extension, ExtensionMemberKind.Procedure, procedure.Name, caller);
     }
 
     private static async Task<int> CallInlineAsync(
@@ -146,16 +163,23 @@ internal static class ProcedureRunner
             return new ExtensionSqlSession(executor, database.Name, ticket.TxnState, ticket.Principal);
 
         if (procedure.OwnerId is not { Length: > 0 } ownerId)
+        {
+            // Before the body runs: its direct calls of functions need no session.
+            RoutineAuthorization.RequirePublicCalls(database, procedure);
+
             return ExtensionSqlSession.Refusing(
                 executor, database.Name, ticket.TxnState, CamusDBErrorCodes.ProcedureOwnerMissing,
                 $"Procedure '{procedure.Name}' has no owner, because it was created while authentication was off, so its SQL has no rights " +
                 $"to run with; a superuser gives it an owner with ALTER PROCEDURE {procedure.Name} OWNER TO a user who may run its SQL");
+        }
 
         Principal owner = await resolve(procedure.Owner ?? "", ownerId).ConfigureAwait(false)
             ?? throw new CamusDBException(
                 CamusDBErrorCodes.ProcedureOwnerMissing,
                 $"Procedure '{procedure.Name}' runs its SQL as its owner '{procedure.Owner}', who no longer exists; " +
                 $"a superuser gives it a new owner with ALTER PROCEDURE {procedure.Name} OWNER TO a user who may run its SQL");
+
+        RoutineAuthorization.RequireFunctions(database, procedure.CalledFunctions, owner);
 
         return new ExtensionSqlSession(executor, database.Name, ticket.TxnState, owner);
     }

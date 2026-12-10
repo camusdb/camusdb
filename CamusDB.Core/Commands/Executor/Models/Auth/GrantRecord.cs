@@ -9,7 +9,8 @@ namespace CamusDB.Core.CommandsExecutor.Models;
 
 /// <summary>
 /// One (user, scope) → privilege-mask grant, persisted under
-/// <c>_system/auth/grant:{normalizedUser}/{scopeKey}</c>. A repeated <c>GRANT</c> on the same scope
+/// <c>_system/auth/grant:{normalizedUser}:{scopeKey}</c>, or under <c>_system/auth/execgrant:</c> when the
+/// scope is a routine. A repeated <c>GRANT</c> on the same scope
 /// unions into <see cref="Privileges"/> and overwrites this record; <c>REVOKE</c> subtracts and
 /// deletes the record when the mask reaches <see cref="Privilege.None"/>.
 ///

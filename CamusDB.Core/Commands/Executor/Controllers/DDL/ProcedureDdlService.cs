@@ -91,6 +91,9 @@ internal sealed class ProcedureDdlService
 
             references.WriteTo(procedure);
 
+            // A call makes this check again for the owner. Here it gives the author the error at once.
+            Auth.RoutineAuthorization.RequireFunctions(database, procedure.CalledFunctions, ticket.Principal);
+
             await catalogs.CreateOrReplaceProcedureAsync(
                 database,
                 procedure,
@@ -150,13 +153,16 @@ internal sealed class ProcedureDdlService
         (string owner, string? ownerId) = await inlineDdl.ResolveNewOwnerAsync(newOwnerName, "procedure").ConfigureAwait(false);
         HLCTimestamp now = inlineDdl.Now();
 
-        await InlineDefinitionDdl.InDdlGateAsync(database, () => catalogs.SetProcedureOwnerAsync(
-            database, name, owner, ownerId, now,
-            existing =>
-            {
-                authorizer.RequireProcedureOwnership(database, existing, ticket, "change the owner of");
-                authorizer.RequireMayActAsNewOwner(ownerId, ticket, existing.Name);
-            })).ConfigureAwait(false);
+        ExecutableRoutine? routine = ExecutableRoutine.Find(database.Schema, GrantScopeKind.Procedure, name);
+
+        await inlineDdl.ChangeOwnerAsync(database, routine, ownerId, ticket, () =>
+            InlineDefinitionDdl.InDdlGateAsync(database, () => catalogs.SetProcedureOwnerAsync(
+                database, name, owner, ownerId, now,
+                existing =>
+                {
+                    authorizer.RequireProcedureOwnership(database, existing, ticket, "change the owner of");
+                    authorizer.RequireMayActAsNewOwner(ownerId, ticket, existing.Name);
+                }))).ConfigureAwait(false);
     }
 
     /// <summary>

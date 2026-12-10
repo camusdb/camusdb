@@ -1112,9 +1112,9 @@ internal sealed class SchemaQuerier
     /// Returns one row per stored grant for <paramref name="user"/>: the display object
     /// (<c>*.*</c> / <c>db.*</c> / <c>db.table</c>) and the comma-joined privilege names. These are the
     /// grants as stored, not the effective (broader-scope-expanded) set. A user with no grants yields
-    /// no rows.
+    /// no rows. A grant that <paramref name="isDroppedRoutine"/> selects shows <see cref="DroppedRoutinePrivileges"/>.
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowGrants(string user, IReadOnlyList<GrantRecord> grants)
+    internal async IAsyncEnumerable<QueryResultRow> ShowGrants(string user, IReadOnlyList<GrantRecord> grants, Func<GrantRecord, bool>? isDroppedRoutine = null)
     {
         await Task.CompletedTask;
 
@@ -1124,7 +1124,37 @@ internal sealed class SchemaQuerier
             {
                 { "user", new ColumnValue(ColumnType.String, user) },
                 { "object", new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
+                { "privileges", new ColumnValue(ColumnType.String, PrivilegesText(grant, isDroppedRoutine)) }
+            });
+        }
+    }
+
+    /// <summary>
+    /// What <c>SHOW GRANTS</c> shows as the privileges of a grant of <c>EXECUTE</c> on a routine that was dropped,
+    /// or dropped and created again. The grant gives nothing. <c>GRANT</c> does not accept this text, so a tool
+    /// that copies the grants back cannot give the access to a new routine of the same name by mistake.
+    /// <c>REVOKE EXECUTE ON ... FROM</c> the user removes it.
+    /// </summary>
+    internal const string DroppedRoutinePrivileges = "EXECUTE (routine dropped)";
+
+    private static string PrivilegesText(GrantRecord grant, Func<GrantRecord, bool>? isDroppedRoutine) =>
+        isDroppedRoutine is not null && isDroppedRoutine(grant) ? DroppedRoutinePrivileges : PrivilegeText.Format(grant.Privileges);
+
+    /// <summary>
+    /// Returns one row per routine of a database that every user may execute, for
+    /// <c>SHOW GRANTS FOR PUBLIC</c>, in the columns of <see cref="ShowGrants"/>.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowPublicGrants(IReadOnlyList<PublicExecuteGrant> grants)
+    {
+        await Task.CompletedTask;
+
+        foreach (PublicExecuteGrant grant in grants)
+        {
+            yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "user", new ColumnValue(ColumnType.String, ExecutableRoutine.Public) },
+                { "object", new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
+                { "privileges", new ColumnValue(ColumnType.String, grant.FunctionsOnly ? "EXECUTE (functions only)" : "EXECUTE") }
             });
         }
     }
@@ -1172,7 +1202,7 @@ internal sealed class SchemaQuerier
     /// <c>SHOW USERS</c> exists alongside this: an account's existence is that statement's subject, and
     /// a grant listing that invented a placeholder row for one would be lying about a grant.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowAllGrants(AuthCatalogSnapshot snapshot)
+    internal async IAsyncEnumerable<QueryResultRow> ShowAllGrants(AuthCatalogSnapshot snapshot, Func<GrantRecord, bool>? isDroppedRoutine = null)
     {
         await Task.CompletedTask;
 
@@ -1184,7 +1214,7 @@ internal sealed class SchemaQuerier
                 {
                     { "user",       new ColumnValue(ColumnType.String, grant.User) },
                     { "object",     new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                    { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
+                    { "privileges", new ColumnValue(ColumnType.String, PrivilegesText(grant, isDroppedRoutine)) }
                 });
             }
         }

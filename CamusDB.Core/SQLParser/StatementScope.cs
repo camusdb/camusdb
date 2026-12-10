@@ -57,6 +57,15 @@ public static class StatementScope
         NodeType.KillTransaction;
 
     /// <summary>
+    /// True for <c>GRANT</c> and <c>REVOKE</c> on an extension, a function or a procedure, the only statements of
+    /// <see cref="IsDatabaseScopedMutation"/> that use an explicit transaction which the client has open. The
+    /// form for <c>PUBLIC</c> changes the schema, so it is a part of that transaction, and each form can name a
+    /// function that the transaction created. A transport passes the open transaction, and begins none of its own.
+    /// </summary>
+    public static bool JoinsOpenTransaction(NodeAst ast) =>
+        ast.nodeType is NodeType.Grant or NodeType.Revoke && ast.yytext is "extension" or "function" or "procedure";
+
+    /// <summary>
     /// True for schema DDL: statements that change what objects a database contains, run inside their
     /// own DDL transaction, and return no rows.
     ///
@@ -115,6 +124,17 @@ public static class StatementScope
     /// it through. One list, one place — the same reason
     /// <see cref="IsDatabaseScopedMutation"/> exists for the no-rows entry points.</para>
     /// </summary>
+    /// <summary>
+    /// <see cref="IsServerLevelQuery(NodeType)"/> for a parsed statement, which a transport routes by. One form of
+    /// a server-level node is not: <c>SHOW GRANTS FOR PUBLIC</c> lists the routines of the context database, so it
+    /// reads that database, and in the transaction of the caller it sees what the transaction changed.
+    /// </summary>
+    public static bool IsServerLevelQuery(NodeAst ast) => IsServerLevelQuery(ast.nodeType) && !IsShowGrantsForPublic(ast);
+
+    /// <summary>True for <c>SHOW GRANTS FOR PUBLIC</c>, in any case of the name.</summary>
+    public static bool IsShowGrantsForPublic(NodeAst ast) =>
+        ast.nodeType == NodeType.ShowGrants && string.Equals(ast.leftAst?.yytext, "public", StringComparison.OrdinalIgnoreCase);
+
     public static bool IsServerLevelQuery(NodeType nodeType) => nodeType is
         NodeType.ShowDatabases or
         NodeType.ShowBranches or

@@ -54,6 +54,14 @@ internal sealed class InlineFunctionSymbolReport
 
     /// <summary>The SQL texts that the body gives to its session, each one time. Empty for a function, which has no session.</summary>
     public HashSet<string> SqlTexts { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The names of the generated function stubs that the body uses, as the compiler bound them: a call, a method
+    /// group and a call through <c>this</c>. A local or a parameter with the name of a function is not one. The
+    /// DDL of a trigger checks <c>EXECUTE</c> on exactly these functions, because the class of a trigger has a
+    /// stub for each function of the database.
+    /// </summary>
+    public HashSet<string> CalledStubs { get; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -994,6 +1002,12 @@ internal sealed class InlineFunctionSymbolChecker
             if (IsGenerated(method))
             {
                 CheckTypeArguments(method.ContainingType, where);
+
+                // A stub is an ordinary method of the class itself. The row accessors are in a nested class.
+                if (method.MethodKind == MethodKind.Ordinary &&
+                    SymbolEqualityComparer.Default.Equals(method.ContainingType?.OriginalDefinition, wrapper.OriginalDefinition))
+                    report.CalledStubs.Add(method.Name);
+
                 return;
             }
 

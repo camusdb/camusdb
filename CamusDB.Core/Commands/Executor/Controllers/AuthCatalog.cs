@@ -79,7 +79,22 @@ public sealed class AuthCatalog
     
     private string GrantKeyPrefix => $"{keyPrefix}auth/grant:";
     
-    private string GrantKey(string normalizedUser, string scopeKey) => $"{keyPrefix}auth/grant:{normalizedUser}:{scopeKey}";
+    /// <summary>
+    /// The prefix of the grants whose scope is a routine. A prefix of its own, because a node on an older
+    /// build reads every key under <see cref="GrantKeyPrefix"/> and fails on a scope kind it does not know,
+    /// which would leave it with no users. It does not read this prefix.
+    /// </summary>
+    private string RoutineGrantKeyPrefix => $"{keyPrefix}auth/execgrant:";
+
+    /// <summary>
+    /// The owner fence of an inline function or an inline procedure: the id of the owner that the last
+    /// <c>OWNER TO</c> set. See <see cref="ChangeRoutineOwnerAsync"/>. The load of the catalog does not read this
+    /// prefix.
+    /// </summary>
+    private string RoutineOwnerKey(GrantScope scope) => $"{keyPrefix}auth/execowner:{scope.ScopeKey()}";
+
+    private string GrantKey(string normalizedUser, GrantScope scope) =>
+        $"{(GrantScope.IsRoutine(scope.Kind) ? RoutineGrantKeyPrefix : GrantKeyPrefix)}{normalizedUser}:{scope.ScopeKey()}";
     
     private string SessionKeyPrefix => $"{keyPrefix}auth/session:";
     
@@ -208,7 +223,7 @@ public sealed class AuthCatalog
                 UserRecord user = MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.UserRecord);
                 users[Normalize(user.Name)] = user;
             }
-            else if (key.StartsWith(GrantKeyPrefix, StringComparison.Ordinal))
+            else if (key.StartsWith(GrantKeyPrefix, StringComparison.Ordinal) || key.StartsWith(RoutineGrantKeyPrefix, StringComparison.Ordinal))
             {
                 GrantRecord grant = MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.GrantRecord);
                 string normalizedUser = Normalize(grant.User);
@@ -819,7 +834,12 @@ public sealed class AuthCatalog
     /// every grant change takes, so no concurrent <c>GRANT</c> or <c>REVOKE</c> for this user can
     /// change them before the read.</para>
     /// </summary>
-    public async Task<RevokeShortfall?> GrantAsync(string user, GrantScope scope, Privilege privileges, bool revoke)
+    /// <param name="ownerId">
+    /// For a change that the owner of a routine makes: the id of that owner. The transaction then locks the owner
+    /// fence of the routine first, and refuses the change when an <c>OWNER TO</c> gave the routine to another
+    /// user. Null for a superuser.
+    /// </param>
+    public async Task<RevokeShortfall?> GrantAsync(string user, GrantScope scope, Privilege privileges, bool revoke, string? ownerId = null)
     {
         ArgumentNullException.ThrowIfNull(scope);
         string normalized = Normalize(user);
@@ -837,6 +857,10 @@ public sealed class AuthCatalog
 
             await RunInTransactionAsync(async tx =>
             {
+                // The fence first: a transaction that waits for it holds no other lock of this catalog.
+                if (ownerId is not null && GrantScope.IsRoutine(scope.Kind))
+                    await RequireOwnerAsync(tx, scope, ownerId).ConfigureAwait(false);
+
                 // Fixed lock order (user key, then grant key) avoids reverse-order deadlock. Both records
                 // are read UNDER their locks, so the new mask/epoch derive from authoritative values —
                 // two concurrent grants cannot lose an update, and a dropped user is not resurrected.
@@ -846,7 +870,7 @@ public sealed class AuthCatalog
 
                 UserRecord lockedUser = MetaJsonSerializer.Deserialize(userCurrent, MetaJsonContext.Default.UserRecord);
 
-                byte[]? grantCurrent = await LockAndReadAsync(tx, GrantKey(normalized, scopeKey)).ConfigureAwait(false);
+                byte[]? grantCurrent = await LockAndReadAsync(tx, GrantKey(normalized, scope)).ConfigureAwait(false);
                 Privilege currentMask = grantCurrent is null
                     ? Privilege.None
                     : MetaJsonSerializer.Deserialize(grantCurrent, MetaJsonContext.Default.GrantRecord).Privileges;
@@ -880,7 +904,7 @@ public sealed class AuthCatalog
 
                 if (newMask == Privilege.None)
                 {
-                    await DeleteKeyLockedAsync(tx, GrantKey(normalized, scopeKey)).ConfigureAwait(false);
+                    await DeleteKeyLockedAsync(tx, GrantKey(normalized, scope)).ConfigureAwait(false);
                     grantDeleted = true;
                 }
                 else
@@ -891,7 +915,7 @@ public sealed class AuthCatalog
                     
                     await SetKeyLockedAsync(
                         tx, 
-                        GrantKey(normalized, scopeKey),
+                        GrantKey(normalized, scope),
                         MetaJsonSerializer.Serialize(updatedGrant, MetaJsonContext.Default.GrantRecord), 
                         ifAbsent: false
                     ).ConfigureAwait(false);
@@ -922,7 +946,7 @@ public sealed class AuthCatalog
     /// <summary>
     /// Reads the user's grants at the scopes broader than <paramref name="scope"/> that cover it, and
     /// returns those that give some of <paramref name="privileges"/>: the database grant first, then
-    /// the global grant. A global scope has no broader scope.
+    /// the global grant. A global scope has no broader scope, and neither has a routine.
     ///
     /// <para>The caller holds the lock on the user key. Every grant change takes that lock first, so
     /// the keys read here cannot change under the caller, and taking their locks after the user lock
@@ -935,14 +959,17 @@ public sealed class AuthCatalog
     {
         List<GrantRecord> broader = [];
 
+        if (GrantScope.IsRoutine(scope.Kind))
+            return broader;
+
         if (scope.Kind == GrantScopeKind.Table)
         {
             GrantScope database = new() { Kind = GrantScopeKind.Database, DatabaseId = scope.DatabaseId };
-            await AddIfItGivesAsync(GrantKey(normalizedUser, database.ScopeKey())).ConfigureAwait(false);
+            await AddIfItGivesAsync(GrantKey(normalizedUser, database)).ConfigureAwait(false);
         }
 
         if (scope.Kind != GrantScopeKind.Global)
-            await AddIfItGivesAsync(GrantKey(normalizedUser, new GrantScope { Kind = GrantScopeKind.Global }.ScopeKey())).ConfigureAwait(false);
+            await AddIfItGivesAsync(GrantKey(normalizedUser, new GrantScope { Kind = GrantScopeKind.Global })).ConfigureAwait(false);
 
         return broader;
 
@@ -1210,7 +1237,7 @@ public sealed class AuthCatalog
     {
         ArgumentNullException.ThrowIfNull(grant);
 
-        string key = GrantKey(Normalize(grant.User), grant.Scope.ScopeKey());
+        string key = GrantKey(Normalize(grant.User), grant.Scope);
 
         await writeSem.WaitAsync().ConfigureAwait(false);
         
@@ -1285,6 +1312,7 @@ public sealed class AuthCatalog
     private async Task<List<string>> ScanUserGrantKeysAsync(KvTransaction tx, string normalizedUser)
     {
         string prefix = $"{GrantKeyPrefix}{normalizedUser}:";
+        string routinePrefix = $"{RoutineGrantKeyPrefix}{normalizedUser}:";
         List<string> keys = [];
 
         ConfiguredCancelableAsyncEnumerable<(string Key, ReadOnlyKeyValueEntry Entry)> cursor = kahuna.LocateAndScanRange(
@@ -1302,7 +1330,7 @@ public sealed class AuthCatalog
 
         await foreach ((string key, ReadOnlyKeyValueEntry entry) in cursor)
         {
-            if (entry.Value is not null && key.StartsWith(prefix, StringComparison.Ordinal))
+            if (entry.Value is not null && (key.StartsWith(prefix, StringComparison.Ordinal) || key.StartsWith(routinePrefix, StringComparison.Ordinal)))
                 keys.Add(key);
         }
 
@@ -1418,6 +1446,57 @@ public sealed class AuthCatalog
     /// operation id. Every user and grant change takes the generation key's lock, so two concurrent
     /// account statements depend on this wait.
     /// </summary>
+    /// <summary>
+    /// Runs <paramref name="change"/>, the schema change of <c>OWNER TO</c> on the routine of <paramref name="scope"/>,
+    /// while it holds the owner fence of the routine, and writes <paramref name="newOwnerId"/> to the fence in the
+    /// same transaction.
+    ///
+    /// <para><b>Why.</b> The owner of a routine may grant <c>EXECUTE</c> on it, and the grant is a record of this
+    /// catalog. The owner is a field of the schema record. A grant checks the owner and then commits here, so
+    /// without the fence a grant from the former owner can commit after the transfer, and after a <c>REVOKE</c>
+    /// of the new owner. With the fence, the grant locks it in its own transaction: it commits before the
+    /// transfer, which keeps grants, or it reads the new owner and fails.</para>
+    ///
+    /// <para>In <paramref name="transaction"/>, a DDL transaction, the fence is a write of that transaction. It
+    /// commits or rolls back with the transaction, and a grant of the owner waits for it until then.</para>
+    ///
+    /// <para>If the schema change commits and the fence write does not, the fence keeps the former owner. Then
+    /// neither owner may grant until <c>OWNER TO</c> runs again. A superuser may.</para>
+    /// </summary>
+    internal async Task ChangeRoutineOwnerAsync(GrantScope scope, string? newOwnerId, KvTransaction? transaction, Func<Task> change)
+    {
+        string key = RoutineOwnerKey(scope);
+        byte[] value = System.Text.Encoding.UTF8.GetBytes(newOwnerId ?? "");
+
+        async Task FenceAsync(KvTransaction tx)
+        {
+            await AcquireKeyLock(tx, key).ConfigureAwait(false);
+            await change().ConfigureAwait(false);
+            await SetKeyLockedAsync(tx, key, value, ifAbsent: false).ConfigureAwait(false);
+        }
+
+        if (transaction is not null)
+            await FenceAsync(transaction).ConfigureAwait(false);
+        else
+            await RunInTransactionAsync(FenceAsync).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Locks the owner fence of the routine of <paramref name="scope"/> and refuses when an <c>OWNER TO</c> set
+    /// another owner than <paramref name="ownerId"/>. No fence means that no <c>OWNER TO</c> ran: the check of the
+    /// schema record, made before, holds.
+    /// </summary>
+    private async Task RequireOwnerAsync(KvTransaction tx, GrantScope scope, string ownerId)
+    {
+        byte[]? fence = await LockAndReadAsync(tx, RoutineOwnerKey(scope)).ConfigureAwait(false);
+
+        if (fence is not null && !string.Equals(System.Text.Encoding.UTF8.GetString(fence), ownerId, StringComparison.Ordinal))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InsufficientPrivilege,
+                $"The owner of {scope.DisplayObject()} changed while the statement ran. " +
+                "Only a superuser or the owner may grant or revoke EXECUTE on it");
+    }
+
     private Task AcquireKeyLock(KvTransaction tx, string key) =>
         CatalogKeyLock.AcquireExclusiveAsync(kahuna, tx, key, MaxRetries, "auth");
 }

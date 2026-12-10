@@ -107,6 +107,23 @@ internal partial class sqlParser
     private static CamusDBException UnsupportedStatement(string words) =>
         new(CamusDBErrorCodes.SqlSyntaxError, words.ToUpperInvariant() + " is not a supported statement");
 
+    /// <summary>
+    /// The kind of the object in <c>GRANT ... ON EXTENSION | FUNCTION | PROCEDURE name</c>, in lower case. The
+    /// three words are plain identifiers, so they stay usable as table names, and any word in that position
+    /// reaches this action. A word that PostgreSQL accepts there, such as TABLE or SCHEMA, gets the forms that
+    /// CamusDB has.
+    /// </summary>
+    private static string GrantRoutineWord(string? word) => word?.ToLowerInvariant() switch
+    {
+        "extension" => "extension",
+        "function" => "function",
+        "procedure" => "procedure",
+        _ => throw new CamusDBException(
+            CamusDBErrorCodes.SqlSyntaxError,
+            $"GRANT and REVOKE do not accept '{word}' after ON; the objects are *.*, <database>.*, <database>.<table>, " +
+            "EXTENSION <name>, FUNCTION <name> and PROCEDURE <name>")
+    };
+
     private const string FlushGuidance = "Expected: FLUSH PRIVILEGES or FLUSH SESSIONS";
 
     private const string CancelGuidance = "Expected: CANCEL QUERY '<query_id>'";

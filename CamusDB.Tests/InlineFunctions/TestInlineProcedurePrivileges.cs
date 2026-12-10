@@ -25,7 +25,7 @@ namespace CamusDB.Tests.InlineFunctions;
 /// <summary>
 /// Who can define, change and call an inline procedure, and whose rights its SQL runs with, with
 /// authentication on. <c>CREATE PROCEDURE</c> needs the <c>CREATE</c> privilege. The owner and superusers
-/// replace, drop and call it. The SQL of the body has the owner's rights for every caller, so a superuser's
+/// replace, drop and call it, and <c>GRANT EXECUTE</c> lets another user call it. The SQL of the body has the owner's rights for every caller, so a superuser's
 /// call lends the body nothing. <c>OWNER TO</c> another user needs a superuser, because the body then runs
 /// with the rights of that user. An owner who is gone fails the call closed.
 /// </summary>
@@ -349,7 +349,7 @@ internal sealed class TestInlineProcedurePrivileges : ExtensionTestBase
     }
 
     [Test]
-    public async Task AProcedureOfAnExtension_StillNeedsASuperuser()
+    public async Task AProcedureOfAnExtension_NeedsAGrantOnTheExtension()
     {
         (CommandExecutor ex, string db, Principal root) = await Start(WithExtensions("Fixture.Good"));
         await Ddl(ex, db, "CREATE EXTENSION good", root);
@@ -357,8 +357,12 @@ internal sealed class TestInlineProcedurePrivileges : ExtensionTestBase
 
         CamusDBException refused = Fails(() => Dml(ex, db, "CALL fx_noop()", author));
         Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code);
-        StringAssert.Contains("superuser", refused.Message);
+        StringAssert.Contains("extension", refused.Message);
+        StringAssert.Contains(".good'", refused.Message);
         await Dml(ex, db, "CALL fx_noop()", root);
+
+        await ServerDdl(ex, $"GRANT EXECUTE ON EXTENSION {db}.good TO author", root);
+        await Dml(ex, db, "CALL fx_noop()", await Login(ex, "author"));
     }
 
     [Test]

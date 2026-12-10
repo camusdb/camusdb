@@ -13,7 +13,8 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// <summary>
 /// Applies the committed deltas that add, replace, remove and give away an inline SQL function
 /// (<see cref="SchemaOp.CreateFunction"/>, <see cref="SchemaOp.ReplaceFunction"/>,
-/// <see cref="SchemaOp.DropFunction"/>, <see cref="SchemaOp.SetFunctionOwner"/>).
+/// <see cref="SchemaOp.DropFunction"/>, <see cref="SchemaOp.SetFunctionOwner"/>,
+/// <see cref="SchemaOp.SetFunctionPublicExecute"/>).
 ///
 /// <para><b>Metadata only, and never the compiler.</b> The apply runs inside the commit pipeline of
 /// the schema partition, so it only swaps records. The proposer compiled the body before it proposed;
@@ -84,7 +85,16 @@ internal static class InlineFunctionDeltaApplier
             existing.CreatedAt != payload.CreatedAt || WasOwnerSet(existing, payload))
             return null;
 
-        Publish(schema, existing.Name, WithOwner(existing, payload), toVersion);
+        Publish(schema, existing.Name, existing.WithOwner(payload.Owner, payload.OwnerId, payload.UpdatedAt), toVersion);
+        return null;
+    }
+
+    internal static TableSchema? ApplySetPublicExecute(Schema schema, SchemaSetPublicExecutePayload payload, long toVersion)
+    {
+        if (!schema.Functions.TryGetValue(payload.Name, out InlineFunctionDefinition? existing) || WasSetPublicExecuteApplied(schema, payload))
+            return null;
+
+        Publish(schema, existing.Name, existing.WithPublicExecute(payload.PublicExecute, payload.UpdatedAt), toVersion);
         return null;
     }
 
@@ -113,6 +123,11 @@ internal static class InlineFunctionDeltaApplier
         || existing.CreatedAt != payload.CreatedAt
         || WasOwnerSet(existing, payload);
 
+    internal static bool WasSetPublicExecuteApplied(Schema schema, SchemaSetPublicExecutePayload payload) =>
+        !schema.Functions.TryGetValue(payload.Name, out InlineFunctionDefinition? existing)
+        || existing.CreatedAt != payload.CreatedAt
+        || (existing.UpdatedAt == payload.UpdatedAt && existing.PublicExecute == payload.PublicExecute);
+
     /// <summary>The function a function delta targets, for the checkpoint that persists its key.</summary>
     internal static string GetFunctionName(SchemaChangeLogEntry entry) => entry.Op switch
     {
@@ -120,14 +135,16 @@ internal static class InlineFunctionDeltaApplier
             SchemaDeltaApplier.DecodePayload<SchemaFunctionPayload>(entry).Function?.Name ?? "",
         SchemaOp.DropFunction => SchemaDeltaApplier.DecodePayload<SchemaDropFunctionPayload>(entry).FunctionName,
         SchemaOp.SetFunctionOwner => SchemaDeltaApplier.DecodePayload<SchemaSetFunctionOwnerPayload>(entry).FunctionName,
+        SchemaOp.SetFunctionPublicExecute => SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry).Name,
         _ => throw new CamusDBException(
             CamusDBErrorCodes.InvalidInternalOperation,
             $"Schema operation '{entry.Op}' does not target a function")
     };
 
-    /// <summary>True for the four operations this class applies.</summary>
+    /// <summary>True for the operations this class applies.</summary>
     internal static bool IsFunctionOp(SchemaOp op) =>
-        op is SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner;
+        op is SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner
+            or SchemaOp.SetFunctionPublicExecute;
 
     /// <summary>
     /// The installed extension that defines <paramref name="name"/> as a function, an aggregate or a
@@ -177,25 +194,6 @@ internal static class InlineFunctionDeltaApplier
         existing.UpdatedAt == payload.UpdatedAt
         && string.Equals(existing.OwnerId, payload.OwnerId, StringComparison.Ordinal)
         && string.Equals(existing.Owner, payload.Owner, StringComparison.Ordinal);
-
-    private static InlineFunctionDefinition WithOwner(InlineFunctionDefinition existing, SchemaSetFunctionOwnerPayload payload) => new()
-    {
-        Name = existing.Name,
-        Parameters = existing.Parameters,
-        ReturnType = existing.ReturnType,
-        ReturnElementType = existing.ReturnElementType,
-        NullInput = existing.NullInput,
-        Language = existing.Language,
-        Source = existing.Source,
-        SourceSha256 = existing.SourceSha256,
-        LanguageVersion = existing.LanguageVersion,
-        RuleRevision = existing.RuleRevision,
-        Owner = payload.Owner,
-        OwnerId = payload.OwnerId,
-        CreatedAt = existing.CreatedAt,
-        UpdatedAt = payload.UpdatedAt,
-        Generation = existing.Generation,
-    };
 
     private static InlineFunctionDefinition RequireRecord(SchemaFunctionPayload payload, string op) =>
         payload.Function is { Name.Length: > 0 } function

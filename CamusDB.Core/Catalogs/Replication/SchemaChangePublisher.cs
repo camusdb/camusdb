@@ -268,11 +268,16 @@ internal sealed class SchemaChangePublisher
     /// tables and can still land.</item>
     /// <item><see cref="SchemaOp.PublishChangeSet"/>: the success of <c>COMMIT</c> says that the schema
     /// changes are visible on every live node.</item>
+    /// <item>The three changes of what <c>PUBLIC</c> may execute: the success of <c>REVOKE EXECUTE … FROM PUBLIC</c>
+    /// says that no node lets a user without a grant call the routine. A call that reads no table, such as
+    /// <c>SELECT f(1)</c> or <c>CALL p()</c>, meets no table fence on a node that did not apply the entry, and
+    /// that node checks the old record.</item>
     /// </list>
     /// Every other entry keeps the quorum backstop: the next proposal waits for every live node anyway.
     /// </summary>
     private static bool RequiresEveryLiveNode(SchemaOp op) =>
-        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet;
+        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet
+            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute;
 
     /// <summary>
     /// What the post-commit gate of <paramref name="entry"/> asks of each node beside the applied version.

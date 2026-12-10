@@ -95,7 +95,8 @@ public sealed class ExecuteSQLController : CommandsController
         string Database,
         string Sql,
         Dictionary<string, ColumnValue>? Parameters,
-        NodeType RootType);
+        NodeType RootType,
+        bool ServerLevel);
 
     /// <summary>
     /// Resolves one request to the (database, sql, parameters, root node) it executes.
@@ -114,8 +115,9 @@ public sealed class ExecuteSQLController : CommandsController
                     "'positionalParameters' requires a 'statementId'; an inline request binds by name");
 
             string sql = request.Sql ?? "";
+            NodeAst ast = executor.ParseSql(sql);
             return new ResolvedSql(
-                request.DatabaseName ?? "", sql, request.Parameters, executor.ParseSql(sql).nodeType);
+                request.DatabaseName ?? "", sql, request.Parameters, ast.nodeType, StatementScope.IsServerLevelQuery(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -129,7 +131,8 @@ public sealed class ExecuteSQLController : CommandsController
             statement.Database,
             statement.Sql,
             PreparedStatementBinder.Bind(statement, request.PositionalParameters, static value => value),
-            statement.RootNodeType);
+            statement.RootNodeType,
+            statement.ServerLevel);
     }
 
     /// <summary>
@@ -233,7 +236,7 @@ public sealed class ExecuteSQLController : CommandsController
 
             // A server-level query reads the registry, the auth catalog or this process's own
             // state, so it needs neither a database context nor a transaction.
-            if (StatementScope.IsServerLevelQuery(resolved.RootType))
+            if (resolved.ServerLevel)
             {
                 QuerySchemaHolder schemaHolder = new();
                 ExecuteSQLTicket ticket = new(
@@ -472,7 +475,7 @@ public sealed class ExecuteSQLController : CommandsController
         {
             // A server-level query reads the registry, the auth catalog or this process's own
             // state, so it needs neither a database context nor a transaction.
-            if (StatementScope.IsServerLevelQuery(resolved.RootType))
+            if (resolved.ServerLevel)
             {
                 ExecuteSQLTicket ticket = new(
                     txnState: null!,
@@ -804,8 +807,10 @@ public sealed class ExecuteSQLController : CommandsController
 
             // Clients route no-rows statements to whichever endpoint they use for non-SELECT SQL,
             // so a database-scoped statement can arrive here as easily as at /execute-sql-ddl. It
-            // returns no descriptor, so it must bypass both the transaction and the commit below.
-            if (StatementScope.IsDatabaseScopedMutation(resolved.RootType))
+            // returns no descriptor, so it must bypass both the transaction and the commit below. A GRANT on
+            // a function, sent in an open transaction, takes the path of that transaction.
+            if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
+                && !(request.TxnIdPT > 0 && StatementScope.JoinsOpenTransaction(executor.ParseSql(resolved.Sql))))
             {
                 ExecuteSQLTicket dbScopedTicket = new(
                     txnState: null!,
@@ -967,8 +972,10 @@ public sealed class ExecuteSQLController : CommandsController
 
                 // Database-scoped statements need neither a context database nor a transaction:
                 // CommandExecutor handles them before databaseOpener.Open and returns no descriptor,
-                // so starting a transaction here would hand a null descriptor to the commit below.
-                if (!StatementScope.IsDatabaseScopedMutation(ast.nodeType))
+                // so starting a transaction here would hand a null descriptor to the commit below. A GRANT on
+                // a function resumes a transaction that is open, and starts none.
+                if (!StatementScope.IsDatabaseScopedMutation(ast.nodeType)
+                    || (request.TxnIdPT > 0 && StatementScope.JoinsOpenTransaction(ast)))
                 {
                     (CamusIsolationLevel? reqLevel3, CamusTransactionMode? reqMode3, KeyValueTransactionLocking? reqLocking3, TransactionPriority? reqPriority3) = ParseRequestLevelMode(request);
                     (newTransaction, txnState, statement) = await BeginOrResumeAsync(

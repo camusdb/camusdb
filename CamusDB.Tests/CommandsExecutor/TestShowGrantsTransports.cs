@@ -168,6 +168,72 @@ internal sealed class TestShowGrantsTransports : BaseTest
     }
 
     /// <summary>
+    /// <c>SHOW GRANTS FOR PUBLIC</c> reads the routines of the context database, so in a transaction it shows
+    /// what the transaction changed, on the buffered and the streaming endpoint. Another session does not
+    /// see that before the commit. A change for <c>PUBLIC</c> is also a statement of the transaction, so a
+    /// <c>SET TRANSACTION</c> after it is refused.
+    /// </summary>
+    [Test]
+    public async Task RestShowGrantsForPublic_ReadsTheTransactionOfTheCaller()
+    {
+        CamusDBOptions options = Options with { InlineFunctionsEnabled = true, TransactionalDdlEnabled = true };
+        CommandExecutor local = new(new CommandValidator(options), new CatalogsManager(logger), logger, options,
+            sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false);
+        HttpTransactionCoordinator localCoordinator = new(local);
+
+        try
+        {
+            string db = "gp" + Guid.NewGuid().ToString("n")[..8];
+            await local.CreateDatabase(new CreateDatabaseTicket(name: db, ifNotExists: false));
+            TrackDatabase(db, executor);
+            await local.ExecuteDDLSQL(new ExecuteSQLTicket(
+                txnState: null!, database: db, sql: "CREATE FUNCTION f() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$", parameters: null));
+
+            JsonResult begin = await new TransactionsController(local, localCoordinator, Logger, options)
+                { ControllerContext = Context(new { databaseName = db }) }.StartTransaction();
+            StartTransactionResponse started = (StartTransactionResponse)begin.Value!;
+            Assert.AreEqual("ok", started.Status, started.Message);
+
+            ExecuteNonSQLQueryResponse revoked = await NonQuery(InTransaction("REVOKE EXECUTE ON FUNCTION f FROM PUBLIC"));
+            Assert.AreEqual("ok", revoked.Status, revoked.Message);
+
+            ExecuteSQLQueryResponse inside = await Query(InTransaction("SHOW GRANTS FOR PUBLIC"));
+            Assert.AreEqual("ok", inside.Status, inside.Message);
+            Assert.AreEqual(0, inside.Total, "the writer sees its own revoke");
+
+            ExecuteSQLController stream = Controller(InTransaction("SHOW GRANTS FOR PUBLIC"));
+            await stream.ExecuteSQLQueryStream();
+            string body = ReadBody(stream);
+            StringAssert.Contains("\"status\":\"ok\"", body);
+            StringAssert.DoesNotContain($"FUNCTION {db}.f", body, "the streaming endpoint reads the same transaction");
+
+            ExecuteSQLQueryResponse outside = await Query(new { databaseName = db, sql = "SHOW GRANTS FOR PUBLIC" });
+            Assert.AreEqual("ok", outside.Status, outside.Message);
+            Assert.AreEqual($"FUNCTION {db}.f", CellOf(outside, 0, "object"), "another session sees the committed state");
+
+            ExecuteNonSQLQueryResponse set = await NonQuery(InTransaction("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"));
+            Assert.AreEqual("failed", set.Status);
+            StringAssert.Contains("must be the first statement", set.Message);
+
+            object InTransaction(string sql) =>
+                new { databaseName = db, txnIdPT = started.TxnIdPT, txnIdCounter = started.TxnIdCounter, sql };
+        }
+        finally
+        {
+            await local.DisposeAsync();
+        }
+
+        ExecuteSQLController Controller(object body) =>
+            new(local, localCoordinator, registry, Logger, options) { ControllerContext = Context(body) };
+
+        async Task<ExecuteSQLQueryResponse> Query(object body) =>
+            (ExecuteSQLQueryResponse)(await Controller(body).ExecuteSQLQuery()).Value!;
+
+        async Task<ExecuteNonSQLQueryResponse> NonQuery(object body) =>
+            (ExecuteNonSQLQueryResponse)(await Controller(body).ExecuteNonSQLQuery()).Value!;
+    }
+
+    /// <summary>
     /// Grants are server-level, so the statement must answer with no database in scope at all. This
     /// path returned <c>CADB0400 "DatabaseName is required"</c>: the same routing gap seen from the
     /// other side, where the autocommit begin refused the request before the statement ever ran.

@@ -63,6 +63,14 @@ public sealed class TestSchemaChangeLogEntryCodec
         Generation = 3,
     };
 
+    private static SchemaSetPublicExecutePayload PublicExecutePayload(string name) => new()
+    {
+        Name = name,
+        CreatedAt = new HLCTimestamp(1, 2, 3),
+        PublicExecute = true,
+        UpdatedAt = new HLCTimestamp(4, 5, 6),
+    };
+
     private static InlineProcedureDefinition ProcedureRecord() => new()
     {
         Name = "transfer",
@@ -243,6 +251,9 @@ public sealed class TestSchemaChangeLogEntryCodec
             OwnerId = "u-7",
             UpdatedAt = new HLCTimestamp(4, 5, 6),
         });
+        yield return (SchemaOp.SetExtensionPublicExecute, PublicExecutePayload("geo"));
+        yield return (SchemaOp.SetFunctionPublicExecute, PublicExecutePayload("slugify"));
+        yield return (SchemaOp.SetProcedurePublicExecute, PublicExecutePayload("transfer"));
         yield return (SchemaOp.PendingChangeSet, new SchemaChangeSetPayload
         {
             ChangeSetId = "c1",

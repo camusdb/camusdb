@@ -367,6 +367,32 @@ public enum SchemaOp
     /// Give an inline procedure to another owner (payload: <c>SchemaSetProcedureOwnerPayload</c>), from
     /// <c>ALTER PROCEDURE ... OWNER TO</c>. It also changes whose rights the SQL of the body runs with.
     /// </summary>
-    SetProcedureOwner = 45
+    SetProcedureOwner = 45,
+
+    /// <summary>
+    /// Change whether every user may execute the members of an installed extension (payload:
+    /// <c>SchemaSetPublicExecutePayload</c>), from <c>GRANT</c> or <c>REVOKE EXECUTE ON EXTENSION ...
+    /// PUBLIC</c>. Changes who may call the extension, and nothing about what it computes.
+    ///
+    /// <para>A separate op, not a field of <see cref="UpdateExtension"/>: a node on an older build does not
+    /// know the field, and would apply the update and go on to let every user call the function. It stops at
+    /// this op with "Unknown schema operation" instead. The same holds for
+    /// <see cref="SetFunctionPublicExecute"/> and <see cref="SetProcedurePublicExecute"/>.</para>
+    /// </summary>
+    SetExtensionPublicExecute = 46,
+
+    /// <summary>
+    /// Change whether every user may call an inline function (payload:
+    /// <c>SchemaSetPublicExecutePayload</c>), from <c>GRANT</c> or <c>REVOKE EXECUTE ON FUNCTION ...
+    /// PUBLIC</c>.
+    /// </summary>
+    SetFunctionPublicExecute = 47,
+
+    /// <summary>
+    /// Change whether every user may call an inline procedure (payload:
+    /// <c>SchemaSetPublicExecutePayload</c>), from <c>GRANT</c> or <c>REVOKE EXECUTE ON PROCEDURE ...
+    /// PUBLIC</c>.
+    /// </summary>
+    SetProcedurePublicExecute = 48
 }
 

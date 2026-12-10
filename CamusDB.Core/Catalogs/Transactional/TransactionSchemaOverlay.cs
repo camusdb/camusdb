@@ -887,6 +887,7 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension or
             SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner or
             SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner or
+            SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute or
             SchemaOp.CreateTrigger or SchemaOp.DropTrigger or
             // Read no row and change none: a check that ends, and how later writes store a value.
             SchemaOp.DropCheckConstraint or SchemaOp.SetColumnStorage => true,
