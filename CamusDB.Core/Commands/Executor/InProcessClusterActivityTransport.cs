@@ -43,4 +43,10 @@ public sealed class InProcessClusterActivityTransport : IClusterActivityTranspor
     public Task<TransactionKillOutcome> KillTransactionAsync(
         string targetRaftEndpoint, string transactionId, ActivityViewer viewer, TransactionKiller killedBy, CancellationToken cancellationToken)
         => nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.KillLocalTransactionAsync(transactionId, viewer, killedBy);
+
+    public Task<NodeIndexUsage> GetIndexUsageAsync(string targetRaftEndpoint, string databaseId, string? tableId, CancellationToken cancellationToken)
+        => Task.FromResult(nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.LocalIndexUsage(databaseId, tableId));
+
+    public Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken)
+        => Task.FromResult(nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.LocalNodeStats());
 }

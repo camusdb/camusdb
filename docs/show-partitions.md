@@ -19,7 +19,9 @@ Its result shows the state of each partition on this node, and you can use it to
 
 For the partition that serves one table or index span, see [`SHOW RANGES`](show-ranges.md). For the
 Kahuna and Kommander meters of the node, see [`SHOW ENGINE STATS`](engine-stats.md).
-`GET /v1/cluster/placement` returns part of the same data over HTTP.
+`GET /v1/cluster/placement` returns part of the same data over HTTP. The
+[operator dashboard](operator-dashboard.md#reading-the-partitions-tab) shows the same rows in its Cluster
+view.
 
 `PARTITIONS` is not a reserved word. You can use it as a table name or a column name, and also as an alias.
 The statement takes no argument and no `LIKE` filter.

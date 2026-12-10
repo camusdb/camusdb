@@ -30,6 +30,7 @@ using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Config;
 using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Transactions;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -47,7 +48,7 @@ internal sealed class TestClusterActivityWire : BaseTest
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     /// <summary>Routes a transport request to the controller, as the host would.</summary>
-    private sealed class ControllerHandler(CommandExecutor executor) : HttpMessageHandler
+    private sealed class ControllerHandler(CommandExecutor executor, NodeStatsCollector nodeStats) : HttpMessageHandler
     {
         public string? LastSecret { get; private set; }
 
@@ -59,7 +60,7 @@ internal sealed class TestClusterActivityWire : BaseTest
             LastSecret = request.Headers.TryGetValues("X-Camus-Node-Secret", out IEnumerable<string>? values) ? values.Single() : null;
 
             string body = await request.Content!.ReadAsStringAsync(cancellationToken);
-            ClusterActivityController controller = new(executor)
+            ClusterActivityController controller = new(executor, nodeStats)
             {
                 ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
             };
@@ -76,6 +77,10 @@ internal sealed class TestClusterActivityWire : BaseTest
                     (await controller.ListTransactions(JsonSerializer.Deserialize<ClusterActivityWire.ListRequest>(body, Web)!)).Value,
                 ClusterActivityWire.KillTransactionPath =>
                     (await controller.KillTransaction(JsonSerializer.Deserialize<ClusterActivityWire.KillTransactionRequest>(body, Web)!)).Value,
+                ClusterActivityWire.IndexUsagePath =>
+                    controller.GetIndexUsage(JsonSerializer.Deserialize<ClusterActivityWire.IndexUsageRequest>(body, Web)!).Value,
+                ClusterActivityWire.NodeStatsPath =>
+                    controller.GetNodeStats(JsonSerializer.Deserialize<ClusterActivityWire.NodeStatsRequest>(body, Web)!).Value,
                 _ => null,
             };
 
@@ -86,7 +91,9 @@ internal sealed class TestClusterActivityWire : BaseTest
         }
     }
 
-    private static HttpClusterActivityTransport Transport(ControllerHandler handler)
+    private ControllerHandler Handler(CommandExecutor executor) => new(executor, NodeStatsTestFactory.Create(executor, TestNode!));
+
+    private static HttpClusterActivityTransport Transport(HttpMessageHandler handler)
         => new(new HttpClient(handler),
             new PeerEndpointResolver(["peer:2070"], ["http://peer:5095"], 5095, false, NullLogger<ICamusDB>.Instance),
             "s3cret");
@@ -95,7 +102,7 @@ internal sealed class TestClusterActivityWire : BaseTest
     public async Task ListsAndCancelsAcrossTheWire()
     {
         (string db, _, CommandExecutor executor) = await CreateDatabase();
-        ControllerHandler handler = new(executor);
+        ControllerHandler handler = Handler(executor);
         HttpClusterActivityTransport transport = Transport(handler);
 
         Principal alice = new("alice", isSuperuser: false, grants: [], userId: "u-alice");
@@ -141,7 +148,7 @@ internal sealed class TestClusterActivityWire : BaseTest
     {
         (string db, _, CommandExecutor executor) = await CreateDatabase();
         HttpTransactionCoordinator coordinator = new(executor);
-        ControllerHandler handler = new(executor);
+        ControllerHandler handler = Handler(executor);
         HttpClusterActivityTransport transport = Transport(handler);
 
         Principal alice = new("alice", isSuperuser: false, grants: [], userId: "u-alice");
@@ -197,7 +204,7 @@ internal sealed class TestClusterActivityWire : BaseTest
     {
         (string db, _, CommandExecutor executor) = await CreateDatabase();
         HttpTransactionCoordinator coordinator = new(executor);
-        HttpClusterActivityTransport transport = Transport(new ControllerHandler(executor));
+        HttpClusterActivityTransport transport = Transport(Handler(executor));
 
         Principal alice = new("alice", isSuperuser: false, grants: [], userId: "u-alice");
         ActivityViewer monitor = new(false, "mon", "u-mon", MonitorsAll: true);
@@ -252,12 +259,111 @@ internal sealed class TestClusterActivityWire : BaseTest
     {
         (_, _, CommandExecutor executor) = await CreateDatabase();
         executor.QueryActivityService.AttachTransactions(new FailingSource());
-        HttpClusterActivityTransport transport = Transport(new ControllerHandler(executor));
+        HttpClusterActivityTransport transport = Transport(Handler(executor));
 
         CamusDBException? error = Assert.ThrowsAsync<CamusDBException>(() => transport.KillTransactionAsync(
             "peer:2070", executor.QueryActivity.IdPrefix + "-t1.2", ActivityViewer.All, new TransactionKiller(null, null, "n"), default));
         Assert.That(error!.Code, Is.EqualTo(CamusDBErrorCodes.TransactionFinalizeUnresolved));
         Assert.That(error.Message, Is.EqualTo("rollback did not finish"));
+    }
+
+    /// <summary>
+    /// The counters cross the wire with their ids, their times as UTC, and the node's start and setting.
+    /// The peer answers for a database it does not have in memory, and the answer does not load it.
+    /// </summary>
+    [Test]
+    public async Task IndexCountersCrossTheWireWithoutOpeningTheDatabase()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        KvTransaction ddl = await database.Transactions.BeginAsync();
+        await executor.ExecuteDDLSQL(new ExecuteSQLTicket(ddl, db, "CREATE TABLE robots (id INT64 PRIMARY KEY, year INT64)", null));
+        await executor.ExecuteDDLSQL(new ExecuteSQLTicket(ddl, db, "CREATE TABLE owners (id INT64 PRIMARY KEY)", null));
+        await database.Transactions.CommitAsync(ddl);
+
+        KvTransaction write = await database.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(write, db, "INSERT INTO robots (id, year) VALUES (1, 2001), (2, 2002)", null));
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(write, db, "INSERT INTO owners (id) VALUES (1)", null));
+        await database.Transactions.CommitAsync(write);
+
+        string robots = database.Schema.Tables["robots"].Id!;
+        string primaryKey = database.Schema.Tables["robots"].Indexes!.Single().KvId;
+        string databaseId = database.Id;
+
+        await executor.CloseDatabase(new CloseDatabaseTicket(db));
+        Assert.That(executor.IsDatabaseResident(databaseId), Is.False);
+
+        ControllerHandler handler = Handler(executor);
+        HttpClusterActivityTransport transport = Transport(handler);
+
+        NodeIndexUsage all = await transport.GetIndexUsageAsync("peer:2070", databaseId, tableId: null, default);
+        Assert.That(handler.LastPath, Is.EqualTo(ClusterActivityWire.IndexUsagePath));
+        Assert.That(handler.LastSecret, Is.EqualTo("s3cret"));
+        Assert.That(all.Counting, Is.True);
+        Assert.That(all.StartedAt.Kind, Is.EqualTo(DateTimeKind.Utc));
+        Assert.That(all.Counts.Select(c => c.TableId).Distinct().Count(), Is.EqualTo(2));
+
+        NodeIndexUsage one = await transport.GetIndexUsageAsync("peer:2070", databaseId, robots, default);
+        IndexUsageCount count = one.Counts.Single();
+        Assert.That(count, Is.EqualTo(executor.QueryActivityService.LocalIndexUsage(databaseId, robots).Counts.Single()));
+        Assert.That((count.TableId, count.IndexId), Is.EqualTo((robots, primaryKey)));
+        Assert.That(count.Writes, Is.EqualTo(2));
+        Assert.That(count.TrackedSince.Kind, Is.EqualTo(DateTimeKind.Utc));
+
+        Assert.That((await transport.GetIndexUsageAsync("peer:2070", "no-such-database", tableId: null, default)).Counts, Is.Empty);
+        Assert.That(executor.IsDatabaseResident(databaseId), Is.False, "a peer's question must not load the database");
+    }
+
+    /// <summary>
+    /// Node stats cross the wire whole. An unreadable value stays -1 with its entry in the errors, and does
+    /// not arrive as 0.
+    /// </summary>
+    [Test]
+    public async Task NodeStatsCrossTheWire()
+    {
+        (_, _, CommandExecutor executor) = await CreateDatabase();
+        NodeResourceSampler notSampled = new(NodeStoragePaths.From(executor.Options, TestNode!.Options), NullLogger.Instance);
+        ControllerHandler handler = new(executor, new NodeStatsCollector(executor, TestNode!, notSampled, "wire-version"));
+
+        NodeStats stats = await Transport(handler).GetNodeStatsAsync("peer:2070", default);
+
+        Assert.That(handler.LastPath, Is.EqualTo(ClusterActivityWire.NodeStatsPath));
+        Assert.That(stats.Node.Version, Is.EqualTo("wire-version"));
+        Assert.That(stats.Node.Endpoint, Is.EqualTo(TestNode!.Raft.GetLocalEndpoint()));
+        Assert.That(stats.Disks[0].Role, Is.EqualTo(DiskVolumeStats.DataRole));
+        Assert.That(stats.Disks[0].TotalBytes, Is.GreaterThan(0));
+        Assert.That(stats.Memory.ProcessWorkingSetBytes, Is.GreaterThan(0));
+        Assert.That(stats.Cpu.ProcessCpuPercent, Is.EqualTo(-1));
+        Assert.That(stats.Errors.Select(e => e.Field), Does.Contain("cpu.process_cpu_percent"));
+    }
+
+    /// <summary>Test-only: a peer whose version does not have the route that is asked.</summary>
+    private sealed class OldVersionHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+    }
+
+    /// <summary>A peer too old for a list is a node without an answer. This node's own answer is still there.</summary>
+    [Test]
+    public async Task APeerWithoutTheRouteIsAnErrorThatNamesTheReason()
+    {
+        (_, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+
+        QueryActivityService service = new(
+            new QueryActivityRegistry(Options, () => "asking:2070"), Transport(new OldVersionHandler()), () => ["peer:2070"],
+            new IndexUsageRegistry(Options), Options);
+        service.AttachNodeStats(NodeStatsTestFactory.Create(executor, TestNode!).Collect);
+
+        List<NodeAnswer<NodeIndexUsage>> usage = await service.GatherIndexUsageAsync(database.Id, tableId: null, default);
+        Assert.That(usage.Select(a => a.Node), Is.EqualTo(new[] { "asking:2070", "peer:2070" }));
+        Assert.That(usage[0].Value, Is.Not.Null);
+        Assert.That(usage[1].Value, Is.Null);
+        Assert.That(usage[1].Error, Does.Contain("404").And.Contain("older version"));
+
+        List<NodeAnswer<NodeStats>> stats = await service.GatherNodeStatsAsync(default);
+        Assert.That(stats[0].Error, Is.Null);
+        Assert.That(stats[1].Value, Is.Null);
+        Assert.That(stats[1].Error, Does.Contain("older version"));
     }
 
     /// <summary>Test-only: a host whose kill always fails its rollback.</summary>

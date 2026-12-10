@@ -28,6 +28,12 @@ public static class ClusterActivityWire
     /// <summary>The path of the peer endpoint that kills one transaction.</summary>
     public const string KillTransactionPath = "/internal/activity/kill-transaction";
 
+    /// <summary>The path of the peer endpoint that reads its index counters.</summary>
+    public const string IndexUsagePath = "/internal/activity/index-usage";
+
+    /// <summary>The path of the peer endpoint that reads its disk, CPU and memory.</summary>
+    public const string NodeStatsPath = "/internal/activity/node-stats";
+
     /// <summary>The body of a list request: who asks, so the peer can filter its rows.</summary>
     public sealed record ListRequest(ActivityViewer Viewer);
 
@@ -46,4 +52,18 @@ public static class ClusterActivityWire
     /// not answer.
     /// </summary>
     public sealed record KillTransactionResponse(TransactionKillOutcome Outcome, string? ErrorCode = null, string? ErrorMessage = null);
+
+    /// <summary>
+    /// The body of an index usage request. It has no viewer: the counts have no rows of single users to
+    /// filter, and the asking node has checked that its caller is a superuser.
+    /// </summary>
+    /// <param name="DatabaseId">The immutable database id.</param>
+    /// <param name="TableId">The relation id, or null for every table of the database.</param>
+    public sealed record IndexUsageRequest(string DatabaseId, string? TableId);
+
+    /// <summary>
+    /// The body of a node stats request. It is empty: the asking node has checked that its caller may
+    /// read node stats, which <see cref="ActivityViewer"/> cannot express because it has no privileges.
+    /// </summary>
+    public sealed record NodeStatsRequest;
 }

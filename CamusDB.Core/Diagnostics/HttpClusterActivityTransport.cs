@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using CamusDB.Core.Config;
@@ -15,7 +16,8 @@ namespace CamusDB.Core.Diagnostics;
 /// Production <see cref="IClusterActivityTransport"/>: POSTs to the peer's
 /// <c>/internal/activity/*</c> endpoints with the cluster's node secret, as the settings forwarder
 /// and the query-fragment transport do. The bodies are small JSON documents; the peer's answer is
-/// bounded by the number of statements and connections it holds open.
+/// bounded by the number of statements and connections it holds open, or by the number of indexes it
+/// counts for one database.
 ///
 /// <para>No retries, and no timeout of its own: the caller passes a token that carries the per-peer
 /// timeout, and decides what a failure means.</para>
@@ -70,6 +72,14 @@ public sealed class HttpClusterActivityTransport : IClusterActivityTransport
         return response.Outcome;
     }
 
+    public Task<NodeIndexUsage> GetIndexUsageAsync(string targetRaftEndpoint, string databaseId, string? tableId, CancellationToken cancellationToken)
+        => PostAsync<ClusterActivityWire.IndexUsageRequest, NodeIndexUsage>(
+            targetRaftEndpoint, ClusterActivityWire.IndexUsagePath, new ClusterActivityWire.IndexUsageRequest(databaseId, tableId), cancellationToken);
+
+    public Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken)
+        => PostAsync<ClusterActivityWire.NodeStatsRequest, NodeStats>(
+            targetRaftEndpoint, ClusterActivityWire.NodeStatsPath, new ClusterActivityWire.NodeStatsRequest(), cancellationToken);
+
     private async Task<TResponse> PostAsync<TRequest, TResponse>(
         string targetRaftEndpoint, string path, TRequest body, CancellationToken cancellationToken)
     {
@@ -81,6 +91,12 @@ public sealed class HttpClusterActivityTransport : IClusterActivityTransport
             message.Headers.TryAddWithoutValidation("X-Camus-Node-Secret", nodeSecret);
 
         using HttpResponseMessage response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
+
+        // During a rolling upgrade a peer can be too old to have the route.
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInternalOperation,
+                $"Node '{targetRaftEndpoint}' does not have {path} (HTTP 404). It may run an older version");
 
         if (!response.IsSuccessStatusCode)
         {

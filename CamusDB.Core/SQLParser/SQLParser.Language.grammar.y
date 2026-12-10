@@ -1266,6 +1266,19 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             RequireIndexUsageWord($3.s);
             $$.n = new(NodeType.ShowIndexUsage, $5.n, null, null, null, null, null, null, null);
           }
+          /* SHOW CLUSTER INDEX USAGE: CLUSTER and USAGE are plain identifiers that the action checks.
+             INDEX in third position is a keyword token, so these shapes cannot collide with the
+             two-identifier ENGINE STATS / CLUSTER SETTINGS shape below. */
+          | TSHOW TIDENTIFIER TINDEX TIDENTIFIER
+          {
+            RequireClusterIndexUsageWords($2.s, $4.s);
+            $$.n = new(NodeType.ShowClusterIndexUsage, null, null, null, null, null, null, null, null);
+          }
+          | TSHOW TIDENTIFIER TINDEX TIDENTIFIER TFROM any_identifier
+          {
+            RequireClusterIndexUsageWords($2.s, $4.s);
+            $$.n = new(NodeType.ShowClusterIndexUsage, $6.n, null, null, null, null, null, null, null);
+          }
           | TSHOW TBRANCHES TFROM any_identifier { $$.n = new(NodeType.ShowBranches, $4.n, null, null, null, null, null, null, null); }
           | TSHOW TANCESTORS TFROM any_identifier { $$.n = new(NodeType.ShowAncestors, $4.n, null, null, null, null, null, null, null); }
           | TSHOW TORPHAN TTABLES { $$.n = new(NodeType.ShowOrphanTables, null, null, null, null, null, null, null, null); }
@@ -1329,7 +1342,7 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS or SHOW CLUSTER TRANSACTIONS");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
           | TSHOW TIDENTIFIER TIDENTIFIER TLIKE string
           {
@@ -1351,7 +1364,7 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS or SHOW CLUSTER TRANSACTIONS");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
           /* VARIABLES, USERS, QUERIES, CONNECTIONS, TRANSACTIONS and PARTITIONS are likewise plain identifiers rather than
              keywords, so all of these words stay usable as column and table names. "users" in particular is a table name in most

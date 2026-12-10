@@ -1755,6 +1755,48 @@ public class TestSQLParser
     }
 
     [Test]
+    public void TestParseShowClusterIndexUsage()
+    {
+        NodeAst all = SQLParserProcessor.Parse("SHOW CLUSTER INDEX USAGE");
+        Assert.AreEqual(NodeType.ShowClusterIndexUsage, all.nodeType);
+        Assert.IsNull(all.leftAst);
+
+        NodeAst one = SQLParserProcessor.Parse("show cluster index usage from orders");
+        Assert.AreEqual(NodeType.ShowClusterIndexUsage, one.nodeType);
+        Assert.AreEqual("orders", one.leftAst!.yytext);
+    }
+
+    /// <summary>
+    /// CLUSTER and USAGE are checked in the parse action, so any other word there is refused with the form
+    /// of this statement. Another SHOW CLUSTER form keeps its own hint, which names this one too.
+    /// </summary>
+    [Test]
+    public void TestShowClusterIndexRefusesOtherWordsWithAHint()
+    {
+        foreach (string sql in new[] { "SHOW CLUSTER INDEX STATS", "SHOW NODE INDEX USAGE", "SHOW CLUSTER INDEX STATS FROM orders" })
+        {
+            CamusDBException refused = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
+            Assert.AreEqual("Expected: SHOW [CLUSTER] INDEX USAGE [FROM <table>]", refused.Message, sql);
+        }
+
+        Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW CLUSTER INDEX USAGE FROM"));
+        Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW CLUSTER INDEX"));
+
+        CamusDBException other = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW CLUSTER PARTITIONS"))!;
+        StringAssert.StartsWith("Expected: SHOW ENGINE STATS", other.Message);
+        StringAssert.Contains("SHOW CLUSTER INDEX USAGE [FROM <table>]", other.Message);
+    }
+
+    [Test]
+    public void TestClusterRemainsAnOrdinaryIdentifierNextToShowClusterIndexUsage()
+    {
+        Assert.AreEqual(NodeType.Select, SQLParserProcessor.Parse("SELECT cluster, usage FROM cluster WHERE usage = 1").nodeType);
+        Assert.AreEqual(NodeType.CreateTable, SQLParserProcessor.Parse(
+            "CREATE TABLE cluster (id OID PRIMARY KEY, usage INT64)").nodeType);
+        Assert.AreEqual("cluster", SQLParserProcessor.Parse("SHOW CLUSTER INDEX USAGE FROM cluster").leftAst!.yytext);
+    }
+
+    [Test]
     public void TestStatementStatsAndUsageWordsRemainUsableAsIdentifiers()
     {
         Assert.AreEqual(NodeType.Select, SQLParserProcessor.Parse("SELECT statement, usage, stats FROM audit").nodeType);

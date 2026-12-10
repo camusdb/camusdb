@@ -25,6 +25,7 @@ using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Config;
 using CamusDB.Core.Config.Models;
 using CamusDB.Core.Transactions;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -216,7 +217,8 @@ internal sealed class TestSlowQueryLogLiveSettings : BaseTest
             holder.Current,
             TestNode!,
             new ForegroundRequestGauge(),
-            new PreparedStatementRegistry(holder.Current))
+            new PreparedStatementRegistry(holder.Current),
+            NodeStatsTestFactory.Create(executor, TestNode!))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };

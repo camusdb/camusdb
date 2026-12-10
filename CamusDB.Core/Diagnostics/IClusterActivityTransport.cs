@@ -9,15 +9,17 @@ namespace CamusDB.Core.Diagnostics;
 
 /// <summary>
 /// Node-to-node channel for the cluster forms of the activity statements: it asks one peer for its
-/// running statements, its connections or its open transactions, and asks it to cancel one of its
-/// statements or kill one of its transactions. The target is
+/// running statements, its connections, its open transactions, its index counters or its resources, and
+/// asks it to cancel one of its statements or kill one of its transactions. The target is
 /// addressed by its Raft endpoint, as the other node-to-node channels do; each implementation owns
 /// the mapping to its own wire address.
 ///
 /// <para><b>The peer applies the visibility rule, not the caller.</b> The caller sends the
 /// <see cref="ActivityViewer"/> it resolved, and the peer filters its own rows with it, so another
 /// user's SQL text never leaves the node that holds it. The channel is authenticated by the cluster's
-/// node secret, which is what lets the peer trust the viewer it receives.</para>
+/// node secret, which is what lets the peer trust the viewer it receives. Index counters and node stats
+/// have nothing to filter by user. For those the asking node checks its caller first, and the peer
+/// answers any node that has the secret.</para>
 ///
 /// <para>Contract for implementations: no transparent retries, and every failure surfaces as a
 /// thrown exception. The caller decides what a failure means: a list reports it as an error row, a
@@ -45,4 +47,13 @@ public interface IClusterActivityTransport
     /// </summary>
     Task<TransactionKillOutcome> KillTransactionAsync(
         string targetRaftEndpoint, string transactionId, ActivityViewer viewer, TransactionKiller killedBy, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The index counters that <paramref name="targetRaftEndpoint"/> holds for a database, or for one
+    /// table of it. The peer answers from memory and must not open the database for this.
+    /// </summary>
+    Task<NodeIndexUsage> GetIndexUsageAsync(string targetRaftEndpoint, string databaseId, string? tableId, CancellationToken cancellationToken);
+
+    /// <summary>The disk, CPU and memory of <paramref name="targetRaftEndpoint"/>.</summary>
+    Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken);
 }

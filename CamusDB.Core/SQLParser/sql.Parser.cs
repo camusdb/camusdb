@@ -97,6 +97,18 @@ internal partial class sqlParser
     }
 
     /// <summary>
+    /// CLUSTER and USAGE in <c>SHOW CLUSTER INDEX USAGE</c> are plain identifiers, so the parse action is
+    /// what pins both words. A plain word before INDEX names no other statement.
+    /// </summary>
+    private static void RequireClusterIndexUsageWords(string? scope, string? word)
+    {
+        if (!string.Equals(scope, "cluster", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(word, "usage", StringComparison.OrdinalIgnoreCase))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput, "Expected: SHOW [CLUSTER] INDEX USAGE [FROM <table>]");
+    }
+
+    /// <summary>
     /// The error for a statement whose opening words name no CamusDB statement, as a syntax error.
     /// FLUSH, CANCEL, KILL, CALL and UPSERT open with a plain identifier, and EXTENSION, FUNCTION, PROCEDURE
     /// and TRIGGER follow CREATE, ALTER or DROP as one. Their productions therefore accept any word in that

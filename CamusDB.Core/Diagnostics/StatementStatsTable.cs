@@ -22,9 +22,9 @@ namespace CamusDB.Core.Diagnostics;
 ///
 /// <para><b>Bounded.</b> At most <see cref="Capacity"/> shapes are held. The capacity is restart-class
 /// because it is latched at construction. A shape that arrives when the table is full is not admitted
-/// and <see cref="Dropped"/> counts it; existing entries keep counting. Nothing is evicted, because an
-/// eviction would silently reset a shape's totals, and a reader subtracting two readings would see a
-/// negative window. The drop count is published in <c>SHOW ENGINE STATS</c> as
+/// and <see cref="Dropped"/> counts each of its executions; existing entries keep counting. Nothing is
+/// evicted, because an eviction would silently reset a shape's totals, and a reader subtracting two
+/// readings would see a negative window. The drop count is published in <c>SHOW ENGINE STATS</c> as
 /// <c>statement_stats.dropped</c> so a reader can tell that the view is incomplete.</para>
 ///
 /// <para><b>Concurrency.</b> Each entry has its own lock, held for a handful of field updates, and the
@@ -52,7 +52,10 @@ public sealed class StatementStatsTable
     /// <summary>Shapes this table holds at most.</summary>
     public int Capacity { get; }
 
-    /// <summary>Shapes refused because the table was full, since this node started.</summary>
+    /// <summary>
+    /// Executions not counted because their shape was new and the table was full, since this node
+    /// started. A refused shape leaves no trace in the table, so each of its executions adds one.
+    /// </summary>
     public long Dropped => Interlocked.Read(ref dropped);
 
     /// <summary>Shapes held now.</summary>

@@ -402,6 +402,16 @@ internal sealed class TestInputResourceLimits : BaseTest
         public Task<TransactionKillOutcome> KillTransactionAsync(
             string target, string transactionId, ActivityViewer viewer, TransactionKiller killedBy, CancellationToken ct)
             => Task.FromResult(TransactionKillOutcome.NotFound);
+
+        public async Task<NodeIndexUsage> GetIndexUsageAsync(string target, string databaseId, string? tableId, CancellationToken ct)
+        {
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(ct);
+            return new NodeIndexUsage(DateTime.UtcNow, Counting: true, []);
+        }
+
+        public Task<NodeStats> GetNodeStatsAsync(string target, CancellationToken ct)
+            => throw new NotSupportedException();
     }
 
     /// <summary>
@@ -414,7 +424,8 @@ internal sealed class TestInputResourceLimits : BaseTest
         CamusDBOptions options = Options with { ClusterActivityMaxConcurrentFanOuts = 1, ClusterActivityPeerTimeoutMs = 30_000 };
         BlockingTransport transport = new();
         QueryActivityService service = new(
-            new QueryActivityRegistry(options, () => "node-a:2070"), transport, () => ["node-b:2070"], options);
+            new QueryActivityRegistry(options, () => "node-a:2070"), transport, () => ["node-b:2070"],
+            new IndexUsageRegistry(options), options);
 
         Task<List<QueryActivityRow>> first = service.ListQueriesAsync(cluster: true, ActivityViewer.All, CancellationToken.None);
         await transport.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -423,12 +434,19 @@ internal sealed class TestInputResourceLimits : BaseTest
             await service.ListConnectionsAsync(cluster: true, ActivityViewer.All, CancellationToken.None))!;
         Assert.AreEqual(CamusDBErrorCodes.ConcurrencyLimitExceeded, refused.Code);
 
+        // Index counters and node stats share the limit with the activity lists.
+        Assert.AreEqual(CamusDBErrorCodes.ConcurrencyLimitExceeded, Assert.ThrowsAsync<CamusDBException>(async () =>
+            await service.GatherIndexUsageAsync("db", tableId: null, CancellationToken.None))!.Code);
+        Assert.AreEqual(CamusDBErrorCodes.ConcurrencyLimitExceeded, Assert.ThrowsAsync<CamusDBException>(async () =>
+            await service.GatherNodeStatsAsync(CancellationToken.None))!.Code);
+
         Assert.IsNotNull(await service.ListQueriesAsync(cluster: false, ActivityViewer.All, CancellationToken.None));
 
         transport.Release.SetResult();
         await first;
 
         Assert.IsNotNull(await service.ListConnectionsAsync(cluster: true, ActivityViewer.All, CancellationToken.None));
+        Assert.AreEqual(2, (await service.GatherIndexUsageAsync("db", tableId: null, CancellationToken.None)).Count);
     }
 
     // ── Client connections ─────────────────────────────────────────────────────────

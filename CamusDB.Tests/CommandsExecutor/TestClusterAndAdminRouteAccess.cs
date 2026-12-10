@@ -16,11 +16,13 @@ using Microsoft.AspNetCore.Mvc;
 
 using CamusDB.Core;
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.App.Controllers;
 using CamusDB.App.Middleware;
 using CamusDB.App.Models;
 using CamusDB.App.Services;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -94,7 +96,8 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
 
         return new DashboardController(
             ex, new HttpTransactionCoordinator(ex), logger, effective, TestNode!,
-            new ForegroundRequestGauge(), new PreparedStatementRegistry(effective))
+            new ForegroundRequestGauge(), new PreparedStatementRegistry(effective),
+            NodeStatsTestFactory.Create(ex, TestNode!))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };
@@ -237,19 +240,28 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
 
     /// <summary>
     /// The panel reads its own dashboard route, because the browser authenticates with the session
-    /// cookie and the cluster controller accepts the bearer header only. The bar is the same on both.
+    /// cookie and the cluster controller accepts the bearer header only. The dashboard route accepts a
+    /// superuser or MONITOR, the bar of SHOW PARTITIONS, whose leaders and replicas name the same peers.
+    /// The admin route keeps the superuser bar of the cluster admin API.
     /// </summary>
     [Test]
-    public async Task DashboardClusterPanel_NeedsASuperuserAndServesTheRoster()
+    public async Task DashboardClusterPanel_ServesASuperuserAndAMonitorAccount_AndRefusesOthers()
     {
         (CommandExecutor ex, string root, string plain) = await SetupAsync();
+
+        Principal rootPrincipal = await ex.ResolvePrincipalAsync(root);
+        foreach (string sql in new[] { "CREATE USER mon IDENTIFIED BY 'mon-pw'", "GRANT MONITOR ON *.* TO mon" })
+            await ex.ExecuteDDLSQL(new ExecuteSQLTicket(txnState: null!, database: "", sql: sql, parameters: null, principal: rootPrincipal));
+        string mon = (await ex.LoginAsync("mon", "mon-pw")).Token;
 
         JsonResult refused = (JsonResult)await Dashboard(ex, plain).GetCluster();
         Assert.AreEqual(403, refused.StatusCode);
         Assert.IsInstanceOf<DashboardFailureResponse>(refused.Value);
 
-        JsonResult served = (JsonResult)await Dashboard(ex, root).GetCluster();
-        Assert.IsInstanceOf<ClusterMembershipResponse>(served.Value);
+        Assert.IsInstanceOf<ClusterMembershipResponse>(((JsonResult)await Dashboard(ex, root).GetCluster()).Value);
+        Assert.IsInstanceOf<ClusterMembershipResponse>(((JsonResult)await Dashboard(ex, mon).GetCluster()).Value);
+
+        Assert.AreEqual(403, (await Cluster(ex, mon).GetMembership()).StatusCode, "the admin route stays superuser only");
     }
 
     // ─── Closing a database ───────────────────────────────────────────────────

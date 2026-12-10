@@ -1406,4 +1406,12 @@ public enum NodeType
 
     /// <summary><c>SHOW CREATE PROCEDURE name</c>. <c>leftAst</c> = the procedure name identifier.</summary>
     ShowCreateProcedure,
+
+    /// <summary>
+    /// <c>SHOW CLUSTER INDEX USAGE [FROM table]</c>: <see cref="ShowIndexUsage"/> gathered from every
+    /// cluster member, one row per index and member. <c>leftAst</c> = the table name, or null for every
+    /// table of the context database. A member that does not answer gives one row with its error.
+    /// Appended at the end for the reason <see cref="ShowTransactions"/> gives.
+    /// </summary>
+    ShowClusterIndexUsage,
 }

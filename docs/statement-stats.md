@@ -140,10 +140,12 @@ the comments removed, and the `LIKE` filter matches that masked text.
 - **Totals are cumulative since the shape was first seen.** A shape appears with zero totals the first
   time it is executed. Subtract two readings for a rate.
 - **The table never evicts.** An eviction would reset a shape's totals, and a reader that subtracts two
-  readings would see a negative window. When the table is full, a new shape is not admitted, and the
-  counter `statement_stats.dropped` (source `camusdb`) in [`SHOW ENGINE STATS`](engine-stats.md)
-  counts it. `statement_stats.shapes` is the number of shapes held. A `dropped` counter that moves is
-  the signal to raise `statement_stats_max_shapes`.
+  readings would see a negative window. When the table is full, a new shape is not admitted, and its
+  executions are not counted. The counter `statement_stats.dropped` (source `camusdb`) in
+  [`SHOW ENGINE STATS`](engine-stats.md) increases by one for each such execution. It is not the number
+  of shapes refused: one refused shape that is executed 100 times adds 100. `statement_stats.shapes` is
+  the number of shapes held. A `dropped` counter that moves is the signal to raise
+  `statement_stats_max_shapes`.
 
 ## Limits
 
@@ -156,6 +158,7 @@ the comments removed, and the `LIKE` filter matches that masked text.
 
 ## Related
 
+- [Operator dashboard](operator-dashboard.md#reading-the-top-statements-view) — the Top statements view, which ranks these totals by time.
 - [Slow query log](slow-query-log.md) — single statements over a threshold, with their full text.
 - [Index usage](index-usage.md) — `SHOW INDEX USAGE`, which indexes are read and which are not.
 - [`EXPLAIN` and `EXPLAIN ANALYZE`](explain.md) — the plan of one statement.

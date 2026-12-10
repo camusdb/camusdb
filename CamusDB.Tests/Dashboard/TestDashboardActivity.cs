@@ -27,6 +27,7 @@ using CamusDB.App.Controllers;
 using CamusDB.App.Models;
 using CamusDB.App.Services;
 using CamusDB.Tests.CommandsExecutor;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.Dashboard;
 
@@ -74,7 +75,8 @@ public class TestDashboardActivity : BaseTest
     // ─── Harness ──────────────────────────────────────────────────────────────
 
     private DashboardController Dashboard(HttpContext? http = null) =>
-        new(executor, coordinator, logger, engineOptions, TestNode!, new ForegroundRequestGauge(), new PreparedStatementRegistry(engineOptions))
+        new(executor, coordinator, logger, engineOptions, TestNode!, new ForegroundRequestGauge(),
+            new PreparedStatementRegistry(engineOptions), NodeStatsTestFactory.Create(executor, TestNode!))
         {
             ControllerContext = new ControllerContext
             {
@@ -546,7 +548,8 @@ public class TestDashboardActivityPrivileges : BaseTest
             http.Request.ContentLength = bytes.Length;
         }
 
-        return new DashboardController(ex, coordinator, logger, Options, TestNode!, new ForegroundRequestGauge(), new PreparedStatementRegistry(Options))
+        return new DashboardController(ex, coordinator, logger, Options, TestNode!, new ForegroundRequestGauge(), new PreparedStatementRegistry(Options),
+            NodeStatsTestFactory.Create(ex, TestNode!))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };

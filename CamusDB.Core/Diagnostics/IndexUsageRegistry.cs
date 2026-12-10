@@ -16,9 +16,11 @@ namespace CamusDB.Core.Diagnostics;
 /// to make an unused index visible: an index that no statement reads still costs a write for every
 /// row mutation, and nothing else in the engine says that it is never read.
 ///
-/// <para><b>Node-local and volatile.</b> The counts describe the statements this process ran, they
-/// start at zero when the process starts, and they are never gathered from peers. A reader that wants
-/// a window subtracts two readings; a reader that wants history keeps the readings itself.</para>
+/// <para><b>Node-local and volatile.</b> The counts describe the statements this process ran, and they
+/// start at zero when the process starts. Nothing adds a peer's counts to them: <c>SHOW CLUSTER INDEX
+/// USAGE</c> reads each node's own registry through <see cref="Snapshot"/> and reports the nodes side by
+/// side. A reader that wants a window subtracts two readings; a reader that wants history keeps the
+/// readings itself.</para>
 ///
 /// <para><b>Keyed by the relation, not by the descriptor.</b> A table descriptor is rebuilt after every
 /// schema change and after an idle eviction. The counts must survive that, so they live here, keyed by
@@ -87,6 +89,32 @@ public sealed class IndexUsageRegistry
     /// </summary>
     public TableIndexUsage? Find(string databaseId, string tableId)
         => tables.TryGetValue((databaseId, tableId), out TableIndexUsage? usage) ? usage : null;
+
+    /// <summary>
+    /// Reads every counter of a database, or of one of its tables when <paramref name="tableId"/> is
+    /// given. It reads this registry only and opens no database, so a node can answer for a database it
+    /// has not loaded. The result can have counters of tables and indexes that were dropped since; the
+    /// caller, which has the catalog, ignores them.
+    /// </summary>
+    public NodeIndexUsage Snapshot(string databaseId, string? tableId)
+    {
+        List<IndexUsageCount> counts = [];
+
+        if (tableId is not null)
+        {
+            Find(databaseId, tableId)?.SnapshotInto(tableId, counts);
+        }
+        else
+        {
+            foreach (KeyValuePair<(string DatabaseId, string TableId), TableIndexUsage> table in tables)
+            {
+                if (string.Equals(table.Key.DatabaseId, databaseId, StringComparison.Ordinal))
+                    table.Value.SnapshotInto(table.Key.TableId, counts);
+            }
+        }
+
+        return new NodeIndexUsage(StartedAtUtc, Enabled, counts);
+    }
 }
 
 /// <summary>
@@ -110,6 +138,17 @@ public sealed class TableIndexUsage
     /// descriptor registered it only in a test that builds a store by hand; such a read is not counted.
     /// </summary>
     public IndexUsageCounters? Find(string kvId) => counters.TryGetValue(kvId, out IndexUsageCounters? c) ? c : null;
+
+    /// <summary>Appends a reading of every counter, zero counts included: an unread index still has its own start time.</summary>
+    internal void SnapshotInto(string tableId, List<IndexUsageCount> into)
+    {
+        foreach (KeyValuePair<string, IndexUsageCounters> entry in counters)
+        {
+            IndexUsageCounters c = entry.Value;
+            into.Add(new IndexUsageCount(
+                tableId, entry.Key, c.Reads, c.ConstraintReads, c.EntriesRead, c.Writes, c.LastReadAt, c.TrackedSince));
+        }
+    }
 
     /// <summary>
     /// Counts one statement read opened through an index and returns its counter, so the caller can

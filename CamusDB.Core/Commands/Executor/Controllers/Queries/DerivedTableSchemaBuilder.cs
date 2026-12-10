@@ -382,6 +382,16 @@ internal static class DerivedTableSchemaBuilder
         new("tracked_since",    ColumnType.String),
     ];
 
+    // SHOW CLUSTER INDEX USAGE: the columns of SHOW INDEX USAGE for each index and node. `counting` is
+    // whether index_usage_enabled is on at that node, because zero reads from a node that does not count
+    // say nothing. `error` follows the rule of SHOW QUERIES.
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowClusterIndexUsageSchema =
+    [
+        .. ShowIndexUsageSchema,
+        new("counting",         ColumnType.Bool),
+        new("error",            ColumnType.String),
+    ];
+
     // SHOW [CLUSTER] QUERIES: one row per running statement, oldest first. `transaction_id` and
     // `isolation` are NULL for a statement that runs with no transaction (a server-level statement).
     // `rows_returned` counts the rows the client has read so far. `error` is NULL on every statement
