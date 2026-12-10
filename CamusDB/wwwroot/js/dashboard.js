@@ -1381,8 +1381,7 @@
         setCaptured(captured, Date.now(), false);
       },
       onFail: function (failure) {
-        // MONITOR is enough here, and the summary's canReadPrivileged covers
-        // superusers only. The refusal itself is what tells the two apart.
+        // The refusal decides, so the tiles do not depend on the summary's flag.
         if (failure.status === 403) {
           replaceWith([box('Superuser or MONITOR only', ' Disk, CPU and memory of this node.')]);
           captured.removeAttribute('data-at');
@@ -2391,7 +2390,7 @@
     return createListView({
       name: 'top-statements', prefix: 'top', title: 'Top statements',
       url: '/v1/dashboard/statement-stats', intervalMs: 15000,
-      refusalTitle: 'Superuser only',
+      refusalTitle: 'Superuser or MONITOR only',
       list: {
         noun: 'statement',
         // One shape can exist in two databases.
@@ -2617,8 +2616,8 @@
 
   /**
    * Members and Partitions of the cluster. Each tab has its own endpoint and
-   * poller, and only the open tab polls. Both endpoints need a superuser, so a
-   * refusal of one is a refusal of the view.
+   * poller, and only the open tab polls. Both endpoints need a superuser or
+   * MONITOR, so a refusal of one is a refusal of the view.
    *
    * The resources of the members are a second read, joined to the roster by
    * endpoint. It asks every peer, so it runs when the tab opens and on Refresh,
@@ -2957,7 +2956,7 @@
             if (failure.status === 403 || failure.status === 401) {
               refused = true;
               paintResourceTools();
-              refuseView(body, 'Superuser only', failure.message);
+              refuseView(body, 'Superuser or MONITOR only', failure.message);
               return;
             }
             setCaptured(captured, null, true);
@@ -3330,7 +3329,7 @@
     function failed(failure) {
       if (failure.status === 403) {
         refused = true;
-        refuseView(body, 'Superuser only', failure.message);
+        refuseView(body, 'Superuser or MONITOR only', failure.message);
         return;
       }
       if (fetchedAt) {

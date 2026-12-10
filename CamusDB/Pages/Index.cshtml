@@ -201,7 +201,7 @@
         <section class="view" id="view-slow-queries" aria-labelledby="h-slow" hidden>
             <header class="view-head">
                 <h1 id="h-slow">Slow queries</h1>
-                <div class="view-tools"><span class="dim">Superuser only</span></div>
+                <div class="view-tools"><span class="dim">Superuser or MONITOR</span></div>
             </header>
             <div class="view-body" id="slow-body">
                 <div class="summary-line">
@@ -231,7 +231,7 @@
         <section class="view" id="view-top-statements" aria-labelledby="h-top" hidden>
             <header class="view-head">
                 <h1 id="h-top">Top statements</h1>
-                <div class="view-tools"><span class="dim">Superuser only</span></div>
+                <div class="view-tools"><span class="dim">Superuser or MONITOR</span></div>
             </header>
             <div class="view-body" id="top-body">
                 <div class="summary-line">
@@ -294,7 +294,7 @@
                 <div class="view-tools">
                     <span class="dim fetched" id="members-fetched" hidden></span>
                     <button class="btn-quiet" id="members-refresh" type="button" hidden>Refresh resources</button>
-                    <span class="dim">Superuser only</span>
+                    <span class="dim">Superuser or MONITOR</span>
                 </div>
             </header>
             <div class="view-body" id="cluster-body">
@@ -401,7 +401,7 @@
                         <div class="panel"><div class="table-scroll" id="indexes-table" tabindex="0" aria-label="Indexes"></div></div>
                         <div class="view-notes" id="indexes-notes"></div>
                         <p class="view-note">
-                            Superuser only. Each node counts the statements it ran, in memory, and the counts are
+                            Superuser or MONITOR. Each node counts the statements it ran, in memory, and the counts are
                             lost on restart. An index with no reads on this node can be in use through another
                             node. Cluster adds up the counts of every node, and marks an index only when every node
                             answered and counts. Reading this list opens the database on this node, so it happens on

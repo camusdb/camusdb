@@ -458,8 +458,9 @@ public sealed record DashboardSlowQueryRow(
 /// page says so, because an operator who assumes otherwise reads a quiet panel as a quiet
 /// cluster.</para>
 ///
-/// <para><b>Superuser only.</b> The rows carry the literal SQL text of statements other users ran,
-/// which can hold predicate values from tables the caller has no grant on. The bar is not enforced
+/// <para><b>A superuser or the MONITOR privilege.</b> The rows carry the literal SQL text of statements
+/// other users ran, which can hold predicate values from tables the caller has no grant on. A holder of
+/// MONITOR who is not a superuser gets that text with its literals masked. The bar is not enforced
 /// here: the panel runs <c>SHOW SLOW QUERIES</c> through the executor, so the statement's own gate
 /// applies and cannot drift from a second copy.</para>
 /// </summary>
@@ -539,8 +540,9 @@ public sealed record DashboardStatementStatsRow(
 /// <para><b>Node-local.</b> Each node counts the statements it served, in memory, and the totals are
 /// lost on restart.</para>
 ///
-/// <para><b>Superuser only.</b> The sample text holds the literals of the user who first ran the shape.
-/// The bar is the one of <c>SHOW STATEMENT STATS</c>, which the endpoint runs through the executor.</para>
+/// <para><b>A superuser or the MONITOR privilege.</b> The sample text holds the literals of the user who
+/// first ran the shape, masked for a holder of MONITOR who is not a superuser. The bar and the mask are
+/// the ones of <c>SHOW STATEMENT STATS</c>, which the endpoint runs through the executor.</para>
 /// </summary>
 public sealed class DashboardStatementStatsResponse
 {

@@ -382,4 +382,46 @@ internal sealed class TestDashboardIndexUsage : BaseTest
 
         Assert.IsFalse(executor.IsDatabaseResident(database.Id), "a refused request must not load the database");
     }
+
+    /// <summary>
+    /// A holder of MONITOR reads the counts in both scopes, also with no grant on the database: the
+    /// counts describe the node's workload, which MONITOR is the grant for.
+    /// </summary>
+    [Test]
+    public async Task AMonitorAccountReadsBothScopesWithoutAGrantOnTheDatabase()
+    {
+        CamusDBOptions guarded = Options with { AuthenticationEnabled = true };
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase(guarded);
+
+        // With authentication on, every statement needs a user: the table is made by a superuser.
+        Principal root = new("root", isSuperuser: true, grants: []);
+        foreach (string sql in new[] { "CREATE TABLE robots (id INT64 PRIMARY KEY, year INT64)", "CREATE INDEX year_idx ON robots (year)" })
+        {
+            KvTransaction ddl = await database.Transactions.BeginAsync();
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(ddl, db, sql, null, root));
+            await database.Transactions.CommitAsync(ddl);
+        }
+
+        KvTransaction write = await database.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(write, db, "INSERT INTO robots (id, year) VALUES (1, 2001), (2, 2002)", null, root));
+        await database.Transactions.CommitAsync(write);
+
+        Principal monitor = new("dash_monitor", isSuperuser: false, grants:
+        [
+            new GrantRecord
+            {
+                User = "dash_monitor",
+                Scope = new GrantScope { Kind = GrantScopeKind.Global, DatabaseId = "" },
+                Privileges = Privilege.Monitor,
+            },
+        ]);
+
+        foreach (string scope in new[] { "node", "cluster" })
+        {
+            JsonResult served = (JsonResult)await Dashboard(executor, guarded, monitor).GetIndexUsage(db, scope);
+            DashboardIndexUsageResponse response = (DashboardIndexUsageResponse)served.Value!;
+            Assert.AreEqual(scope, response.Scope);
+            Assert.That(response.Rows.Single(r => r.Index == "year_idx").NoReads, Is.True, scope);
+        }
+    }
 }

@@ -348,4 +348,26 @@ internal sealed class TestDashboardConnectionsPrivileges : BaseTest
             new[] { ofAlice.Id, ofBob.Id, ofRoot.Id, noUser.Id },
             asRoot.Connections.Rows.Select(r => r.ConnectionId));
     }
+
+    /// <summary>A holder of MONITOR sees every connection, as <c>SHOW CONNECTIONS</c> gives it every row.</summary>
+    [Test]
+    public async Task AMonitorAccountSeesEveryConnection()
+    {
+        CommandExecutor ex = CreateCommandExecutor();
+        await ex.EnsureBootstrapSuperuserAsync(Options.BootstrapSuperuser, Options.BootstrapSuperuserPassword);
+        Principal root = await Login(ex, "root", "root-pw");
+
+        foreach (string sql in new[] { "CREATE USER alice IDENTIFIED BY 'alice-password-1'", "CREATE USER mon IDENTIFIED BY 'mon-password-1'", "GRANT MONITOR ON *.* TO mon" })
+            await ex.ExecuteDDLSQL(new ExecuteSQLTicket(null!, "", sql, null, root));
+
+        Principal mon = await Login(ex, "mon", "mon-password-1");
+
+        ClientConnectionRegistry registry = ex.QueryActivity.Connections;
+        ClientConnection ofAlice = registry.Open("alice", "192.0.2.1");
+        ClientConnection ofMon = registry.Open("mon", "192.0.2.2");
+
+        DashboardConnectionsResponse asMon = await ReadAsync(ex, ofMon, mon);
+        Assert.AreEqual("all", asMon.Rows);
+        CollectionAssert.AreEquivalent(new[] { ofAlice.Id, ofMon.Id }, asMon.Connections.Rows.Select(r => r.ConnectionId));
+    }
 }

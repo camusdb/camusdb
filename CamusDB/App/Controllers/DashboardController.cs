@@ -49,7 +49,7 @@ namespace CamusDB.App.Controllers;
 ///
 /// <para><b>Privilege comes from the statements, not from here.</b> The metrics and configuration
 /// panels run <c>SHOW ENGINE STATS</c>, <c>SHOW VARIABLES</c> and <c>SHOW CLUSTER SETTINGS</c>
-/// through the executor, so the superuser bar those statements already enforce applies unchanged and
+/// through the executor, so the bar those statements already enforce applies unchanged and
 /// cannot drift from a second copy. Node stats have no statement; that endpoint calls
 /// <see cref="NodeStatsCollector.EnsureAuthorized"/>, the rule <c>/v1/admin/stats</c> uses. A refusal
 /// surfaces as a normal failure envelope, which the page renders as one line inside that panel while
@@ -298,8 +298,9 @@ public sealed class DashboardController : CommandsController
     /// <para>It exists because the browser cannot read <c>/v1/cluster/membership</c>: that route takes
     /// the bearer header only, and the page authenticates with the session cookie, which is accepted on
     /// dashboard routes alone so that no write route can be forged cross-site. Both routes build the
-    /// same answer and hold it to the same bar — superuser when authentication is on — because the
-    /// roster names every peer endpoint in the cluster.</para>
+    /// same answer. This one accepts a superuser or the MONITOR privilege when authentication is on,
+    /// the bar of <c>SHOW PARTITIONS</c>, whose leaders and replica sets name the same peer endpoints.
+    /// The admin route keeps the superuser bar of the cluster admin API.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/cluster")]
@@ -314,9 +315,9 @@ public sealed class DashboardController : CommandsController
             if (options.AuthenticationEnabled)
             {
                 Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
-                if (principal is null || !principal.IsSuperuser)
+                if (principal is null || !principal.CanMonitorNode)
                     throw new CamusDBException(
-                        CamusDBErrorCodes.InsufficientPrivilege, "Cluster topology requires a superuser");
+                        CamusDBErrorCodes.InsufficientPrivilege, "Cluster topology requires a superuser or the MONITOR privilege");
             }
 
             return new JsonResult(ClusterController.BuildMembership(kahuna.Raft));
@@ -334,7 +335,7 @@ public sealed class DashboardController : CommandsController
     /// <summary>
     /// The Raft partitions as this node sees them, for the partitions tab of the cluster view.
     ///
-    /// <para>The superuser gate is the one of <c>SHOW PARTITIONS</c>. The statement reads the node's
+    /// <para>The privilege gate is the one of <c>SHOW PARTITIONS</c>. The statement reads the node's
     /// in-memory Raft state, calls no peer and opens no database, so the page may poll it.</para>
     /// </summary>
     [HttpGet]
@@ -511,7 +512,7 @@ public sealed class DashboardController : CommandsController
     /// The newest entries in this node's slow query log.
     ///
     /// <para>It runs <c>SHOW SLOW QUERIES</c> through the executor rather than reading the log
-    /// directly, so the statement's superuser gate applies unchanged. Reading the ring here would
+    /// directly, so the statement's privilege gate and its masking apply unchanged. Reading the ring here would
     /// mean a second copy of that rule, and a second copy is what eventually disagrees with the
     /// first — on a surface whose rows carry other users' SQL text.</para>
     ///
@@ -594,8 +595,8 @@ public sealed class DashboardController : CommandsController
     /// <summary>
     /// The statement shapes that used the most time on this node since each was first seen.
     ///
-    /// <para>It runs <c>SHOW STATEMENT STATS</c> through the executor, so that statement's superuser
-    /// gate applies. The statement also runs when recording is off, because turning
+    /// <para>It runs <c>SHOW STATEMENT STATS</c> through the executor, so that statement's privilege
+    /// gate and its masking apply. The statement also runs when recording is off, because turning
     /// <c>statement_stats_enabled</c> off keeps the totals already taken.</para>
     ///
     /// <para>The statement orders its rows by coefficient of variation. They are ordered here by total
@@ -831,10 +832,10 @@ public sealed class DashboardController : CommandsController
     /// selection and on its refresh button. Cluster scope also makes one request per peer. It opens the
     /// database on this node only.</para>
     ///
-    /// <para>The superuser gate is the one of <c>SHOW [CLUSTER] INDEX USAGE</c>, and it is checked before
-    /// the database opens (see <see cref="RunDatabaseStatementAsync"/>). A caller with a grant on the
-    /// database gets 403. A caller with none gets the 404 of a name that is not registered, so the route
-    /// does not tell which databases exist.</para>
+    /// <para>The privilege gate is the one of <c>SHOW [CLUSTER] INDEX USAGE</c>, a superuser or the MONITOR
+    /// privilege, and it is checked before the database opens (see <see cref="RunDatabaseStatementAsync"/>).
+    /// Any other caller with a grant on the database gets 403. One with no grant gets the 404 of a name
+    /// that is not registered, so the route does not tell which databases exist.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/databases/{database}/index-usage")]
@@ -1239,7 +1240,7 @@ public sealed class DashboardController : CommandsController
             {
                 Scope = cluster ? "cluster" : "node",
                 Node = ResolveLocalEndpoint(),
-                Rows = options.AuthenticationEnabled && principal?.IsSuperuser != true ? "own" : "all",
+                Rows = options.AuthenticationEnabled && principal?.CanMonitorNode != true ? "own" : "all",
                 StatementsCounted = options.QueryActivityEnabled,
                 CapturedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
