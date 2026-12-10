@@ -935,7 +935,10 @@ internal sealed class QueryBinder
 
             previous = AuthorizationContext.Current;
             entered = true;
-            AuthorizationContext.Current = previous with { Principal = owner };
+
+            // The body reads on the owner's grants. MONITOR of the caller or of the owner does not open a
+            // table of the body: the body is not in the statement that was checked for subqueries.
+            AuthorizationContext.Current = previous with { Principal = owner, MetadataReadUnderMonitor = false };
         }
 
         public void Dispose()

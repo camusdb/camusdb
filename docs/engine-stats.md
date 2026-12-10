@@ -122,10 +122,11 @@ drives them.
 
 ## Permissions
 
-`SHOW ENGINE STATS` requires a **superuser** when authentication is enabled. It is deliberately held to
-a higher bar than `SHOW DATABASES`: that statement is filtered down to what the caller can already
-reach, whereas engine metrics describe Raft topology and whole-node workload volume, which no
-per-database grant scopes down. With authentication disabled, it is available like any other statement.
+`SHOW ENGINE STATS` requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege when authentication is
+enabled. It is deliberately held to a higher bar than `SHOW DATABASES`: that statement is filtered down
+to what the caller can already reach, whereas engine metrics describe Raft topology and whole-node
+workload volume, which no per-database grant scopes down. With authentication disabled, it is available
+like any other statement.
 
 ## Configuration
 

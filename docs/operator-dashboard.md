@@ -165,9 +165,11 @@ also writes the audit line every `KILL TRANSACTION` writes.
 ### Who sees what
 
 The same rules as the statements. With authentication off, or as a superuser, the view lists every
-user's rows and can act on any of them, and the summary line reads "Open transactions". Any other
-user sees and acts on their own rows only, and the summary line reads "Your open transactions". A
-cancel or kill of another user's id answers as an unknown id does.
+user's rows and can act on any of them, and the summary line reads "Open transactions". An account
+with [`MONITOR`](sql-authentication.md#4-granting-privileges) also sees every user's rows and the summary line "Open transactions". It
+reads the SQL text of another user with each literal shown as `?`, and it can act on its own rows
+only. Any other user sees and acts on their own rows only, and the summary line reads "Your open
+transactions". For such a user, a cancel or kill of another user's id answers as an unknown id does.
 
 ### Action routes and request forgery
 
@@ -295,12 +297,13 @@ threshold, as any statement is.
 ## What a non-superuser sees
 
 Four views need a superuser. Three of them need one because the statements behind them do.
+[`MONITOR`](sql-authentication.md#4-granting-privileges) opens two of them, because it opens their statements.
 
-| View | Statement |
-| --- | --- |
-| **Metrics** | `SHOW ENGINE STATS` |
-| **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` |
-| **Slow queries** | `SHOW SLOW QUERIES` |
+| View | Statement | Opens with `MONITOR` |
+| --- | --- | --- |
+| **Metrics** | `SHOW ENGINE STATS` | Yes |
+| **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` | No: `SHOW CLUSTER SETTINGS` needs a superuser |
+| **Slow queries** | `SHOW SLOW QUERIES` | Yes, with the literals of other users shown as `?` |
 
 Those outputs describe the node's security posture, limits and workload volume. A per-database grant
 cannot scope this down. Also, the slow-query rows carry the literal SQL text of statements other
@@ -311,7 +314,8 @@ is gated for. Its data comes from `/v1/dashboard/cluster`, which applies the sam
 
 Any other authenticated user sees those four views replaced by one line of explanation. The Activity
 view lists their own transactions and statements only, and the Databases view lists the databases
-that user may already reach.
+that user may already reach. An account with `MONITOR` sees the views that it opens, every row of the
+Activity view, and every database.
 
 ## Settings
 

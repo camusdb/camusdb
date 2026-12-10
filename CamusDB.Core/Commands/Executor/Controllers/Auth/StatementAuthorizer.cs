@@ -35,6 +35,15 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Auth;
 /// <see cref="VisibilityPrincipal"/>. A database the caller cannot see is reported as non-existent by
 /// every statement that names one, so the error itself cannot be used to probe for one: see
 /// <see cref="DatabaseVisibility"/>.</para>
+///
+/// <para><b>MONITOR.</b> The node-wide diagnostic views accept a superuser or a holder of
+/// <see cref="Privilege.Monitor"/> (<see cref="Principal.CanMonitorNode"/>). MONITOR gives no access to a
+/// row, and four places keep that true: the activity lists and the statement views show the SQL text of
+/// another user with its literals masked (<see cref="Diagnostics.ActivityViewer"/>); the per-table check
+/// opens a table on MONITOR alone only for a statement that reads no row of it
+/// (<see cref="ReadsOnlyMetadata"/>, <see cref="AuthorizationScope.MetadataReadUnderMonitor"/>);
+/// <c>SHOW STATISTICS</c> then leaves out the column bounds; and the plan-time leaf lookup of
+/// <c>EXPLAIN</c> skips such a table.</para>
 /// </summary>
 internal sealed class StatementAuthorizer
 {
@@ -174,45 +183,45 @@ internal sealed class StatementAuthorizer
             return;
         }
 
-        // Engine metrics are deliberately held to a higher bar than the introspection statements below.
-        // Raft partition ids, WAL batch sizes, and transaction-abort rates describe cluster topology and
+        // Engine metrics are held to a higher bar than the introspection statements below. Raft
+        // partition ids, WAL batch sizes, and transaction-abort rates describe cluster topology and
         // workload volume for the whole node, which no per-database grant scopes down — unlike SHOW
-        // DATABASES, whose output is filtered to what the caller can already reach.
+        // DATABASES, whose output is filtered to what the caller can already reach. MONITOR is the
+        // grant for node-wide diagnostics, so it passes, as for each view down to SHOW VARIABLES.
         if (ast.nodeType is NodeType.ShowEngineStats)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Engine statistics require a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Engine statistics require a superuser or the MONITOR privilege");
             return;
         }
 
         // The partition list is held to the engine statistics' bar, for the same reason: leaders,
         // replica sets, commit frontiers and write load describe the cluster topology and the whole
-        // node's workload, and no per-database grant scopes them down. GET /v1/cluster/placement,
-        // which reports part of the same data, has the same bar.
+        // node's workload, and no per-database grant scopes them down.
         if (ast.nodeType is NodeType.ShowPartitions)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "The partition list requires a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "The partition list requires a superuser or the MONITOR privilege");
             return;
         }
 
-        // The slow query log is held to a higher bar still, and for a sharper reason than the two
-        // around it: its rows carry the literal SQL text of statements other users ran, so a
-        // predicate value from a table this caller has no grant on can appear verbatim in the
-        // output. No per-database grant scopes that down, which leaves superuser.
+        // The rows of the slow query log carry the SQL text of statements other users ran, so a
+        // predicate value from a table this caller has no grant on can appear in the output. No
+        // per-database grant scopes that down. A holder of MONITOR who is not a superuser gets the
+        // text of another user with its literals masked, so it reads no value.
         if (ast.nodeType is NodeType.ShowSlowQueries)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "The slow query log requires a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "The slow query log requires a superuser or the MONITOR privilege");
             return;
         }
 
         // Statement statistics carry a sample of each shape's SQL text, with the literals of whoever
-        // ran it first — the slow query log's reason, and the slow query log's bar.
+        // ran it first: the slow query log's reason, and the slow query log's bar and mask.
         if (ast.nodeType is NodeType.ShowStatementStats)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Statement statistics require a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Statement statistics require a superuser or the MONITOR privilege");
             return;
         }
 
@@ -220,8 +229,8 @@ internal sealed class StatementAuthorizer
         // per-table grant scopes down: the engine statistics' reason, and their bar.
         if (ast.nodeType is NodeType.ShowIndexUsage)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Index usage requires a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Index usage requires a superuser or the MONITOR privilege");
             return;
         }
 
@@ -231,8 +240,8 @@ internal sealed class StatementAuthorizer
         // ceiling — which is reconnaissance material that no per-database grant scopes down.
         if (ast.nodeType is NodeType.ShowVariables)
         {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Configuration variables require a superuser");
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Configuration variables require a superuser or the MONITOR privilege");
             return;
         }
 
@@ -374,10 +383,11 @@ internal sealed class StatementAuthorizer
 
         // The running-statement, connection and open-transaction lists, and the cancel and kill that
         // act on them, are open to any authenticated caller and filtered instead: each user sees,
-        // cancels and kills only their own, and a superuser all of them. A refusal here would leave a
-        // user with no way to find and stop their own runaway query or forgotten transaction. The
-        // filter is applied where the rows are built, through ActivityViewerFor, so no row of another
-        // user's SQL text is ever read into the result.
+        // cancels and kills only their own, and a superuser all of them. A holder of MONITOR sees every
+        // row, with the SQL text of another user's row masked, and cancels and kills only its own. A
+        // refusal here would leave a user with no way to find and stop their own runaway query or
+        // forgotten transaction. The filter is applied where the rows are built, through
+        // ActivityViewerFor, so no unmasked SQL text of another user is ever read into the result.
         if (ast.nodeType is NodeType.ShowQueries or NodeType.ShowClusterQueries
             or NodeType.ShowConnections or NodeType.ShowClusterConnections or NodeType.CancelQuery
             or NodeType.ShowTransactions or NodeType.ShowClusterTransactions or NodeType.KillTransaction)
@@ -552,7 +562,12 @@ internal sealed class StatementAuthorizer
     {
         if (options.AuthenticationEnabled)
         {
-            AuthorizationContext.Current = new AuthorizationScope(ticket.Principal, MapRequiredPrivilege(ast.nodeType));
+            Principal? principal = ticket.Principal;
+
+            AuthorizationContext.Current = new AuthorizationScope(principal, MapRequiredPrivilege(ast.nodeType))
+            {
+                MetadataReadUnderMonitor = principal is { IsSuperuser: false, CanMonitorNode: true } && ReadsOnlyMetadata(ast),
+            };
             return;
         }
 
@@ -608,9 +623,51 @@ internal sealed class StatementAuthorizer
         && !(schemas.TryGetValue(grant.Scope.DatabaseId, out Schema? schema) && ExecutableRoutine.IsLive(grant.Scope, schema));
 
     /// <summary>
-    /// Who may see which rows of <c>SHOW QUERIES</c> and <c>SHOW CONNECTIONS</c>, and whose
-    /// statements <c>CANCEL QUERY</c> may stop, for the caller of <paramref name="ticket"/>. With
-    /// authentication off every caller sees everything, as with every other gate here.
+    /// The statements that a holder of <c>MONITOR</c> may run on a table it has no grant on. Each one
+    /// reads the catalog and the statistics of the table and no row of it: <c>DESCRIBE</c> (and
+    /// <c>SHOW COLUMNS</c>), <c>SHOW INDEXES</c>, <c>SHOW STATISTICS</c>, and a plain <c>EXPLAIN</c>
+    /// (<c>LOGICAL</c> and <c>PHYSICAL</c> too) of a query with no nested query.
+    /// </summary>
+    /// <remarks>
+    /// <c>EXPLAIN (ANALYZE)</c> runs the query, so it is not in the list. A locking read is not either: it
+    /// needs UPDATE, which MONITOR does not give. A nested query of any form (a subquery, a derived table, a
+    /// common table expression, or a set operation) leaves the <c>EXPLAIN</c> out, because the bind stage
+    /// runs an uncorrelated subquery and prints its result in the plan; the check is on the presence of a
+    /// nested <c>SELECT</c>, so a form that a later grammar adds is left out too.
+    /// </remarks>
+    internal static bool ReadsOnlyMetadata(NodeAst ast) => ast.nodeType switch
+    {
+        NodeType.ShowColumns or NodeType.ShowIndexes or NodeType.ShowStatistics => true,
+        NodeType.Explain or NodeType.ExplainLogical or NodeType.ExplainPhysical =>
+            ast.leftAst is { nodeType: NodeType.Select } query && !HasNestedQuery(query),
+        _ => false,
+    };
+
+    /// <summary>True when a node below <paramref name="query"/> is a query, or a node that holds one.</summary>
+    private static bool HasNestedQuery(NodeAst query)
+    {
+        ReadOnlySpan<NodeAst?> children = [
+            query.leftAst, query.rightAst, query.extendedOne, query.extendedTwo, query.extendedThree,
+            query.extendedFour, query.extendedFive, query.extendedSix, query.extendedSeven];
+
+        foreach (NodeAst? child in children)
+        {
+            if (NodeAstWalk.Any(child, static node => node.nodeType is NodeType.Select or NodeType.SelectForUpdate
+                    or NodeType.ExprScalarSubquery or NodeType.ExprInSubquery or NodeType.ExprNotInSubquery
+                    or NodeType.ExprExistsSubquery or NodeType.ExprExistsCorrelated or NodeType.ExprQuantifiedComparison
+                    or NodeType.DerivedTableReference or NodeType.SetOperationReference or NodeType.With
+                    or NodeType.CteMaterialization))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Who may see which rows of <c>SHOW QUERIES</c>, <c>SHOW CONNECTIONS</c> and <c>SHOW TRANSACTIONS</c>,
+    /// whose SQL text it sees unmasked, and whose statements and transactions <c>CANCEL QUERY</c> and
+    /// <c>KILL TRANSACTION</c> may stop, for the caller of <paramref name="ticket"/>. With authentication
+    /// off every caller sees everything, as with every other gate here.
     /// </summary>
     internal Diagnostics.ActivityViewer ActivityViewerFor(ExecuteSQLTicket ticket)
         => Diagnostics.ActivityViewer.For(ticket.Principal, options.AuthenticationEnabled);

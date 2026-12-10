@@ -129,8 +129,8 @@ should either raise `spill_threshold_rows` or bound the sort with a `LIMIT`. See
 
 The [operator dashboard](operator-dashboard.md) carries a **Slow queries** view showing the newest
 entries with the same columns. The view refreshes at 15-second intervals while it is open. It sends
-`SHOW SLOW QUERIES` through the engine. This means that the superuser bar described below applies to
-the view too. A non-superuser session sees one line of explanation in place of the view.
+`SHOW SLOW QUERIES` through the engine. This means that the privilege rule described below applies to
+the view too. A session without the privilege sees one line of explanation in place of the view.
 
 The view cuts statement text to 300 characters. The log's own limit is yours to set and can be
 kilobytes, which suits a SQL client and not a table cell. The cut text is the cell's tooltip and is
@@ -153,12 +153,18 @@ one more reason `0` belongs on an idle node while reproducing something, and not
 
 ## Privileges
 
-`SHOW SLOW QUERIES` requires a **superuser**, a higher bar than `SHOW DATABASES` and the same bar as
-[`SHOW ENGINE STATS`](engine-stats.md) and [`SHOW VARIABLES`](show-variables.md).
+`SHOW SLOW QUERIES` requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege, a higher bar than
+`SHOW DATABASES` and the same bar as [`SHOW ENGINE STATS`](engine-stats.md) and
+[`SHOW VARIABLES`](show-variables.md).
 
-The reason is stronger here than for either of those. The rows contain the literal SQL text of
-statements other users ran. A predicate value from a table that the caller has no grant on can
-therefore appear verbatim in the output. No per-database grant scopes that down.
+The rows contain the literal SQL text of statements other users ran. A predicate value from a table
+that the caller has no grant on can therefore appear in the output. No per-database grant scopes that
+down. For this reason, the two privileges read different text:
+
+- A superuser reads the text as written.
+- An account with `MONITOR` reads the text of another user with each literal shown as `?` and the
+  comments removed. Its own statements show as written. The `LIKE` filter matches the masked text, so
+  a pattern cannot test for a hidden value.
 
 Passwords are the exception to "literal". The password in `CREATE USER … IDENTIFIED BY '…'` and both
 passwords in `ALTER USER … IDENTIFIED BY '…' REPLACE '…'` are replaced with `'***'` before an entry is

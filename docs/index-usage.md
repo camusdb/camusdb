@@ -106,8 +106,9 @@ The cost is a few interlocked additions per index access path and per write batc
 
 ## Privileges
 
-`SHOW INDEX USAGE` requires a **superuser**, the same bar as `SHOW ENGINE STATS`. The counts describe
-the workload of all tables on the node, and a per-table grant cannot narrow them.
+`SHOW INDEX USAGE` requires a **superuser** or the [`MONITOR`](sql-authentication.md#4-granting-privileges) privilege, the same bar as
+`SHOW ENGINE STATS`. The counts describe the workload of all tables on the node, and a per-table grant
+cannot narrow them.
 
 ## Limits
 

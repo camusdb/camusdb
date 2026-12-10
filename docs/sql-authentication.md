@@ -255,9 +255,10 @@ session. With authentication off, name the user explicitly.
 <other>` is refused with `InsufficientPrivilege`. The refusal is the same whether or not that account
 exists. This means that it cannot be used to enumerate the catalog. Your own grants are always
 readable, by either spelling. The output is the full privilege layout of the account named: which
-databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES` and
-`SHOW ENGINE STATS` are held to the same bar for the same reason, and so are `SHOW PARTITIONS` and
-`SHOW SLOW QUERIES`.
+databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES`,
+`SHOW ENGINE STATS`, `SHOW PARTITIONS`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS` and
+`SHOW INDEX USAGE` describe the whole node for the same reason. They require a superuser or the
+`MONITOR` privilege.
 
 The privileges fall into five groups.
 
@@ -268,9 +269,8 @@ The privileges fall into five groups.
 - `MONITOR`: server-level, see below.
 - `EXECUTE`: on an extension, a function or a procedure, see [below](#execute-on-functions-and-procedures).
 
-**`MONITOR`** lets an account that is not a superuser read the node's disk, CPU and memory through the
-node stats call (gRPC `GetNodeStats`, REST `GET /v1/admin/stats`). For more information, see
-[node-stats.md](node-stats.md).
+**`MONITOR`** lets an account that is not a superuser read the diagnostics of the node. A monitoring
+tool or a DBA agent uses it, so that its account cannot read or change data.
 
 ```sql
 GRANT MONITOR ON *.* TO monitoring;
@@ -281,9 +281,44 @@ REVOKE MONITOR ON *.* FROM monitoring;
   `InvalidPrivilege` (`CADB0515`).
 - It is not part of `ALL PRIVILEGES`. Grant it by name. `REVOKE ALL PRIVILEGES ON *.*` leaves it in
   place, and `REVOKE MONITOR ON *.*` removes it.
-- It gives no data access and no catalog visibility. An account that has only `MONITOR` cannot read
-  a table, and `SHOW DATABASES` and `SHOW TABLES` list no objects for it.
 - `SHOW GRANTS` shows it as `MONITOR`, or as `ALL PRIVILEGES, MONITOR` next to a full grant.
+
+An account with `MONITOR` can do these operations:
+
+- Read the disk, CPU and memory of the node through the node stats call (gRPC `GetNodeStats`, REST
+  `GET /v1/admin/stats`). See [node-stats.md](node-stats.md).
+- Run `SHOW ENGINE STATS`, `SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`,
+  `SHOW INDEX USAGE` and `SHOW PARTITIONS`.
+- Read all rows of `SHOW QUERIES`, `SHOW TRANSACTIONS` and `SHOW CONNECTIONS`, on each node of the
+  cluster.
+- See every database and table: `SHOW DATABASES` and `SHOW TABLES` list them all.
+- Run `DESCRIBE`, `SHOW INDEXES` and `SHOW STATISTICS FOR` on each table.
+- Run a plain `EXPLAIN`, `EXPLAIN (LOGICAL)` or `EXPLAIN (PHYSICAL)` of a `SELECT` on each table, when
+  the statement has no subquery, derived table, common table expression or set operation.
+
+`MONITOR` gives no access to a row. The limits that follow keep a value stored in a table away from
+the account:
+
+- `SELECT`, a write and DDL need their own grants. Without them, the account gets
+  `InsufficientPrivilege` (`CADB0517`).
+- `CANCEL QUERY` and `KILL TRANSACTION` of the work of another user are refused with
+  `InsufficientPrivilege`. The account can cancel and kill its own work.
+- In the SQL text of another user, each literal shows as `?`, and comments are removed. This applies
+  to `sql` in `SHOW SLOW QUERIES` and `SHOW QUERIES`, `sample_sql` in `SHOW STATEMENT STATS`, and
+  `last_sql` in `SHOW TRANSACTIONS`. A `LIKE` filter on these views reads the masked text. In `sql` and
+  `last_sql`, the text of the account's own statements shows as written. A row of
+  `SHOW STATEMENT STATS` has no owner, so its `sample_sql` is always masked for the account.
+- `SHOW STATISTICS FOR` shows `min_value` and `max_value` as `NULL` for a table that the account
+  cannot `SELECT`. The counts, the histogram size and the dates show as usual.
+- `EXPLAIN (ANALYZE)` runs the statement, and an `EXPLAIN` with a subquery runs the subquery while it
+  makes the plan. Both need `SELECT`. The planner also does not read rows of a table that the account
+  cannot `SELECT` when it estimates a join.
+
+The row estimates in a plan come from the table statistics. They can show how frequent a value is,
+but they show no stored value.
+
+`SHOW CREATE TABLE`, `SHOW RANGES`, `SHOW CLUSTER SETTINGS`, `SHOW EXTENSIONS`, `SHOW USERS` and the
+cluster placement route `GET /v1/cluster/placement` are not part of `MONITOR`.
 
 **Scopes** go from broadest to narrowest, with precedence `*.* ⊃ db.* ⊃ db.table`.
 
