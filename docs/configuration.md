@@ -12,6 +12,8 @@ into a single resolved configuration object. It uses the first file it finds, in
 
 A path named by 1 or 2 must exist. If it does not, startup fails and no other file is tried.
 `camusdb init` writes a short starter file to location 4 and creates the default data directory.
+`camusdb init --help` prints its options and the two paths it would use, and writes nothing.
+`init` rejects any other argument except `--force`.
 `CamusDB/Config/config.yml` in the repository is the annotated reference for all keys. It is tracked
 in git. This means that you should not keep a node's settings there.
 

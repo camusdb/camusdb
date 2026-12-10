@@ -31,23 +31,69 @@ internal static class InitCommand
     internal static bool Matches(string[] args)
         => args.Length > 0 && string.Equals(args[0], "init", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Runs the command against the process console. See <see cref="Run(string[], TextWriter, TextWriter)"/>.</summary>
+    internal static int Run(string[] args) => Run(args, Console.Out, Console.Error);
+
     /// <summary>
     /// Writes the starter configuration. Returns the process exit code: non-zero when the target
     /// already exists and <c>--force</c> was not given, so a script cannot mistake a refusal for a
     /// successful write.
+    /// <para>
+    /// Every argument after <c>init</c> is checked before anything touches the disk. A help request
+    /// (<c>--help</c>, <c>-h</c>, <c>-?</c>) prints the usage to <paramref name="output"/> and exits 0.
+    /// Any argument other than <c>--force</c>, <c>-f</c> or a help request prints the usage to
+    /// <paramref name="error"/> and exits 1, so a mistyped flag cannot write a configuration the
+    /// operator did not ask for. An unknown argument wins over a help request, which matches how the
+    /// server's own flag parsing treats <c>--help</c> next to a bad flag. Neither case writes a file
+    /// or creates a directory.
+    /// </para>
+    /// <para>
+    /// The writers are parameters so a test can capture the text without swapping the process-wide
+    /// console.
+    /// </para>
     /// </summary>
-    internal static int Run(string[] args)
+    internal static int Run(string[] args, TextWriter output, TextWriter error)
     {
-        bool force = args.Any(a =>
-            string.Equals(a, "--force", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(a, "-f", StringComparison.Ordinal));
+        bool force = false;
+        bool helpRequested = false;
+        string? unknownArgument = null;
+
+        // args[0] is the "init" verb that Matches dispatched on.
+        for (int i = 1; i < args.Length; i++)
+        {
+            string arg = args[i];
+
+            if (string.Equals(arg, "--force", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "-f", StringComparison.Ordinal))
+                force = true;
+            else if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(arg, "-h", StringComparison.Ordinal) ||
+                     string.Equals(arg, "-?", StringComparison.Ordinal))
+                helpRequested = true;
+            else
+                unknownArgument ??= arg;
+        }
 
         string configPath = ConfigLocator.UserConfigPath();
         string dataDirectory = ConfigLocator.DefaultDataDirectory();
 
+        if (unknownArgument is not null)
+        {
+            error.WriteLine($"camusdb init: unknown argument '{unknownArgument}'.");
+            error.WriteLine();
+            error.Write(Usage(configPath, dataDirectory));
+            return 1;
+        }
+
+        if (helpRequested)
+        {
+            output.Write(Usage(configPath, dataDirectory));
+            return 0;
+        }
+
         if (File.Exists(configPath) && !force)
         {
-            Console.Error.WriteLine($"{configPath} already exists. Re-run with --force to overwrite it.");
+            error.WriteLine($"{configPath} already exists. Re-run with --force to overwrite it.");
             return 1;
         }
 
@@ -55,14 +101,33 @@ internal static class InitCommand
         File.WriteAllText(configPath, Template(dataDirectory));
         Directory.CreateDirectory(dataDirectory);
 
-        Console.WriteLine($"Wrote {configPath}");
-        Console.WriteLine($"Created {dataDirectory}");
-        Console.WriteLine();
-        Console.WriteLine("Run 'camusdb' to start a node with this configuration.");
-        Console.WriteLine("The full set of options is documented at https://camusdb.github.io/docs/configuration/");
+        output.WriteLine($"Wrote {configPath}");
+        output.WriteLine($"Created {dataDirectory}");
+        output.WriteLine();
+        output.WriteLine("Run 'camusdb' to start a node with this configuration.");
+        output.WriteLine("The full set of options is documented at https://camusdb.github.io/docs/configuration/");
 
         return 0;
     }
+
+    /// <summary>
+    /// The usage text. It names the resolved target paths, so <c>--help</c> shows where the command
+    /// would write under the current <c>CAMUS_HOME</c> and platform defaults.
+    /// </summary>
+    private static string Usage(string configPath, string dataDirectory) =>
+        $"""
+        Usage: camusdb init [--force]
+
+        Writes a starter configuration file and creates the default data directory.
+
+          Configuration file: {configPath}
+          Data directory:     {dataDirectory}
+
+        Options:
+          -f, --force    Overwrite the configuration file if it already exists.
+          -h, --help     Print this help and exit.
+
+        """;
 
     /// <summary>
     /// The starter file: only keys an operator is likely to want on day one, each on one line, with
