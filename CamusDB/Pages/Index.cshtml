@@ -71,7 +71,7 @@
         <div class="side-foot">
             <a href="https://camusdb.github.io/" rel="noopener">Documentation</a>
             <span class="num" id="side-version"></span>
-            <span>Every number is node-local.</span>
+            <span>Numbers are of this node unless a view says Cluster.</span>
         </div>
     </aside>
 
@@ -123,7 +123,7 @@
                     </section>
                 </div>
                 <p class="view-note">
-                    Every number is node-local. For alerting and history, use the OpenTelemetry or
+                    The numbers on this view are of this node. For alerting and history, use the OpenTelemetry or
                     Prometheus export.
                 </p>
             </div>
@@ -291,7 +291,11 @@
         <section class="view" id="view-cluster" aria-labelledby="h-cluster" hidden>
             <header class="view-head">
                 <h1 id="h-cluster">Cluster</h1>
-                <div class="view-tools"><span class="dim">Superuser only</span></div>
+                <div class="view-tools">
+                    <span class="dim fetched" id="members-fetched" hidden></span>
+                    <button class="btn-quiet" id="members-refresh" type="button" hidden>Refresh resources</button>
+                    <span class="dim">Superuser only</span>
+                </div>
             </header>
             <div class="view-body" id="cluster-body">
                 <div class="summary-line">
@@ -312,9 +316,11 @@
                 <div class="split" id="panel-members" role="tabpanel" aria-labelledby="tab-members">
                     <div class="split-main">
                         <div class="panel"><div class="table-scroll" id="members-table" tabindex="0" aria-label="Cluster members"></div></div>
+                        <div class="view-notes" id="members-notes"></div>
                         <p class="view-note">
-                            Each node reports only the partitions it leads. Open the dashboard on every node
-                            for the whole cluster.
+                            The roster refreshes every 10 seconds. Disk, CPU and memory come from each member
+                            itself, so they are read when this tab opens and on a refresh, and never on a timer. A
+                            stalled partition is reported only by the node that leads it.
                         </p>
                     </div>
                     <aside class="drawer" id="members-drawer" aria-label="Member details" hidden></aside>
@@ -376,6 +382,10 @@
                         <span class="visually-hidden">Database</span>
                         <select id="indexes-database"><option value="">Select a database</option></select>
                     </label>
+                    <div class="segmented" role="group" aria-label="Scope">
+                        <button type="button" id="indexes-scope-node" aria-pressed="true">This node</button>
+                        <button type="button" id="indexes-scope-cluster" aria-pressed="false">Cluster</button>
+                    </div>
                 </div>
             </header>
             <div class="view-body" id="indexes-body">
@@ -392,9 +402,10 @@
                         <div class="view-notes" id="indexes-notes"></div>
                         <p class="view-note">
                             Superuser only. Each node counts the statements it ran, in memory, and the counts are
-                            lost on restart. An index with no reads here can be in use through another node.
-                            Reading this list opens the database on this node, so it happens on a selection or a
-                            refresh and never on a timer.
+                            lost on restart. An index with no reads on this node can be in use through another
+                            node. Cluster adds up the counts of every node, and marks an index only when every node
+                            answered and counts. Reading this list opens the database on this node, so it happens on
+                            a selection or a refresh and never on a timer.
                         </p>
                     </div>
                     <aside class="drawer" id="indexes-drawer" aria-label="Index details" hidden></aside>

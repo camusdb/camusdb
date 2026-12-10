@@ -267,7 +267,8 @@ public sealed class CommandExecutor : IAsyncDisposable
 
     /// <summary>
     /// The node-local side of the activity statements, for the host endpoint that answers a peer's
-    /// <c>SHOW CLUSTER QUERIES</c>, <c>SHOW CLUSTER CONNECTIONS</c> or forwarded cancel.
+    /// <c>SHOW CLUSTER QUERIES</c>, <c>SHOW CLUSTER CONNECTIONS</c> or forwarded cancel. It also gathers
+    /// every member's index counters and resources.
     /// </summary>
     public Diagnostics.QueryActivityService QueryActivityService => queryActivityService;
 
@@ -309,7 +310,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     private readonly Diagnostics.StatementRecorder statementRecorder;
 
     /// <summary>
-    /// The node's per-index read and write counters, read by <c>SHOW INDEX USAGE</c>. Always built;
+    /// The node's per-index read and write counters, read by <c>SHOW [CLUSTER] INDEX USAGE</c>. Always built;
     /// <see cref="CamusDBOptions.IndexUsageEnabled"/> only decides whether statements count. Handed to
     /// the table opener, which gives each table's store its counters.
     /// </summary>
@@ -696,6 +697,7 @@ public sealed class CommandExecutor : IAsyncDisposable
             queryActivity,
             activityTransport,
             () => isClusterMode && sharedNode is not null ? PeerEndpoints(sharedNode) : [],
+            indexUsage,
             options);
 
         // Built here rather than earlier because it names the openers, and DatabaseOpener is itself

@@ -402,8 +402,8 @@ if (config.IsClusterMode)
             services.GetRequiredService<CamusDB.Core.Config.PeerEndpointResolver>(),
             camusOptions.NodeSecret));
 
-    // Activity channel: SHOW CLUSTER QUERIES / CONNECTIONS ask every peer for its own rows, and a
-    // CANCEL QUERY for a peer's statement goes to that peer.
+    // Activity channel: the SHOW CLUSTER forms and the dashboard ask every peer for its own rows,
+    // index counters and node stats, and a CANCEL QUERY for a peer's statement goes to that peer.
     builder.Services.AddSingleton<CamusDB.Core.Diagnostics.IClusterActivityTransport>(services =>
         new CamusDB.Core.Diagnostics.HttpClusterActivityTransport(
             new HttpClient(),

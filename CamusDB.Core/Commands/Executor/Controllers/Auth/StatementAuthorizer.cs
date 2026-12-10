@@ -217,8 +217,9 @@ internal sealed class StatementAuthorizer
         }
 
         // Index usage counts the node's whole workload against every index of the database, which no
-        // per-table grant scopes down: the engine statistics' reason, and their bar.
-        if (ast.nodeType is NodeType.ShowIndexUsage)
+        // per-table grant scopes down: the engine statistics' reason, and their bar. For the cluster form
+        // this is the only check: the peers answer the node secret and know nothing about the caller.
+        if (ast.nodeType is NodeType.ShowIndexUsage or NodeType.ShowClusterIndexUsage)
         {
             if (!principal.IsSuperuser)
                 throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Index usage requires a superuser");

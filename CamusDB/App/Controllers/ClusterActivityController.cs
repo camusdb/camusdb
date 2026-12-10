@@ -14,7 +14,8 @@ namespace CamusDB.App.Controllers;
 
 /// <summary>
 /// Internal endpoints that answer a peer's <c>SHOW CLUSTER QUERIES</c>, <c>SHOW CLUSTER
-/// CONNECTIONS</c>, <c>SHOW CLUSTER TRANSACTIONS</c>, forwarded <c>CANCEL QUERY</c> and forwarded
+/// CONNECTIONS</c>, <c>SHOW CLUSTER TRANSACTIONS</c>, <c>SHOW CLUSTER INDEX USAGE</c>, the dashboard's
+/// read of every member's resources, forwarded <c>CANCEL QUERY</c> and forwarded
 /// <c>KILL TRANSACTION</c> with this node's own rows. Authenticated
 /// exclusively by the node secret — the <c>/internal/</c> middleware rule — which is what lets this
 /// node trust the <see cref="ActivityViewer"/> in the body and filter its rows by it.
@@ -27,9 +28,12 @@ public sealed class ClusterActivityController : ControllerBase
 {
     private readonly CommandExecutor executor;
 
-    public ClusterActivityController(CommandExecutor executor)
+    private readonly NodeStatsCollector nodeStats;
+
+    public ClusterActivityController(CommandExecutor executor, NodeStatsCollector nodeStats)
     {
         this.executor = executor;
+        this.nodeStats = nodeStats;
     }
 
     [HttpPost]
@@ -54,6 +58,24 @@ public sealed class ClusterActivityController : ControllerBase
     public async Task<ActionResult<List<TransactionActivityRow>>> ListTransactions([FromBody] ClusterActivityWire.ListRequest request)
         => await executor.QueryActivityService
             .ListTransactionsAsync(cluster: false, request.Viewer, HttpContext.RequestAborted).ConfigureAwait(false);
+
+    /// <summary>
+    /// This node's index counters for one database, by id. It must not open the database: an operator who
+    /// looks at index usage on one node would otherwise load the database on every node.
+    /// </summary>
+    [HttpPost]
+    [Route(ClusterActivityWire.IndexUsagePath)]
+    public ActionResult<NodeIndexUsage> GetIndexUsage([FromBody] ClusterActivityWire.IndexUsageRequest request)
+        => executor.QueryActivityService.LocalIndexUsage(request.DatabaseId, request.TableId);
+
+    /// <summary>
+    /// This node's disk, CPU and memory. The asking node has checked that its caller may read them. The
+    /// collector answers from cached samples.
+    /// </summary>
+    [HttpPost]
+    [Route(ClusterActivityWire.NodeStatsPath)]
+    public ActionResult<NodeStats> GetNodeStats([FromBody] ClusterActivityWire.NodeStatsRequest request)
+        => nodeStats.Collect();
 
     /// <summary>
     /// Kills one of this node's transactions for a peer. The kill does not observe the request token: a

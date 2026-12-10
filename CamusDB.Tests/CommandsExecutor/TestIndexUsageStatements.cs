@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 
 using CamusDB.Core;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -102,6 +103,42 @@ internal sealed class TestIndexUsageStatements : BaseTest
         await NonQueryAsync(executor, database, db, "INSERT INTO owners (id, robot_year) VALUES (1, 2001), (2, 2003)");
 
         return (db, database, executor);
+    }
+
+    /// <summary>
+    /// A standalone node has no peers. The cluster form gives the rows of the node-local one, says that the
+    /// node counts, and has no error.
+    /// </summary>
+    [Test]
+    public async Task TheClusterFormOnAStandaloneNodeGivesTheLocalRows()
+    {
+        (string db, _, CommandExecutor executor) = await SetupAsync();
+        await QueryAsync(executor, db, "SELECT * FROM robots@{FORCE_INDEX=year_idx} WHERE year = 2003");
+
+        foreach (string from in new[] { "", " FROM robots" })
+        {
+            List<QueryResultRow> local = await QueryAsync(executor, db, "SHOW INDEX USAGE" + from);
+            List<QueryResultRow> cluster = await QueryAsync(executor, db, "SHOW CLUSTER INDEX USAGE" + from);
+
+            Assert.AreEqual(local.Count, cluster.Count);
+            for (int i = 0; i < local.Count; i++)
+            {
+                foreach (KeyValuePair<string, ColumnValue> column in local[i].Row)
+                    Assert.AreEqual(column.Value.ToString(), cluster[i].Row[column.Key].ToString(), $"{from} row {i}, {column.Key}");
+
+                Assert.IsTrue(cluster[i].Row["counting"].BoolValue);
+                Assert.AreEqual(ColumnType.Null, cluster[i].Row["error"].Type);
+                Assert.AreEqual(local[i].Row.Count + 2, cluster[i].Row.Count);
+            }
+        }
+
+        Assert.AreEqual(1, (await ReadUsageAsync(executor, db, "SHOW CLUSTER INDEX USAGE"))[("robots", "year_idx")].Reads);
+
+        executor.ApplyOptions(Options with { IndexUsageEnabled = false });
+        Assert.IsFalse((await QueryAsync(executor, db, "SHOW CLUSTER INDEX USAGE"))[0].Row["counting"].BoolValue);
+
+        CamusDBException missing = Assert.ThrowsAsync<CamusDBException>(() => QueryAsync(executor, db, "SHOW CLUSTER INDEX USAGE FROM nothing"))!;
+        Assert.AreEqual(CamusDBErrorCodes.TableDoesntExist, missing.Code);
     }
 
     [Test]

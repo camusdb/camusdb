@@ -17,6 +17,10 @@ namespace CamusDB.Core.Diagnostics;
 /// <see cref="ITransactionActivitySource"/> directly; the cluster forms add the rows of every peer,
 /// gathered through <see cref="IClusterActivityTransport"/>.
 ///
+/// <para>It also gathers two values that each node has one of: its index counters, for <c>SHOW CLUSTER
+/// INDEX USAGE</c>, and its disk, CPU and memory, for the dashboard. Every cluster read goes through
+/// <see cref="AskPeersAsync"/>, so one timeout and one limit cover all of them.</para>
+///
 /// <para><b>A peer that fails does not fail the statement.</b> Each peer call has its own timeout
 /// (<see cref="CamusDBOptions.ClusterActivityPeerTimeoutMs"/>), the calls run in parallel, and a peer
 /// that fails or does not answer in time gives one row that names it and carries the error. An
@@ -35,6 +39,8 @@ public sealed class QueryActivityService
 
     private readonly Func<IReadOnlyList<string>> peers;
 
+    private readonly IndexUsageRegistry indexUsage;
+
     private CamusDBOptions options;
 
     /// <summary>Cluster fan-outs running now, for <see cref="CamusDBOptions.ClusterActivityMaxConcurrentFanOuts"/>.</summary>
@@ -43,22 +49,28 @@ public sealed class QueryActivityService
     /// <summary>The host's open explicit transactions, or null on an engine with no host.</summary>
     private ITransactionActivitySource? transactions;
 
+    /// <summary>Reads this node's disk, CPU and memory, or null on an engine whose host does not measure them.</summary>
+    private Func<NodeStats>? nodeStats;
+
     /// <param name="registry">This node's running statements and connections.</param>
     /// <param name="transport">The channel to peers, or null on an engine that has none.</param>
     /// <param name="peers">
     /// Returns the Raft endpoints of the other cluster members, not including this node. Returns an
     /// empty list in standalone mode, where Raft's node list holds only quorum witnesses.
     /// </param>
+    /// <param name="indexUsage">This node's index counters.</param>
     /// <param name="options">The configuration snapshot in force when the engine is built.</param>
     public QueryActivityService(
         QueryActivityRegistry registry,
         IClusterActivityTransport? transport,
         Func<IReadOnlyList<string>> peers,
+        IndexUsageRegistry indexUsage,
         CamusDBOptions options)
     {
         this.registry = registry;
         this.transport = transport;
         this.peers = peers;
+        this.indexUsage = indexUsage;
         this.options = options;
     }
 
@@ -76,6 +88,74 @@ public sealed class QueryActivityService
     public void AttachTransactions(ITransactionActivitySource source) => Volatile.Write(ref transactions, source);
 
     /// <summary>
+    /// Connects the host's reader of disk, CPU and memory. <see cref="NodeStatsCollector"/> needs the
+    /// engine, so it is built after it and attaches itself here, as the transactions do. One reader per
+    /// engine: a second call replaces the first.
+    /// </summary>
+    public void AttachNodeStats(Func<NodeStats> collect) => Volatile.Write(ref nodeStats, collect);
+
+    /// <summary>
+    /// The index counters of every member for one database, or for one table of it: this node's first,
+    /// then one entry per peer. A standalone node gives its own entry only.
+    ///
+    /// <para>The caller must have checked that its user may read them. The peers answer without a
+    /// viewer.</para>
+    /// </summary>
+    public async Task<List<NodeAnswer<NodeIndexUsage>>> GatherIndexUsageAsync(string databaseId, string? tableId, CancellationToken cancellationToken)
+        => await GatherAsync(
+            () => LocalIndexUsage(databaseId, tableId),
+            (channel, target, token) => channel.GetIndexUsageAsync(target, databaseId, tableId, token),
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// The disk, CPU and memory of every member: this node's first, then one entry per peer. The caller
+    /// must have checked its user with <see cref="NodeStatsCollector.EnsureAuthorized"/>. The peers do not
+    /// check again, because the request carries no privileges.
+    /// </summary>
+    public async Task<List<NodeAnswer<NodeStats>>> GatherNodeStatsAsync(CancellationToken cancellationToken)
+        => await GatherAsync(
+            LocalNodeStats,
+            static (channel, target, token) => channel.GetNodeStatsAsync(target, token),
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>This node's own index counters. Opens no database. See <see cref="IndexUsageRegistry.Snapshot"/>.</summary>
+    public NodeIndexUsage LocalIndexUsage(string databaseId, string? tableId) => indexUsage.Snapshot(databaseId, tableId);
+
+    /// <summary>This node's own disk, CPU and memory.</summary>
+    /// <exception cref="CamusDBException">The host of this engine does not measure them.</exception>
+    public NodeStats LocalNodeStats()
+        => Volatile.Read(ref nodeStats)?.Invoke()
+            ?? throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "This node does not measure its resources");
+
+    /// <summary>
+    /// This node's answer and one answer per peer. Both kinds of failure become an entry with an error:
+    /// a peer that did not answer, and this node when it cannot read its own value.
+    /// </summary>
+    private async Task<List<NodeAnswer<T>>> GatherAsync<T>(
+        Func<T> local,
+        Func<IClusterActivityTransport, string, CancellationToken, Task<T>> ask,
+        CancellationToken cancellationToken) where T : class
+    {
+        List<NodeAnswer<T>> answers = [];
+
+        try
+        {
+            answers.Add(new NodeAnswer<T>(registry.NodeLabel, local(), Error: null));
+        }
+        catch (Exception exception)
+        {
+            answers.Add(new NodeAnswer<T>(registry.NodeLabel, Value: null, exception.Message));
+        }
+
+        answers.AddRange(await AskPeersAsync(
+            async (channel, target, token) => new NodeAnswer<T>(target, await ask(channel, target, token).ConfigureAwait(false), Error: null),
+            static (target, error) => new NodeAnswer<T>(target, Value: null, error),
+            cancellationToken).ConfigureAwait(false));
+
+        return answers;
+    }
+
+    /// <summary>
     /// The open explicit transactions <paramref name="viewer"/> may see, on this node or on every
     /// member, oldest first.
     /// </summary>
@@ -86,22 +166,10 @@ public sealed class QueryActivityService
         if (!cluster)
             return rows;
 
-        IReadOnlyList<string> targets = peers();
-        if (targets.Count == 0)
-            return rows;
-
-        List<TransactionActivityRow>[] fromPeers;
-
-        EnterFanOut();
-        try
-        {
-            fromPeers = await Task.WhenAll(
-                targets.Select(target => FetchTransactionsAsync(target, viewer, cancellationToken))).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref fanOutsInFlight);
-        }
+        List<TransactionActivityRow>[] fromPeers = await AskPeersAsync(
+            (channel, target, token) => channel.ListTransactionsAsync(target, viewer, token),
+            static (target, error) => [TransactionErrorRow(target, error)],
+            cancellationToken).ConfigureAwait(false);
 
         foreach (List<TransactionActivityRow> peerRows in fromPeers)
             rows.AddRange(peerRows);
@@ -318,22 +386,10 @@ public sealed class QueryActivityService
         if (!cluster)
             return rows;
 
-        IReadOnlyList<string> targets = peers();
-        if (targets.Count == 0)
-            return rows;
-
-        List<QueryActivityRow>[] fromPeers;
-
-        EnterFanOut();
-        try
-        {
-            fromPeers = await Task.WhenAll(
-                targets.Select(target => FetchQueriesAsync(target, viewer, cancellationToken))).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref fanOutsInFlight);
-        }
+        List<QueryActivityRow>[] fromPeers = await AskPeersAsync(
+            (channel, target, token) => channel.ListQueriesAsync(target, viewer, token),
+            static (target, error) => [QueryErrorRow(target, error)],
+            cancellationToken).ConfigureAwait(false);
 
         foreach (List<QueryActivityRow> peerRows in fromPeers)
             rows.AddRange(peerRows);
@@ -354,22 +410,10 @@ public sealed class QueryActivityService
         if (!cluster)
             return rows;
 
-        IReadOnlyList<string> targets = peers();
-        if (targets.Count == 0)
-            return rows;
-
-        List<ConnectionActivityRow>[] fromPeers;
-
-        EnterFanOut();
-        try
-        {
-            fromPeers = await Task.WhenAll(
-                targets.Select(target => FetchConnectionsAsync(target, viewer, cancellationToken))).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref fanOutsInFlight);
-        }
+        List<ConnectionActivityRow>[] fromPeers = await AskPeersAsync(
+            (channel, target, token) => channel.ListConnectionsAsync(target, viewer, token),
+            static (target, error) => [ConnectionErrorRow(target, error)],
+            cancellationToken).ConfigureAwait(false);
 
         foreach (List<ConnectionActivityRow> peerRows in fromPeers)
             rows.AddRange(peerRows);
@@ -379,12 +423,63 @@ public sealed class QueryActivityService
     }
 
     /// <summary>
+    /// Asks every peer the same question, in parallel and for one slot of the fan-out limit, and returns
+    /// one answer per peer. Returns nothing, and takes no slot, when there is no peer.
+    ///
+    /// <para>A peer that fails, or that does not answer within
+    /// <see cref="CamusDBOptions.ClusterActivityPeerTimeoutMs"/>, gives what <paramref name="failed"/>
+    /// makes of its endpoint and the reason. Only a cancel by the caller ends the whole call.</para>
+    /// </summary>
+    private async Task<TAnswer[]> AskPeersAsync<TAnswer>(
+        Func<IClusterActivityTransport, string, CancellationToken, Task<TAnswer>> ask,
+        Func<string, string, TAnswer> failed,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> targets = peers();
+        if (targets.Count == 0)
+            return [];
+
+        EnterFanOut();
+        try
+        {
+            return await Task.WhenAll(
+                targets.Select(target => AskPeerAsync(target, ask, failed, cancellationToken))).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref fanOutsInFlight);
+        }
+    }
+
+    private async Task<TAnswer> AskPeerAsync<TAnswer>(
+        string target,
+        Func<IClusterActivityTransport, string, CancellationToken, Task<TAnswer>> ask,
+        Func<string, string, TAnswer> failed,
+        CancellationToken cancellationToken)
+    {
+        if (transport is null)
+            return failed(target, "This node has no channel to its peers");
+
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(options.ClusterActivityPeerTimeoutMs);
+
+        try
+        {
+            return await ask(transport, target, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return failed(target, Describe(exception, timeout.IsCancellationRequested));
+        }
+    }
+
+    /// <summary>
     /// Takes one slot of <see cref="CamusDBOptions.ClusterActivityMaxConcurrentFanOuts"/>, or refuses
     /// with <see cref="CamusDBErrorCodes.ConcurrencyLimitExceeded"/>. One cluster statement asks every
     /// peer, so without a cap a flood of them multiplies internal traffic by the cluster size. Refusal,
-    /// not a queue: a queue would hold the flood in memory and still send it. The caller must release
-    /// the slot in a <c>finally</c> once the peers answered. The node-local forms and
-    /// <see cref="CancelAsync"/> take no slot: they ask at most the owner of one id.
+    /// not a queue: a queue would hold the flood in memory and still send it. The caller,
+    /// <see cref="AskPeersAsync"/>, must release the slot in a <c>finally</c> once the peers answered. The
+    /// node-local forms and <see cref="CancelAsync"/> take no slot: they ask at most the owner of one id.
     /// </summary>
     private void EnterFanOut()
     {
@@ -465,60 +560,6 @@ public sealed class QueryActivityService
                         $"Node '{unreachable}', which may own query '{queryId}', did not answer; the query may still run");
 
                 throw new CamusDBException(CamusDBErrorCodes.QueryNotFound, $"No running query has id '{queryId}'");
-        }
-    }
-
-    private async Task<List<QueryActivityRow>> FetchQueriesAsync(string target, ActivityViewer viewer, CancellationToken cancellationToken)
-    {
-        if (transport is null)
-            return [QueryErrorRow(target, "This node has no channel to its peers")];
-
-        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.ClusterActivityPeerTimeoutMs);
-
-        try
-        {
-            return await transport.ListQueriesAsync(target, viewer, timeout.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            return [QueryErrorRow(target, Describe(exception, timeout.IsCancellationRequested))];
-        }
-    }
-
-    private async Task<List<ConnectionActivityRow>> FetchConnectionsAsync(string target, ActivityViewer viewer, CancellationToken cancellationToken)
-    {
-        if (transport is null)
-            return [ConnectionErrorRow(target, "This node has no channel to its peers")];
-
-        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.ClusterActivityPeerTimeoutMs);
-
-        try
-        {
-            return await transport.ListConnectionsAsync(target, viewer, timeout.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            return [ConnectionErrorRow(target, Describe(exception, timeout.IsCancellationRequested))];
-        }
-    }
-
-    private async Task<List<TransactionActivityRow>> FetchTransactionsAsync(string target, ActivityViewer viewer, CancellationToken cancellationToken)
-    {
-        if (transport is null)
-            return [TransactionErrorRow(target, "This node has no channel to its peers")];
-
-        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(options.ClusterActivityPeerTimeoutMs);
-
-        try
-        {
-            return await transport.ListTransactionsAsync(target, viewer, timeout.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            return [TransactionErrorRow(target, Describe(exception, timeout.IsCancellationRequested))];
         }
     }
 

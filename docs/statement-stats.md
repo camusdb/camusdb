@@ -156,6 +156,7 @@ contains the literals of the user who first executed the shape.
 
 ## Related
 
+- [Operator dashboard](operator-dashboard.md#reading-the-top-statements-view) — the Top statements view, which ranks these totals by time.
 - [Slow query log](slow-query-log.md) — single statements over a threshold, with their full text.
 - [Index usage](index-usage.md) — `SHOW INDEX USAGE`, which indexes are read and which are not.
 - [`EXPLAIN` and `EXPLAIN ANALYZE`](explain.md) — the plan of one statement.

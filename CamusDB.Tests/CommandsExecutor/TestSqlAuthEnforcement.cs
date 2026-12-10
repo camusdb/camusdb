@@ -278,11 +278,14 @@ internal sealed class TestSqlAuthEnforcement : BaseTest
         await RunDdl(executor, "", $"GRANT SELECT ON {dbname}.* TO usage_reader", root);
         Principal granted = await LoginAsync(executor, "usage_reader", "usage-pw");
 
-        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
-            await RunQuery(executor, dbname, "SHOW INDEX USAGE", granted))!;
-        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ex.Code);
+        foreach (string sql in new[] { "SHOW INDEX USAGE", "SHOW CLUSTER INDEX USAGE" })
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await RunQuery(executor, dbname, sql, granted))!;
+            Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ex.Code, sql);
 
-        await RunQuery(executor, dbname, "SHOW INDEX USAGE", root);
+            await RunQuery(executor, dbname, sql, root);
+        }
     }
 
     /// <summary>

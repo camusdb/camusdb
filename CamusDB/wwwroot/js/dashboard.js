@@ -1276,19 +1276,31 @@
     return tile;
   }
 
-  /** The state of a volume in words, or null when there is nothing to act on. */
-  function diskState(disk, usedShare) {
+  /** The state of a volume, or null when there is nothing to act on. `word` is the short form for a table. */
+  function diskCondition(disk) {
     if (disk.belowWatermark) {
-      return stateSpan('bad', 'Writes are blocked: below the free-space watermark (CADB0536)');
+      return { kind: 'bad', word: 'writes blocked', text: 'Writes are blocked: below the free-space watermark (CADB0536)' };
     }
     if (disk.minFreeDiskBytes > 0 && disk.availableBytes >= 0 &&
         disk.availableBytes < disk.minFreeDiskBytes * LOW_SPACE_FACTOR) {
-      return stateSpan('warn', 'Low: less than ' + LOW_SPACE_FACTOR + '× the write watermark');
+      return { kind: 'warn', word: 'low', text: 'Low: less than ' + LOW_SPACE_FACTOR + '× the write watermark' };
     }
+    var usedShare = shareOf(disk.usedBytes, disk.totalBytes);
     if (usedShare !== null && usedShare >= DISK_USED_WARN_SHARE) {
-      return stateSpan('warn', 'Nearly full');
+      return { kind: 'warn', word: 'nearly full', text: 'Nearly full' };
     }
     return null;
+  }
+
+  function diskState(disk) {
+    var condition = diskCondition(disk);
+    return condition ? stateSpan(condition.kind, condition.text) : null;
+  }
+
+  // The write gate watches the data volume only.
+  function watermarkText(disk) {
+    if (disk.role === 'wal') return 'no write watermark';
+    return 'write watermark ' + (disk.minFreeDiskBytes > 0 ? bytes(disk.minFreeDiskBytes) : 'off');
   }
 
   function diskTile(disk, errors) {
@@ -1303,13 +1315,9 @@
     var engine = size(disk.engineBytes, 'engine_bytes');
     var usedShare = shareOf(disk.usedBytes, disk.totalBytes);
 
-    // The write gate watches the data volume only.
-    var watermark = isWal ? 'no write watermark'
-      : 'write watermark ' + (disk.minFreeDiskBytes > 0 ? bytes(disk.minFreeDiskBytes) : 'off');
-
-    return resourceTile(isWal ? 'Disk (Raft log)' : 'Disk (data)', available, 'available', diskState(disk, usedShare), [
+    return resourceTile(isWal ? 'Disk (Raft log)' : 'Disk (data)', available, 'available', diskState(disk), [
       usedShare === null ? 'Used ' + used + ' of ' + total : percentOf(usedShare) + ' used of ' + total,
-      'Engine files ' + engine + ' · ' + watermark,
+      'Engine files ' + engine + ' · ' + watermarkText(disk),
       orDash(disk.path),
     ].concat(reader.reasons));
   }
@@ -2611,12 +2619,25 @@
    * Members and Partitions of the cluster. Each tab has its own endpoint and
    * poller, and only the open tab polls. Both endpoints need a superuser, so a
    * refusal of one is a refusal of the view.
+   *
+   * The resources of the members are a second read, joined to the roster by
+   * endpoint. It asks every peer, so it runs when the tab opens and on Refresh,
+   * and never with the poll.
    */
   function createCluster() {
     var body = document.getElementById('cluster-body');
     var search = document.getElementById('cluster-search');
-    var tab = 'members';
+    var tab = null;
     var clusterMode = true;
+
+    var roster = [];                 // the members as the last poll read them
+    var resources = null;            // by endpoint, or null before the first reading
+    var resourcesAt = null;
+    var resourcesFailure = null;     // why the last reading failed, or null
+    var resourcesBusy = false;
+    var refused = false;
+    var resourcesButton = document.getElementById('members-refresh');
+    var resourcesFetched = document.getElementById('members-fetched');
 
     /** Why a follower value is a dash, or null when there is a value. */
     function followerGap(row, value) {
@@ -2642,6 +2663,80 @@
 
     function endpoints(joined) { return joined ? joined.split(',').join(', ') : null; }
 
+    function statsOf(row) { return row.resources ? row.resources.stats : null; }
+
+    /** The data volume: the one whose state stops writes. */
+    function dataDisk(row) {
+      var stats = statsOf(row);
+      return stats ? stats.disks[0] : null;
+    }
+
+    /** A value of a member, or null when it is unknown. The node sends -1 for a value it could not read. */
+    function known(value) { return typeof value === 'number' && value >= 0 ? value : null; }
+
+    /** Why a member has no resources. Null when it has them. */
+    function resourceGap(row) {
+      if (statsOf(row)) return null;
+      if (row.resources) return 'did not answer';
+      return resourcesBusy ? 'reading…' : 'not read';
+    }
+
+    function resourceCell(row, value, text) {
+      if (statsOf(row)) return td(value === null ? 'r num dim' : 'r num', text);
+      return td('r dim', '—');
+    }
+
+    function availableOf(row) { var disk = dataDisk(row); return disk ? known(disk.availableBytes) : null; }
+    function cpuOf(row) { var stats = statsOf(row); return stats ? known(stats.cpu.processCpuPercent) : null; }
+    function workingSetOf(row) { var stats = statsOf(row); return stats ? known(stats.memory.processWorkingSetBytes) : null; }
+
+    function conditionsOf(row) {
+      var stats = statsOf(row);
+      if (!stats) return [];
+      return stats.disks.map(function (disk) {
+        var condition = diskCondition(disk);
+        return condition ? { kind: condition.kind, word: (disk.role === 'wal' ? 'log disk ' : '') + condition.word } : null;
+      }).filter(function (condition) { return condition !== null; });
+    }
+
+    function diskLines(disk, reader) {
+      function size(value, field) { return reader.read(value, 'disks[' + disk.role + '].' + field, bytes); }
+      var name = disk.role === 'wal' ? 'Raft log disk' : 'Data disk';
+      var state = diskState(disk);
+      return [
+        [name, size(disk.availableBytes, 'available_bytes') + ' available of ' + size(disk.totalBytes, 'total_bytes')],
+        state ? ['State', state] : null,
+        ['Engine files', size(disk.engineBytes, 'engine_bytes') + ' · ' + watermarkText(disk)],
+        ['Directory', disk.path],
+      ];
+    }
+
+    function renderResources(row, host) {
+      host.appendChild(element('h3', 'drawer-sub', 'Resources'));
+
+      var stats = statsOf(row);
+      if (!stats) {
+        if (row.resources) host.appendChild(box('This member did not answer', ' ' + row.resources.error));
+        else host.appendChild(element('p', 'dim', resourcesBusy ? 'Reading the resources of every member…' : 'Not read. Press Refresh.'));
+        return;
+      }
+
+      var reader = new ResourceReader(stats.errors);
+      var lines = [];
+      stats.disks.forEach(function (disk) { lines = lines.concat(diskLines(disk, reader)); });
+
+      var share = shareOf(stats.memory.processWorkingSetBytes, stats.memory.hostTotalBytes);
+      host.appendChild(kv(lines.concat([
+        ['CPU', reader.read(stats.cpu.processCpuPercent, 'cpu.process_cpu_percent', function (value) { return number(value, 1) + '%'; }) +
+          ' of ' + number(stats.cpu.processorCount) + (stats.cpu.processorCount === 1 ? ' processor' : ' processors')],
+        ['Memory', reader.read(stats.memory.processWorkingSetBytes, 'memory.process_working_set_bytes', bytes) +
+          (share === null ? '' : ' · ' + percentOf(share) + ' of ' + bytes(stats.memory.hostTotalBytes))],
+        ['Uptime', known(stats.node.uptimeSeconds) === null ? null : uptime(stats.node.uptimeSeconds)],
+        ['Version', stats.node.version],
+      ])));
+      reader.reasons.forEach(function (reason) { host.appendChild(element('p', 'dim', reason)); });
+    }
+
     var members = new ListView({
       noun: 'member',
       table: document.getElementById('members-table'),
@@ -2649,15 +2744,41 @@
       onRoute: function (id) { replaceRouteId('cluster', 'members', id); },
       rowId: function (row) { return row.endpoint; },
       titleOf: function (row) { return row.endpoint; },
-      searchText: function (row) { return [row.endpoint, row.role, row.nodeId].join(' '); },
+      searchText: function (row) {
+        return [row.endpoint, row.role, row.nodeId, resourceGap(row)]
+          .concat(conditionsOf(row).map(function (condition) { return condition.word; })).join(' ');
+      },
       sort: { key: 'endpoint', dir: 'asc' },
       emptyTitle: 'No member listed',
       emptyText: 'A single node that has not formed a cluster has no roster.',
+      bodyKey: function (row) { return JSON.stringify(row) + '|' + resourcesBusy; },
       columns: [
         { key: 'endpoint', label: 'Endpoint', value: function (r) { return r.endpoint; }, cell: function (r) { return td('key', r.endpoint); } },
-        { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
+        { key: 'disk', label: 'Available disk', align: 'right', value: availableOf,
+          cell: function (r) { return resourceCell(r, availableOf(r), bytes(availableOf(r))); } },
+        { key: 'resources', label: 'Resources', firstDir: 'desc',
+          value: function (r) { return resourceGap(r) ? 1 : conditionsOf(r).length ? 2 : 0; },
+          cell: function (r) {
+            var gap = resourceGap(r);
+            if (gap) {
+              var missing = element('td', r.resources ? null : 'dim');
+              if (r.resources) { missing.appendChild(stateSpan('warn', gap)); missing.title = r.resources.error; }
+              else missing.textContent = gap;
+              return missing;
+            }
+            var cell = element('td');
+            var conditions = conditionsOf(r);
+            conditions.forEach(function (condition) { cell.appendChild(stateSpan(condition.kind, condition.word)); });
+            if (conditions.length === 0) cell.appendChild(stateSpan('ok', 'ok'));
+            return cell;
+          } },
+        { key: 'cpu', label: 'CPU', align: 'right', firstDir: 'desc', value: cpuOf,
+          cell: function (r) { return resourceCell(r, cpuOf(r), cpuOf(r) === null ? '—' : number(cpuOf(r), 1) + '%'); } },
+        { key: 'memory', label: 'Memory', align: 'right', firstDir: 'desc', value: workingSetOf,
+          cell: function (r) { return resourceCell(r, workingSetOf(r), bytes(workingSetOf(r))); } },
         { key: 'role', label: 'Role', value: function (r) { return r.role; },
           cell: function (r) { var cell = element('td'); cell.appendChild(memberRole(r)); return cell; } },
+        { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
         { key: 'joined', label: 'Joined at version', align: 'right', value: function (r) { return r.joinedVersion; },
           cell: function (r) { return td('r num', orDash(r.joinedVersion)); } },
       ],
@@ -2669,6 +2790,7 @@
           ['Joined at membership version', orDash(row.joinedVersion)],
           ['This node', summary && summary.localEndpoint === row.endpoint ? 'yes' : 'no'],
         ]));
+        renderResources(row, host);
       },
     });
 
@@ -2744,11 +2866,63 @@
 
     function perSecond(value) { return value === null ? '—' : number(value, 1) + '/s'; }
 
+    /** Joins the last roster with the last resources. The two are read at different times. */
+    function paintMembers() {
+      members.setRows(roster.map(function (member) {
+        return Object.assign({}, member, { resources: (resources && resources[member.endpoint]) || null });
+      }), members.capturedAt);
+      paintResourceTools();
+    }
+
+    /** After the resources changed. A roster that does not refresh stays marked, and its message stays up. */
+    function repaintMembers() {
+      if (!members.hasData || members.message) {
+        paintResourceTools();
+        return;
+      }
+      var stale = members.stale;
+      paintMembers();
+      if (stale) members.markStale();
+    }
+
+    function paintResourceTools() {
+      var open = tab === 'members' && !refused;
+      resourcesButton.hidden = !open;
+      resourcesButton.disabled = resourcesBusy;
+      resourcesButton.textContent = resourcesBusy ? 'Reading…' : 'Refresh resources';
+      resourcesFetched.hidden = !open || !resourcesAt;
+      resourcesFetched.classList.toggle('stale', resourcesFailure !== null);
+      if (resourcesAt) {
+        resourcesFetched.textContent = (resourcesFailure ? 'Resources not refreshed · read ' : 'Resources read ') +
+          new Date(resourcesAt).toLocaleTimeString();
+      }
+      setNotes('members', [resourcesFailure ? box('The resources of the members were not read', ' ' + resourcesFailure) : null]);
+    }
+
+    function readResources() {
+      if (resourcesBusy) return;
+      resourcesBusy = true;
+      repaintMembers();
+
+      getJson('/v1/dashboard/node-stats?scope=cluster').then(function (response) {
+        resources = {};
+        (response.members || []).forEach(function (member) { resources[member.endpoint] = member; });
+        resourcesAt = Date.now();
+        resourcesFailure = null;
+      }).catch(function (failure) {
+        if (!failure || !failure.handled) resourcesFailure = (failure && failure.message) || 'The node did not answer.';
+      }).then(function () {
+        resourcesBusy = false;
+        repaintMembers();
+      });
+    }
+
     function renderMembers(response) {
-      var rows = response.members || [];
-      members.setRows(rows);
+      roster = response.members || [];
+      members.capturedAt = Date.now();
+      paintMembers();
       setStats('members', [
-        ['Members', number(rows.length)],
+        ['Members', number(roster.length)],
         ['Membership version', number(response.membershipVersion || 0)],
         ['This node is ' + (response.localRole || 'not a member')],
       ]);
@@ -2781,6 +2955,8 @@
           },
           onFail: function (failure) {
             if (failure.status === 403 || failure.status === 401) {
+              refused = true;
+              paintResourceTools();
               refuseView(body, 'Superuser only', failure.message);
               return;
             }
@@ -2798,6 +2974,7 @@
     };
 
     function showTab(next) {
+      var opened = next !== tab;
       tab = next;
       Object.keys(tabs).forEach(function (name) {
         var open = name === tab;
@@ -2808,8 +2985,11 @@
         if (!open) tabs[name].poller.stop();
       });
       tabs[tab].poller.start();
+      paintResourceTools();
+      if (opened && tab === 'members' && (!summary || summary.canReadPrivileged)) readResources();
     }
 
+    resourcesButton.addEventListener('click', readResources);
     search.addEventListener('input', function () {
       members.setQuery(search.value);
       partitions.setQuery(search.value);
@@ -2822,12 +3002,16 @@
       title: 'Cluster',
       search: search,
       activate: function () { },                       // applyRoute follows and starts the open tab
-      deactivate: function () { tabs.members.poller.stop(); tabs.partitions.poller.stop(); },
+      deactivate: function () {
+        tabs.members.poller.stop();
+        tabs.partitions.poller.stop();
+        tab = null;                                    // the next visit opens its tab again
+      },
       applyRoute: function (next) {
         showTab(next.tab);
         tabs[tab].list.applyRouteId(next.id);
       },
-      list: function () { return tabs[tab].list; },
+      list: function () { return tabs[tab || 'members'].list; },
       renderStall: function (response) {
         var host = document.getElementById('cluster-stall');
         host.innerHTML = '';
@@ -2954,8 +3138,11 @@
    * This view has no timer. Reading the counts opens the database on the node,
    * and a repeated read would keep it in memory for as long as the tab is open.
    * The counts are read when a database is selected, when a link that names one
-   * is opened, and when Refresh is pressed. The list of databases opens nothing;
-   * it is read each time the view opens.
+   * is opened, when the scope changes, and when Refresh is pressed. The list of
+   * databases opens nothing; it is read each time the view opens.
+   *
+   * Cluster scope asks every node for its counters and adds them up on the
+   * server. It opens the database on this node only.
    */
   function createIndexes() {
     var body = document.getElementById('indexes-body');
@@ -2965,6 +3152,8 @@
     var fetched = document.getElementById('indexes-fetched');
 
     var names = [];
+    var scope = 'node';
+    var missing = [];              // the nodes that did not answer the last cluster read
     var database = null;           // the database the rows belong to
     var fetchedAt = null;
     var stale = false;
@@ -2977,6 +3166,41 @@
       return 'no reads since ' + new Date(row.trackedSince).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
     }
 
+    /** What each node counted. The times go under the node's name, so the table fits the drawer. */
+    function nodesTable(nodes) {
+      var table = element('table', 'list compact per-node');
+      var head = element('thead');
+      var headRow = element('tr');
+      [['Node'], ['Reads', 'r'], ['Constr.', 'r', 'Constraint reads'], ['Writes', 'r']].forEach(function (column) {
+        var th = element('th', column[1], column[0]);
+        if (column[2]) th.title = column[2];
+        headRow.appendChild(th);
+      });
+      head.appendChild(headRow);
+      table.appendChild(head);
+
+      var rows = element('tbody');
+      nodes.forEach(function (node) {
+        var tr = element('tr');
+        var name = td('key', node.node);
+        name.appendChild(element('span', 'cell-sub', node.lastReadAt ? 'Last read ' + dateTimeOf(node.lastReadAt) : 'No read'));
+        name.appendChild(element('span', 'cell-sub', 'Counting since ' + dateTimeOf(node.trackedSince)));
+        tr.appendChild(name);
+        [node.reads, node.constraintReads, node.writes].forEach(function (value) { tr.appendChild(td('r num', number(value))); });
+        rows.appendChild(tr);
+      });
+      missing.forEach(function (node) {
+        var tr = element('tr');
+        var name = td('key', node.node, node.error);
+        name.appendChild(element('span', 'cell-sub', 'Did not answer'));
+        tr.appendChild(name);
+        for (var i = 0; i < 3; i++) tr.appendChild(td('r dim', '—'));
+        rows.appendChild(tr);
+      });
+      table.appendChild(rows);
+      return table;
+    }
+
     var list = new ListView({
       noun: 'index',
       table: document.getElementById('indexes-table'),
@@ -2985,6 +3209,7 @@
       rowId: function (row) { return row.table + '/' + row.index; },
       titleOf: function (row) { return row.index; },
       searchText: function (row) { return row.table + ' ' + row.index; },
+      bodyKey: function (row) { return JSON.stringify(row) + '|' + JSON.stringify(missing); },
       // The node's order: the indexes that only take writes first, then by writes.
       sort: null,
       goneText: 'This index is no longer listed: it was dropped or renamed, or it is below the rows shown. The values below are the last ones read.',
@@ -3029,10 +3254,17 @@
           ['Counting since', dateTimeOf(row.trackedSince)],
         ]));
         if (row.noReads) {
-          host.appendChild(element('p', null, 'Since ' + dateTimeOf(row.trackedSince) + ' this node counted ' + number(row.writes) +
-            ' writes to this index and no reads. Reads made while index_usage_enabled was off are not in the count.'));
+          host.appendChild(element('p', null, 'Since ' + dateTimeOf(row.trackedSince) + (row.nodes ? ' the nodes' : ' this node') +
+            ' counted ' + number(row.writes) + ' writes to this index and no reads. Reads made while index_usage_enabled was off are not in the count.'));
         }
-        host.appendChild(element('p', 'dim', 'Each node counts only the statements it ran. Check the index on every node before you drop it.'));
+        if (row.nodes) {
+          host.appendChild(element('h3', 'drawer-sub', 'Nodes'));
+          host.appendChild(nodesTable(row.nodes));
+          host.appendChild(element('p', 'dim', 'A restart sets the counts of a node to 0, and a node that left the cluster took its counts with it. ' +
+            'Compare Counting since with how often the index can be needed before you drop it.'));
+        } else {
+          host.appendChild(element('p', 'dim', 'Each node counts only the statements it ran. Select Cluster to add up every node before you drop the index.'));
+        }
       },
     });
 
@@ -3050,6 +3282,12 @@
       picker.value = database || '';
       picker.disabled = refused;
 
+      ['node', 'cluster'].forEach(function (name) {
+        var button = document.getElementById('indexes-scope-' + name);
+        button.setAttribute('aria-pressed', scope === name ? 'true' : 'false');
+        button.disabled = refused;
+      });
+
       refreshButton.hidden = !database || refused;
       refreshButton.disabled = busy;
       refreshButton.textContent = busy ? 'Reading…' : 'Refresh';
@@ -3059,19 +3297,34 @@
       if (fetchedAt) fetched.textContent = (stale ? 'Not refreshed · read ' : 'Read ') + new Date(fetchedAt).toLocaleTimeString();
     }
 
+    function countingNote(response, silent) {
+      if (response.countingEnabled) return null;
+      return box('Counting is off', ' index_usage_enabled is false on ' +
+        (silent.length ? silent.join(', ') : 'this node') + '. Counts taken before are kept and do not grow, so no index is marked.');
+    }
+
     function render(response) {
+      var nodes = response.nodes || [];
+      missing = nodes.filter(function (node) { return node.error; });
+      var silent = nodes.filter(function (node) { return node.counting === false; }).map(function (node) { return node.node; });
+      // A mark is a claim about every node, so it needs the answer of every node.
+      var complete = response.countingEnabled && missing.length === 0;
+
       list.setRows(response.rows || []);
       setStats('indexes', [
         ['Indexes', number(response.indexes)],
-        response.countingEnabled ? ['Without reads', number(response.withoutReads)] : ['Counting', 'off'],
-        ['Node ' + (response.node || 'this node')],
-      ]);
-      setNotes('indexes', [
-        response.countingEnabled ? null : box('Counting is off',
-          ' index_usage_enabled is false on this node. Counts taken before are kept and do not grow, so no index is marked.'),
+        !response.countingEnabled ? ['Counting', silent.length && silent.length < nodes.length ? 'off on ' + number(silent.length) + ' of ' + number(nodes.length) : 'off']
+          : ['Without reads', complete ? number(response.withoutReads) : 'unknown'],
+        response.scope !== 'cluster' ? ['Node ' + (response.node || 'this node')]
+          : nodes.length ? ['Nodes', number(nodes.length - missing.length) + ' of ' + number(nodes.length)] : null,
+      ].filter(function (part) { return part !== null; }));
+      setNotes('indexes', missing.map(function (node) {
+        return box(node.node + ' is not in the counts', ' ' + node.error + '. It can be the node that reads an index, so no index is marked.');
+      }).concat([
+        countingNote(response, silent),
         response.omitted > 0 ? box(number(response.omitted) + ' more not shown',
-          ' They have the fewest writes. Run SHOW INDEX USAGE for the rest.') : null,
-      ]);
+          ' They have the fewest writes. Run SHOW ' + (response.scope === 'cluster' ? 'CLUSTER ' : '') + 'INDEX USAGE for the rest.') : null,
+      ]));
     }
 
     function failed(failure) {
@@ -3089,25 +3342,31 @@
       list.setMessage(box('These indexes could not be read', ' ' + (failure.message || 'The node did not answer.')));
     }
 
+    function clearRows() {
+      fetchedAt = null;
+      stale = false;
+      missing = [];
+      list.hasData = false;
+      list.message = null;
+      list.rows = [];
+      list.lastRow = null;
+      setStats('indexes', []);
+      setNotes('indexes', []);
+    }
+
     function read(name) {
       var request = ++latest;
 
       if (name !== database) {
         database = name;
-        fetchedAt = null;
-        list.hasData = false;
-        list.message = null;
-        list.rows = [];
+        clearRows();
         list.selectedId = null;
-        list.lastRow = null;
-        setStats('indexes', []);
-        setNotes('indexes', []);
         list.render();
       }
       busy = true;
       paintTools();
 
-      getJson('/v1/dashboard/databases/' + encodeURIComponent(name) + '/index-usage').then(function (response) {
+      getJson('/v1/dashboard/databases/' + encodeURIComponent(name) + '/index-usage?scope=' + scope).then(function (response) {
         if (request !== latest) return;
         busy = false;
         stale = false;
@@ -3122,6 +3381,19 @@
       });
     }
 
+    /** The open index stays open: the same index has a row in both scopes. */
+    function setScope(next) {
+      if (next === scope) return;
+      scope = next;
+      if (!database) {
+        paintTools();
+        return;
+      }
+      clearRows();
+      list.render();
+      read(database);
+    }
+
     function readNames() {
       getJson('/v1/dashboard/databases').then(function (response) {
         names = (response.databases || []).map(function (row) { return row.name; }).sort();
@@ -3134,6 +3406,8 @@
       else picker.value = database || '';
     });
     refreshButton.addEventListener('click', function () { if (database && !busy) read(database); });
+    document.getElementById('indexes-scope-node').addEventListener('click', function () { setScope('node'); });
+    document.getElementById('indexes-scope-cluster').addEventListener('click', function () { setScope('cluster'); });
     search.addEventListener('input', function () { list.setQuery(search.value); });
 
     list.setMessage(box('No database selected',

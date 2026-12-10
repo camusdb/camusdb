@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
 using CamusDB.Core;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -395,12 +396,21 @@ internal sealed class TestHttpAuth : BaseTest
         bool nextCalled = false;
         AuthenticationMiddleware mw = new(_ => { nextCalled = true; return Task.CompletedTask; });
 
-        // No node secret configured (Setup does not set one) → internal forwarding is refused.
-        DefaultHttpContext http = MiddlewareContext("/internal/schema-ddl/create-table", bearer: null);
-        await mw.Invoke(http, ex, Options);
+        // No node secret configured (Setup does not set one) → internal forwarding is refused. The index
+        // counters and the node's resources have no check of their own behind this one.
+        foreach (string path in new[]
+        {
+            "/internal/schema-ddl/create-table",
+            ClusterActivityWire.IndexUsagePath,
+            ClusterActivityWire.NodeStatsPath,
+        })
+        {
+            DefaultHttpContext http = MiddlewareContext(path, bearer: null);
+            await mw.Invoke(http, ex, Options);
 
-        Assert.AreEqual(401, http.Response.StatusCode);
-        Assert.IsFalse(nextCalled);
+            Assert.AreEqual(401, http.Response.StatusCode, path);
+            Assert.IsFalse(nextCalled, path);
+        }
     }
 
     /// <summary>

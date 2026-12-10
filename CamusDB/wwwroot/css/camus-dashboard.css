@@ -537,7 +537,10 @@ th.r .sort-btn { justify-content: flex-end; }
 .sort-arrow { color: var(--primary); min-width: .6rem; }
 table.list td { white-space: nowrap; }
 table.list td.sql { white-space: nowrap; }
-table.compact td { padding: .45rem .75rem; }
+table.compact td, table.list.compact thead th { padding: .45rem .75rem; }
+/* The values per node sit in the drawer, so the name and its times wrap to leave room for the figures. */
+table.per-node td:first-child { white-space: normal; overflow-wrap: anywhere; }
+.cell-sub { display: block; color: var(--muted); font-family: var(--font); font-size: .75rem; font-weight: 400; }
 
 /* A row that holds others up: an amber edge plus the word on the row. */
 tbody tr.row-flag td:first-child { box-shadow: inset 3px 0 0 var(--warn); }

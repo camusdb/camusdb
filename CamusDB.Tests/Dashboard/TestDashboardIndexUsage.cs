@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
 using CamusDB.Core;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -215,6 +216,120 @@ internal sealed class TestDashboardIndexUsage : BaseTest
         Assert.IsTrue(body.Rows.Take(5).All(row => !row.Table.StartsWith("filler", StringComparison.Ordinal)));
     }
 
+    /// <summary>
+    /// On a standalone node cluster scope is this node alone. The flags, the order and the sums are those
+    /// of node scope, and each row lists the one node.
+    /// </summary>
+    [Test]
+    public async Task ClusterScopeOnAStandaloneNodeFlagsWhatNodeScopeFlags()
+    {
+        (string db, _, CommandExecutor executor) = await SetupAsync(Options);
+
+        DashboardIndexUsageResponse local = await ReadAsync(executor, db, Options);
+        DashboardIndexUsageResponse cluster = (DashboardIndexUsageResponse)
+            ((JsonResult)await Dashboard(executor, Options).GetIndexUsage(db, "cluster")).Value!;
+
+        Assert.AreEqual(("node", "cluster"), (local.Scope, cluster.Scope));
+        Assert.IsEmpty(local.Nodes);
+        Assert.AreEqual(new DashboardIndexUsageNode(local.Node, Counting: true, Error: null), cluster.Nodes.Single());
+        Assert.AreEqual(1, cluster.WithoutReads);
+        CollectionAssert.AreEqual(local.Rows, cluster.Rows.Select(row => row with { Nodes = null }));
+        Assert.IsTrue(cluster.Rows.All(row => row.Nodes!.Single().Node == local.Node));
+
+        CamusDBOptions stopped = Options with { IndexUsageEnabled = false };
+        executor.ApplyOptions(stopped);
+        DashboardIndexUsageResponse off = (DashboardIndexUsageResponse)
+            ((JsonResult)await Dashboard(executor, stopped).GetIndexUsage(db, "cluster")).Value!;
+        Assert.IsFalse(off.CountingEnabled);
+        Assert.AreEqual(0, off.WithoutReads);
+
+        JsonResult unknown = (JsonResult)await Dashboard(executor, Options).GetIndexUsage(db, "rack");
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ((DashboardFailureResponse)unknown.Value!).Code);
+    }
+
+    private static QueryResultRow ClusterRow(string node, long reads, long writes, string? lastRead, string since, bool counting = true, string? error = null)
+    {
+        ColumnValue Text(string? value) => value is null || error is not null ? ColumnValue.Null : new ColumnValue(ColumnType.String, value);
+        ColumnValue Count(long value) => error is not null ? ColumnValue.Null : new ColumnValue(ColumnType.Integer64, value);
+
+        return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["node"] = new ColumnValue(ColumnType.String, node),
+            ["table"] = Text("robots"),
+            ["index"] = Text("year_idx"),
+            ["unique"] = error is null ? ColumnValue.FromBool(false) : ColumnValue.Null,
+            ["reads"] = Count(reads),
+            ["constraint_reads"] = Count(reads * 2),
+            ["entries_read"] = Count(reads * 3),
+            ["writes"] = Count(writes),
+            ["last_read_at"] = Text(lastRead),
+            ["tracked_since"] = Text(since),
+            ["counting"] = error is null ? ColumnValue.FromBool(counting) : ColumnValue.Null,
+            ["error"] = error is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, error),
+        });
+    }
+
+    private static DashboardIndexUsageResponse Merge(string[] roster, params QueryResultRow[] rows)
+    {
+        DashboardIndexUsageResponse response = new();
+        DashboardController.MergeClusterIndexUsage(response, rows, roster);
+        return response;
+    }
+
+    /// <summary>
+    /// Counts add up, the newest read wins, and the start is the latest one: before it, at least one node
+    /// was not counting, so the sums do not cover that time.
+    /// </summary>
+    [Test]
+    public void NodesMergeIntoSumsTheNewestReadAndTheLatestStart()
+    {
+        DashboardIndexUsageRow row = Merge(["n1", "n2", "n3"],
+            ClusterRow("n1", reads: 0, writes: 4, lastRead: null, "2026-12-01T00:00:00.000Z"),
+            ClusterRow("n2", reads: 10, writes: 40, "2026-12-05T10:00:00.000Z", "2026-12-03T00:00:00.000Z"),
+            ClusterRow("n3", reads: 100, writes: 400, "2026-12-04T10:00:00.000Z", "2026-12-02T00:00:00.000Z")).Rows.Single();
+
+        Assert.AreEqual((110, 220, 330, 444), (row.Reads, row.ConstraintReads, row.EntriesRead, row.Writes));
+        Assert.AreEqual("2026-12-05T10:00:00.000Z", row.LastReadAt);
+        Assert.AreEqual("2026-12-03T00:00:00.000Z", row.TrackedSince);
+        Assert.AreEqual(3, row.Nodes!.Count);
+        Assert.IsFalse(row.NoReads);
+    }
+
+    /// <summary>
+    /// The flag needs every roster member. A member the statement did not ask, because this node's peer
+    /// list does not have it yet, gives no row and no error row, and it still keeps the flag off.
+    /// </summary>
+    [Test]
+    public void AnIndexIsFlaggedOnlyWhenEveryRosterMemberAnsweredAndCounts()
+    {
+        const string since = "2026-12-01T00:00:00.000Z";
+        QueryResultRow n1 = ClusterRow("n1", reads: 0, writes: 20, lastRead: null, since);
+        QueryResultRow n2 = ClusterRow("n2", reads: 0, writes: 0, lastRead: null, since);
+
+        DashboardIndexUsageResponse full = Merge(["n1", "n2"], n1, n2);
+        Assert.IsTrue(full.Rows.Single().NoReads);
+        Assert.IsTrue(full.CountingEnabled);
+
+        DashboardIndexUsageResponse joined = Merge(["n1", "n2", "n3"], n1, n2);
+        Assert.IsFalse(joined.Rows.Single().NoReads);
+        Assert.IsTrue(joined.CountingEnabled);
+        DashboardIndexUsageNode notAsked = joined.Nodes.Single(node => node.Error is not null);
+        Assert.AreEqual("n3", notAsked.Node);
+        Assert.IsNull(notAsked.Counting);
+
+        DashboardIndexUsageResponse down = Merge(["n1", "n2"], ClusterRow("n2", 0, 0, null, since, error: "No answer within 2000 ms"), n1);
+        Assert.IsFalse(down.Rows.Single().NoReads);
+        Assert.AreEqual(2, down.Nodes.Count, "a member with an error row is listed once");
+        Assert.AreEqual(1, down.Rows.Single().Nodes!.Count);
+
+        DashboardIndexUsageResponse off = Merge(["n1", "n2"], n1, ClusterRow("n2", 0, 0, null, since, counting: false));
+        Assert.IsFalse(off.Rows.Single().NoReads);
+        Assert.IsFalse(off.CountingEnabled);
+
+        // A database without an index has no row of a node that answered, so no member is called missing.
+        Assert.IsEmpty(Merge(["n1", "n2"]).Nodes);
+    }
+
     [Test]
     public async Task AMissingDatabaseAnswersTheEnginesOwnError()
     {
@@ -251,15 +366,18 @@ internal sealed class TestDashboardIndexUsage : BaseTest
         ]);
         Principal stranger = new("dash_stranger", isSuperuser: false, grants: []);
 
-        JsonResult refused = (JsonResult)await Dashboard(executor, guarded, reader).GetIndexUsage(db);
-        Assert.AreEqual(StatusCodes.Status403Forbidden, refused.StatusCode);
-        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ((DashboardFailureResponse)refused.Value!).Code);
-
-        foreach (string name in new[] { db, "no_such_database" })
+        foreach (string scope in new[] { "node", "cluster" })
         {
-            JsonResult hidden = (JsonResult)await Dashboard(executor, guarded, stranger).GetIndexUsage(name);
-            Assert.AreEqual(StatusCodes.Status404NotFound, hidden.StatusCode, name);
-            Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, ((DashboardFailureResponse)hidden.Value!).Code, name);
+            JsonResult refused = (JsonResult)await Dashboard(executor, guarded, reader).GetIndexUsage(db, scope);
+            Assert.AreEqual(StatusCodes.Status403Forbidden, refused.StatusCode, scope);
+            Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ((DashboardFailureResponse)refused.Value!).Code, scope);
+
+            foreach (string name in new[] { db, "no_such_database" })
+            {
+                JsonResult hidden = (JsonResult)await Dashboard(executor, guarded, stranger).GetIndexUsage(name, scope);
+                Assert.AreEqual(StatusCodes.Status404NotFound, hidden.StatusCode, $"{name}, {scope}");
+                Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, ((DashboardFailureResponse)hidden.Value!).Code, $"{name}, {scope}");
+            }
         }
 
         Assert.IsFalse(executor.IsDatabaseResident(database.Id), "a refused request must not load the database");

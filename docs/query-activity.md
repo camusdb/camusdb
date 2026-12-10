@@ -293,6 +293,10 @@ cap.
 
 On a standalone node, the cluster forms return the same rows as the local forms.
 
+[`SHOW CLUSTER INDEX USAGE`](index-usage.md#cluster-form) uses the same channel, the same wait per peer
+and the same cap. So does the read of each member's disk, CPU and memory on the
+[operator dashboard](operator-dashboard.md#reading-the-members-tab).
+
 ## Settings
 
 ```yml

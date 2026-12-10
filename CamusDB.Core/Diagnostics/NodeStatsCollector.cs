@@ -17,6 +17,10 @@ namespace CamusDB.Core.Diagnostics;
 /// <c>GET /v1/admin/stats</c> and the dashboard's <c>GET /v1/dashboard/node-stats</c>, so all three
 /// return the same fields from one place.
 ///
+/// <para><b>One node.</b> It measures the process it runs in. For the resources of every member,
+/// <see cref="QueryActivityService.GatherNodeStatsAsync"/> asks each member's own collector, and the
+/// constructor attaches this one for that purpose.</para>
+///
 /// <para><b>Cost.</b> The call is meant to run every minute from several monitors, so nothing here
 /// probes, scans or sleeps beyond two bounded caches. The data volume comes from the engine's shared
 /// <see cref="DiskSpaceMonitor"/> — the write gate's own cache, at most one <c>statfs</c> per two
@@ -70,6 +74,9 @@ public sealed class NodeStatsCollector
         this.clusterMode = clusterMode;
         this.nodeId = nodeId;
         this.endpoint = endpoint;
+
+        // A peer asks the engine for this node's resources, and the engine is built before this object.
+        executor.QueryActivityService.AttachNodeStats(Collect);
     }
 
     /// <summary>

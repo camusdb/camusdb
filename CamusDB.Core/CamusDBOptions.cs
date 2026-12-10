@@ -465,8 +465,9 @@ public sealed record CamusDBOptions
     public int QueryActivityMaxSqlLength { get; init; } = 1024;
 
     /// <summary>
-    /// How long, in milliseconds, <c>SHOW CLUSTER QUERIES</c>, <c>SHOW CLUSTER CONNECTIONS</c> and a
-    /// forwarded <c>CANCEL QUERY</c> wait for one peer. A peer that does not answer in time gives one
+    /// How long, in milliseconds, a read of the whole cluster (<c>SHOW CLUSTER QUERIES</c>,
+    /// <c>CONNECTIONS</c>, <c>TRANSACTIONS</c> and <c>INDEX USAGE</c>, and the dashboard's read of every
+    /// member's resources) and a forwarded <c>CANCEL QUERY</c> wait for one peer. A peer that does not answer in time gives one
     /// row with its error in the <c>error</c> column, and the statement still returns the rows of the
     /// other nodes: a diagnostic that fails because one node is down fails exactly when it is needed.
     ///
@@ -476,9 +477,10 @@ public sealed record CamusDBOptions
     public int ClusterActivityPeerTimeoutMs { get; init; } = 2000;
 
     /// <summary>
-    /// Most <c>SHOW CLUSTER QUERIES</c> and <c>SHOW CLUSTER CONNECTIONS</c> statements that may ask the
-    /// peers at one time on this node. One such statement makes one request to every peer, so a flood
-    /// of them multiplies internal traffic by the cluster size. A statement past the cap is refused with
+    /// Most reads of the whole cluster that may ask the peers at one time on this node: the statements
+    /// <see cref="ClusterActivityPeerTimeoutMs"/> names and the dashboard's cluster reads share the limit.
+    /// One such read makes one request to every peer, so a flood of them multiplies internal traffic by
+    /// the cluster size. A read past the cap is refused with
     /// <see cref="CamusDBErrorCodes.ConcurrencyLimitExceeded"/>; the node-local forms are never refused.
     ///
     /// <para>Runtime-mutable: the fan-out reads the current snapshot on each statement.</para>

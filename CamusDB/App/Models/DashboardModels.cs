@@ -198,18 +198,26 @@ public sealed class DashboardTablesResponse
     public List<DashboardTableRow> Tables { get; set; } = new();
 }
 
-/// <summary>One index of a database with what this node counted for it, as <c>SHOW INDEX USAGE</c> reports it.</summary>
+/// <summary>
+/// One index of a database with what was counted for it: by this node in node scope, as <c>SHOW INDEX
+/// USAGE</c> reports it, and by every node that answered in cluster scope.
+/// </summary>
 /// <param name="Unique">True for a unique index or the primary key.</param>
 /// <param name="Reads">Reads that statements opened through the index.</param>
 /// <param name="ConstraintReads">Reads that enforced a unique key or a foreign key.</param>
 /// <param name="Writes">Index entries that writes added or removed.</param>
-/// <param name="LastReadAt">Time of the newest read of either kind, or null when there was none.</param>
-/// <param name="TrackedSince">Time from which this node has counted the index.</param>
+/// <param name="LastReadAt">Time of the newest read of either kind on any of the nodes, or null when there was none.</param>
+/// <param name="TrackedSince">
+/// Time from which the index is counted. In cluster scope it is the latest time over the nodes, because
+/// the sums are complete only from then on.
+/// </param>
 /// <param name="NoReads">
 /// True when the index only cost writes since <paramref name="TrackedSince"/> and a user could drop it.
 /// An operator can drop an index because of this flag, so it is never set where the counts do not
-/// support it. See <c>DashboardController.OnlyTakesWrites</c>.
+/// support it. See <c>DashboardController.OnlyTakesWrites</c> for the index and
+/// <c>DashboardController.MergeClusterIndexUsage</c> for what cluster scope needs on top.
 /// </param>
+/// <param name="Nodes">What each node counted, in cluster scope. Null in node scope.</param>
 public sealed record DashboardIndexUsageRow(
     string Table,
     string Index,
@@ -220,29 +228,55 @@ public sealed record DashboardIndexUsageRow(
     long Writes,
     string? LastReadAt,
     string TrackedSince,
-    bool NoReads);
+    bool NoReads,
+    IReadOnlyList<DashboardIndexUsageNodeRow>? Nodes = null);
+
+/// <summary>What one node counted for one index. The values are those of <see cref="DashboardIndexUsageRow"/>.</summary>
+public sealed record DashboardIndexUsageNodeRow(
+    string Node,
+    long Reads,
+    long ConstraintReads,
+    long EntriesRead,
+    long Writes,
+    string? LastReadAt,
+    string TrackedSince);
+
+/// <summary>One cluster member in an index usage answer.</summary>
+/// <param name="Counting">Whether <c>index_usage_enabled</c> is on at the member. Null when it did not answer.</param>
+/// <param name="Error">Why there are no counts of the member, or null when there are.</param>
+public sealed record DashboardIndexUsageNode(string Node, bool? Counting, string? Error);
 
 /// <summary>
 /// The indexes of one database, the ones that only take writes first. Requested on a selection or a
 /// refresh click only, because reading it opens the database on this node.
 ///
-/// <para><b>Node-local.</b> Each node counts the statements it ran, so an index with no reads here can
-/// be in use through another node.</para>
+/// <para><b>Scope.</b> Each node counts the statements it ran, so an index with no reads in node scope can
+/// be in use through another node. Cluster scope adds the counts of every node that answered.</para>
 /// </summary>
 public sealed class DashboardIndexUsageResponse
 {
     public string Status { get; set; } = "ok";
 
+    /// <summary><c>node</c> or <c>cluster</c>.</summary>
+    public string Scope { get; set; } = "node";
+
     public string Database { get; set; } = "";
 
-    /// <summary>The node these counts belong to.</summary>
+    /// <summary>The node that served the request.</summary>
     public string Node { get; set; } = "";
 
     /// <summary>
-    /// False when <c>index_usage_enabled</c> is off. The counts taken before are kept and still served,
-    /// and no row is flagged then, because reads since the setting changed are not in them.
+    /// False when <c>index_usage_enabled</c> is off, in cluster scope on any node that answered. The counts
+    /// taken before are kept and still served, and no row is flagged then, because reads since the setting
+    /// changed are not in them.
     /// </summary>
     public bool CountingEnabled { get; set; }
+
+    /// <summary>
+    /// The members the counts are from and the ones that are missing. Empty in node scope, and in cluster
+    /// scope for a database without an index when every member answered.
+    /// </summary>
+    public List<DashboardIndexUsageNode> Nodes { get; set; } = new();
 
     /// <summary>Indexes the database has, including the ones the row cap left out.</summary>
     public int Indexes { get; set; }
@@ -255,6 +289,29 @@ public sealed class DashboardIndexUsageResponse
 
     public List<DashboardIndexUsageRow> Rows { get; set; } = new();
 }
+
+/// <summary>
+/// Disk, CPU and memory of every cluster member, from <c>GET /v1/dashboard/node-stats?scope=cluster</c>.
+/// Node scope answers with <see cref="AdminStatsResponse"/> instead.
+/// </summary>
+public sealed class DashboardClusterNodeStatsResponse
+{
+    public string Status { get; set; } = "ok";
+
+    /// <summary>The node that served the request.</summary>
+    public string Node { get; set; } = "";
+
+    /// <summary>One entry per member, this node first.</summary>
+    public List<DashboardMemberStats> Members { get; set; } = new();
+}
+
+/// <summary>
+/// The resources of one member. A member that did not answer has <paramref name="Error"/> and no
+/// <paramref name="Stats"/>. It is never served as zeros, which would read as a full disk.
+/// </summary>
+/// <param name="Endpoint">The member's Raft endpoint, as in the membership roster.</param>
+public sealed record DashboardMemberStats(
+    string Endpoint, CamusDB.Core.Diagnostics.NodeStats? Stats, string? Error);
 
 /// <summary>
 /// One Raft partition as this node sees it, from <c>SHOW PARTITIONS</c>. Every nullable value keeps its

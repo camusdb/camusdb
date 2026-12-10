@@ -239,8 +239,9 @@ public sealed class DashboardController : CommandsController
     }
 
     /// <summary>
-    /// Disk, CPU and memory of this node, for the Overview tiles: the same body as
-    /// <c>GET /v1/admin/stats</c>, from the same collector.
+    /// Disk, CPU and memory of this node (<c>scope=node</c>), for the Overview tiles: the same body as
+    /// <c>GET /v1/admin/stats</c>, from the same collector. With <c>scope=cluster</c>, the same values of
+    /// every member, for the members tab (<see cref="DashboardClusterNodeStatsResponse"/>).
     ///
     /// <para>The page needs its own route because the session cookie authenticates dashboard routes
     /// only, and <c>/v1/admin/stats</c> takes a bearer token.</para>
@@ -251,10 +252,14 @@ public sealed class DashboardController : CommandsController
     ///
     /// <para>The collector answers from cached samples, so a poll scans no directory and takes no
     /// lock.</para>
+    ///
+    /// <para>Cluster scope makes one request per peer and takes a slot of
+    /// <c>cluster_activity_max_concurrent_fan_outs</c>, so the page asks for it on demand only. The
+    /// privilege is checked here and only here: a peer answers the node secret.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/node-stats")]
-    public async Task<IActionResult> GetNodeStats()
+    public async Task<IActionResult> GetNodeStats([FromQuery] string? scope = null)
     {
         IActionResult? refusal = RefuseIfUnavailable();
         if (refusal is not null)
@@ -262,10 +267,20 @@ public sealed class DashboardController : CommandsController
 
         try
         {
+            bool cluster = IsClusterScope(scope);
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
             NodeStatsCollector.EnsureAuthorized(principal, options.AuthenticationEnabled);
 
-            return new JsonResult(AdminStatsResponse.From(nodeStats.Collect()));
+            if (!cluster)
+                return new JsonResult(AdminStatsResponse.From(nodeStats.Collect()));
+
+            DashboardClusterNodeStatsResponse response = new() { Node = ResolveLocalEndpoint() };
+
+            foreach (NodeAnswer<NodeStats> answer in await executor.QueryActivityService
+                .GatherNodeStatsAsync(HttpContext.RequestAborted).ConfigureAwait(false))
+                response.Members.Add(new DashboardMemberStats(answer.Node, answer.Value, answer.Error));
+
+            return new JsonResult(response);
         }
         catch (CamusDBException e)
         {
@@ -808,21 +823,22 @@ public sealed class DashboardController : CommandsController
     }
 
     /// <summary>
-    /// How statements used each index of one database on this node, the indexes that only take writes
-    /// first.
+    /// How statements used each index of one database, on this node (<c>scope=node</c>) or on every member
+    /// (<c>scope=cluster</c>), the indexes that only take writes first.
     ///
     /// <para><b>Never call this from a refresh timer.</b> It opens a <c>DatabaseDescriptor</c>, with the
     /// effect on idle eviction that <see cref="GetTables"/> describes. The client requests it on a
-    /// selection and on its refresh button.</para>
+    /// selection and on its refresh button. Cluster scope also makes one request per peer. It opens the
+    /// database on this node only.</para>
     ///
-    /// <para>The superuser gate is the one of <c>SHOW INDEX USAGE</c>, and it is checked before the
-    /// database opens (see <see cref="RunDatabaseStatementAsync"/>). A caller with a grant on the database
-    /// gets 403. A caller with none gets the 404 of a name that is not registered, so the route does not
-    /// tell which databases exist.</para>
+    /// <para>The superuser gate is the one of <c>SHOW [CLUSTER] INDEX USAGE</c>, and it is checked before
+    /// the database opens (see <see cref="RunDatabaseStatementAsync"/>). A caller with a grant on the
+    /// database gets 403. A caller with none gets the 404 of a name that is not registered, so the route
+    /// does not tell which databases exist.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/databases/{database}/index-usage")]
-    public async Task<IActionResult> GetIndexUsage(string database)
+    public async Task<IActionResult> GetIndexUsage(string database, [FromQuery] string? scope = null)
     {
         IActionResult? refusal = RefuseIfUnavailable();
         if (refusal is not null)
@@ -830,37 +846,28 @@ public sealed class DashboardController : CommandsController
 
         try
         {
+            bool cluster = IsClusterScope(scope);
+
             if (string.IsNullOrWhiteSpace(database))
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "A database name is required");
 
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
 
-            bool counting = options.IndexUsageEnabled;
-            int withoutReads = 0;
-            List<DashboardIndexUsageRow> rows = new();
-
-            await foreach (QueryResultRow row in RunDatabaseStatementAsync(database, "SHOW INDEX USAGE", principal).ConfigureAwait(false))
+            DashboardIndexUsageResponse response = new()
             {
-                DashboardIndexUsageRow usage = new(
-                    Table: Text(row, "table"),
-                    Index: Text(row, "index"),
-                    Unique: Flag(row, "unique"),
-                    Reads: Integer(row, "reads"),
-                    ConstraintReads: Integer(row, "constraint_reads"),
-                    EntriesRead: Integer(row, "entries_read"),
-                    Writes: Integer(row, "writes"),
-                    LastReadAt: NullableText(row, "last_read_at"),
-                    TrackedSince: Text(row, "tracked_since"),
-                    NoReads: false);
+                Scope = cluster ? "cluster" : "node",
+                Database = database,
+                Node = ResolveLocalEndpoint(),
+            };
 
-                if (counting && OnlyTakesWrites(usage))
-                {
-                    usage = usage with { NoReads = true };
-                    withoutReads++;
-                }
+            if (cluster)
+                await ReadClusterIndexUsageAsync(response, database, principal).ConfigureAwait(false);
+            else
+                await ReadNodeIndexUsageAsync(response, database, principal).ConfigureAwait(false);
 
-                rows.Add(usage);
-            }
+            List<DashboardIndexUsageRow> rows = response.Rows;
+            foreach (DashboardIndexUsageRow row in rows)
+                response.WithoutReads += row.NoReads ? 1 : 0;
 
             rows.Sort(static (a, b) =>
             {
@@ -873,20 +880,14 @@ public sealed class DashboardController : CommandsController
                 return compared != 0 ? compared : string.CompareOrdinal(a.Index, b.Index);
             });
 
-            int total = rows.Count;
-            if (total > MaxIndexUsageRows)
-                rows.RemoveRange(MaxIndexUsageRows, total - MaxIndexUsageRows);
-
-            return new JsonResult(new DashboardIndexUsageResponse
+            response.Indexes = rows.Count;
+            if (rows.Count > MaxIndexUsageRows)
             {
-                Database = database,
-                Node = ResolveLocalEndpoint(),
-                CountingEnabled = counting,
-                Indexes = total,
-                WithoutReads = withoutReads,
-                Omitted = total - rows.Count,
-                Rows = rows,
-            });
+                response.Omitted = rows.Count - MaxIndexUsageRows;
+                rows.RemoveRange(MaxIndexUsageRows, response.Omitted);
+            }
+
+            return new JsonResult(response);
         }
         catch (CamusDBException e)
         {
@@ -896,6 +897,134 @@ public sealed class DashboardController : CommandsController
         {
             return Unexpected(e);
         }
+    }
+
+    private async Task ReadNodeIndexUsageAsync(DashboardIndexUsageResponse response, string database, Principal? principal)
+    {
+        response.CountingEnabled = options.IndexUsageEnabled;
+
+        await foreach (QueryResultRow row in RunDatabaseStatementAsync(database, "SHOW INDEX USAGE", principal).ConfigureAwait(false))
+        {
+            DashboardIndexUsageRow usage = new(
+                Table: Text(row, "table"),
+                Index: Text(row, "index"),
+                Unique: Flag(row, "unique"),
+                Reads: Integer(row, "reads"),
+                ConstraintReads: Integer(row, "constraint_reads"),
+                EntriesRead: Integer(row, "entries_read"),
+                Writes: Integer(row, "writes"),
+                LastReadAt: NullableText(row, "last_read_at"),
+                TrackedSince: Text(row, "tracked_since"),
+                NoReads: false);
+
+            response.Rows.Add(usage with { NoReads = response.CountingEnabled && OnlyTakesWrites(usage) });
+        }
+    }
+
+    private async Task ReadClusterIndexUsageAsync(DashboardIndexUsageResponse response, string database, Principal? principal)
+    {
+        List<QueryResultRow> rows = [];
+        await foreach (QueryResultRow row in RunDatabaseStatementAsync(database, "SHOW CLUSTER INDEX USAGE", principal).ConfigureAwait(false))
+            rows.Add(row);
+
+        // The roster of a standalone node can name quorum witnesses, which serve no statements.
+        IEnumerable<string> roster = kahuna.IsClusterMode
+            ? kahuna.Raft.GetMembership().Members.Select(static member => member.Endpoint)
+            : [];
+
+        MergeClusterIndexUsage(response, rows, roster);
+    }
+
+    /// <summary>
+    /// Adds up the rows of <c>SHOW CLUSTER INDEX USAGE</c> into one row per index.
+    ///
+    /// <para><b>When an index can be flagged.</b> "No reads" is a claim about the whole cluster, so it
+    /// needs a full answer: every member of the committed roster is in the sums, and every one of them
+    /// counts. If a member is missing or has <c>index_usage_enabled</c> off, no index is flagged, because
+    /// that member can be the one that reads it.</para>
+    ///
+    /// <para>The roster is compared as well as the error rows. The statement asks the peers this node has
+    /// in its Raft peer list, and that list is refreshed on its own schedule, so it can miss a member that
+    /// joined a moment ago.</para>
+    /// </summary>
+    /// <param name="roster">The endpoints of the committed roster, or nothing on a standalone node.</param>
+    internal static void MergeClusterIndexUsage(
+        DashboardIndexUsageResponse response, IEnumerable<QueryResultRow> rows, IEnumerable<string> roster)
+    {
+        Dictionary<(string Table, string Index), (bool Unique, List<DashboardIndexUsageNodeRow> Nodes)> byIndex = new();
+        HashSet<string> known = new(StringComparer.Ordinal);
+
+        foreach (QueryResultRow row in rows)
+        {
+            string node = Text(row, "node");
+            string? error = NullableText(row, "error");
+
+            if (known.Add(node))
+                response.Nodes.Add(new DashboardIndexUsageNode(node, error is null ? Flag(row, "counting") : null, error));
+
+            if (error is not null)
+                continue;
+
+            (string, string) key = (Text(row, "table"), Text(row, "index"));
+            if (!byIndex.TryGetValue(key, out (bool Unique, List<DashboardIndexUsageNodeRow> Nodes) index))
+                byIndex[key] = index = (Flag(row, "unique"), []);
+
+            index.Nodes.Add(new DashboardIndexUsageNodeRow(
+                Node: node,
+                Reads: Integer(row, "reads"),
+                ConstraintReads: Integer(row, "constraint_reads"),
+                EntriesRead: Integer(row, "entries_read"),
+                Writes: Integer(row, "writes"),
+                LastReadAt: NullableText(row, "last_read_at"),
+                TrackedSince: Text(row, "tracked_since")));
+        }
+
+        // Without an index there is no row of a node that answered, so nothing says who did. There is
+        // also nothing to flag.
+        if (byIndex.Count > 0)
+        {
+            foreach (string member in roster)
+            {
+                if (known.Add(member))
+                    response.Nodes.Add(new DashboardIndexUsageNode(member, Counting: null, "Not asked: it is in the roster, and this node does not have it as a peer yet"));
+            }
+        }
+
+        response.CountingEnabled = response.Nodes.TrueForAll(static node => node.Counting != false);
+        bool complete = response.Nodes.TrueForAll(static node => node.Counting == true);
+
+        foreach (((string table, string index), (bool unique, List<DashboardIndexUsageNodeRow> nodes)) in byIndex)
+        {
+            DashboardIndexUsageRow usage = MergeNodes(table, index, unique, nodes);
+            response.Rows.Add(usage with { NoReads = complete && OnlyTakesWrites(usage) });
+        }
+    }
+
+    /// <summary>
+    /// One row for an index from the counts of each node. The times are ISO-8601 UTC text of one fixed
+    /// length, so their ordinal order is their time order.
+    /// </summary>
+    private static DashboardIndexUsageRow MergeNodes(string table, string index, bool unique, IReadOnlyList<DashboardIndexUsageNodeRow> nodes)
+    {
+        long reads = 0, constraintReads = 0, entriesRead = 0, writes = 0;
+        string? lastRead = null;
+        string trackedSince = "";
+
+        foreach (DashboardIndexUsageNodeRow node in nodes)
+        {
+            reads += node.Reads;
+            constraintReads += node.ConstraintReads;
+            entriesRead += node.EntriesRead;
+            writes += node.Writes;
+
+            if (node.LastReadAt is not null && string.CompareOrdinal(node.LastReadAt, lastRead) > 0)
+                lastRead = node.LastReadAt;
+            if (string.CompareOrdinal(node.TrackedSince, trackedSince) > 0)
+                trackedSince = node.TrackedSince;
+        }
+
+        return new DashboardIndexUsageRow(
+            table, index, unique, reads, constraintReads, entriesRead, writes, lastRead, trackedSince, NoReads: false, nodes);
     }
 
     /// <summary>

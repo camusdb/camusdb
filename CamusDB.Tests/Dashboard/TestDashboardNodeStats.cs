@@ -124,6 +124,32 @@ internal sealed class TestDashboardNodeStats : BaseTest
     }
 
     /// <summary>
+    /// Cluster scope has the bar of node scope. The peers do not check the caller, so a refusal has to
+    /// come from this node and before any peer is asked.
+    /// </summary>
+    [Test]
+    public async Task ClusterScopeServesAMonitorAccountAndRefusesOthers()
+    {
+        (CommandExecutor ex, _, string plain, string mon) = await SetupAsync();
+        NodeStatsCollector collector = NodeStatsTestFactory.Create(ex, TestNode!);
+
+        DashboardClusterNodeStatsResponse body = (DashboardClusterNodeStatsResponse)
+            ((JsonResult)await Dashboard(ex, collector, mon).GetNodeStats("cluster")).Value!;
+
+        Assert.AreEqual(TestNode!.Raft.GetLocalEndpoint(), body.Node);
+        Assert.AreEqual(1, body.Members.Count, "a standalone node has no peers");
+        Assert.AreEqual(body.Node, body.Members[0].Endpoint);
+        Assert.IsNull(body.Members[0].Error);
+        Assert.Greater(body.Members[0].Stats!.Disks[0].TotalBytes, 0);
+
+        JsonResult refused = (JsonResult)await Dashboard(ex, collector, plain).GetNodeStats("cluster");
+        Assert.AreEqual(StatusCodes.Status403Forbidden, refused.StatusCode);
+
+        JsonResult unknown = (JsonResult)await Dashboard(ex, collector, mon).GetNodeStats("rack");
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ((DashboardFailureResponse)unknown.Value!).Code);
+    }
+
+    /// <summary>
     /// The page decides from the 403 and not from the summary's flag. This pins why: a MONITOR account
     /// is served here while the flag says it may not read the privileged panels.
     /// </summary>
