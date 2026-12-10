@@ -720,6 +720,9 @@ public static class CamusDBErrorCodes
     /// nothing it wrote is kept. Use a streaming transport (<c>/execute-sql-query-stream</c> or the gRPC
     /// query stream), or page the result with <c>LIMIT</c>. Not retryable as is. Maps to HTTP 400 and
     /// gRPC <c>RESOURCE_EXHAUSTED</c>.</para>
+    ///
+    /// <para>A query that a trigger or a procedure sends through its SQL session has the same bound, on every
+    /// transport. The statement that fired the trigger or called the procedure fails.</para>
     /// </summary>
     public const string ResultSetTooLarge = "CADB0556";
 
@@ -1090,7 +1093,10 @@ public static class CamusDBErrorCodes
     /// </summary>
     public const string ExtensionStatementRefused = "CADB0820";
 
-    /// <summary><c>CALL</c> named a procedure that no loaded extension defines. Maps to HTTP 404.</summary>
+    /// <summary>
+    /// A statement named a procedure that the database does not have: no <c>CREATE PROCEDURE</c> defined it,
+    /// and no extension installed in the database does. Maps to HTTP 404.
+    /// </summary>
     public const string ProcedureNotFound = "CADB0821";
 
     /// <summary>
@@ -1100,7 +1106,8 @@ public static class CamusDBErrorCodes
     public const string ProcedureFailed = "CADB0822";
 
     /// <summary>
-    /// A trigger or a procedure caught an error from its own SQL session and returned normally. There
+    /// A trigger or a procedure caught an error from its own SQL session and returned normally. A text that
+    /// does not parse and a statement the session refuses count as errors of the session. There
     /// are no savepoints, so the failed statement's partial writes cannot be undone alone: the statement
     /// that called the extension fails, and its transaction can only roll back. Maps to HTTP 400.
     /// </summary>
@@ -1224,14 +1231,14 @@ public static class CamusDBErrorCodes
     public const string InlineFunctionCompileFailed = "CADB0838";
 
     /// <summary>
-    /// The body of an inline function uses a language form, a type or a member that an inline function
+    /// The body of an inline function, trigger or procedure uses a language form, a type or a member that it
     /// may not use, or its signature names a type or a parameter name that is not accepted. The message
     /// lists every finding with its position in the body. Maps to HTTP 400.
     /// </summary>
     public const string InlineFunctionRefused = "CADB0839";
 
     /// <summary>
-    /// A call of an inline function went over one of its budgets and was stopped: the time of one call
+    /// A call of an inline function or procedure, or a fire of an inline trigger, went over one of its budgets and was stopped: the time of one call
     /// (<see cref="CamusDBOptions.InlineFunctionCallTimeoutMs"/>), the memory it may allocate
     /// (<see cref="CamusDBOptions.InlineFunctionAllocationLimitBytes"/>), the size of one array
     /// (<see cref="CamusDBOptions.InlineFunctionArrayLimit"/>), the depth of its own calls, or the
@@ -1240,16 +1247,17 @@ public static class CamusDBErrorCodes
     public const string InlineFunctionBudgetExceeded = "CADB0840";
 
     /// <summary>
-    /// <c>CREATE FUNCTION</c> was refused because <see cref="CamusDBOptions.InlineFunctionsEnabled"/> is
-    /// off on this node, or because this build of the server has no compiler (the browser build).
-    /// Functions that exist still run. Maps to HTTP 400.
+    /// A statement that creates an inline C# body was refused because its setting is off on this node, or
+    /// because this build of the server has no compiler (the browser build). The settings are
+    /// <see cref="CamusDBOptions.InlineFunctionsEnabled"/>, <see cref="CamusDBOptions.InlineTriggersEnabled"/>
+    /// and <see cref="CamusDBOptions.InlineProceduresEnabled"/>. What exists still runs. Maps to HTTP 400.
     /// </summary>
     public const string InlineFunctionsDisabled = "CADB0841";
 
     /// <summary>
     /// <c>CREATE FUNCTION</c> names a function that exists (use <c>CREATE OR REPLACE</c>), or a name
-    /// that a built-in function, an aggregate, a table function or a member of an installed extension
-    /// has. Functions of every kind share one name space. Maps to HTTP 409.
+    /// that a built-in function, an aggregate, a table function, an inline procedure or a member of an
+    /// installed extension has. Functions of every kind share one name space. Maps to HTTP 409.
     /// </summary>
     public const string FunctionAlreadyExists = "CADB0842";
 
@@ -1263,18 +1271,19 @@ public static class CamusDBErrorCodes
     /// <summary>
     /// <c>DROP FUNCTION</c>, or a <c>CREATE OR REPLACE FUNCTION</c> that changes the parameter types or
     /// the result type, was refused because a column default, a CHECK constraint, a view, a
-    /// materialized view or the body of an inline trigger calls the function; or a replace that keeps
+    /// materialized view, or the body of an inline trigger or procedure calls the function; or a replace that keeps
     /// the types but changes the body was refused because a CHECK constraint calls the function. The
     /// message lists them. Maps to HTTP 409.
     /// </summary>
     public const string FunctionHasDependents = "CADB0844";
 
     /// <summary>
-    /// A statement called an inline function that this node cannot run: the node compiles the source of
-    /// a function itself, at the first call, and that compile failed here. The usual cause is a node on
+    /// A statement used an inline function, trigger or procedure that this node cannot run: the node compiles the source
+    /// itself, at the first call, and that compile failed here. The usual cause is a node on
     /// an older build, whose rules refuse a member the proposing node accepted. The message carries the
     /// reason. Other nodes are not affected, so the statement can run on one of them. The owner fixes it
-    /// for every node with <c>CREATE OR REPLACE FUNCTION</c>. Maps to HTTP 503.
+    /// for every node: a new body for a function or a procedure (<c>CREATE OR REPLACE</c>), a new trigger for a
+    /// trigger. Maps to HTTP 503.
     /// </summary>
     public const string InlineFunctionUnavailableOnNode = "CADB0845";
 
@@ -1302,11 +1311,11 @@ public static class CamusDBErrorCodes
     /// <summary>
     /// A user ran more statements that compile inline C# than
     /// <c>max_inline_definitions_per_user_per_minute</c> allows: <c>CREATE [OR REPLACE] FUNCTION ...
-    /// LANGUAGE csharp</c> and <c>CREATE TRIGGER ... LANGUAGE csharp</c>. Each one compiles the body on
-    /// the node that runs it, and every node compiles a changed function or trigger again, so the limit
-    /// bounds how often one user can start that work. The statement did nothing; the message says when
-    /// it can run again. Superusers are not limited. Maps to HTTP 429 and gRPC
-    /// <c>RESOURCE_EXHAUSTED</c>.
+    /// LANGUAGE csharp</c>, <c>CREATE [OR REPLACE] PROCEDURE ... LANGUAGE csharp</c> and <c>CREATE TRIGGER
+    /// ... LANGUAGE csharp</c>. Each one compiles the body on the node that runs it, and every node compiles a
+    /// changed function, trigger or procedure again, so the limit bounds how often one user can start that
+    /// work. The statement did nothing; the message says when it can run again. Superusers are not limited.
+    /// Maps to HTTP 429 and gRPC <c>RESOURCE_EXHAUSTED</c>.
     /// </summary>
     public const string InlineDefinitionRateExceeded = "CADB0848";
 
@@ -1341,6 +1350,23 @@ public static class CamusDBErrorCodes
     /// HTTP 400 and gRPC <c>FailedPrecondition</c>.</para>
     /// </summary>
     public const string SnapshotPrecedesBranchFork = "CADB0850";
+
+    /// <summary>
+    /// <c>CREATE PROCEDURE</c> names a procedure that exists (use <c>CREATE OR REPLACE</c>), or a name that a
+    /// built-in function, an inline function, or a function, an aggregate, a table function or a procedure of
+    /// an installed extension has. Inline procedures share one name space with all of them. Maps to HTTP 409
+    /// and gRPC <c>ALREADY_EXISTS</c>.
+    /// </summary>
+    public const string ProcedureAlreadyExists = "CADB0851";
+
+    /// <summary>
+    /// The SQL of an inline procedure runs with the rights of the procedure's owner, and that user no longer
+    /// exists, or the procedure has no owner because it was created while authentication was off. The
+    /// <c>CALL</c> fails closed: a superuser who calls the procedure does not lend it their rights. A
+    /// superuser can give the procedure a new owner with <c>ALTER PROCEDURE … OWNER TO</c>. Maps to HTTP 403
+    /// and gRPC <c>PERMISSION_DENIED</c>.
+    /// </summary>
+    public const string ProcedureOwnerMissing = "CADB0852";
 
     /// <summary>
     /// Returns the HTTP status that a REST endpoint sends for <paramref name="code"/>. A caller mistake
@@ -1524,6 +1550,8 @@ public static class CamusDBErrorCodes
         InlineDefinitionRateExceeded => 429,
         ReadOnlyTransaction => 400,
         SnapshotPrecedesBranchFork => 400,
+        ProcedureAlreadyExists => 409,
+        ProcedureOwnerMissing => 403,
         _ => 500
 
     };

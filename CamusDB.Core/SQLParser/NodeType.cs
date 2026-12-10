@@ -1372,4 +1372,38 @@ public enum NodeType
     /// no database and no transaction, and returns no rows.
     /// </summary>
     KillTransaction,
+
+    /// <summary>
+    /// <c>CREATE PROCEDURE name(params) LANGUAGE csharp AS $$ body $$</c>: adds an inline procedure to the
+    /// current database. <c>leftAst</c> = the procedure name identifier, <c>rightAst</c> = the parameters as
+    /// in <see cref="CreateFunction"/>, <c>extendedTwo</c> = a <see cref="FunctionBody"/> node,
+    /// <c>extendedThree</c> = an identifier node with the language name. Schema DDL that replicates through
+    /// the schema log. The members from here to <see cref="ShowCreateProcedure"/> are appended at the end
+    /// because <see cref="NodeAstWireCodec"/> sends the member's number between nodes.
+    /// </summary>
+    CreateProcedure,
+
+    /// <summary><c>CREATE OR REPLACE PROCEDURE ...</c>. The same slots as <see cref="CreateProcedure"/>.</summary>
+    CreateOrReplaceProcedure,
+
+    /// <summary>
+    /// <c>DROP PROCEDURE [IF EXISTS] name</c>. <c>leftAst</c> = the procedure name identifier,
+    /// <c>yytext</c> = "if exists" for the IF EXISTS form.
+    /// </summary>
+    DropProcedure,
+
+    /// <summary>
+    /// <c>ALTER PROCEDURE name OWNER TO user</c>. <c>leftAst</c> = the procedure name identifier,
+    /// <c>rightAst</c> = the new owner's name. The SQL of the body then runs with that user's rights.
+    /// </summary>
+    AlterProcedureOwnerTo,
+
+    /// <summary>
+    /// <c>SHOW PROCEDURES</c>: what <c>CALL</c> can run in the current database, the inline procedures and
+    /// the procedures of the installed extensions.
+    /// </summary>
+    ShowProcedures,
+
+    /// <summary><c>SHOW CREATE PROCEDURE name</c>. <c>leftAst</c> = the procedure name identifier.</summary>
+    ShowCreateProcedure,
 }

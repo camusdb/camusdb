@@ -51,6 +51,17 @@ internal sealed class InlineFunctionSymbolReport
     /// <c>return</c>, and the rewrite must keep that true for the block it makes skippable.
     /// </summary>
     public HashSet<TextSpan> EndlessFinallyBlocks { get; } = [];
+
+    /// <summary>The SQL texts that the body gives to its session, each one time. Empty for a function, which has no session.</summary>
+    public HashSet<string> SqlTexts { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The names of the generated function stubs that the body uses, as the compiler bound them: a call, a method
+    /// group and a call through <c>this</c>. A local or a parameter with the name of a function is not one. The
+    /// DDL of a trigger checks <c>EXECUTE</c> on exactly these functions, because the class of a trigger has a
+    /// stub for each function of the database.
+    /// </summary>
+    public HashSet<string> CalledStubs { get; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -94,11 +105,17 @@ internal sealed class InlineFunctionSymbolReport
 /// zone.</item>
 /// <item><b>Regular expressions need a timeout</b>, and the result of <c>Matches</c> can only be read
 /// with <c>foreach</c>, so the budget check of the loop runs between two matches.</item>
-/// <item><b>The SQL text of a trigger is a constant.</b> The text given to <c>Sql.ExecuteAsync</c> or
-/// <c>Sql.QueryAsync</c> must be a compile-time constant, and those two methods can only be called,
-/// not taken as a delegate. The SQL runs with the trigger owner's rights, and a row value comes from
-/// whoever writes the table: a value joined into the text would let that writer run SQL as the
-/// owner. Values go through <c>Sql.Set</c> as parameters.</item>
+/// <item><b>The SQL text of a trigger or a procedure is a constant.</b> The text given to
+/// <c>Sql.ExecuteAsync</c> or <c>Sql.QueryAsync</c> must be a compile-time constant, and those two
+/// methods can only be called, not taken as a delegate. The SQL runs with the owner's rights, and a row
+/// value or an argument comes from whoever writes the table or makes the call: a value joined into the
+/// text would let that user run SQL as the owner. Values go through <c>Sql.Set</c> as parameters.</item>
+/// <item><b>A procedure awaits each SQL statement where it starts.</b> The call of <c>Sql.ExecuteAsync</c>
+/// or <c>Sql.QueryAsync</c> must be the operand of an <c>await</c>. The engine waits for the body and not for
+/// a task that the body dropped: the statement could still use the transaction after the <c>CALL</c> ended,
+/// and its error and its row count would be lost. A body that runs on beside its statement would also run
+/// while its budget stands still. Trigger bodies were accepted without this rule, and a stored one can keep a
+/// task in a local and await it later.</item>
 /// <item><b>Own code.</b> A symbol of the compiled unit itself passes only when it is a local, a
 /// parameter, a lambda or a local function of the body. A body cannot call the method it is in: that
 /// would be a recursion with no budget check.</item>
@@ -148,7 +165,7 @@ internal sealed class InlineFunctionSymbolChecker
 
     private readonly InlineUnitKind kind;
 
-    /// <summary>The server-written class that holds the body; its own members pass for a trigger body (see <see cref="IsGenerated(ISymbol)"/>).</summary>
+    /// <summary>The server-written class that holds the body; its own members pass for a body that runs SQL (see <see cref="IsGenerated(ISymbol)"/>).</summary>
     private readonly INamedTypeSymbol wrapper;
 
     private readonly int bodyStartLine;
@@ -195,8 +212,8 @@ internal sealed class InlineFunctionSymbolChecker
         Check(model, method, arrayLimit, cancellation, InlineUnitKind.Function);
 
     /// <summary>
-    /// The check for a body of <paramref name="kind"/>. A trigger body may use the members the server
-    /// wrote into its class (the row objects, the session, the function stubs), the implicit instance
+    /// The check for a body of <paramref name="kind"/>. A trigger or procedure body may use the members the
+    /// server wrote into its class (the row objects, the session, the function stubs), the implicit instance
     /// they hang on, and <c>await</c> on the session's tasks.
     /// </summary>
     public static InlineFunctionSymbolReport Check(
@@ -524,6 +541,12 @@ internal sealed class InlineFunctionSymbolChecker
                 CheckSymbol(invocation.TargetMethod, where, write: false);
                 CheckOptionalType(invocation.ConstrainedToType, where);
                 CheckCallArguments(invocation.TargetMethod, invocation.Arguments, invocation.Instance?.Type);
+
+                if (kind == InlineUnitKind.Procedure && IsSqlStatementMethod(invocation.TargetMethod) && invocation.Parent is not IAwaitOperation)
+                    Refuse(where,
+                        $"Sql.{invocation.TargetMethod.Name} must be awaited where it is called: write await Sql.{invocation.TargetMethod.Name}(...). " +
+                        "Its task cannot be dropped or kept");
+
                 break;
 
             case IObjectCreationOperation creation:
@@ -683,15 +706,15 @@ internal sealed class InlineFunctionSymbolChecker
                 break;
 
             case IInstanceReferenceOperation instance:
-                // A trigger body hangs on an instance the server made: NEW, OLD and Sql are its fields.
-                if (kind != InlineUnitKind.Trigger &&
+                // A body that runs SQL hangs on an instance the server made: NEW, OLD and Sql are its fields.
+                if (!kind.RunsSql() &&
                     instance.ReferenceKind is not (InstanceReferenceKind.ImplicitReceiver or InstanceReferenceKind.PatternInput))
                     Refuse(where, "'this' is not allowed");
 
                 break;
 
             case IAwaitOperation:
-                // The syntax check refused await outside a trigger body and inside its lambdas.
+                // The syntax check refused await in a function body and inside a lambda of any body.
                 break;
 
             case IBranchOperation branch:
@@ -751,9 +774,14 @@ internal sealed class InlineFunctionSymbolChecker
             if (regex && parameter.Name == "matchTimeout" && argument.Syntax is ArgumentSyntax { Expression: var timeout })
                 report.MatchTimeoutArguments.Add(timeout.Span);
 
-            if (parameter.Name == "sql" && IsSqlStatementMethod(method) && argument.Value.ConstantValue is not { HasValue: true, Value: string })
-                Refuse(argument.Syntax,
-                    $"the SQL text of Sql.{method.Name} must be a constant text; pass each value with Sql.Set(name, value) and name it @name in the text");
+            if (parameter.Name == "sql" && IsSqlStatementMethod(method))
+            {
+                if (argument.Value.ConstantValue is { HasValue: true, Value: string sql })
+                    report.SqlTexts.Add(sql);
+                else
+                    Refuse(argument.Syntax,
+                        $"the SQL text of Sql.{method.Name} must be a constant text; pass each value with Sql.Set(name, value) and name it @name in the text");
+            }
 
             // The format of a ToString call. A parse method reads its format and makes no text from it.
             if (parameter.Name == "format" && parameter.Type.SpecialType == SpecialType.System_String && method.Name == "ToString")
@@ -761,7 +789,7 @@ internal sealed class InlineFunctionSymbolChecker
         }
     }
 
-    /// <summary>True for the two methods of a trigger's SQL session that run a statement.</summary>
+    /// <summary>True for the two methods of a body's SQL session that run a statement.</summary>
     private static bool IsSqlStatementMethod(IMethodSymbol method) =>
         method.Name is "ExecuteAsync" or "QueryAsync" &&
         method.ContainingType is { } containing &&
@@ -970,10 +998,16 @@ internal sealed class InlineFunctionSymbolChecker
 
         if (SymbolEqualityComparer.Default.Equals(method.ContainingAssembly, ownAssembly))
         {
-            // The function stubs and the row accessors of a trigger class are the server's.
+            // The function stubs and the row accessors of a trigger or procedure class are the server's.
             if (IsGenerated(method))
             {
                 CheckTypeArguments(method.ContainingType, where);
+
+                // A stub is an ordinary method of the class itself. The row accessors are in a nested class.
+                if (method.MethodKind == MethodKind.Ordinary &&
+                    SymbolEqualityComparer.Default.Equals(method.ContainingType?.OriginalDefinition, wrapper.OriginalDefinition))
+                    report.CalledStubs.Add(method.Name);
+
                 return;
             }
 
@@ -1443,14 +1477,14 @@ internal sealed class InlineFunctionSymbolChecker
     };
 
     /// <summary>
-    /// True for a symbol the server wrote into the class of a trigger body: the class itself and its
+    /// True for a symbol the server wrote into the class of a body that runs SQL: the class itself and its
     /// nested row classes, and their members apart from the two methods that run the body and the
     /// constructors. The body cannot declare a member, so everything else of the class is the server's.
     /// A function body has no such members: its class holds the two methods only.
     /// </summary>
     private bool IsGenerated(ISymbol symbol)
     {
-        if (kind != InlineUnitKind.Trigger)
+        if (!kind.RunsSql())
             return false;
 
         INamedTypeSymbol? type = symbol as INamedTypeSymbol ?? symbol.ContainingType;

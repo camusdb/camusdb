@@ -19,6 +19,11 @@ namespace CamusDB.Core.CommandsExecutor.Models;
 /// </summary>
 public sealed class Schema : IDisposable
 {
+    public Schema()
+    {
+        ProcedureCatalog = new CamusDB.Core.Extensions.Inline.InlineProcedureCatalog(FunctionCatalog);
+    }
+
     /// <summary>Monotonic per-database schema version. Bumped by each applied delta.</summary>
     public long SchemaVersion { get; set; }
 
@@ -147,6 +152,17 @@ public sealed class Schema : IDisposable
 
     /// <summary>The inline functions keyed by name (case-insensitive). An immutable snapshot.</summary>
     public IReadOnlyDictionary<string, InlineFunctionDefinition> Functions => FunctionCatalog.Functions;
+
+    /// <summary>
+    /// The inline procedures of this database (<c>CREATE PROCEDURE ... LANGUAGE csharp</c>), with the
+    /// per-node bindings that run them. Owned by this schema instance and never replaced; its content is
+    /// published as immutable snapshots. Apart from <see cref="FunctionCatalog"/>, so no function lookup can
+    /// reach a procedure. See <see cref="CamusDB.Core.Extensions.Inline.InlineProcedureCatalog"/>.
+    /// </summary>
+    internal CamusDB.Core.Extensions.Inline.InlineProcedureCatalog ProcedureCatalog { get; }
+
+    /// <summary>The inline procedures keyed by name (case-insensitive). An immutable snapshot.</summary>
+    public IReadOnlyDictionary<string, InlineProcedureDefinition> Procedures => ProcedureCatalog.Procedures;
 
     /// <summary>
     /// One value that changes whenever the set of functions a statement of this database can call
@@ -313,7 +329,26 @@ public sealed class Schema : IDisposable
     }
 
     /// <summary>
-    /// Installs the maps of <paramref name="published"/> (tables, views, sequences, extensions, functions)
+    /// Replaces the inline functions and the inline procedures as one step for a reader that needs both: a
+    /// <c>CALL</c> (see <see cref="CamusDB.Core.Extensions.Inline.InlineProcedureCatalog.TryCapture"/>) sees
+    /// the two maps before the change or the two maps after it. A map that did not change is not published
+    /// again. Every change that can replace both maps at once must use this method.
+    /// </summary>
+    internal void PublishInlineCode(
+        IReadOnlyDictionary<string, InlineFunctionDefinition> functions, long version, IReadOnlyDictionary<string, InlineProcedureDefinition> procedures)
+    {
+        lock (FunctionCatalog.Gate)
+        {
+            if (!ReferenceEquals(Functions, functions))
+                FunctionCatalog.Publish(functions, version);
+
+            if (!ReferenceEquals(Procedures, procedures))
+                ProcedureCatalog.Publish(procedures);
+        }
+    }
+
+    /// <summary>
+    /// Installs the maps of <paramref name="published"/> (tables, views, sequences, extensions, functions, procedures)
     /// into this schema, as the publish of a transaction's change set: the change set applies to a copy, and the copy replaces the
     /// live maps here, each with one reference store. Called under <see cref="Semaphore"/>.
     ///
@@ -321,7 +356,9 @@ public sealed class Schema : IDisposable
     /// last: a statement that waits for the change set (<c>TableOpener</c>) resumes only after every
     /// index, the foreign-key graph included, describes the published catalog. A reader that does not
     /// wait can read two maps of different generations for the few instructions between their stores, such
-    /// as the new table map beside the old view map; every other state between two deltas of the change set is never visible.</para>
+    /// as the new table map beside the old view map; every other state between two deltas of the change set is
+    /// never visible. A <c>CALL</c> sees the functions and the procedures of one generation
+    /// (<see cref="PublishInlineCode"/>).</para>
     /// </summary>
     internal void InstallPublishedCatalog(Schema published)
     {
@@ -331,8 +368,7 @@ public sealed class Schema : IDisposable
         if (!ReferenceEquals(Extensions, published.Extensions))
             ExtensionCatalog.Publish(published.Extensions, published.ExtensionCatalog.LastPublished);
 
-        if (!ReferenceEquals(Functions, published.Functions))
-            FunctionCatalog.Publish(published.Functions, published.FunctionCatalog.LastPublished);
+        PublishInlineCode(published.Functions, published.FunctionCatalog.LastPublished, published.Procedures);
 
         tables = published.tables;
         views = published.views;
@@ -641,9 +677,10 @@ public sealed class Schema : IDisposable
 
     public void Dispose()
     {
-        // Gives the compiled code of this database's inline functions and inline triggers back to the
+        // Gives the compiled code of this database's inline functions, procedures and triggers back to the
         // engine.
         FunctionCatalog.Dispose();
+        ProcedureCatalog.Dispose();
 
         foreach (TableSchema table in Tables.Values)
             CamusDB.Core.Extensions.TriggerRuntime.RetireAll(table);

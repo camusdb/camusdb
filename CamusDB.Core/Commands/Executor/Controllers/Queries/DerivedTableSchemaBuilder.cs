@@ -522,6 +522,32 @@ internal static class DerivedTableSchemaBuilder
         new("create function", ColumnType.String),
     ];
 
+    // SHOW PROCEDURES: one row per procedure that CALL can run in the current database, both forms, ordered
+    // by name. form is "csharp" for an inline body and "extension" for a procedure of an installed
+    // extension. extension is NULL for the inline form; every other column but name and form is NULL for
+    // the extension form. state is what this node did with an inline body: "not compiled" (no CALL here
+    // yet), "compiled", or "failed: <reason>". After the procedures, one row per body that was dropped or
+    // replaced and whose code is still in memory: name and state ("unloading") only.
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowProceduresSchema =
+    [
+        new("name",          ColumnType.String),
+        new("arguments",     ColumnType.String),
+        new("form",          ColumnType.String),
+        new("extension",     ColumnType.String),
+        new("owner",         ColumnType.String),
+        new("generation",    ColumnType.Integer64),
+        new("source_sha256", ColumnType.String),
+        new("rule_revision", ColumnType.Integer64),
+        new("created_at",    ColumnType.String),
+        new("state",         ColumnType.String),
+    ];
+
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowCreateProcedureSchema =
+    [
+        new("procedure", ColumnType.String),
+        new("create procedure", ColumnType.String),
+    ];
+
     // SHOW TRIGGERS [ON table]: one row per row trigger of the current database, both forms, ordered
     // by table and then creation order (the order the triggers of one timing fire in). form is
     // "csharp" for an inline body and "extension" for a type of an installed extension; type_name and

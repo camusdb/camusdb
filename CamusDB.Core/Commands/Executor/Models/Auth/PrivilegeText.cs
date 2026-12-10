@@ -36,6 +36,7 @@ internal static class PrivilegeText
         if (privileges.HasFlag(Privilege.Index)) names.Add("INDEX");
         if (privileges.HasFlag(Privilege.Create)) names.Add("CREATE");
         if (monitor) names.Add("MONITOR");
+        if (privileges.HasFlag(Privilege.Execute)) names.Add("EXECUTE");
         return string.Join(", ", names);
     }
 }

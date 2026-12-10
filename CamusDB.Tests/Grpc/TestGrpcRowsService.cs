@@ -253,6 +253,42 @@ public class TestGrpcRowsService : BaseTest
         GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 1);
     }
 
+    [TestCase(OrderDirection.OrderAscending, new long[] { 25, 30, 41 })]
+    [TestCase(OrderDirection.OrderDescending, new long[] { 41, 30, 25 })]
+    public async Task Query_WithOrderBy_StreamsRowsInThatOrder(OrderDirection direction, long[] expected)
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+        foreach (long age in new long[] { 30, 41, 25 })
+            await rowsService.InsertRow(InsertReq(db, "users", new() { ["id"] = Id(NewId()), ["name"] = Str("n"), ["age"] = Int64(age), ["active"] = Bool(true) }), Ctx());
+
+        RowQueryRequest req = new() { Database = db, Table = "users", OrderBy = { new OrderBy { ColumnName = "age", Direction = direction } } };
+        CapturingStreamWriter<QueryStreamMessage> writer = new();
+        await rowsService.Query(req, writer, Ctx());
+
+        int ageColumn = writer.Written[0].Schema.Columns.Select(c => c.Name).ToList().IndexOf("age");
+        Assert.That(writer.Written.Skip(1).Select(m => m.Row.Values[ageColumn].Int64Value), Is.EqualTo(expected));
+    }
+
+    /// <summary>
+    /// An order key with no column name, or on a column that the table does not have, is a client error.
+    /// The table is empty, so no sort compares two rows: the check runs before the scan.
+    /// </summary>
+    [TestCase("", CamusDBErrorCodes.InvalidInput)]
+    [TestCase("missing", CamusDBErrorCodes.UnknownColumn)]
+    public async Task Query_WithAnOrderKeyThatIsNotValid_IsRefused(string column, string code)
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+
+        RowQueryRequest req = new() { Database = db, Table = "users", OrderBy = { new OrderBy { ColumnName = column } } };
+        RpcException ex = Assert.ThrowsAsync<RpcException>(async () =>
+            await rowsService.Query(req, new CapturingStreamWriter<QueryStreamMessage>(), Ctx()))!;
+
+        Assert.That(ex.StatusCode, Is.EqualTo(StatusCode.InvalidArgument));
+        Assert.That(ex.Trailers.GetValue("camus-error-code"), Is.EqualTo(code));
+    }
+
     [Test]
     public async Task Query_SchemaFirst_MessageOrderCorrect()
     {

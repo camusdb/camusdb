@@ -315,9 +315,10 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # inline_function_source_limit_bytes: 65536          # largest body, UTF-8 bytes (CADB0839)
 # inline_function_compile_timeout_ms: 10000          # longest one compile may take (CADB0838)
 # inline_function_compile_concurrency: 2             # functions this node compiles at the same time
-# max_inline_functions_per_database: 256             # <= 0 disables
-# max_inline_definitions_per_user_per_minute: 60     # CREATE FUNCTION / inline CREATE TRIGGER one non-superuser runs per minute (CADB0848); runtime; <= 0 disables
+# max_inline_functions_per_database: 256             # inline functions, and separately inline procedures; <= 0 disables
+# max_inline_definitions_per_user_per_minute: 60     # CREATE FUNCTION / CREATE PROCEDURE / inline CREATE TRIGGER one non-superuser runs per minute (CADB0848); runtime; <= 0 disables
 # inline_triggers_enabled: false                     # accept CREATE TRIGGER ... LANGUAGE csharp; uses the call limits above
+# inline_procedures_enabled: false                   # accept CREATE PROCEDURE ... LANGUAGE csharp; uses the call limits above
 
 # ── Request resource limits ───────────────────────────────────────────────────
 # Caps that stop one client from exhausting the node with cheap inputs. For every limit below,

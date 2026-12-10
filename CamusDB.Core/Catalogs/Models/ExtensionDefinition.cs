@@ -64,7 +64,7 @@ public sealed class ExtensionMemberDefinition
 /// <c>{dbId}/meta/extension:{name}</c>, in the <c>{dbId}/meta</c> bucket, so the schema load reads it
 /// and a database drop purges it with the rest of the bucket. Changes replicate through the schema
 /// log (<see cref="SchemaOp.CreateExtension"/>, <see cref="SchemaOp.UpdateExtension"/>,
-/// <see cref="SchemaOp.DropExtension"/>).
+/// <see cref="SchemaOp.DropExtension"/>, <see cref="SchemaOp.SetExtensionPublicExecute"/>).
 ///
 /// <para><b>Available versus installed.</b> The extension's code is never in the database. A node
 /// makes an extension <i>available</i> by loading its assembly at boot; this record makes it
@@ -110,8 +110,40 @@ public sealed class ExtensionDefinition
     /// <summary>When the extension was installed, on the proposing node's clock.</summary>
     public HLCTimestamp InstalledAt { get; set; }
 
-    /// <summary>When the installed version last changed (equal to <see cref="InstalledAt"/> before any update).</summary>
+    /// <summary>
+    /// When the record last changed (equal to <see cref="InstalledAt"/> before any change): the version, or
+    /// <see cref="PublicExecute"/>.
+    /// </summary>
     public HLCTimestamp UpdatedAt { get; set; }
+
+    /// <summary>
+    /// Whether every user may execute the members of the extension: the <c>EXECUTE</c> privilege of
+    /// <c>PUBLIC</c>. Null until a <c>GRANT</c> or a <c>REVOKE</c> names <c>PUBLIC</c>, and on a record
+    /// installed before the field existed: the functions are open to every user and the procedures are not.
+    /// An update keeps it.
+    ///
+    /// <para>On the record and not in the authentication catalog, because the default is open. A branch is a
+    /// database with a new id, so a record bound to the id of its parent would not apply to it, and a
+    /// function that an operator closed would be open again in the branch.</para>
+    /// </summary>
+    public bool? PublicExecute { get; set; }
+
+    /// <summary>True when every user may call a member of <paramref name="kind"/>; see <see cref="PublicExecute"/>.</summary>
+    public bool IsPublicFor(ExtensionMemberKind kind) => PublicExecute ?? kind != ExtensionMemberKind.Procedure;
+
+    /// <summary>A copy with another <see cref="PublicExecute"/>. The installed build stays.</summary>
+    public ExtensionDefinition WithPublicExecute(bool publicExecute, HLCTimestamp updatedAt) => new()
+    {
+        Name = Name,
+        Version = Version,
+        Sha256 = Sha256,
+        DependenciesSha256 = DependenciesSha256,
+        Requires = Requires,
+        Members = Members,
+        InstalledAt = InstalledAt,
+        UpdatedAt = updatedAt,
+        PublicExecute = publicExecute,
+    };
 
     /// <summary>True when the record lists a member of <paramref name="kind"/> named <paramref name="name"/>.
     /// Function and procedure names compare case-insensitively; trigger type names compare exactly.</summary>

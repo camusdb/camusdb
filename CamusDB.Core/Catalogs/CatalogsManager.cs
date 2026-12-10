@@ -84,6 +84,10 @@ public sealed class CatalogsManager
 
     private readonly InlineFunctionProposals functions;
 
+    private readonly InlineProcedureProposals procedures;
+
+    private readonly PublicExecuteProposals publicExecute;
+
     /// <summary>
     /// Test hook, written through to <see cref="SchemaCheckpointWriter"/>: when non-null, every
     /// checkpoint persist throws it instead of writing, so a test can drive the exhausted-retry path
@@ -103,8 +107,23 @@ public sealed class CatalogsManager
         set => checkpoints.TestFailCheckpointOf = value;
     }
 
+    /// <summary>
+    /// Test hook, written through to <see cref="SchemaCheckpointWriter.TestSkipCatchUp"/>: the schema leader does
+    /// not write a checkpoint that is behind the version it applied. False in production.
+    /// </summary>
+    internal bool TestSkipCheckpointCatchUp {
+        get => checkpoints.TestSkipCatchUp;
+        set => checkpoints.TestSkipCatchUp = value;
+    }
+
     /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsThatClosedAGapForTesting"/>.</summary>
     internal int CheckpointsThatClosedAGapForTesting => checkpoints.CheckpointsThatClosedAGapForTesting;
+
+    /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.LostCheckpointsRepairedForTesting"/>.</summary>
+    internal int LostCheckpointsRepairedForTesting => checkpoints.LostCheckpointsRepairedForTesting;
+
+    /// <summary>Test-only; see <see cref="SchemaCheckpointWriter.CheckpointsCaughtUpForTesting"/>.</summary>
+    internal int CheckpointsCaughtUpForTesting => checkpoints.CheckpointsCaughtUpForTesting;
 
     public CatalogsManager(ILogger<ICamusDB> logger)
     {
@@ -118,6 +137,8 @@ public sealed class CatalogsManager
         sequences = new(publisher);
         extensions = new(publisher);
         functions = new(publisher);
+        procedures = new(publisher);
+        publicExecute = new(publisher);
     }
 
     // -----------------------------------------------------------------------
@@ -603,6 +624,29 @@ public sealed class CatalogsManager
         DatabaseDescriptor database, string functionName, string? owner, string? ownerId, HLCTimestamp now, Action<Schema, InlineFunctionDefinition> check)
         => await functions.SetOwnerAsync(database, functionName, owner, ownerId, now, check).ConfigureAwait(false);
 
+    /// <summary>Proposes <c>CREATE [OR REPLACE] PROCEDURE</c>; see <see cref="InlineProcedureProposals.CreateOrReplaceAsync"/>.</summary>
+    internal async Task<bool> CreateOrReplaceProcedureAsync(
+        DatabaseDescriptor database,
+        InlineProcedureDefinition procedure,
+        bool replace,
+        Action<Schema> checkNew,
+        Action<InlineProcedureDefinition> checkReplace)
+        => await procedures.CreateOrReplaceAsync(database, procedure, replace, checkNew, checkReplace).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>DROP PROCEDURE</c>; see <see cref="InlineProcedureProposals.DropAsync"/>.</summary>
+    internal async Task DropProcedureAsync(DatabaseDescriptor database, string procedureName, Action<InlineProcedureDefinition> check)
+        => await procedures.DropAsync(database, procedureName, check).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>ALTER PROCEDURE ... OWNER TO</c>; see <see cref="InlineProcedureProposals.SetOwnerAsync"/>.</summary>
+    internal async Task SetProcedureOwnerAsync(
+        DatabaseDescriptor database, string procedureName, string? owner, string? ownerId, HLCTimestamp now, Action<InlineProcedureDefinition> check)
+        => await procedures.SetOwnerAsync(database, procedureName, owner, ownerId, now, check).ConfigureAwait(false);
+
+    /// <summary>Proposes <c>GRANT</c> or <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>; see <see cref="PublicExecuteProposals.SetAsync"/>.</summary>
+    internal async Task<bool> SetPublicExecuteAsync(
+        DatabaseDescriptor database, ExecutableRoutine routine, bool isPublic, HLCTimestamp now, Action<ExecutableRoutine> check)
+        => await publicExecute.SetAsync(database, routine, isPublic, now, check).ConfigureAwait(false);
+
     /// <summary>Proposes <c>DROP TRIGGER</c>; see <c>SchemaElementReplicator.ReplicateDropTriggerAsync</c>.</summary>
 
     internal async Task ReplicateDropTriggerAsync(
@@ -626,10 +670,26 @@ public sealed class CatalogsManager
 
     /// <summary>
     /// Re-persists the complete in-memory schema in a single transaction. Called after log replay
-    /// completes, to bring the on-disk checkpoint up to the committed head.
+    /// completes, to bring the on-disk checkpoint up to the version the replay reached. Returns false, and
+    /// writes nothing, when the stored version is above the one in memory; see
+    /// <see cref="SchemaCheckpointWriter.PersistFullSchemaCheckpointAsync"/>.
     /// </summary>
-    public async Task PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
+    public async Task<bool> PersistFullSchemaCheckpointAsync(DatabaseDescriptor database)
         => await checkpoints.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false);
+
+    /// <summary>
+    /// On the schema leader of a cluster, writes the full schema when the stored checkpoint is below the version
+    /// in memory; see <see cref="SchemaCheckpointWriter.CatchUpCheckpointAsync"/>.
+    /// </summary>
+    internal async Task<bool> CatchUpSchemaCheckpointAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+        => await checkpoints.CatchUpCheckpointAsync(database, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Writes the full schema of a node whose checkpoint failed every attempt and ends its degraded state; see
+    /// <see cref="SchemaCheckpointWriter.RepairLostCheckpointAsync"/>.
+    /// </summary>
+    internal async Task<bool> RepairLostSchemaCheckpointAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+        => await checkpoints.RepairLostCheckpointAsync(database, cancellationToken).ConfigureAwait(false);
 
     // -----------------------------------------------------------------------
     // Delta application

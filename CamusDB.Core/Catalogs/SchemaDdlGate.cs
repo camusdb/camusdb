@@ -43,10 +43,23 @@ namespace CamusDB.Core.Catalogs;
 /// <para>The gate is node-local, like the semaphore it wraps. Only the schema leader runs staged
 /// changes and proposes deltas, so one node's gate is the one that matters; a follower forwards its
 /// DDL and holds nothing while it waits for the leader's answer.</para>
+///
+/// <para><b>No wait for a committing transaction's change set under the semaphore.</b> The publish and the
+/// abort of a pending change set take the semaphore, and so does the resolver
+/// (<see cref="Transactional.PendingChangeSetWait"/>). A DDL that names a table of a pending change set
+/// therefore waits for it before it holds the semaphore: <see cref="EnterAsync(IReadOnlyList{string}, ILogger?)"/>
+/// releases the semaphore, waits for the change set to end, and tries once more, as it does for a held
+/// table.</para>
 /// </summary>
 public sealed class SchemaDdlGate : IDisposable
 {
     private readonly string databaseName;
+
+    /// <summary>
+    /// The database whose schema <see cref="EnterAsync(IReadOnlyList{string}, ILogger?)"/> reads for a pending
+    /// change set. Null for a gate built without one, which waits for held tables only.
+    /// </summary>
+    private readonly CommandsExecutor.Models.DatabaseDescriptor? database;
 
     private readonly object sync = new();
 
@@ -63,6 +76,12 @@ public sealed class SchemaDdlGate : IDisposable
     public SchemaDdlGate(string databaseName)
     {
         this.databaseName = databaseName;
+    }
+
+    /// <summary>The gate of <paramref name="database"/>, which also waits for the change sets that are pending in its schema.</summary>
+    internal SchemaDdlGate(CommandsExecutor.Models.DatabaseDescriptor database) : this(database.Name)
+    {
+        this.database = database;
     }
 
     /// <summary>
@@ -82,9 +101,15 @@ public sealed class SchemaDdlGate : IDisposable
     /// <summary>
     /// Takes the <see cref="Semaphore"/> for a DDL that touches every table in
     /// <paramref name="tableNames"/>, after every staged change in progress on any of them has
-    /// finished. A table that does not exist, or a name that is not yet taken, cannot be held, so a
-    /// <c>CREATE TABLE</c> or a <c>RENAME TABLE</c> may name its new table here too. Released with
-    /// <see cref="Exit"/>.
+    /// finished, and after the change set of a committing transaction that changes one of them was
+    /// published or aborted. A table that does not exist, or a name that is not yet taken, cannot be
+    /// held, so a <c>CREATE TABLE</c> or a <c>RENAME TABLE</c> may name its new table here too. Released
+    /// with <see cref="Exit"/>.
+    ///
+    /// <para>A change set that outlasts its wait refuses the statement with the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>, before the statement did anything. The change set
+    /// is read as the calling flow sees the schema, so a statement of a transaction with a private schema
+    /// does not wait here (<see cref="Transactional.PendingChangeSetWait.FindAffecting"/>).</para>
     /// </summary>
     public async Task EnterAsync(IReadOnlyList<string> tableNames, ILogger? logger = null)
     {
@@ -97,7 +122,17 @@ public sealed class SchemaDdlGate : IDisposable
 
             StagedTableHold? hold = FindHold(tableNames);
             if (hold is null)
-                return;
+            {
+                if (database is null || Transactional.PendingChangeSetWait.FindAffecting(database, tableNames) is not { } pending)
+                    return;
+
+                // Released while waiting: the publish of the change set takes the semaphore, and a waiter
+                // that kept it would stop the publish it is waiting for.
+                Semaphore.Release();
+
+                await Transactional.PendingChangeSetWait.WaitForEndAsync(database, pending.Pending, pending.TableName).ConfigureAwait(false);
+                continue;
+            }
 
             // Released while waiting: the staged change takes the semaphore for each delta it
             // proposes, and a waiter that kept it would stop the change it is waiting for.

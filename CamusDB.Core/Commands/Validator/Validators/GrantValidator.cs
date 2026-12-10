@@ -12,8 +12,8 @@ namespace CamusDB.Core.CommandsValidator.Validators;
 
 /// <summary>
 /// Shape/bounds checks for <c>GRANT</c> / <c>REVOKE</c>: a valid user identifier, a non-empty privilege
-/// set, the server-level <see cref="Privilege.Monitor"/> only on <c>*.*</c>, and valid database/table
-/// identifiers for the scoped forms. Whether the user and object exist is decided at execution time
+/// set, the server-level <see cref="Privilege.Monitor"/> only on <c>*.*</c>, <see cref="Privilege.Execute"/>
+/// alone and only on a routine, and valid database/table/routine identifiers for the scoped forms. Whether the user and object exist is decided at execution time
 /// (the object is resolved to an immutable id there).
 /// </summary>
 internal sealed class GrantValidator : ValidatorBase
@@ -35,8 +35,25 @@ internal sealed class GrantValidator : ValidatorBase
                 CamusDBErrorCodes.InvalidPrivilege,
                 "MONITOR is a server-level privilege and can only be granted or revoked ON *.*");
 
-        if (ticket.ScopeKind is GrantScopeKind.Database or GrantScopeKind.Table)
+        bool routine = GrantScope.IsRoutine(ticket.ScopeKind);
+
+        // EXECUTE on a table, a database or the server would be a grant that nothing reads, and a user who
+        // ran it would believe that every function of the database is open or closed.
+        if (!routine && (ticket.Privileges & Privilege.Execute) != 0)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidPrivilege,
+                "EXECUTE can only be granted or revoked ON EXTENSION, ON FUNCTION or ON PROCEDURE");
+
+        if (routine && ticket.Privileges != Privilege.Execute)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidPrivilege,
+                $"EXECUTE is the only privilege on an extension, a function or a procedure, got {PrivilegeText.Format(ticket.Privileges)}");
+
+        if (routine || ticket.ScopeKind is GrantScopeKind.Database or GrantScopeKind.Table)
             ValidateIdentifier(ticket.DatabaseName, "Database");
+
+        if (routine && string.IsNullOrWhiteSpace(ticket.RoutineName))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"The name of the {ExecutableRoutine.KindTextOf(ticket.ScopeKind)} is required");
 
         if (ticket.ScopeKind == GrantScopeKind.Table)
             ValidateIdentifier(ticket.TableName, "Table");

@@ -542,6 +542,13 @@ public sealed class AuthService
         }
     }
 
+    /// <summary>Runs the schema change of <c>OWNER TO</c> under the owner fence of the routine (see <see cref="AuthCatalog.ChangeRoutineOwnerAsync"/>).</summary>
+    internal async Task ChangeRoutineOwnerAsync(GrantScope scope, string? newOwnerId, Transactions.KvTransaction? transaction, Func<Task> change)
+    {
+        AuthCatalog catalog = await catalogTask.ConfigureAwait(false);
+        await catalog.ChangeRoutineOwnerAsync(scope, newOwnerId, transaction, change).ConfigureAwait(false);
+    }
+
     /// <summary>Looks up a user record by name, or null when no such user exists.</summary>
     public async Task<UserRecord?> TryGetUserAsync(string name)
     {

@@ -257,6 +257,7 @@ public static class ConfigResolver
 
         InlineFunctionsEnabled = config.InlineFunctionsEnabled,
         InlineTriggersEnabled = config.InlineTriggersEnabled,
+        InlineProceduresEnabled = config.InlineProceduresEnabled,
 
         InlineFunctionCallTimeoutMs = config.InlineFunctionCallTimeoutMs,
         InlineFunctionAllocationLimitBytes = config.InlineFunctionAllocationLimitBytes,

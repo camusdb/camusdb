@@ -208,6 +208,31 @@ internal static class SchemaMetaStore
             await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.FunctionKey(database.Id, functionName)).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Brings the record of one inline procedure on disk in line with memory, in the caller's transaction,
+    /// and advances the persisted schema version. The same rules as <see cref="PersistSchemaFunctionAsync"/>.
+    /// </summary>
+    internal static async Task PersistSchemaProcedureAsync(DatabaseDescriptor database, string procedureName, KvTransaction tx)
+    {
+        System.Diagnostics.Debug.Assert(
+            !database.Schema.IsHeldByCurrentFlow,
+            $"PersistSchemaProcedureAsync called while Schema lock is held on database '{database.Name}' — no replicated write may run under a schema lock"
+        );
+
+        IKahuna kahuna = database.Kahuna.Kahuna;
+
+        byte[] versionBytes = MetaJsonSerializer.Serialize(database.Schema.SchemaVersion, MetaJsonContext.Default.Int64);
+        await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.VersionKey(database.Id), versionBytes).ConfigureAwait(false);
+
+        if (database.Schema.Procedures.TryGetValue(procedureName, out InlineProcedureDefinition? procedure))
+        {
+            byte[] procedureBytes = MetaJsonSerializer.Serialize(procedure, MetaJsonContext.Default.InlineProcedureDefinition);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.ProcedureKey(database.Id, procedure.Name), procedureBytes).ConfigureAwait(false);
+        }
+        else
+            await MetaKeyWriter.DeleteMetaKey(kahuna, tx, MetaKeys.ProcedureKey(database.Id, procedureName)).ConfigureAwait(false);
+    }
+
     internal static async Task PersistSchemaTableAsync(DatabaseDescriptor database, TableSchema tableSchema, KvTransaction tx)
         => await PersistSchemaTableAsync(database, tableSchema, database.Schema.SchemaVersion, tx).ConfigureAwait(false);
 

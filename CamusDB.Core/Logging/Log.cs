@@ -28,6 +28,21 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Critical, Message = "Schema checkpoint persist exhausted all {MaxAttempts} attempts for database {DbName} version {Version}; marking node degraded and scheduling schema partition step-down")]
     public static partial void LogSchemaCheckpointExhausted(ILogger logger, Exception ex, int maxAttempts, string dbName, long version);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Wrote the full schema checkpoint of database {DbName} at version {Version}, which holds the lost checkpoint of version {LostVersion}; the node accepts schema changes again")]
+    public static partial void LogLostSchemaCheckpointRepaired(ILogger logger, string dbName, long lostVersion, long version);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Repair of the lost schema checkpoint of database {DbName} (version {LostVersion}) failed; the node refuses schema changes until a later attempt succeeds")]
+    public static partial void LogLostSchemaCheckpointRepairFailed(ILogger logger, Exception exception, string dbName, long lostVersion);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The schema checkpoint of database {DbName} was at version {StoredVersion}, below the version {Version} that this schema leader applied; wrote the full schema at that version. The proposer of a committed schema change most likely stopped before it wrote the change's checkpoint")]
+    public static partial void LogSchemaCheckpointCaughtUp(ILogger logger, string dbName, long storedVersion, long version);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Catching up the schema checkpoint of database {DbName} failed; the next sweep tries again")]
+    public static partial void LogSchemaCheckpointCatchUpFailed(ILogger logger, Exception exception, string dbName);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The schema log replay of database {DbName} ended at version {Version}, below the stored checkpoint; the checkpoint was not written and the node installs the stored one")]
+    public static partial void LogSchemaReplayBehindCheckpoint(ILogger logger, string dbName, long version);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "Schema loaded: {Tables} table(s), {Indexes} index object(s)")]
     public static partial void LogSchemaLoaded(ILogger logger, int tables, int indexes);
 

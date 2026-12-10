@@ -62,12 +62,12 @@ internal sealed class InlineFunctionBudgetRewriter : CSharpSyntaxRewriter
 {
     private const string Budget = "global::CamusDB.Extensions.Inline.CallBudget";
 
-    /// <summary>The field of the trigger wrapper that holds the budget object of the fire; the body cannot name it.</summary>
-    public const string TriggerFrame = InlineFunctionSyntaxChecker.ReservedPrefix + "_frame";
+    /// <summary>The field of a trigger or procedure class that holds the budget object of the run; the body cannot name it.</summary>
+    public const string FrameField = InlineFunctionSyntaxChecker.ReservedPrefix + "_frame";
 
     private readonly InlineFunctionSymbolReport report;
 
-    /// <summary>What the checks are called on: the static helper for a function, the frame field for a trigger.</summary>
+    /// <summary>What the checks are called on: the static helper for a function, the frame field for a body that runs SQL.</summary>
     private readonly string checks;
 
     private readonly StatementSyntax tick;
@@ -87,7 +87,7 @@ internal sealed class InlineFunctionBudgetRewriter : CSharpSyntaxRewriter
     {
         this.report = report;
         this.initializeLocals = initializeLocals;
-        checks = kind == InlineUnitKind.Trigger ? TriggerFrame : Budget;
+        checks = kind.RunsSql() ? FrameField : Budget;
         tick = SyntaxFactory.ParseStatement(checks + ".Tick();");
         stopped = SyntaxFactory.ParseExpression(checks + ".Stopped");
         throwStopCause = SyntaxFactory.ParseStatement("throw " + checks + ".StopCause();");

@@ -72,6 +72,7 @@ internal static class DdlStatementClasses
         NodeType.CreateTrigger or NodeType.DropTrigger or
         NodeType.CreateExtension or NodeType.AlterExtensionUpdate or NodeType.DropExtension or
         NodeType.CreateFunction or NodeType.CreateOrReplaceFunction or NodeType.DropFunction or NodeType.AlterFunctionOwnerTo or
+        NodeType.CreateProcedure or NodeType.CreateOrReplaceProcedure or NodeType.DropProcedure or NodeType.AlterProcedureOwnerTo or
         // The table is a metadata change. The rows of CREATE TABLE ... AS are writes of the transaction, as
         // the rows of an INSERT ... SELECT are.
         NodeType.CreateTableAsSelect or NodeType.CreateTableAsSelectIfNotExists

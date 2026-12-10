@@ -562,9 +562,12 @@ public sealed record CamusDBOptions
     /// trigger. Each tick, on every open database this node leads, the sweep reads the job records
     /// (one small KV scan per database) and drives any job that no statement is driving here, so an
     /// interrupted change completes within a tick of becoming resumable instead of waiting for the next
-    /// leadership change. A failed attempt is retried with a backoff that doubles per attempt. A value
-    /// <c>&lt;= 0</c> disables the sweep (used by tests that drive it by hand). Runs in both modes.
-    /// Default is 10 seconds.
+    /// leadership change. A failed attempt is retried with a backoff that doubles per attempt. The same
+    /// tick, on every open database whose schema checkpoint this node could not write, writes the full
+    /// schema and ends the degraded state that refuses the node's schema changes, so the interval also
+    /// bounds how long such a node waits after the cause is gone. A value <c>&lt;= 0</c> disables the
+    /// sweep (used by tests that drive it by hand); a degraded node then recovers only at a restart.
+    /// Runs in both modes. Default is 10 seconds.
     /// </summary>
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
     public int CoordinatorJobSweepIntervalMs { get; init; } = 10_000;
@@ -1956,6 +1959,9 @@ public sealed record CamusDBOptions
     /// <para>The streaming transports (<c>/execute-sql-query-stream</c> and the gRPC query stream) send
     /// rows as they are read and are not bounded by this setting. A caller that needs a larger result
     /// uses one of them, or pages with <c>LIMIT</c>/<c>OFFSET</c>.</para>
+    ///
+    /// <para>Each query that a trigger or a procedure sends through its SQL session has the same bound, on
+    /// every transport, because the session gives the whole result to the C# code.</para>
     /// <para><c>&lt;= 0</c> — limit is disabled.</para>
     /// Default: <c>1000000</c>.
     /// </summary>
@@ -1963,9 +1969,10 @@ public sealed record CamusDBOptions
     public int MaxBufferedResultRows { get; init; } = 1_000_000;
 
     /// <summary>
-    /// Most estimated memory, in bytes, that one response of a buffered transport may hold. The
-    /// companion of <see cref="MaxBufferedResultRows"/>: a row count alone allows a result of a
-    /// million wide rows. The estimate is the one the query result cache uses, and it errs high.
+    /// Most estimated memory, in bytes, that one response of a buffered transport, or one query of a
+    /// trigger or a procedure, may hold. The companion of <see cref="MaxBufferedResultRows"/>: a row count
+    /// alone allows a result of a million wide rows. The estimate is the one the query result cache uses, and
+    /// it errs high.
     /// <para><c>&lt;= 0</c> — limit is disabled.</para>
     /// Default: <c>268435456</c> (256 MiB).
     /// </summary>
@@ -2432,6 +2439,22 @@ public sealed record CamusDBOptions
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Cluster)]
     public bool InlineTriggersEnabled { get; init; }
 
+    /// <summary>
+    /// When true, <c>CREATE PROCEDURE ... LANGUAGE csharp AS $$ body $$</c> is accepted: a user with the
+    /// <c>CREATE</c> privilege on a database can define a procedure whose body is C# source, and run it with
+    /// <c>CALL</c>. Off by default, and separate from <see cref="InlineFunctionsEnabled"/> and
+    /// <see cref="InlineTriggersEnabled"/>, so an operator allows each kind of body on its own. With it off
+    /// the statement is refused with <c>CADB0841</c>; procedures that exist still run.
+    ///
+    /// <para>Restart-class and cluster scope, for the reasons given on <see cref="InlineFunctionsEnabled"/>.
+    /// The limits of one call are those of an inline function: <see cref="InlineFunctionCallTimeoutMs"/>,
+    /// <see cref="InlineFunctionAllocationLimitBytes"/> and <see cref="InlineFunctionArrayLimit"/>. The time
+    /// that the body waits for its own SQL does not count.</para>
+    ///
+    /// <para>Set via <c>inline_procedures_enabled</c> in <c>config.yml</c>. Default: <c>false</c>.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Restart, ConfigScope.Cluster)]
+    public bool InlineProceduresEnabled { get; init; }
 
     /// <summary>
     /// The longest one call of an inline function may run, in milliseconds. The body checks it at the

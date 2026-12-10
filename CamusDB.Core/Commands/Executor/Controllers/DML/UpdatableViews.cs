@@ -467,6 +467,13 @@ internal static class UpdatableViewRewriter
                 CamusDBErrorCodes.InsufficientPrivilege,
                 $"View '{level.ViewName}' cannot be written through: its owner '{actor.UserName}' lacks the " +
                 $"{required}{(reads ? " and Select" : "")} privilege on '{database.Name}.{level.BaseName}'");
+
+        // The write evaluates the body's condition and the expressions of its computed columns for the owner,
+        // as a read does.
+        Auth.RoutineAuthorization.RequireCalls(database, level.Where, actor);
+
+        foreach (NodeAst expression in level.Expressions.Values)
+            Auth.RoutineAuthorization.RequireCalls(database, expression, actor);
     }
 
     private static string? StatementAlias(NodeAst ast) => ast.nodeType switch

@@ -40,7 +40,8 @@ namespace CamusDB.Core.Catalogs;
 ///
 /// Restart-replay durability: <see cref="OnSchemaRestoreFinishedAsync"/> re-persists the
 /// KV checkpoint after WAL replay so a node whose checkpoint was behind (e.g. after
-/// checkpoint-persist exhaustion during a prior run) recovers without manual intervention. The callback reaches <see cref="OnSchemaRestoreFinishedAsync"/>
+/// checkpoint-persist exhaustion during a prior run) recovers without manual intervention. It never moves
+/// the stored version back: a replay that ends below it installs the stored checkpoint instead. The callback reaches <see cref="OnSchemaRestoreFinishedAsync"/>
 /// via <see cref="EmbeddedKahuna.RegisterSchemaApply"/>'s late-subscriber buffer: Raft WAL restore
 /// fires <c>OnLogRestored</c>/<c>OnRestoreFinished</c> during <c>StartAsync</c> before any
 /// <c>OpenDatabase</c> subscriber exists; <see cref="EmbeddedKahuna"/> buffers those entries and
@@ -147,6 +148,19 @@ public sealed class SchemaReplicator
                     // stopped before the purge ended. Only the node that wrote it knew; the next purge
                     // run of this node looks for it.
                     database.MarkDeferredPurgesDue();
+
+                    // The previous leader can have stopped between the commit of an entry and its checkpoint,
+                    // and no other node writes that checkpoint. A node that missed the entry repairs only from
+                    // the checkpoint, and until it does no later schema change can be proposed. When this node
+                    // has not applied the inherited entries yet, the coordinator job sweep does it later.
+                    try
+                    {
+                        await catalogs.CatchUpSchemaCheckpointAsync(database, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception catchUpEx)
+                    {
+                        Log.LogSchemaCheckpointCatchUpFailed(logger, catchUpEx, database.Name);
+                    }
 
                     try
                     {
@@ -521,12 +535,13 @@ public sealed class SchemaReplicator
         // A change to the installed extensions changes what function calls mean. The result cache
         // keys on the extension stamp too, so this only frees the entries no lookup can reach any
         // more; it runs here, in the replicated apply, so every node frees its own.
-        if (entry.Op is SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension)
+        if (ExtensionDeltaApplier.IsExtensionOp(entry.Op))
             database.Cache?.InvalidateDatabase(database.Id);
 
         // The same for the inline functions: a new, replaced or dropped function changes what a call
-        // means, and the result cache keys on the stamp that moved with it. An owner change does not
-        // change a result, but it moves the stamp as well, so its entries are unreachable too.
+        // means, and the result cache keys on the stamp that moved with it. An owner change and a change
+        // of PUBLIC's EXECUTE do not change a result, but they move the stamp as well, so its entries
+        // are unreachable too.
         if (InlineFunctionDeltaApplier.IsFunctionOp(entry.Op))
             database.Cache?.InvalidateDatabase(database.Id);
 
@@ -620,9 +635,14 @@ public sealed class SchemaReplicator
     /// (delivered either in real-time during startup if the subscription was registered before
     /// <c>OnRestoreFinished</c> fired, or via the late-subscriber buffer in
     /// <see cref="EmbeddedKahuna.RegisterSchemaApply"/> otherwise). Re-persists the full
-    /// in-memory schema to bring the KV checkpoint up to the committed WAL head, then clears
+    /// in-memory schema to bring the KV checkpoint up to the version the replay reached, then clears
     /// <see cref="DatabaseDescriptor.SchemaSubsystemDegraded"/> so nodes that degraded due to
     /// checkpoint-persist exhaustion recover on the next open without manual intervention.
+    ///
+    /// <para>The replay reaches only what this node's own log holds. When the stored checkpoint is ahead of it,
+    /// because entries were committed while the node was down, the write is skipped
+    /// (<see cref="CatalogsManager.PersistFullSchemaCheckpointAsync"/>) and the node installs the stored
+    /// checkpoint instead.</para>
     /// </summary>
     private async Task OnSchemaRestoreFinishedAsync(DatabaseDescriptor database)
     {
@@ -664,12 +684,23 @@ public sealed class SchemaReplicator
         Diagnostics.SchemaDiag.Log($"RESTORE-FIN-ENTER node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name} localVer={restoredVersion}");
         try
         {
-            await catalogs.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false);
-            Diagnostics.SchemaDiag.Log($"RESTORE-FIN-PERSISTED node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name}");
+            if (await catalogs.PersistFullSchemaCheckpointAsync(database).ConfigureAwait(false))
+            {
+                Diagnostics.SchemaDiag.Log($"RESTORE-FIN-PERSISTED node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name}");
 
-            database.ClearSchemaSubsystemDegraded();
+                database.ClearSchemaSubsystemDegraded();
 
-            Log.LogSchemaCheckpointRepersisted(logger, database.Schema.SchemaVersion, database.Name);
+                Log.LogSchemaCheckpointRepersisted(logger, database.Schema.SchemaVersion, database.Name);
+            }
+            else
+            {
+                // The stored checkpoint holds changes that were committed while this node was down and that its
+                // own log lacks. They are not delivered again, so the node installs the checkpoint now instead
+                // of waiting for a miss or a freshness tick.
+                Log.LogSchemaReplayBehindCheckpoint(logger, database.Name, database.Schema.SchemaVersion);
+
+                await Meta.SchemaFreshnessReconciler.TryReconcileAsync(database, 0, logger, waitForTurn: true).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {
@@ -823,6 +854,13 @@ public sealed class SchemaReplicator
             SchemaOp.ReplaceFunction => InlineFunctionDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaFunctionPayload>(entry)),
             SchemaOp.DropFunction => InlineFunctionDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropFunctionPayload>(entry)),
             SchemaOp.SetFunctionOwner => InlineFunctionDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetFunctionOwnerPayload>(entry)),
+            SchemaOp.CreateProcedure => InlineProcedureDeltaApplier.WasCreateApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.ReplaceProcedure => InlineProcedureDeltaApplier.WasReplaceApplied(schema, DecodePayload<SchemaProcedurePayload>(entry)),
+            SchemaOp.DropProcedure => InlineProcedureDeltaApplier.WasDropApplied(schema, DecodePayload<SchemaDropProcedurePayload>(entry)),
+            SchemaOp.SetProcedureOwner => InlineProcedureDeltaApplier.WasSetOwnerApplied(schema, DecodePayload<SchemaSetProcedureOwnerPayload>(entry)),
+            SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             _ => schema.SchemaVersion >= entry.ToVersion
         };
     }
@@ -953,6 +991,9 @@ public sealed class SchemaReplicator
         // The function map is an immutable snapshot too. The copy also takes the names the live
         // catalog saw removed, which the proposer-side reference check reads from the clone.
         clone.FunctionCatalog.CopyFrom(schema.FunctionCatalog);
+
+        // The procedure map is an immutable snapshot. The copy holds no compiled code.
+        clone.ProcedureCatalog.Publish(schema.Procedures);
 
         // The clone holds the same view and materialized-view definitions, so it shares the immutable
         // reverse dependency index instead of rebuilding it from every definition.

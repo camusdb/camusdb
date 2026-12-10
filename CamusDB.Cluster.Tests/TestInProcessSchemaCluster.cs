@@ -792,11 +792,15 @@ public sealed class TestInProcessSchemaCluster
     //     for a version it did not persist — the committed log is the source of truth.
     //   • The DDL call must succeed (commit was live), but the proposer node is marked
     //     SchemaSubsystemDegraded and voluntarily steps down schema-partition leadership.
-    //   • Subsequent DDL proposals on the degraded node are rejected with a typed exception.
+    //   • Subsequent DDL proposals on the degraded node are rejected with a typed exception until
+    //     the coordinator job sweep repairs the checkpoint (TestClusterLostSchemaCheckpointRepair).
     [Test]
     public async Task PersistExhaustionMarksNodeDegradedStepsDownAndBlocksFutureDdl()
     {
-        await using InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(nodeCount: 3);
+        // No coordinator job sweep: its repair of the lost checkpoint would end the degraded state that the
+        // last check of this test needs.
+        await using InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
+            nodeCount: 3, options: CamusDBOptions.Default with { CoordinatorJobSweepIntervalMs = 0 });
         string db = cluster.NextSchemaLogDatabaseName();
 
         // Short live-node lease so the ack gate does not hang if one node is slow to ack.

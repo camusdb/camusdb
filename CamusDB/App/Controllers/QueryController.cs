@@ -34,6 +34,23 @@ public sealed class QueryController : CommandsController
         return rows;
     }
 
+    /// <summary>
+    /// The engine keys of the request's <c>orderBy</c> list, or null when it has none. A key without a
+    /// column name, or a null in the list, becomes a key with an empty name. The validator of the engine
+    /// refuses that key inside the statement, so the refusal ends an explicit transaction as any failed
+    /// statement does.
+    /// </summary>
+    private static List<QueryOrderBy>? ToOrderBy(List<QueryRequestOrderBy?>? keys)
+    {
+        if (keys is null || keys.Count == 0)
+            return null;
+
+        List<QueryOrderBy> orderBy = new(keys.Count);
+        foreach (QueryRequestOrderBy? key in keys)
+            orderBy.Add(new QueryOrderBy(key?.ColumnName ?? "", key?.Type ?? OrderType.Ascending));
+        return orderBy;
+    }
+
     [HttpPost]
     [Route("/query")]
     public async Task<JsonResult> Query()
@@ -48,6 +65,8 @@ public sealed class QueryController : CommandsController
             QueryRequest? request = await ReadBodyAsync<QueryRequest>(requestAborted).ConfigureAwait(false);
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Query request is not valid");
+
+            List<QueryOrderBy>? orderBy = ToOrderBy(request.OrderBy);
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle.
             if (request.TxnIdPT > 0)
@@ -64,7 +83,7 @@ public sealed class QueryController : CommandsController
                         projection: null,
                         where: null,
                         filters: request.Filters,
-                        orderBy: request.OrderBy,
+                        orderBy: orderBy,
                         limit: null,
                         offset: null,
                         parameters: null,
@@ -99,7 +118,7 @@ public sealed class QueryController : CommandsController
                         projection: null,
                         where: null,
                         filters: request.Filters,
-                        orderBy: request.OrderBy,
+                        orderBy: orderBy,
                         limit: null,
                         offset: null,
                         parameters: null,

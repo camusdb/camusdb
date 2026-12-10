@@ -18,6 +18,8 @@ using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Extensions;
+using CamusDB.Core.Extensions.Inline;
 using CamusDB.Core.Transactions;
 using CamusDB.Tests.InlineFunctions;
 using Kahuna.Server.KeyValues;
@@ -28,7 +30,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
 /// Every kind of object inside an explicit transaction with <c>transactional_ddl_enabled</c> on, on a single
-/// node: sequences and their counters, views and materialized views, triggers, inline functions, extensions,
+/// node: sequences and their counters, views and materialized views, triggers, inline functions and procedures, extensions,
 /// constraints that end, comments, table settings and <c>CREATE TABLE ... AS</c>. For each, the statements
 /// after it see the change, no other transaction does, <c>COMMIT</c> publishes it and <c>ROLLBACK</c> leaves
 /// nothing.
@@ -600,6 +602,218 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
         Assert.AreEqual("a-b", await Text(executor, db, "SELECT slugify('A B')"));
     }
 
+    private const string Counter = "CREATE TABLE counter (id INT64 PRIMARY KEY, n INT64)";
+
+    private static string Add(long n, string verb = "CREATE") =>
+        $"{verb} PROCEDURE add_n() LANGUAGE csharp AS $$ await Sql.ExecuteAsync(\"UPDATE counter SET n = n + {n} WHERE id = 1\"); $$";
+
+    [Test]
+    public async Task CreateProcedure_TheTransactionCallsIt_AndItEndsWithTheTransaction([Values] bool commit)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        long versionBefore = database.Schema.SchemaVersion;
+
+        // The table and the function that the body uses exist only in the private schema.
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Ddl(executor, tx, db, Counter);
+        await Ddl(executor, tx, db, "CREATE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE csharp AS $$ return x * 10; $$");
+        await Ddl(executor, tx, db,
+            "CREATE PROCEDURE fill(id INT64) LANGUAGE csharp AS $$ await Sql.Set(\"id\", id).Set(\"n\", f(id)).ExecuteAsync(\"INSERT INTO counter (id, n) VALUES (@id, @n)\"); $$");
+
+        Assert.AreEqual(1, await Write(executor, tx, db, "CALL fill(7)"));
+        Assert.AreEqual(70, (await One(executor, tx, db, "SELECT n FROM counter WHERE id = 7")).LongValue);
+        Assert.AreEqual("compiled", (await Rows(executor, tx, db, "SHOW PROCEDURES")).Single()["state"].StrValue);
+
+        Assert.IsEmpty(await ExecQuery(executor, db, "SHOW PROCEDURES"), "no other transaction sees it");
+        Assert.AreEqual(CamusDBErrorCodes.ProcedureNotFound, await Code(() => ExecNonQuery(executor, db, "CALL fill(8)")));
+
+        await EndAsync(database, tx, commit);
+        Assert.AreEqual(commit, database.Schema.Procedures.ContainsKey("fill"));
+
+        if (!commit)
+        {
+            AssertNoTrace(database, versionBefore);
+            await ReopenAsync(executor, db);
+            Assert.AreEqual(CamusDBErrorCodes.ProcedureNotFound, await Code(() => ExecNonQuery(executor, db, "CALL fill(8)")));
+            return;
+        }
+
+        await ExecNonQuery(executor, db, "CALL fill(8)");
+        await ReopenAsync(executor, db);
+        await ExecNonQuery(executor, db, "CALL fill(9)");
+        Assert.AreEqual(240, await Number(executor, db, "SELECT sum(n) FROM counter"));
+    }
+
+    [Test]
+    public async Task ReplaceProcedure_OthersCallTheOldBodyUntilTheCommit([Values] bool commit)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(executor, db, Counter);
+        await ExecNonQuery(executor, db, "INSERT INTO counter (id, n) VALUES (1, 0)");
+        await ExecDdl(executor, db, Add(1));
+        await ExecNonQuery(executor, db, "CALL add_n()");
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Ddl(executor, tx, db, Add(100, "CREATE OR REPLACE"));
+
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(2, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"), "the old body ran for another transaction");
+        await Write(executor, tx, db, "CALL add_n()");
+        Assert.AreEqual(102, (await One(executor, tx, db, "SELECT n FROM counter WHERE id = 1")).LongValue, "the new body ran in the transaction");
+
+        await EndAsync(database, tx, commit);
+
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(commit ? 202 : 3, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"));
+        await ReopenAsync(executor, db);
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(commit ? 302 : 4, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"));
+    }
+
+    [Test]
+    public async Task DropProcedure_EndsWithTheTransaction([Values] bool commit)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(executor, db, Counter);
+        await ExecNonQuery(executor, db, "INSERT INTO counter (id, n) VALUES (1, 0)");
+        await ExecDdl(executor, db, Add(1));
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Ddl(executor, tx, db, "DROP PROCEDURE add_n");
+        Assert.IsEmpty(await Rows(executor, tx, db, "SHOW PROCEDURES"));
+        await ExecNonQuery(executor, db, "CALL add_n()");
+
+        await EndAsync(database, tx, commit);
+        await ReopenAsync(executor, db);
+
+        if (commit)
+        {
+            Assert.AreEqual(CamusDBErrorCodes.ProcedureNotFound, await Code(() => ExecNonQuery(executor, db, "CALL add_n()")));
+            return;
+        }
+
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(2, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"));
+    }
+
+    private const string TenTimes = "CREATE FUNCTION tens(x INT64) RETURNS INT64 LANGUAGE csharp AS $$ return x * 10; $$";
+
+    private const string AddTens =
+        "CREATE OR REPLACE PROCEDURE add_n() LANGUAGE csharp AS $$ await Sql.Set(\"n\", tens(1)).ExecuteAsync(\"UPDATE counter SET n = n + @n WHERE id = 1\"); $$";
+
+    /// <summary>
+    /// One commit replaces a procedure and drops the function that only its old body calls. A <c>CALL</c> that
+    /// read the old body before the commit runs it with the old function, although it compiles after the commit.
+    /// </summary>
+    [Test]
+    public async Task ACallThatReadTheOldProcedure_RunsItWithTheFunctionsOfTheSameVersion()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(executor, db, Counter);
+        await ExecNonQuery(executor, db, "INSERT INTO counter (id, n) VALUES (1, 0)");
+        await ExecDdl(executor, db, TenTimes);
+        await ExecDdl(executor, db, AddTens);
+
+        // What a CALL holds after its lookup, before it evaluates an argument or compiles the body.
+        Assert.IsTrue(database.Schema.ProcedureCatalog.TryCapture("ADD_N", executor.InlineFunctions, db, out InlineProcedureCapture? call));
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Ddl(executor, tx, db, Add(1, "CREATE OR REPLACE"));
+        await Ddl(executor, tx, db, "DROP FUNCTION tens");
+        await EndAsync(database, tx, commit: true);
+        Assert.IsEmpty(database.Schema.Functions);
+
+        InlineProcedureBinding binding = database.Schema.ProcedureCatalog.Bind(call!, executor.InlineFunctions, db);
+        Assert.IsNull(binding.Failure);
+
+        KvTransaction running = await database.Transactions.BeginAsync();
+        await binding.RunAsync(call!.Functions, [], new ExtensionSqlSession(executor, db, running, principal: null));
+        await database.Transactions.CommitAsync(running);
+        Assert.AreEqual(10, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"));
+
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(11, await Number(executor, db, "SELECT n FROM counter WHERE id = 1"), "the next call runs the new body");
+    }
+
+    [Test]
+    public async Task CallsDuringSuchCommits_NeverFailToCompile()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(executor, db, Counter);
+        await ExecNonQuery(executor, db, "INSERT INTO counter (id, n) VALUES (1, 0)");
+        await ExecDdl(executor, db, Add(1));
+
+        using CancellationTokenSource stop = new();
+        int calls = 0;
+
+        Task caller = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    await ExecNonQuery(executor, db, "CALL add_n()");
+                    Interlocked.Increment(ref calls);
+                }
+                catch (CamusDBException retry) when (retry.Code is CamusDBErrorCodes.TransactionMustRetry or CamusDBErrorCodes.SchemaCatchingUp or CamusDBErrorCodes.TransactionConflict)
+                {
+                    // A schema change met the call. Every other error ends the task.
+                }
+            }
+        });
+
+        try
+        {
+            for (int round = 0; round < 6 && !caller.IsCompleted; round++)
+            {
+                KvTransaction tx = await BeginSessionAsync(database);
+
+                if (round % 2 == 0)
+                {
+                    await Ddl(executor, tx, db, TenTimes);
+                    await Ddl(executor, tx, db, AddTens);
+                }
+                else
+                {
+                    await Ddl(executor, tx, db, Add(round, "CREATE OR REPLACE"));
+                    await Ddl(executor, tx, db, "DROP FUNCTION tens");
+                }
+
+                await EndAsync(database, tx, commit: true);
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+        }
+
+        await caller;
+        Assert.That(calls, Is.GreaterThan(0));
+    }
+
+    /// <summary>The end of the transaction gives back the code of the procedures that its statements called.</summary>
+    [Test]
+    public async Task TheEndOfTheTransaction_GivesTheCodeOfAProcedureBack([Values] bool commit)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(executor, db, Counter);
+        await ExecDdl(executor, db, Add(1));
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        long compiledOnce = executor.InlineFunctions.Compilations;
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Ddl(executor, tx, db, "CREATE TABLE t (id INT64 PRIMARY KEY)");
+        await Write(executor, tx, db, "CALL add_n()");
+        Assert.AreEqual(compiledOnce, executor.InlineFunctions.Compilations, "the transaction shares the code that is loaded");
+        await EndAsync(database, tx, commit);
+
+        await ExecDdl(executor, db, "DROP PROCEDURE add_n");
+        await ExecDdl(executor, db, Add(1));
+        long afterCreate = executor.InlineFunctions.Compilations;
+        await ExecNonQuery(executor, db, "CALL add_n()");
+        Assert.AreEqual(afterCreate + 1, executor.InlineFunctions.Compilations, "nothing held the code of the dropped procedure");
+    }
+
     /// <summary>
     /// The scope object of a database is shared by all its statements. A statement of the transaction opens
     /// the database and must not put the transaction's functions there, where a cursor of another
@@ -1053,18 +1267,22 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
         await ExecDdl(executor, db, "CREATE TABLE t (id INT64 PRIMARY KEY)");
         await ExecDdl(executor, db, "CREATE VIEW v AS SELECT id FROM t");
         await ExecDdl(executor, db, Slugify);
+        await ExecDdl(executor, db, P);
 
         KvTransaction tx = await BeginSessionAsync(database);
         await Ddl(executor, tx, db, $"ALTER VIEW v OWNER TO {user}");
         await Ddl(executor, tx, db, $"ALTER FUNCTION slugify OWNER TO {user}");
+        await Ddl(executor, tx, db, $"ALTER PROCEDURE p OWNER TO {user}");
         Assert.IsNull(database.Schema.Views["v"].Definition!.Owner);
         Assert.IsNull(database.Schema.Functions["slugify"].Owner);
+        Assert.IsNull(database.Schema.Procedures["p"].Owner);
 
         await EndAsync(database, tx, commit);
         DatabaseDescriptor reopened = await ReopenAsync(executor, db);
 
         Assert.AreEqual(commit ? user : null, reopened.Schema.Views["v"].Definition!.Owner);
         Assert.AreEqual(commit ? user : null, reopened.Schema.Functions["slugify"].Owner);
+        Assert.AreEqual(commit ? user : null, reopened.Schema.Procedures["p"].Owner);
         Assert.AreEqual("a-b", await Text(executor, db, "SELECT slugify('A B')"));
     }
 
@@ -1088,6 +1306,7 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
         await Ddl(executor, tx, db, "ALTER TABLE more ADD COLUMN n INT64 GENERATED ALWAYS AS IDENTITY");
         await Ddl(executor, tx, db, "ALTER TABLE third ADD COLUMN w INT64 DEFAULT(7)");
         await Ddl(executor, tx, db, Slugify);
+        await Ddl(executor, tx, db, P);
         await Ddl(executor, tx, db, "CREATE TRIGGER slug ON third BEFORE INSERT LANGUAGE csharp AS $$ NEW!.v = 1; $$");
         await Ddl(executor, tx, db, "CREATE SEQUENCE s");
         await Ddl(executor, tx, db, "CREATE EXTENSION good");
@@ -1107,7 +1326,7 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
             List<string> text = [];
             List<string> statements =
             [
-                "SHOW TABLES", "SHOW VIEWS", "SHOW SEQUENCES", "SHOW FUNCTIONS", "SHOW TRIGGERS",
+                "SHOW TABLES", "SHOW VIEWS", "SHOW SEQUENCES", "SHOW FUNCTIONS", "SHOW PROCEDURES", "SHOW TRIGGERS",
                 "SHOW CREATE TABLE posts", "SHOW CREATE TABLE more", "SHOW CREATE TABLE third", "SHOW CREATE TABLE posts WITHOUT INDEXES",
                 "SHOW INDEXES FROM posts", "SHOW INDEXES FROM more",
             ];
@@ -1147,6 +1366,7 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
         await Ddl(executor, tx, db, "CREATE EXTENSION good");
         await Ddl(executor, tx, db, Slugify);
         await Ddl(executor, tx, db, SlugTrigger);
+        await Ddl(executor, tx, db, "CREATE PROCEDURE post(id INT64) LANGUAGE csharp AS $$ await Sql.Set(\"id\", id).ExecuteAsync(\"INSERT INTO posts (id, title) VALUES (@id, 'From Call')\"); $$");
         await Ddl(executor, tx, db, "ALTER TABLE posts DROP CONSTRAINT titled");
         await Ddl(executor, tx, db, "CREATE SEQUENCE new_s START WITH 7 CACHE 1");
         await Ddl(executor, tx, db, "ALTER SEQUENCE old_s INCREMENT BY 10");
@@ -1162,6 +1382,7 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
         DatabaseDescriptor reopened = await ReopenAsync(executor, db);
         Assert.IsNotNull(reopened.Schema.PendingChangeSet);
         Assert.IsEmpty(reopened.Schema.Functions);
+        Assert.IsEmpty(reopened.Schema.Procedures);
 
         Assert.AreEqual(true, await executor.ResolvePendingChangeSetForTests(reopened));
         Assert.AreEqual(1, await executor.DeferredPurgesForTests.RunDueAsync(reopened), "the counter of the altered sequence");
@@ -1176,6 +1397,9 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
 
         await ExecNonQuery(executor, db, "INSERT INTO posts (id, title) VALUES (2, 'C D')");
         Assert.AreEqual("c-d", await Text(executor, db, "SELECT slug FROM posts WHERE id = 2"));
+
+        await ExecNonQuery(executor, db, "CALL post(3)");
+        Assert.AreEqual("from-call", await Text(executor, db, "SELECT slug FROM posts WHERE id = 3"));
     }
 
     // ── statements that change nothing, and statements that stay refused ───────
@@ -1183,6 +1407,7 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
     [TestCase("CREATE SEQUENCE IF NOT EXISTS s")]
     [TestCase("DROP SEQUENCE IF EXISTS missing")]
     [TestCase("DROP FUNCTION IF EXISTS missing")]
+    [TestCase("DROP PROCEDURE IF EXISTS missing")]
     [TestCase("DROP EXTENSION IF EXISTS missing")]
     [TestCase("DROP MATERIALIZED VIEW IF EXISTS missing")]
     [TestCase("CREATE TABLE IF NOT EXISTS t AS SELECT id FROM t")]
@@ -1201,6 +1426,8 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
     }
 
     private const string F = "CREATE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE csharp AS $$ return x + 1; $$";
+
+    private const string P = "CREATE PROCEDURE p() LANGUAGE csharp AS $$ return; $$";
 
     private const string T = "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64, name STRING)";
 
@@ -1222,6 +1449,13 @@ public sealed class TestTransactionalDdlObjects : InlineFunctionTestBase
     [TestCase("CREATE TABLE i (id INT64 PRIMARY KEY, n INT64 GENERATED ALWAYS AS IDENTITY)", "DROP SEQUENCE i_n_seq", CamusDBErrorCodes.SequenceInUse)]
     [TestCase(F, F, CamusDBErrorCodes.FunctionAlreadyExists)]
     [TestCase("", "DROP FUNCTION f", CamusDBErrorCodes.FunctionNotFound)]
+    [TestCase(P, P, CamusDBErrorCodes.ProcedureAlreadyExists)]
+    [TestCase("", "DROP PROCEDURE p", CamusDBErrorCodes.ProcedureNotFound)]
+    [TestCase(F, "CREATE PROCEDURE f() LANGUAGE csharp AS $$ return; $$", CamusDBErrorCodes.ProcedureAlreadyExists)]
+    [TestCase(P, "CREATE FUNCTION p() RETURNS INT64 LANGUAGE csharp AS $$ return 1; $$", CamusDBErrorCodes.FunctionAlreadyExists)]
+    [TestCase("CREATE EXTENSION good", "DROP PROCEDURE fx_noop", CamusDBErrorCodes.InvalidInput)]
+    [TestCase(F + "; CREATE PROCEDURE q() LANGUAGE csharp AS $$ if (f(1) > 5) return; $$", "DROP FUNCTION f", CamusDBErrorCodes.FunctionHasDependents)]
+    [TestCase(F + "; CREATE PROCEDURE q() LANGUAGE csharp AS $$ await Sql.QueryAsync(\"SELECT f(1)\"); $$", "DROP FUNCTION f", CamusDBErrorCodes.FunctionHasDependents)]
     [TestCase("CREATE EXTENSION good", "CREATE FUNCTION fx_add(x INT64) RETURNS INT64 LANGUAGE csharp AS $$ return x; $$", CamusDBErrorCodes.FunctionAlreadyExists)]
     [TestCase(F + ";" + T + "; ALTER TABLE t ADD CONSTRAINT c CHECK (f(v) > 0)", "CREATE OR REPLACE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE csharp AS $$ return 5; $$", CamusDBErrorCodes.FunctionHasDependents)]
     [TestCase(F + ";" + T + "; CREATE VIEW w AS SELECT f(v) AS fv FROM t", "DROP FUNCTION f", CamusDBErrorCodes.FunctionHasDependents)]

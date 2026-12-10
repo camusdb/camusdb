@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core.Auth;
+using CamusDB.Core.Catalogs;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Results;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -16,8 +17,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Auth;
 /// <summary>
 /// Server-level user and grant administration against the shared <c>_system/auth</c> catalog:
 /// <c>CREATE/ALTER/DROP USER</c>, <c>GRANT</c>/<c>REVOKE</c>, <c>SHOW GRANTS</c>, and bootstrap
-/// seeding. These statements open no database of their own — a table-scoped grant opens its target
-/// database itself, inside <see cref="Grant"/> — and so return no descriptor.
+/// seeding. These statements open no database of their own — a grant on a table or a routine opens its
+/// target database itself, inside <see cref="Grant"/> — and so return no descriptor.
 ///
 /// <para><b>Grants bind to immutable ids, never to names.</b> Every scope is resolved to a database
 /// id (and, for a table scope, a table id) before it is stored, so a grant cannot resurrect against
@@ -47,14 +48,19 @@ internal sealed class UserAdminService
     /// </summary>
     private readonly AuthService? authService;
 
+    /// <summary>Resolves the object of a <c>GRANT EXECUTE</c>, and changes what <c>PUBLIC</c> may execute.</summary>
+    private readonly RoutineGrantService routineGrants;
+
     internal UserAdminService(
         ExecutorContext context,
         CamusDBOptions options,
+        CatalogsManager catalogs,
         Task<AuthCatalog>? authCatalogTask,
         AuthService? authService = null)
     {
         this.context = context;
         this.options = options;
+        routineGrants = new RoutineGrantService(context, catalogs);
         this.authCatalogTask = authCatalogTask;
         this.authService = authService;
     }
@@ -149,7 +155,20 @@ internal sealed class UserAdminService
 
         AuthCatalog catalog = await GetAuthCatalogAsync().ConfigureAwait(false);
         if (await catalog.UserCountAsync().ConfigureAwait(false) > 0)
+        {
+            if (await catalog.TryGetUserAsync(ExecutableRoutine.Public).ConfigureAwait(false) is { } account)
+                context.Logger.LogWarning(
+                    "An account named '{User}' exists. PUBLIC stands for every user in GRANT, REVOKE and SHOW GRANTS on " +
+                    "functions and procedures, so those statements for PUBLIC are refused until the account is moved to another name",
+                    account.Name);
+
             return;
+        }
+
+        if (ExecutableRoutine.IsPublicName(bootstrapUser))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidConfig,
+                $"'{bootstrapUser}' is not a valid name for the bootstrap superuser: PUBLIC stands for every user in GRANT and REVOKE");
 
         if (string.IsNullOrEmpty(bootstrapUser) || string.IsNullOrEmpty(bootstrapPassword))
             throw new CamusDBException(
@@ -275,6 +294,17 @@ internal sealed class UserAdminService
     {
         context.Validator.Validate(ticket);
 
+        if (GrantScope.IsRoutine(ticket.ScopeKind))
+        {
+            if (ticket.ToPublic && await TryGetPublicAccountAsync().ConfigureAwait(false) is { } account)
+                throw PublicAccountCollision(account);
+
+            string? warning = await routineGrants.GrantAsync(ticket, GetAuthCatalogAsync).ConfigureAwait(false);
+
+            Audit(ticket.Revoke ? "revoke-execute" : "grant-execute", ticket.UserName);
+            return new ExecuteDDLSQLResult(null!, true, 0, warning);
+        }
+
         AuthCatalog auth = await GetAuthCatalogAsync().ConfigureAwait(false);
         GrantScope scope = await ResolveGrantScopeAsync(ticket).ConfigureAwait(false);
         RevokeShortfall? shortfall = await auth.GrantAsync(ticket.UserName, scope, ticket.Privileges, ticket.Revoke).ConfigureAwait(false);
@@ -375,6 +405,34 @@ internal sealed class UserAdminService
 
         return (await auth.ListGrantsAsync(userName).ConfigureAwait(false), true);
     }
+
+    /// <summary>
+    /// Returns the routines of <paramref name="databaseName"/> that every user may execute, for
+    /// <c>SHOW GRANTS FOR PUBLIC</c>.
+    /// </summary>
+    internal Task<IReadOnlyList<PublicExecuteGrant>> ListPublicGrantsAsync(string databaseName) =>
+        routineGrants.ListPublicAsync(databaseName);
+
+    /// <summary>
+    /// The account named <c>public</c>, or null. An older release let a user create it. Now <c>PUBLIC</c> stands for
+    /// every user, so while the account exists, a statement that names <c>PUBLIC</c> could mean either one. The new
+    /// meaning stays off until an operator moves the account: a routine <c>GRANT</c> or <c>REVOKE</c> for
+    /// <c>PUBLIC</c> is refused, and <c>SHOW GRANTS FOR public</c> lists the grants of the account, as before.
+    /// </summary>
+    internal async Task<UserRecord?> TryGetPublicAccountAsync()
+    {
+        if (authCatalogTask is null)
+            return null;
+
+        AuthCatalog catalog = await GetAuthCatalogAsync().ConfigureAwait(false);
+        return await catalog.TryGetUserAsync(ExecutableRoutine.Public).ConfigureAwait(false);
+    }
+
+    private static CamusDBException PublicAccountCollision(UserRecord account) =>
+        new(
+            CamusDBErrorCodes.InvalidInput,
+            $"An account named '{account.Name}' exists, so PUBLIC is ambiguous and the statement is refused. Move the account: " +
+            $"create a user with another name, grant it what SHOW GRANTS FOR {account.Name} lists, then DROP USER {account.Name}");
 
     /// <summary>
     /// Returns the whole catalog — every account with its grants — for <c>SHOW USERS</c> and

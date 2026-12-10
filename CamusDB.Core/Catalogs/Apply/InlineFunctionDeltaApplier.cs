@@ -13,15 +13,16 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// <summary>
 /// Applies the committed deltas that add, replace, remove and give away an inline SQL function
 /// (<see cref="SchemaOp.CreateFunction"/>, <see cref="SchemaOp.ReplaceFunction"/>,
-/// <see cref="SchemaOp.DropFunction"/>, <see cref="SchemaOp.SetFunctionOwner"/>).
+/// <see cref="SchemaOp.DropFunction"/>, <see cref="SchemaOp.SetFunctionOwner"/>,
+/// <see cref="SchemaOp.SetFunctionPublicExecute"/>).
 ///
 /// <para><b>Metadata only, and never the compiler.</b> The apply runs inside the commit pipeline of
 /// the schema partition, so it only swaps records. The proposer compiled the body before it proposed;
 /// a node compiles a function at its first call. A node whose compiler refuses a body still applies
 /// the delta, so a committed delta applies everywhere.</para>
 ///
-/// <para><b>Rules checked in log order.</b> A create is refused when the name is taken by a function
-/// or by a function, an aggregate or a table function of an installed extension. The proposer checks
+/// <para><b>Rules checked in log order.</b> A create is refused when the name is taken by a function, by
+/// an inline procedure, or by a function, an aggregate or a table function of an installed extension. The proposer checks
 /// the same rule (and, on its own build, the built-in names) before it proposes; checking the
 /// replicated part again here orders a <c>CREATE FUNCTION</c> against a concurrent
 /// <c>CREATE EXTENSION</c>. Every check runs before the first change.</para>
@@ -52,6 +53,7 @@ internal static class InlineFunctionDeltaApplier
         }
 
         RequireNameFreeOfExtensions(schema, function.Name);
+        RequireNameFreeOfProcedures(schema, function.Name);
         Publish(schema, function.Name, function, toVersion);
         return null;
     }
@@ -83,7 +85,16 @@ internal static class InlineFunctionDeltaApplier
             existing.CreatedAt != payload.CreatedAt || WasOwnerSet(existing, payload))
             return null;
 
-        Publish(schema, existing.Name, WithOwner(existing, payload), toVersion);
+        Publish(schema, existing.Name, existing.WithOwner(payload.Owner, payload.OwnerId, payload.UpdatedAt), toVersion);
+        return null;
+    }
+
+    internal static TableSchema? ApplySetPublicExecute(Schema schema, SchemaSetPublicExecutePayload payload, long toVersion)
+    {
+        if (!schema.Functions.TryGetValue(payload.Name, out InlineFunctionDefinition? existing) || WasSetPublicExecuteApplied(schema, payload))
+            return null;
+
+        Publish(schema, existing.Name, existing.WithPublicExecute(payload.PublicExecute, payload.UpdatedAt), toVersion);
         return null;
     }
 
@@ -112,6 +123,11 @@ internal static class InlineFunctionDeltaApplier
         || existing.CreatedAt != payload.CreatedAt
         || WasOwnerSet(existing, payload);
 
+    internal static bool WasSetPublicExecuteApplied(Schema schema, SchemaSetPublicExecutePayload payload) =>
+        !schema.Functions.TryGetValue(payload.Name, out InlineFunctionDefinition? existing)
+        || existing.CreatedAt != payload.CreatedAt
+        || (existing.UpdatedAt == payload.UpdatedAt && existing.PublicExecute == payload.PublicExecute);
+
     /// <summary>The function a function delta targets, for the checkpoint that persists its key.</summary>
     internal static string GetFunctionName(SchemaChangeLogEntry entry) => entry.Op switch
     {
@@ -119,14 +135,16 @@ internal static class InlineFunctionDeltaApplier
             SchemaDeltaApplier.DecodePayload<SchemaFunctionPayload>(entry).Function?.Name ?? "",
         SchemaOp.DropFunction => SchemaDeltaApplier.DecodePayload<SchemaDropFunctionPayload>(entry).FunctionName,
         SchemaOp.SetFunctionOwner => SchemaDeltaApplier.DecodePayload<SchemaSetFunctionOwnerPayload>(entry).FunctionName,
+        SchemaOp.SetFunctionPublicExecute => SchemaDeltaApplier.DecodePayload<SchemaSetPublicExecutePayload>(entry).Name,
         _ => throw new CamusDBException(
             CamusDBErrorCodes.InvalidInternalOperation,
             $"Schema operation '{entry.Op}' does not target a function")
     };
 
-    /// <summary>True for the four operations this class applies.</summary>
+    /// <summary>True for the operations this class applies.</summary>
     internal static bool IsFunctionOp(SchemaOp op) =>
-        op is SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner;
+        op is SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner
+            or SchemaOp.SetFunctionPublicExecute;
 
     /// <summary>
     /// The installed extension that defines <paramref name="name"/> as a function, an aggregate or a
@@ -154,6 +172,15 @@ internal static class InlineFunctionDeltaApplier
                 $"Cannot create function '{name}': the installed extension '{extension.Name}' defines a function of that name");
     }
 
+    /// <summary>Refuses a function name that an inline procedure of the database has: the two share one name space.</summary>
+    internal static void RequireNameFreeOfProcedures(Schema schema, string name)
+    {
+        if (schema.Procedures.TryGetValue(name, out InlineProcedureDefinition? procedure))
+            throw new CamusDBException(
+                CamusDBErrorCodes.FunctionAlreadyExists,
+                $"Cannot create function '{name}': the database has a procedure '{procedure.Name}', and functions and procedures share their names");
+    }
+
     /// <summary>
     /// True when the published record of <paramref name="function"/>'s name is the function the
     /// replace was proposed against: the same creation time and the generation the proposer saw.
@@ -167,25 +194,6 @@ internal static class InlineFunctionDeltaApplier
         existing.UpdatedAt == payload.UpdatedAt
         && string.Equals(existing.OwnerId, payload.OwnerId, StringComparison.Ordinal)
         && string.Equals(existing.Owner, payload.Owner, StringComparison.Ordinal);
-
-    private static InlineFunctionDefinition WithOwner(InlineFunctionDefinition existing, SchemaSetFunctionOwnerPayload payload) => new()
-    {
-        Name = existing.Name,
-        Parameters = existing.Parameters,
-        ReturnType = existing.ReturnType,
-        ReturnElementType = existing.ReturnElementType,
-        NullInput = existing.NullInput,
-        Language = existing.Language,
-        Source = existing.Source,
-        SourceSha256 = existing.SourceSha256,
-        LanguageVersion = existing.LanguageVersion,
-        RuleRevision = existing.RuleRevision,
-        Owner = payload.Owner,
-        OwnerId = payload.OwnerId,
-        CreatedAt = existing.CreatedAt,
-        UpdatedAt = payload.UpdatedAt,
-        Generation = existing.Generation,
-    };
 
     private static InlineFunctionDefinition RequireRecord(SchemaFunctionPayload payload, string op) =>
         payload.Function is { Name.Length: > 0 } function

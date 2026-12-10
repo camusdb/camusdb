@@ -712,10 +712,10 @@ internal sealed class StatementTriggers
             if (owners is not null && owners.TryGetValue(key, out ExtensionSqlSession? cached))
                 return cached;
 
-            ExtensionSqlSession session = new(
-                executor, databaseName, transaction, principal: null,
-                refusal: $"Trigger '{triggerName}' on table '{tableName}' has no owner, because it was created while authentication was off, " +
-                         "so its SQL has no rights to run with; a superuser drops the trigger and creates it again as a user who may run its SQL");
+            ExtensionSqlSession session = ExtensionSqlSession.Refusing(
+                executor, databaseName, transaction, CamusDBErrorCodes.TriggerOwnerMissing,
+                $"Trigger '{triggerName}' on table '{tableName}' has no owner, because it was created while authentication was off, " +
+                "so its SQL has no rights to run with; a superuser drops the trigger and creates it again as a user who may run its SQL");
 
             (owners ??= new Dictionary<string, ExtensionSqlSession>(StringComparer.Ordinal))[key] = session;
             return session;

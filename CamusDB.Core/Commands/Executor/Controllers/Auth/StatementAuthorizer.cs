@@ -144,6 +144,12 @@ internal sealed class StatementAuthorizer
                 CamusDBErrorCodes.InsufficientPrivilege, "Changing another user's password requires a superuser");
         }
 
+        // GRANT and REVOKE EXECUTE are also open to the owner of an inline function or procedure. The owner is
+        // in the record of the routine, and its database is not open yet, so the grant service makes the
+        // check when it resolves the name. Nothing else grants a routine.
+        if (StatementScope.JoinsOpenTransaction(ast))
+            return;
+
         // Other server-level user/grant administration: superuser only. The two flush statements join
         // this gate rather than a gentler one because each is an authorization lever over the whole
         // server: one decides when a privilege change is believed, and the other ends every session on
@@ -230,14 +236,13 @@ internal sealed class StatementAuthorizer
             return;
         }
 
-        // A procedure is extension code that runs SQL as its caller; which procedures a user may run has
-        // no grant model yet, so CALL is superuser-only in this version.
+        // CALL needs the EXECUTE privilege on the procedure, or on the extension that defines it. The record is
+        // in the database, which is not open yet, so the procedure runner makes the check when it resolves the
+        // name. Nothing else runs a CALL, and no argument is
+        // evaluated before that check. The gates above already ran: a caller with no grant on the database
+        // got the "does not exist" answer, and a sequence call in an argument needed its own privilege.
         if (ast.nodeType is NodeType.Call)
-        {
-            if (!principal.IsSuperuser)
-                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "CALL requires a superuser");
             return;
-        }
 
         // Installing, updating or removing an extension decides which operator-deployed code every
         // statement of the database may run, and the code runs with the server's rights. That is not a
@@ -261,23 +266,33 @@ internal sealed class StatementAuthorizer
             return;
         }
 
-        // Dropping a function and giving it away need its owner or a superuser, and no grant replaces
-        // that: the function DDL service checks it against the record, under the schema lock. The
+        // CREATE PROCEDURE has the bar of CREATE FUNCTION. The body can also run SQL, and that SQL runs with
+        // the rights of the procedure's owner, so it gives its author no right the author does not hold.
+        if (ast.nodeType is NodeType.CreateProcedure or NodeType.CreateOrReplaceProcedure)
+        {
+            await RequireDatabasePrivilegeAsync(ticket, principal, Privilege.Create, "procedure", contextDatabaseId).ConfigureAwait(false);
+            return;
+        }
+
+        // Dropping a function or a procedure and giving it away need its owner or a superuser, and no grant
+        // replaces that: the DDL service checks it against the record, under the schema lock. The
         // visibility gate at the top already ran, so a caller with no grant on the database got the
         // "does not exist" answer.
-        if (ast.nodeType is NodeType.DropFunction or NodeType.AlterFunctionOwnerTo)
+        if (ast.nodeType is NodeType.DropFunction or NodeType.AlterFunctionOwnerTo
+            or NodeType.DropProcedure or NodeType.AlterProcedureOwnerTo)
             return;
 
-        // The list of functions and the source of one: a caller who may read the database (SELECT at
-        // database scope) or who may create functions in it.
-        if (ast.nodeType is NodeType.ShowFunctions or NodeType.ShowCreateFunction)
+        // The list of functions or procedures and the source of one: a caller who may read the database
+        // (SELECT at database scope) or who may create functions and procedures in it.
+        if (ast.nodeType is NodeType.ShowFunctions or NodeType.ShowCreateFunction
+            or NodeType.ShowProcedures or NodeType.ShowCreateProcedure)
         {
             if (!principal.IsSuperuser && contextDatabaseId is not null &&
                 !principal.HasPrivilege(Privilege.Select, contextDatabaseId, tableId: null) &&
                 !principal.HasPrivilege(Privilege.Create, contextDatabaseId, tableId: null))
                 throw new CamusDBException(
                     CamusDBErrorCodes.InsufficientPrivilege,
-                    $"Missing Select or Create privilege on database '{ticket.DatabaseName}' to list its functions");
+                    $"Missing Select or Create privilege on database '{ticket.DatabaseName}' to list its {(ast.nodeType is NodeType.ShowFunctions or NodeType.ShowCreateFunction ? "functions" : "procedures")}");
 
             return;
         }
@@ -327,8 +342,10 @@ internal sealed class StatementAuthorizer
         {
             string? grantTarget = ast.leftAst?.yytext?.ToLowerInvariant();
 
-            // The bare form resolves to the caller downstream, so there is nothing to compare yet.
-            if (grantTarget is null
+            // The bare form resolves to the caller downstream, so there is nothing to compare yet. FOR PUBLIC
+            // names no account: it lists what every user of the context database can call, this caller
+            // included, and the open of that database refuses a caller with no grant on it.
+            if (grantTarget is null or ExecutableRoutine.Public
                 || principal.IsSuperuser
                 || string.Equals(grantTarget, principal.UserName, StringComparison.Ordinal))
                 return;
@@ -561,6 +578,36 @@ internal sealed class StatementAuthorizer
         => options.AuthenticationEnabled ? ticket.Principal : null;
 
     /// <summary>
+    /// The <see cref="VisibilityPrincipal"/> for a listing of databases. It has no grant of <c>EXECUTE</c> on a
+    /// routine that was dropped, because such a grant gives nothing, and the database open does not count it
+    /// either. Only the databases that the caller sees through routines alone are opened to find out.
+    /// </summary>
+    internal async Task<Principal?> DatabaseVisibilityPrincipalAsync(ExecuteSQLTicket ticket)
+    {
+        Principal? principal = VisibilityPrincipal(ticket);
+
+        if (principal is null)
+            return null;
+
+        IReadOnlySet<string> databaseIds = principal.DatabasesSeenOnlyThroughRoutines();
+
+        if (databaseIds.Count == 0)
+            return principal;
+
+        IReadOnlyDictionary<string, Schema> schemas = await context.DatabaseOpener.SchemasByIdAsync(databaseIds).ConfigureAwait(false);
+
+        return principal.WithoutGrants(grant => IsDroppedRoutineGrant(grant, schemas));
+    }
+
+    /// <summary>
+    /// True when <paramref name="grant"/> is on a routine that no longer exists: the database is not in
+    /// <paramref name="schemas"/>, or its routine of that name has another identity.
+    /// </summary>
+    internal static bool IsDroppedRoutineGrant(GrantRecord grant, IReadOnlyDictionary<string, Schema> schemas) =>
+        GrantScope.IsRoutine(grant.Scope.Kind)
+        && !(schemas.TryGetValue(grant.Scope.DatabaseId, out Schema? schema) && ExecutableRoutine.IsLive(grant.Scope, schema));
+
+    /// <summary>
     /// Who may see which rows of <c>SHOW QUERIES</c> and <c>SHOW CONNECTIONS</c>, and whose
     /// statements <c>CANCEL QUERY</c> may stop, for the caller of <paramref name="ticket"/>. With
     /// authentication off every caller sees everything, as with every other gate here.
@@ -614,7 +661,45 @@ internal sealed class StatementAuthorizer
     /// change it. With authentication off there is no caller to check.
     /// </remarks>
     internal void RequireFunctionOwnership(
-        DatabaseDescriptor database, Catalogs.Models.InlineFunctionDefinition function, ExecuteSQLTicket ticket, string action)
+        DatabaseDescriptor database, Catalogs.Models.InlineFunctionDefinition function, ExecuteSQLTicket ticket, string action) =>
+        RequireInlineOwnership(function.OwnerId, ticket, () => $"{action} function '{database.Name}.{function.Name}'");
+
+    /// <summary>
+    /// Requires that the caller may <paramref name="action"/> the inline procedure
+    /// <paramref name="procedure"/>: a superuser, or its owner. The procedure DDL service calls it under the
+    /// schema lock with the record the statement is about to change. The owner is matched as for a function;
+    /// see <see cref="RequireFunctionOwnership"/>. A <c>CALL</c> needs <c>EXECUTE</c> instead; see
+    /// <see cref="RoutineAuthorization.RequireProcedure"/>.
+    /// </summary>
+    internal void RequireProcedureOwnership(
+        DatabaseDescriptor database, Catalogs.Models.InlineProcedureDefinition procedure, ExecuteSQLTicket ticket, string action) =>
+        RequireInlineOwnership(procedure.OwnerId, ticket, () => $"{action} procedure '{database.Name}.{procedure.Name}'");
+
+    /// <summary>
+    /// Requires that the caller may make the user <paramref name="newOwnerId"/> the owner of a procedure: a
+    /// superuser, or that user. Checked after <see cref="RequireProcedureOwnership"/>.
+    /// </summary>
+    /// <remarks>
+    /// A procedure's SQL runs with its owner's rights. An author who could give a body to any user would get
+    /// those rights for the body: give it to a superuser, and wait until a superuser calls it. PostgreSQL has
+    /// the same rule (the caller must be able to act as the new owner). A function runs no SQL, so its owner
+    /// can give it to anyone.
+    /// </remarks>
+    internal void RequireMayActAsNewOwner(string? newOwnerId, ExecuteSQLTicket ticket, string procedureName)
+    {
+        if (!options.AuthenticationEnabled || ticket.Principal is { IsSuperuser: true })
+            return;
+
+        if (newOwnerId is { Length: > 0 } && string.Equals(ticket.Principal?.UserId, newOwnerId, StringComparison.Ordinal))
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.InsufficientPrivilege,
+            $"Only a superuser may give procedure '{procedureName}' to another user, because its SQL then runs with the rights of that user");
+    }
+
+    /// <param name="operation">What the caller wants to do, for the refusal. Called only when it is refused.</param>
+    private void RequireInlineOwnership(string? recordOwnerId, ExecuteSQLTicket ticket, Func<string> operation)
     {
         if (!options.AuthenticationEnabled)
             return;
@@ -627,12 +712,12 @@ internal sealed class StatementAuthorizer
         if (caller.IsSuperuser)
             return;
 
-        if (function.OwnerId is { Length: > 0 } ownerId && string.Equals(caller.UserId, ownerId, StringComparison.Ordinal))
+        if (recordOwnerId is { Length: > 0 } ownerId && string.Equals(caller.UserId, ownerId, StringComparison.Ordinal))
             return;
 
         throw new CamusDBException(
             CamusDBErrorCodes.InsufficientPrivilege,
-            $"Only a superuser or the owner may {action} function '{database.Name}.{function.Name}'");
+            $"Only a superuser or the owner may {operation()}");
     }
 
     /// <summary>Maps an in-database statement to the privilege it requires, or null when it needs none.</summary>

@@ -50,6 +50,8 @@ internal sealed class DdlStatementDispatcher
 
     private readonly FunctionDdlService functionDdl;
 
+    private readonly ProcedureDdlService procedureDdl;
+
     private readonly SqlExecutor sqlExecutor;
 
     private readonly SqlParserCache sqlParserCache;
@@ -143,15 +145,17 @@ internal sealed class DdlStatementDispatcher
 
         this.context = context;
         this.catalogs = catalogs;
-        // One count per engine of the statements that compile inline C#, shared by functions and
-        // triggers, so a user cannot double the limit by alternating the two.
+        // One count per engine of the statements that compile inline C#, shared by functions, triggers
+        // and procedures, so a user cannot multiply the limit by alternating them.
         InlineDefinitionRateLimiter inlineDefinitions = new();
         triggerDdl = new TriggerDdlService(context, catalogs, inlineDefinitions);
         extensionDdl = new ExtensionDdlService(context, catalogs, sqlParserCache);
         this.sqlExecutor = sqlExecutor;
         this.sqlParserCache = sqlParserCache;
         this.statementAuthorizer = statementAuthorizer;
-        functionDdl = new FunctionDdlService(context, catalogs, sqlParserCache, statementAuthorizer, authService, inlineDefinitions);
+        InlineDefinitionDdl inlineDdl = new(context, authService, inlineDefinitions);
+        functionDdl = new FunctionDdlService(catalogs, sqlParserCache, statementAuthorizer, inlineDdl);
+        procedureDdl = new ProcedureDdlService(catalogs, statementAuthorizer, inlineDdl);
         this.userAdmin = userAdmin;
         this.serverLevelDispatcher = serverLevelDispatcher;
         this.databaseLifecycle = databaseLifecycle;
@@ -218,7 +222,18 @@ internal sealed class DdlStatementDispatcher
                     "cannot undo. Commit or roll back first, then run it.");
         }
 
-        if (existing is not null)
+        await JoinTransactionSchemaAsync(context, changeSetCommitter, database, tx).ConfigureAwait(false);
+        return tx;
+    }
+
+    /// <summary>
+    /// Opens the private schema of <paramref name="tx"/> on <paramref name="database"/>, or checks that the open
+    /// one is on this database and takes another change.
+    /// </summary>
+    internal static async Task JoinTransactionSchemaAsync(
+        ExecutorContext context, ChangeSetCommitter changeSetCommitter, DatabaseDescriptor database, Transactions.KvTransaction tx)
+    {
+        if (tx.SchemaChanges is TransactionSchemaOverlay existing)
         {
             if (!string.Equals(existing.DatabaseId, database.Id, StringComparison.Ordinal))
                 throw new CamusDBException(
@@ -230,12 +245,11 @@ internal sealed class DdlStatementDispatcher
                     CamusDBErrorCodes.TransactionAlreadyCompleted,
                     $"Transaction {tx.UniqueId} already ended; its schema changes cannot take another statement");
 
-            return tx;
+            return;
         }
 
         await TransactionSchemaOverlay.OpenAsync(
             database, tx, changeSetCommitter, context.DatabaseOpener.ResumeCoordinator, context.Logger).ConfigureAwait(false);
-        return tx;
     }
 
     /// <summary>
@@ -261,6 +275,15 @@ internal sealed class DdlStatementDispatcher
         if (ticket.TxnState is { IsSessionOwned: true })
             return null;
 
+        return await AcquireStatementDdlLockAsync(context, database).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Takes the DDL lock for a change of the shared schema that no transaction holds it for, and settles the
+    /// elements that DDL transactions left behind. The caller checked that transactional DDL is on.
+    /// </summary>
+    internal static async Task<StatementDdlLock.Share> AcquireStatementDdlLockAsync(ExecutorContext context, DatabaseDescriptor database)
+    {
         StatementDdlLock.Share share = await database.StatementDdlLock.EnterAsync(
             database, TransactionalDdlLock.DefaultWaitTimeout, context.Logger).ConfigureAwait(false);
 
@@ -457,6 +480,10 @@ internal sealed class DdlStatementDispatcher
         Transactions.KvTransaction? ddlTransaction = await OpenTransactionSchemaAsync(database, ticket, ast).ConfigureAwait(false);
         if (ddlTransaction is not null)
             TransactionSchemaScope.Enter(ddlTransaction);
+
+        // A default, a CHECK constraint and a view body store the calls that the statement writes, and the
+        // stored call runs with no check of its own.
+        Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
 
         // A schema statement outside a DDL transaction holds the same DDL lock for its length, so it waits
         // for a DDL transaction to end instead of moving the base that transaction will commit against.
@@ -913,6 +940,24 @@ internal sealed class DdlStatementDispatcher
                     return new ExecuteDDLSQLResult(database, true);
                 }
 
+            case NodeType.CreateProcedure:
+            case NodeType.CreateOrReplaceProcedure:
+                {
+                    await procedureDdl.CreateAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
+
+            case NodeType.DropProcedure:
+                {
+                    await procedureDdl.DropAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
+
+            case NodeType.AlterProcedureOwnerTo:
+                {
+                    await procedureDdl.AlterOwnerAsync(database, ast, ticket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true);
+                }
 
             case NodeType.CommentOnSequence:
                 {

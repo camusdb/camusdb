@@ -1497,12 +1497,12 @@ public sealed class StatisticsManager
 
             byte[] bytes = MetaJsonSerializer.Serialize(toWrite, MetaJsonContext.Default.TableStatistics);
 
-            (KeyValueResponseType setType, _, _) = await database.Kahuna.Kahuna.LocateAndTrySetKeyValue(
+            KeyValueResponseType setType = tx.NoteWriteAnswer(await database.Kahuna.Kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, kahunaKey, bytes, null, -1,
                 KeyValueFlags.Set, 0,
                 KeyValueDurability.Persistent, CancellationToken.None,
                 coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()
-            ).ConfigureAwait(false);
+            ).ConfigureAwait(false));
 
             if (setType == KeyValueResponseType.Set)
             {
@@ -1710,10 +1710,10 @@ public sealed class StatisticsManager
                 $"Failed to acquire lock on stats key '{kahunaKey}': {lockType}"
             );
 
-        (KeyValueResponseType deleteType, _, _) = await database.Kahuna.Kahuna.LocateAndTryDeleteKeyValue(
+        KeyValueResponseType deleteType = tx.NoteWriteAnswer(await database.Kahuna.Kahuna.LocateAndTryDeleteKeyValue(
             tx.TransactionId, kahunaKey, KeyValueDurability.Persistent, CancellationToken.None,
             coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()
-        ).ConfigureAwait(false);
+        ).ConfigureAwait(false));
 
         if (deleteType is not (KeyValueResponseType.Deleted or KeyValueResponseType.DoesNotExist))
             throw new CamusDBException(

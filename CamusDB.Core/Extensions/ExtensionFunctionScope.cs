@@ -92,12 +92,30 @@ internal static class ExtensionFunctionScope
 /// statement of the database, so it always holds the shared catalogs. A lookup made in the flow of a
 /// transaction with a private schema answers from that schema instead, decided at the lookup
 /// (<see cref="Catalogs.Transactional.TransactionSchemaScope"/>).</para>
+///
+/// <para><b>A frame for one statement.</b> The evaluator resolves a call again at each row, from the catalogs as
+/// they are then. A statement that runs while a function is replaced therefore calls the new code for its later
+/// rows, but its <c>EXECUTE</c> check looked at the old function. A statement whose calls are checked gets its own
+/// frame (<see cref="ExtensionScopeFrames.ForStatement"/>). The check records in it the version of the routines
+/// that it read (<see cref="NoteChecked"/>), and each later lookup through the frame compares the version. When
+/// it changed, the statement stops with <see cref="CamusDBErrorCodes.TransactionMustRetry"/>. The server runs an
+/// autocommit statement again, and that run checks the new routines. The code of a replaced function cannot be
+/// kept for the statement instead, because the catalog retires it at once.</para>
 /// </summary>
 internal sealed class ExtensionScopeFrame
 {
     private readonly ExtensionScopeFrames? owner;
 
     private readonly Inline.InlineFunctionRuntime? inlineRuntime;
+
+    /// <summary>True for the frame of one statement (see <see cref="ExtensionScopeFrames.ForStatement"/>).</summary>
+    private readonly bool forStatement;
+
+    /// <summary>
+    /// For the frame of one statement, the version of the callable routines (<c>Schema.CallableStamp</c>) that the
+    /// <c>EXECUTE</c> check of the statement read, or -1 before a check. Written once.
+    /// </summary>
+    private long checkedStamp = -1;
 
     private volatile string? databaseId;
 
@@ -106,10 +124,12 @@ internal sealed class ExtensionScopeFrame
     private volatile Inline.InlineFunctionCatalog? functions;
 
     internal ExtensionScopeFrame(
-        ExtensionScopeFrames? owner, ExtensionRegistry registry, Inline.InlineFunctionRuntime? inlineRuntime, string? databaseName, ILogger? logger)
+        ExtensionScopeFrames? owner, ExtensionRegistry registry, Inline.InlineFunctionRuntime? inlineRuntime, string? databaseName, ILogger? logger,
+        bool forStatement = false)
     {
         this.owner = owner;
         this.inlineRuntime = inlineRuntime;
+        this.forStatement = forStatement;
         Registry = registry;
         DatabaseName = databaseName;
         Logger = logger;
@@ -124,23 +144,75 @@ internal sealed class ExtensionScopeFrame
     internal ILogger? Logger { get; }
 
     /// <summary>The installed extensions of the attached database, resolved for this engine.</summary>
-    public InstalledExtensionSet Installed =>
-        (PrivateSchema?.ExtensionCatalog ?? catalog)?.Resolve(Registry, DatabaseName, Logger) ?? InstalledExtensionSet.Empty;
+    public InstalledExtensionSet Installed
+    {
+        get
+        {
+            RequireCheckedRoutines();
+            return (PrivateSchema?.ExtensionCatalog ?? catalog)?.Resolve(Registry, DatabaseName, Logger) ?? InstalledExtensionSet.Empty;
+        }
+    }
 
     /// <summary>
     /// The inline functions of the attached database, bound for this engine. Empty before a database
     /// is attached and for an engine built without an inline-function runtime.
     /// </summary>
-    public Inline.InlineFunctionSet Inline =>
-        inlineRuntime is { } runtime && (PrivateSchema?.FunctionCatalog ?? functions) is { } attached
-            ? attached.Resolve(runtime, DatabaseName)
-            : CamusDB.Core.Extensions.Inline.InlineFunctionSet.Empty;
+    public Inline.InlineFunctionSet Inline
+    {
+        get
+        {
+            RequireCheckedRoutines();
+
+            return inlineRuntime is { } runtime && (PrivateSchema?.FunctionCatalog ?? functions) is { } attached
+                ? attached.Resolve(runtime, DatabaseName)
+                : CamusDB.Core.Extensions.Inline.InlineFunctionSet.Empty;
+        }
+    }
 
     /// <summary>The private schema of the transaction that the current flow runs a statement of, when it changed this database.</summary>
     private CommandsExecutor.Models.Schema? PrivateSchema =>
         Catalogs.Transactional.TransactionSchemaScope.AnyOpen
             ? Catalogs.Transactional.TransactionSchemaScope.OverlayFor(databaseId)?.Schema
             : null;
+
+    /// <summary>
+    /// Records that the <c>EXECUTE</c> check of this statement read the routines of <paramref name="database"/> at
+    /// <paramref name="stamp"/>, a value of <c>Schema.CallableStamp</c> that the caller read before the records.
+    /// Does nothing for a shared frame, for another database, and in a transaction with a private schema, which
+    /// only its own statements change. A second check of the statement at another version stops it.
+    /// </summary>
+    public void NoteChecked(CommandsExecutor.Models.DatabaseDescriptor database, long stamp)
+    {
+        if (!forStatement || !string.Equals(DatabaseName, database.Name, StringComparison.OrdinalIgnoreCase) ||
+            Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database) is not null)
+            return;
+
+        long recorded = Interlocked.CompareExchange(ref checkedStamp, stamp, -1);
+
+        if (recorded != -1 && recorded != stamp)
+            throw RoutinesChanged();
+    }
+
+    /// <summary>
+    /// Throws when the routines of the database changed after the <c>EXECUTE</c> check of this statement: a call
+    /// could then run a routine that the check did not see. One comparison on the path of each lookup.
+    /// </summary>
+    private void RequireCheckedRoutines()
+    {
+        long recorded = Interlocked.Read(ref checkedStamp);
+
+        if (recorded == -1 || PrivateSchema is not null || catalog is not { } extensions || functions is not { } inline)
+            return;
+
+        long current = extensions.Stamp == 0 && inline.Stamp == 0 ? 0 : Math.Max(extensions.LastPublished, inline.LastPublished);
+
+        if (current != recorded)
+            throw RoutinesChanged();
+    }
+
+    private CamusDBException RoutinesChanged() =>
+        new(CamusDBErrorCodes.TransactionMustRetry,
+            $"The functions of database '{DatabaseName}' changed while the statement ran, after its EXECUTE check. Run the statement again");
 
     /// <summary>
     /// Attaches the opened database. A no-op unless <paramref name="databaseName"/>, the name it was opened
@@ -197,6 +269,16 @@ internal sealed class ExtensionScopeFrames
     /// it was built with. Null only for a frame set built without one (a test of extensions alone).
     /// </summary>
     public Inline.InlineFunctionRuntime? InlineFunctions { get; }
+
+    /// <summary>
+    /// A new frame for one statement on <paramref name="databaseName"/>, which stops the statement when the routines
+    /// change after its <c>EXECUTE</c> check (see <see cref="ExtensionScopeFrame"/>). It costs an allocation, so
+    /// only a statement whose calls are checked gets one. It is not kept for reuse.
+    /// </summary>
+    public ExtensionScopeFrame ForStatement(string? databaseName) =>
+        string.IsNullOrEmpty(databaseName)
+            ? noDatabase
+            : new ExtensionScopeFrame(owner: null, registry, InlineFunctions, databaseName, logger, forStatement: true);
 
     /// <summary>The frame for a statement on <paramref name="databaseName"/>; a new, not yet kept frame for a name not seen before.</summary>
     public ExtensionScopeFrame For(string? databaseName)

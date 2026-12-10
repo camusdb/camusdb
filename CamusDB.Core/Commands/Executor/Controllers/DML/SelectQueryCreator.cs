@@ -289,6 +289,7 @@ internal sealed class SelectQueryCreator
         {
             ViewId = derivedAst.extendedTwo?.rightAst?.yytext,
             ViewName = derivedAst.extendedTwo?.rightAst?.leftAst?.yytext,
+            ViewBody = derivedAst.extendedTwo?.rightAst is null ? null : derivedAst.leftAst,
             ColumnAliases = derivedAst.extendedThree is { } columns ? ColumnAliasNames(columns) : null,
             ComputedOnce = derivedAst.extendedFour,
             LateralBody = LateralAst.IsLateral(derivedAst) ? derivedAst.leftAst : null,

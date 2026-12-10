@@ -104,6 +104,14 @@ internal static class MetaKeys
     /// </summary>
     internal static string FunctionKey(string dbId, string functionName) => $"{FunctionKeyPrefix(dbId)}{functionName.ToLowerInvariant()}";
 
+    internal static string ProcedureKeyPrefix(string dbId) => $"{dbId}/meta/procedure:";
+
+    /// <summary>
+    /// Holds one inline procedure (<c>InlineProcedureDefinition</c>), keyed by the procedure name in lower
+    /// case. The record holds the source text of the body, as <see cref="FunctionKey"/> does for a function.
+    /// </summary>
+    internal static string ProcedureKey(string dbId, string procedureName) => $"{ProcedureKeyPrefix(dbId)}{procedureName.ToLowerInvariant()}";
+
     internal static string CoordinatorKeyPrefix(string dbId) => $"{dbId}/meta/coordinator:";
 
 

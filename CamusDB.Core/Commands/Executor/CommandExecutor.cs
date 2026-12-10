@@ -484,6 +484,22 @@ public sealed class CommandExecutor : IAsyncDisposable
     }
 
     /// <summary>
+    /// The same as <see cref="EnterExtensionScope(string?)"/> for a SQL statement. A statement whose function calls
+    /// are checked for <c>EXECUTE</c> gets a frame of its own, which stops the statement when the routines change
+    /// after the check (see <see cref="CamusDB.Core.Extensions.ExtensionScopeFrame"/>). Engine work, a superuser,
+    /// and an engine with authentication off use the shared frame.
+    /// </summary>
+    private CamusDB.Core.Extensions.ExtensionScopeFrame EnterStatementExtensionScope(ExecuteSQLTicket ticket)
+    {
+        if (!options.AuthenticationEnabled || ticket.Principal is not { IsSuperuser: false })
+            return EnterExtensionScope(ticket.DatabaseName);
+
+        CamusDB.Core.Extensions.ExtensionScopeFrame frame = ExtensionScopes.ForStatement(ticket.DatabaseName);
+        CamusDB.Core.Extensions.ExtensionFunctionScope.Enter(frame);
+        return frame;
+    }
+
+    /// <summary>
     /// The same as <see cref="EnterExtensionScope(string?)"/> for work that already holds the open
     /// database (background jobs and internal entry points), which attaches it at once.
     /// </summary>
@@ -604,7 +620,9 @@ public sealed class CommandExecutor : IAsyncDisposable
         // The same sweep also does the work of published change sets that a crash left behind.
         databaseDroper = new(databaseDescriptors, logger, options);
         deferredPurges = new(databaseDroper, sequenceAllocator, logger);
-        coordinatorJobSweeper = new(databaseDescriptors, databaseOpener.ResumeCoordinator, logger, options.CoordinatorJobSweepIntervalMs, changeSetResolver, deferredPurges);
+        // The same sweep repairs the schema checkpoint of a node that could not write it and ends its
+        // degraded state, so the node accepts schema changes again without a restart.
+        coordinatorJobSweeper = new(databaseDescriptors, databaseOpener.ResumeCoordinator, logger, options.CoordinatorJobSweepIntervalMs, changeSetResolver, deferredPurges, catalogs);
         coordinatorJobSweeper.Start();
         databaseCreator = new(logger);
         indexUsage = new Diagnostics.IndexUsageRegistry(options);
@@ -760,7 +778,7 @@ public sealed class CommandExecutor : IAsyncDisposable
         );
         tableSettings = new Controllers.DDL.TableSettingsService(executorContext, options, catalogs);
         statementAuthorizer = new Controllers.Auth.StatementAuthorizer(executorContext, options);
-        userAdmin = new Controllers.Auth.UserAdminService(executorContext, options, authCatalogTask, authService);
+        userAdmin = new Controllers.Auth.UserAdminService(executorContext, options, catalogs, authCatalogTask, authService);
         selectExecutor = new Controllers.Queries.SelectStatementExecutor(
             executorContext,
             options,
@@ -1197,7 +1215,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// </summary>
     public async Task<ExecuteDDLSQLResult> ExecuteDDLSQL(ExecuteSQLTicket ticket)
     {
-        EnterExtensionScope(ticket.DatabaseName);
+        EnterStatementExtensionScope(ticket);
 
         // For the length of this statement, a transaction with schema changes reads its private schema.
         CamusDB.Core.Catalogs.Transactional.TransactionSchemaScope.EnterStatement(ticket.TxnState);
@@ -1289,7 +1307,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// </summary>
     public async Task<ExecuteNonSQLResult> ExecuteNonSQLQuery(ExecuteSQLTicket ticket)
     {
-        EnterExtensionScope(ticket.DatabaseName);
+        EnterStatementExtensionScope(ticket);
 
         // For the length of this statement, a transaction with schema changes reads its private schema.
         CamusDB.Core.Catalogs.Transactional.TransactionSchemaScope.EnterStatement(ticket.TxnState);
@@ -2151,7 +2169,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     public Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQuery(
         ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut = null, QuerySchemaHolder? schemaOut = null)
     {
-        CamusDB.Core.Extensions.ExtensionScopeFrame frame = EnterExtensionScope(ticket.DatabaseName);
+        CamusDB.Core.Extensions.ExtensionScopeFrame frame = EnterStatementExtensionScope(ticket);
 
         // A statement of a transaction with schema changes reads its private schema, while it plans
         // and while its cursor is pulled. Bound in an async frame, so the caller's flow keeps its own.

@@ -555,7 +555,8 @@ internal sealed class SelectStatementExecutor
             string? dbPattern = UnquoteLikePattern(ast.leftAst?.yytext);
             if (schemaOut is not null)
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowDatabasesSchema;
-            return (null!, schemaQuerier.ShowDatabases(reg.List(), dbPattern, statementAuthorizer.VisibilityPrincipal(ticket)));
+            Principal? databasePrincipal = await statementAuthorizer.DatabaseVisibilityPrincipalAsync(ticket).ConfigureAwait(false);
+            return (null!, schemaQuerier.ShowDatabases(reg.List(), dbPattern, databasePrincipal));
         }
 
         // SHOW ENGINE STATS reports this process's own embedded Kommander/Kahuna metrics. Node-local by
@@ -733,7 +734,7 @@ internal sealed class SelectStatementExecutor
             string targetName = ast.leftAst!.yytext!;
             DatabaseRegistry reg = await context.Registry.ConfigureAwait(false);
             DatabaseRegistryEntry? target = await reg.TryResolveEntryAsync(targetName).ConfigureAwait(false);
-            Principal? branchPrincipal = statementAuthorizer.VisibilityPrincipal(ticket);
+            Principal? branchPrincipal = await statementAuthorizer.DatabaseVisibilityPrincipalAsync(ticket).ConfigureAwait(false);
 
             // A database the caller has no grant on is reported as non-existent, deliberately using the
             // same error as a name that really is unregistered: an "insufficient privilege" here would
@@ -775,11 +776,25 @@ internal sealed class SelectStatementExecutor
                 target, UnquoteLikePattern(ast.leftAst?.yytext), statementAuthorizer.VisibilityPrincipal(ticket)));
         }
 
-        // SHOW GRANTS reads the server-level auth catalog — no database context.
+        // SHOW GRANTS reads the server-level auth catalog — no database context, except FOR PUBLIC.
         if (ast.nodeType == NodeType.ShowGrants)
         {
             // `SHOW GRANTS` (no FOR) defaults to the authenticated caller. Without a principal (auth
             // disabled) there is no "current user", so the bare form needs an explicit FOR.
+            // PUBLIC is no account: what it has is on the routines of a database, so this form reads the
+            // context database, with the visibility rule that the opener applies to every statement.
+            // While an account of that name exists, the statement keeps its old meaning: the grants of the account.
+            if (ast.leftAst?.yytext is { } named && ExecutableRoutine.IsPublicName(named)
+                && await userAdmin.TryGetPublicAccountAsync().ConfigureAwait(false) is null)
+            {
+                IReadOnlyList<PublicExecuteGrant> publicGrants = await userAdmin.ListPublicGrantsAsync(ticket.DatabaseName).ConfigureAwait(false);
+
+                if (schemaOut is not null)
+                    schemaOut.Schema = DerivedTableSchemaBuilder.ShowGrantsSchema;
+
+                return (null!, schemaQuerier.ShowPublicGrants(publicGrants));
+            }
+
             string? grantUser = ast.leftAst?.yytext ?? ticket.Principal?.UserName;
             if (grantUser is null)
                 throw new CamusDBException(
@@ -792,7 +807,7 @@ internal sealed class SelectStatementExecutor
 
             if (schemaOut is not null)
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowGrantsSchema;
-            return (null!, schemaQuerier.ShowGrants(grantUser, grants));
+            return (null!, schemaQuerier.ShowGrants(grantUser, grants, await DroppedRoutineGrantsAsync(grants).ConfigureAwait(false)));
         }
 
         // SHOW USERS and SHOW GRANTS FOR * read the same server-level auth catalog — no database
@@ -814,12 +829,18 @@ internal sealed class SelectStatementExecutor
             if (schemaOut is not null)
                 schemaOut.Schema = DerivedTableSchemaBuilder.ShowGrantsSchema;
 
-            return (null!, schemaQuerier.ShowAllGrants(snapshot));
+            return (null!, schemaQuerier.ShowAllGrants(
+                snapshot, await DroppedRoutineGrantsAsync(snapshot.Entries.SelectMany(entry => entry.Grants)).ConfigureAwait(false)));
         }
 
         DatabaseDescriptor database;
         using (Diagnostics.QueryStageProfile.Measure(Diagnostics.QueryStage.DbOpen))
             database = await context.DatabaseOpener.Open(ticket.DatabaseName);
+
+        // Before the result cache and the bound-query cache are read, so neither answers a user who lost
+        // EXECUTE, and before the views are expanded: the calls of a view body are its owner's, and the
+        // binder checks them.
+        Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
 
         // SELECT … FOR UPDATE runs the SELECT path with its locking clause carried beside the query, so
         // view expansion, binding and planning see the plain Select they know (see RowLockingAst). An
@@ -959,6 +980,38 @@ internal sealed class SelectStatementExecutor
                         {
                             { "function", new ColumnValue(ColumnType.String, shownFunction.Name) },
                             { "create function", new ColumnValue(ColumnType.String, CamusDB.Core.Extensions.Inline.InlineFunctionSignature.RenderCreate(shownFunction)) },
+                        })));
+                }
+
+            case NodeType.ShowProcedures:
+                {
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowProceduresSchema;
+
+                    return (database, schemaQuerier.ShowProcedures(database, context.ExtensionScopes.InlineFunctions));
+                }
+
+            case NodeType.ShowCreateProcedure:
+                {
+                    string shownProcedureName = ast.leftAst!.yytext!;
+
+                    if (!database.Schema.Procedures.TryGetValue(shownProcedureName, out InlineProcedureDefinition? shownProcedure))
+                        throw Catalogs.Apply.InlineProcedureDeltaApplier.ExtensionThatDefinesProcedure(database.Schema, shownProcedureName) is { } definedBy
+                            ? new CamusDBException(
+                                CamusDBErrorCodes.InvalidInput,
+                                $"Procedure '{shownProcedureName}' has no CREATE PROCEDURE statement: the installed extension '{definedBy.Name}' defines it")
+                            : new CamusDBException(
+                                CamusDBErrorCodes.ProcedureNotFound, $"Procedure '{shownProcedureName}' does not exist in database '{database.Name}'");
+
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowCreateProcedureSchema;
+
+                    return (database, QueryResultStream.FromRow(new QueryResultRow(
+                        default,
+                        new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            { "procedure", new ColumnValue(ColumnType.String, shownProcedure.Name) },
+                            { "create procedure", new ColumnValue(ColumnType.String, CamusDB.Core.Extensions.Inline.InlineFunctionSignature.RenderCreate(shownProcedure)) },
                         })));
                 }
 
@@ -1935,7 +1988,13 @@ internal sealed class SelectStatementExecutor
     /// </summary>
     internal Task<SelectRowSource> BuildMaterializedViewSourceAsync(
         DatabaseDescriptor database, NodeAst bodyAst, ExecuteSQLTicket ticket, HLCTimestamp snapshot)
-        => BuildSelectSourceAsync(database, bodyAst, ticket, "REFRESH MATERIALIZED VIEW", snapshot, pinViews: false);
+    {
+        // REFRESH reads the stored body with the rights of the user who runs it, for functions as for
+        // tables, and the statement itself names none of its calls.
+        Auth.RoutineAuthorization.RequireCalls(database, bodyAst);
+
+        return BuildSelectSourceAsync(database, bodyAst, ticket, "REFRESH MATERIALIZED VIEW", snapshot, pinViews: false);
+    }
 
     /// <summary>
     /// Resolves an <c>AS OF SYSTEM TIME</c> source clause into a read-only snapshot transaction the
@@ -2554,6 +2613,28 @@ internal sealed class SelectStatementExecutor
             // metrics without a label beats failing an introspection statement.
             return "";
         }
+    }
+
+    /// <summary>
+    /// Selects the grants among <paramref name="grants"/> that are on a routine that was dropped. <c>SHOW GRANTS</c>
+    /// lists them, so that its rows agree with the count of <c>SHOW USERS</c>, but marks them, so that nobody
+    /// restores them on a new routine of the same name. Each database that a routine grant names is opened once.
+    /// </summary>
+    private async Task<Func<GrantRecord, bool>> DroppedRoutineGrantsAsync(IEnumerable<GrantRecord> grants)
+    {
+        HashSet<string> databaseIds = new(StringComparer.Ordinal);
+
+        foreach (GrantRecord grant in grants)
+        {
+            if (GrantScope.IsRoutine(grant.Scope.Kind))
+                databaseIds.Add(grant.Scope.DatabaseId);
+        }
+
+        if (databaseIds.Count == 0)
+            return static _ => false;
+
+        IReadOnlyDictionary<string, Schema> schemas = await context.DatabaseOpener.SchemasByIdAsync(databaseIds).ConfigureAwait(false);
+        return grant => StatementAuthorizer.IsDroppedRoutineGrant(grant, schemas);
     }
 
     internal static string? UnquoteLikePattern(string? raw)

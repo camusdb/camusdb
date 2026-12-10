@@ -63,6 +63,31 @@ public sealed class TestSchemaChangeLogEntryCodec
         Generation = 3,
     };
 
+    private static SchemaSetPublicExecutePayload PublicExecutePayload(string name) => new()
+    {
+        Name = name,
+        CreatedAt = new HLCTimestamp(1, 2, 3),
+        PublicExecute = true,
+        UpdatedAt = new HLCTimestamp(4, 5, 6),
+    };
+
+    private static InlineProcedureDefinition ProcedureRecord() => new()
+    {
+        Name = "transfer",
+        Parameters = [new InlineFunctionParameter { Name = "amount", Type = ColumnType.Integer64 }, new InlineFunctionParameter { Name = "tags", Type = ColumnType.Array, ElementType = ColumnType.String }],
+        Source = "await Sql.ExecuteAsync(\"DELETE FROM x\");",
+        SourceSha256 = "cd34",
+        LanguageVersion = "CSharp13",
+        RuleRevision = 3,
+        CalledFunctions = ["normalize", "slugify"],
+        SqlFunctions = ["count", "geo.near"],
+        Owner = "root",
+        OwnerId = "u-1",
+        CreatedAt = new HLCTimestamp(1, 2, 3),
+        UpdatedAt = new HLCTimestamp(4, 5, 6),
+        Generation = 2,
+    };
+
     private static IEnumerable<TestCaseData> EveryOp()
     {
         foreach ((SchemaOp op, object payload) in Payloads())
@@ -215,6 +240,20 @@ public sealed class TestSchemaChangeLogEntryCodec
             OwnerId = "u-7",
             UpdatedAt = new HLCTimestamp(4, 5, 6),
         });
+        yield return (SchemaOp.CreateProcedure, new SchemaProcedurePayload { Procedure = ProcedureRecord() });
+        yield return (SchemaOp.ReplaceProcedure, new SchemaProcedurePayload { Procedure = ProcedureRecord(), FromGeneration = 1 });
+        yield return (SchemaOp.DropProcedure, new SchemaDropProcedurePayload { ProcedureName = "transfer", CreatedAt = new HLCTimestamp(1, 2, 3) });
+        yield return (SchemaOp.SetProcedureOwner, new SchemaSetProcedureOwnerPayload
+        {
+            ProcedureName = "transfer",
+            CreatedAt = new HLCTimestamp(1, 2, 3),
+            Owner = "analyst",
+            OwnerId = "u-7",
+            UpdatedAt = new HLCTimestamp(4, 5, 6),
+        });
+        yield return (SchemaOp.SetExtensionPublicExecute, PublicExecutePayload("geo"));
+        yield return (SchemaOp.SetFunctionPublicExecute, PublicExecutePayload("slugify"));
+        yield return (SchemaOp.SetProcedurePublicExecute, PublicExecutePayload("transfer"));
         yield return (SchemaOp.PendingChangeSet, new SchemaChangeSetPayload
         {
             ChangeSetId = "c1",

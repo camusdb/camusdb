@@ -12,8 +12,10 @@ using System.Threading;
 namespace CamusDB.Extensions.Inline;
 
 /// <summary>
-/// The per-fire budgets of an inline trigger body: the same checks as <see cref="CallBudget"/>, kept
-/// in an object that the server's rewrite passes to every check instead of a thread-static slot.
+/// The budgets of one run of a body that can await: one fire of an inline trigger, or one <c>CALL</c> of
+/// an inline procedure. The same checks as <see cref="CallBudget"/>, kept in an object that the server's
+/// rewrite passes to every check instead of a thread-static slot. The text below says "trigger" and "fire"
+/// for both.
 ///
 /// <para><b>Why an object and not the thread-static slot.</b> A trigger body can <c>await</c> the
 /// SQL it runs, and the thread that continues after the await is not always the thread that
@@ -122,7 +124,7 @@ public sealed class TriggerBudget
     /// that block was skipped.
     /// </summary>
     public Exception StopCause() =>
-        stop ?? new InvalidOperationException("An inline trigger body skipped a finally block with no stopped budget.");
+        stop ?? new InvalidOperationException("An inline body skipped a finally block with no stopped budget.");
 
     /// <summary>
     /// The check at the start of every loop pass, lambda, local function, <c>catch</c> block and
@@ -223,9 +225,9 @@ public sealed class TriggerBudget
     private static void ThrowAgain(Exception stop) => throw stop;
 
     private void ThrowTime() =>
-        throw Stop(new CallBudgetExceededException(CallBudgetKind.Time, "the trigger ran longer than its time limit"));
+        throw Stop(new CallBudgetExceededException(CallBudgetKind.Time, "the body ran longer than its time limit"));
 
     private void ThrowAllocation(long limit) =>
         throw Stop(new CallBudgetExceededException(
-            CallBudgetKind.Allocation, $"the trigger allocated more than its memory limit of {limit} bytes"));
+            CallBudgetKind.Allocation, $"the body allocated more than its memory limit of {limit} bytes"));
 }

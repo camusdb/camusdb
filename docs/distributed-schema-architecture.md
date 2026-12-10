@@ -356,6 +356,20 @@ matter:
   build an index that its client was told does not exist.
 - **An idle database is not evicted under a staged change.** The evictor reads the table holds
   besides the semaphore, because a job that a resume drives holds no reference to the descriptor.
+- **No wait for a committing transaction's change set under the semaphore.** The publish and the
+  abort of a pending change set take the semaphore of the node that decides and of the schema leader,
+  and the resolver decides on the schema leader under the same semaphore (§9.2, "Commit"). A statement
+  that waited for a change set while it held the semaphore stopped the publish it waited for, and the
+  resolver behind it, until its own wait gave up after the resolver delay plus 15 seconds. So
+  `EnterAsync` also waits, with the semaphore released, while a pending change set changes one of the
+  named tables (`PendingChangeSetWait`), and gives up with the retryable `CADB0504` at the same
+  deadline. On the schema leader no change set can be announced while a flow holds the semaphore, so
+  a statement that got in finds none. A flow that holds the semaphore and opens a table of a pending
+  change set anyway is refused at once with `CADB0504` (`TableOpener.Open(…, waitForPendingChangeSet:
+  false)`). This covers a staged change that took the gate back between its steps, and a staged step
+  of a transaction, whose gate entry read the private schema. The open that loads the table's
+  descriptor again after a staged `CREATE INDEX` or `DROP INDEX` finished is best effort. The change
+  took effect by then, and a refusal would tell the client that it had not.
 
 The gate is observable: the leader logs `DDL on table X of database D waits for the staged change
 to index 'ix' in progress on that table` (Information) when a statement waits for a hold, and
@@ -850,10 +864,14 @@ Three triggers, all funnelled through the same reconciler:
 
 A delayed live delivery that arrives *after* a reconcile jumped past it is absorbed by
 `ApplyAsync`'s idempotency: the structural `WasSchemaDeltaApplied` check recognizes the entry's
-effect in the reloaded schema and re-acks. The reconciler deliberately does **not** repair a
-checkpoint that is itself behind the committed log (persist exhaustion, §10). The next checkpoint
-of a later entry repairs it by writing the whole schema, and a restart repairs it by replaying the
-log.
+effect in the reloaded schema and re-acks. The reconciler does **not** repair a checkpoint that
+is itself behind the committed log: it reads the checkpoint, so it can install nothing newer than
+the checkpoint holds. Three writers repair such a checkpoint (§10). A degraded node rewrites its own lost
+checkpoint. The schema leader writes the checkpoint of an entry whose proposer stopped after the
+commit. A restart writes the version its log replay reached. A node that missed an entry repairs
+only after one of them wrote it. Until then its freshness checks compare equal versions and find
+nothing, and no later entry can close the gap: the leader proposes only after every live node
+acknowledged the previous version, and that node never does.
 
 ### 6.5 Replica placement — nodes outside a control partition's replica set
 
@@ -1389,7 +1407,11 @@ and an `Attempts` counter. Three triggers run `ResumeJobsAsync` on the schema le
   the job records on the databases it leads, and a resume of whatever it finds. It backs up the two
   triggers above and is the only retry of a resume that failed on a transient (a peer down during
   the ack wait, a forward cut by the kill of its target). A statement waiting for a job it handed
-  over (`AnswerFromHandedOverJobAsync`) is a fourth caller, for the node that leads again.
+  over (`AnswerFromHandedOverJobAsync`) is a fourth caller, for the node that leads again. Before the
+  leadership check, the same tick repairs the lost checkpoint of a degraded database on any node (§10).
+  After it, on a database this node leads, the tick writes the full checkpoint when the stored version
+  is below the version this node applied, the checkpoint of an entry whose proposer stopped after the
+  commit (§10).
 
 One resume runs at a time per database on a node. The triggers overlap by design, and two resumes
 running together would each pick the same job up, bump its attempts twice and run two backfills over
@@ -1868,6 +1890,14 @@ A removal deletes the record only while it names the same owner, so it never tak
 statement on an element of the same name. After the last record of an owner, the resume deletes the
 decision key it wrote. A late commit of that owner is still refused: its commit needs every record it owns.
 
+**How a holder learns that it lost the DDL lock.** It asks Kahuna to extend the lease
+(`TransactionalDdlLock.ConfirmHeldAsync`), which it does before every step that only the holder may do.
+The lock is lost when Kahuna names another owner, no lock, or a busy lock. Any other answer says nothing
+about the holder: the extension is a replicated write, and it can wait for replication or find no
+confirmed leader for a moment. The holder asks again for up to 15 seconds, half of the lease. When no
+answer comes in that time, the step is refused as for a lost lock, the lock is not marked lost, and a
+warning names the last answer.
+
 **A transaction that lost the DDL lock.** The lease of the lock lapses when the node of its holder stops
 for longer than the lease, and the transaction can still be open when the node runs again. Its staged
 elements are in the shared schema, and a staged CHECK, NOT NULL or foreign key is in force. Nothing in the
@@ -1962,7 +1992,8 @@ needs `ALTER` on the child and `SELECT` on the parent, and the `SELECT` was chec
    that planned against the old shape is refused at its commit, and the node reports the commits in
    flight that wrote one of them as a fence on those tables until they ended (§6.2). A new statement that
    opens an affected table waits in `TableOpener` until the change set is published or aborted, then
-   resolves the name again. The commit goes on only when **every live node** reported the pending entry
+   resolves the name again. A DDL statement waits at the DDL gate instead, before it takes the
+   semaphore that the publish needs (§4.1). The commit goes on only when **every live node** reported the pending entry
    applied and no fence on an affected table, with no quorum backstop (§6.3). A change set with no
    affected table (views, sequences, functions, tables the transaction created) needs the entry applied
    only: a commit with no outcome on some table of the database does not concern it. A node that does not
@@ -2042,6 +2073,16 @@ the publish, or its acknowledgement by every live node, cannot be confirmed, `CO
 retryable `CADB0509`. The rows are committed. A `COMMIT` retried on the same transaction completes the
 publish, or confirms that the resolver completed it; the HTTP and gRPC transports keep such a
 transaction registered for that retry.
+
+**A COMMIT whose session node died has an outcome.** Kahuna answers a commit for a session that is gone
+from the record at the transaction's record anchor, the first persistent key the transaction wrote, and
+aborts the transaction there when no record exists. The commit of a schema transaction writes the
+decision key first, and every single-key write keeps the anchor that Kahuna answers
+(`KvTransaction.NoteWriteAnswer`), so the transaction has an anchor before its KV commit even when it
+wrote no row. Its `COMMIT` then ends as committed or as the retryable `CADB0502`, and the node that ran it
+publishes or aborts the change set at once. Without an anchor the answer is `CADB0501` with an
+unavailable outcome, and the change set stays pending, with every statement on its tables waiting, until
+the resolver ends it.
 
 **The DDL lock is freed before the work after the publish** (the removal of a dropped owned sequence's
 counter, the start of the purge of dropped data), so that work does not hold other DDL back.
@@ -2277,7 +2318,9 @@ node that hold it, whoever waits, also when it stood in line before they got the
 statement of a node stands in line like a transaction while a transaction holds the lock. The background attempts that do not wait (`TryAcquireAsync`: the resume of a
 staged job, and the rollback of a transaction that lost the lock) ask at once and do not stand in line.
 
-Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. A lost lock costs
+Lock order: the DDL lock, then the DDL gate semaphore, then the schema lock. No flow waits for a
+pending change set while it holds the DDL gate semaphore, because the publish and the abort take it
+(§4.1). A lost lock costs
 serialization only: the base-version check of the pending entry still refuses a change set whose base
 moved, with `CADB0502`, and the next holder of the lock removes the elements that the transaction staged
 on shared tables (see "A transaction that lost the DDL lock" under the staged changes).
@@ -2290,7 +2333,10 @@ that works on a job it read before the owner's commit, a branch during a commit,
 off, a removal slower than the commit, and the sharing of unchanged tables),
 `TestStagedElementsAfterALostDdlLock` (single node: an element staged by a transaction that lost the DDL
 lock, the same element added by another transaction or by a statement outside one, and a staging
-statement or step of a transaction without the lock), `TestTransactionalDdlObjects`
+statement or step of a transaction without the lock), `TestSchemaStatementBesideCommittingChangeSet`
+(single node: a staged `CREATE INDEX` or `DROP INDEX` with no DDL lock beside a transaction that commits
+a change of the same table, before the statement enters the gate and after the last step of a drop),
+`TestTransactionalDdlObjects`
 (single node: each kind of object with commit and rollback, the isolation of functions and compiled code,
 the counters of sequences, the recovery of pending objects, what a dump reads, and the refusals of
 autocommit inside a transaction) and
@@ -2341,9 +2387,45 @@ those of another node run.
     election and takes over.
   - The committed DDL still returns success to the client. The degraded node does not ack any
     *new* version it cannot persist, because it refuses to propose while degraded.
-  - **The degraded node recovers by restart**: a fresh `DatabaseDescriptor` opens non-degraded,
-    replays the committed log from the checkpoint version to the head, and writes the full
-    checkpoint (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
+  - **The degraded node repairs its checkpoint without a restart.** The descriptor keeps the highest
+    version whose checkpoint was lost (`DatabaseDescriptor.LostCheckpointVersion`). On each tick of
+    `CoordinatorJobSweeper`, leader or not, the node takes the version key's lock, reads the persisted
+    version, and writes the whole in-memory schema at the version memory holds
+    (`SchemaCheckpointWriter.RepairLostCheckpointAsync`). After the commit it clears the degraded state,
+    unless a later loss was marked in the meantime (`TryClearSchemaSubsystemDegraded`). The write runs
+    even when the persisted version is already at or above the lost version, because an entry checkpoint
+    writes the version that memory holds when it runs, so a persisted version does not prove that every
+    version below it is on disk. A persisted version above the one in memory means the node has not
+    applied the latest entries yet; the pass writes nothing and the next tick tries again. A repair that
+    fails (the lock is still held, a partition has no leader) is logged and tried again on the next
+    tick. A stall of another node that holds the version key's lock for longer than the checkpoint's
+    attempts last therefore ends the degraded state one tick after the lock is free.
+  - **A restart also ends it**: a fresh `DatabaseDescriptor` opens non-degraded, replays the committed
+    log from the checkpoint version to the head, and writes the full checkpoint
+    (`SchemaReplicator.OnSchemaRestoreFinishedAsync`).
+  - **The write after a log replay never moves the stored version back.** The checkpoint is shared by
+    the cluster, and a node replays only its own log. A node that was down while entries committed ends
+    its replay below the stored checkpoint that another node wrote. The write locks the version key,
+    reads it, and writes nothing when the stored version is above the replayed one
+    (`SchemaCheckpointWriter.PersistFullSchemaCheckpointAsync` returns false). The node then installs
+    the stored checkpoint through `SchemaFreshnessReconciler`, since those entries are not delivered to
+    it again. A write at the replayed version would have replaced the newer schema with the older one,
+    and the node's freshness checks would then compare its version with itself and find nothing.
+- **Proposer stopped between the commit and the checkpoint:** the entry is committed and the other
+  nodes applied it, but its checkpoint is not on disk, and the proposer is the only writer of an entry
+  checkpoint. A node that missed the entry (its database was closed or not yet subscribed when the entry
+  was delivered) loads the older checkpoint and cannot repair. The next schema change of the database
+  waits for that node's acknowledgement before it is proposed (§6.2), so the next entry's checkpoint
+  never comes. The schema leader closes the gap: when it wins the leadership, and on each tick of
+  `CoordinatorJobSweeper`, it compares the stored version with the version it applied and writes the
+  whole in-memory schema at its version when the stored one is below it
+  (`SchemaCheckpointWriter.CatchUpCheckpointAsync`). The write locks the version key and writes only
+  forward. It skips while a proposal of this node is between its send and the end of its checkpoint
+  (`DatabaseDescriptor.SchemaProposalsInFlight`) or a schema change holds the DDL gate, because that
+  gap is a checkpoint still being written. The node that missed the entry then repairs on its next
+  freshness check: a miss, the periodic sweep, or the schema lease. A leader that has not applied the
+  inherited entries when it wins writes them on a later sweep tick. The catch-up also repairs a stored
+  version that a late entry checkpoint of a former leader moved back.
   - **The next checkpoint closes the gap.** An entry checkpoint locks the version key and reads
     it before it writes anything (`SchemaCheckpointWriter.PersistedVersionIsBehindAsync`). A
     persisted version below the entry's base version means that the checkpoint of an earlier
@@ -2478,6 +2560,16 @@ on an older layout decode with their own version and read `age` with current vis
     runs under it** (§4.1). A staged change holds its table instead; a DDL that names a table enters
     the gate for that table. A new long-running phase inside a DDL statement must release the
     semaphore and hold the table, never hold the semaphore across rows.
+13. **No flow waits for a pending change set while it holds the DDL gate's semaphore** (§4.1). The
+    publish, the abort and the resolver of the change set need that semaphore. A table open under the
+    gate passes `waitForPendingChangeSet: false`, and an open after a change that took effect is best
+    effort.
+14. **A full-schema checkpoint write never moves the stored version back** (§10). It locks the version
+    key and reads it first, and writes nothing when the stored version is above the one in memory. The
+    checkpoint is shared by the cluster, and a node's memory can be behind it.
+15. **A committed entry whose proposer never wrote its checkpoint gets one from the schema leader**
+    (§10). A node that missed the entry repairs only from the checkpoint, and no later entry is proposed
+    until it does.
 
 ---
 
@@ -2502,6 +2594,9 @@ on an older layout decode with their own version and read `age` with current vis
   `TestInProcessSchemaCluster.cs` — cluster create-table, paused-node catch-up, force-leader-
   change convergence, and staged `ADD/DROP INDEX` + column-backfill convergence.
 - `CamusDB.Tests/Cluster/TestMultiPartitionRouting.cs` — partition routing.
+- `CamusDB.Cluster.Tests/TestClusterCheckpointOfAMissedSchemaChange.cs` — a node that missed a
+  committed change whose checkpoint is missing: the next schema leader writes it, and a full write of a
+  node behind the stored version writes nothing.
 
 ### Known limitations & future work
 
@@ -2530,7 +2625,8 @@ on an older layout decode with their own version and read `age` with current vis
   checkpoint version ahead of memory and reloads in place, without a restart, via the open-time,
   miss-triggered, and periodic-sweep probes. A checkpoint that is behind the committed log after
   persist exhaustion is repaired in place by the next checkpoint of a later entry, which writes the
-  whole schema (§10).
+  whole schema, and the degraded node writes the whole schema itself from the coordinator job sweep
+  and accepts schema changes again (§10).
 - **Auto-retry on schema-version conflict.** A DML/read transaction whose pin is invalidated by a
   concurrent `ALTER` is refused with the retryable `CADB0502` (§9); the client replays it. The
   server does not yet replay it transparently against the new version.

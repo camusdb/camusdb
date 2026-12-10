@@ -235,13 +235,14 @@ databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES`
 `SHOW ENGINE STATS` are held to the same bar for the same reason, and so are `SHOW PARTITIONS` and
 `SHOW SLOW QUERIES`.
 
-The privileges fall into four groups.
+The privileges fall into five groups.
 
 - DML: `SELECT`, `INSERT`, `UPDATE`, `DELETE`.
 - DDL: `CREATE TABLE`, `DROP`, `ALTER`, `INDEX`, `CREATE`.
 - `ALL [PRIVILEGES]`: the union at grant time. It does **not** silently widen when new privileges are
   added later.
 - `MONITOR`: server-level, see below.
+- `EXECUTE`: on an extension, a function or a procedure, see [below](#execute-on-functions-and-procedures).
 
 **`MONITOR`** lets an account that is not a superuser read the node's disk, CPU and memory through the
 node stats call (gRPC `GetNodeStats`, REST `GET /v1/admin/stats`). For more information, see
@@ -281,8 +282,122 @@ Grants follow three rules.
 - The user and the target database/table must exist. `GRANT` does not create a user.
 
 The **superuser** is a separate attribute set only at bootstrap. It bypasses all checks and is the
-only identity allowed to administer users/grants. It cannot be conferred by `GRANT` (there is no
-`ALL`-grant shortcut to superuser).
+only identity allowed to administer users/grants, with one exception: the owner of an inline function
+or procedure can grant `EXECUTE` on it. The superuser attribute cannot be conferred by `GRANT` (there is
+no `ALL`-grant shortcut to superuser).
+
+### EXECUTE on functions and procedures
+
+`EXECUTE` controls who can call C# code: an inline function, an inline procedure, or the members of an
+installed extension. For more information about this code, see [csharp-extensions.md](csharp-extensions.md).
+
+```sql
+GRANT EXECUTE ON PROCEDURE my_database.transfer TO teller;
+GRANT EXECUTE ON FUNCTION slugify TO myapp;          -- a name with no database is in the current one
+GRANT EXECUTE ON EXTENSION geo TO myapp;             -- all members of the extension
+
+REVOKE EXECUTE ON FUNCTION slugify FROM PUBLIC;      -- PUBLIC is every user
+GRANT EXECUTE ON PROCEDURE transfer TO PUBLIC;
+
+SHOW GRANTS FOR myapp;
+SHOW GRANTS FOR PUBLIC;                              -- what every user can execute in this database
+```
+
+**The default.** `PUBLIC` has `EXECUTE` on each new function, and on no procedure. A function computes a
+value from its arguments. A procedure executes SQL.
+
+| Object | Who can call it before a `GRANT` or a `REVOKE` |
+| --- | --- |
+| Inline function | Every user |
+| Function, aggregate, table function or trigger type of an extension | Every user |
+| Inline procedure | Its owner and superusers |
+| Procedure of an extension | Superusers |
+
+These users can call a function or a procedure:
+
+- a superuser
+- the owner, for an inline function or an inline procedure
+- a user with a grant
+- every user, when `PUBLIC` has the privilege.
+
+Another user gets `403 Insufficient privilege` (`CADB0517`), and the message names the object. The caller
+also needs some grant in the database, as for each statement (see "Database visibility" in section 5). A
+grant of `EXECUTE` on one object of the database is enough for that.
+
+**Who can grant it.** A superuser, for each object. The owner, for their inline function or procedure.
+A user with the privilege cannot give it to another user.
+
+**What is checked.** The server checks each function that the statement calls, for the user of the
+statement, at each execution. The result cache and the prepared forms of a statement do not change this.
+
+| Where the call is | Who needs `EXECUTE` |
+| --- | --- |
+| A query, an `INSERT`, an `UPDATE`, a `DELETE`, the arguments of a `CALL` | The user who sends the statement |
+| A column default or a CHECK constraint | The user who creates it. A writer of the table does not need it |
+| A trigger type of an extension, a function that an inline trigger calls | The user who creates the trigger. A writer of the table does not need it |
+| A view | The owner of the view, at each read and at each write through the view. A reader of the view does not need it |
+| A materialized view | The user who creates it, and the user who refreshes it |
+| A function that the body of an inline procedure calls | The owner of the procedure, at each `CALL` |
+
+A default, a CHECK constraint or a trigger that exists continues to work after its creator loses the
+privilege. A view does not: a read returns `CADB0517`, with the name of the owner, until the owner has the
+privilege again.
+
+**The rights of the SQL in the code.** The SQL of an inline procedure is executed with the rights of its
+**owner**. This means that `GRANT EXECUTE` on it also lends those rights, for what the body does. The SQL of a
+procedure of an extension is executed with the rights of the **caller**. This means that the caller also needs
+the privileges on the tables.
+
+The rules below complete the description.
+
+- An extension has one grant for all its members. `ON FUNCTION` and `ON PROCEDURE` name inline functions and
+  inline procedures only. `GRANT EXECUTE ON FUNCTION <a function of an extension>` is refused, and the message
+  names the extension.
+- `GRANT` or `REVOKE` for `PUBLIC` on an extension sets all its members: functions and procedures. After
+  that, `SHOW GRANTS FOR PUBLIC` no longer shows `EXECUTE (functions only)`, the default.
+- `EXECUTE` is not part of `ALL PRIVILEGES`, and there is no form for `db.*` or `*.*`. Each of these forms, and
+  each other privilege on a function, is refused with `InvalidPrivilege` (`CADB0515`).
+- `REVOKE` from a user returns a warning when the user can still call the object, through `PUBLIC` or as the
+  owner.
+- A grant stays with one object. `CREATE OR REPLACE`, `ALTER EXTENSION … UPDATE` and `OWNER TO` keep the grants.
+  An object that is dropped and created again has none, and has the default for `PUBLIC`. `SHOW GRANTS` continues
+  to list the grant on the dropped object, with the privileges `EXECUTE (routine dropped)`. That grant gives
+  nothing. It also does not make the database visible: a user whose only grants on a database are such grants is
+  told that the database does not exist. `GRANT` does not accept that text, so a tool that copies the grants
+  cannot give the access to a new object of the same name by mistake. `REVOKE EXECUTE ON … FROM <user>` from a
+  superuser removes the grants on the dropped objects of that kind and name, also when no object has the name now.
+- The owner's `GRANT` or `REVOKE` for a user and `OWNER TO` do not overlap. `OWNER TO` locks a record of the
+  object in the authentication catalog until it ends, and the owner's change locks it too. A grant of the former
+  owner that waits for a transfer fails when the transfer commits. In a DDL transaction the lock lasts until
+  `COMMIT` or `ROLLBACK`, and a grant of the owner meanwhile can fail with `TransactionMustRetry`.
+- A change for `PUBLIC` is a schema change. It takes effect at once, for each session. In a cluster, the
+  statement returns only when each live node applied it, so no node still lets every user call the object
+  after a `REVOKE … FROM PUBLIC` returns. In an explicit transaction it commits with the transaction. This
+  means that a function can be created closed:
+
+  ```sql
+  BEGIN;
+  CREATE FUNCTION salary_band(amount INT64) RETURNS STRING LANGUAGE csharp AS $$ … $$;
+  REVOKE EXECUTE ON FUNCTION salary_band FROM PUBLIC;
+  COMMIT;
+  ```
+
+- A grant to a user is not a part of the transaction. It commits at once, as each other grant does. Section 5a
+  describes when it takes effect.
+- A new branch has the state for `PUBLIC` of its source. It has no grants to users, as for tables.
+- `PUBLIC` is not an account. `CREATE USER public` is refused, and so is a bootstrap superuser of that name.
+  Only `EXECUTE` can be granted to `PUBLIC`.
+- An older release let a user create an account named `public`. While such an account exists, `PUBLIC` keeps
+  its old meaning: `SHOW GRANTS FOR public` lists the grants of the account, and a `GRANT` or `REVOKE` on an
+  extension, a function or a procedure for `PUBLIC` is refused, because it is ambiguous. The node logs a warning
+  at start. To move the account, create a user with another name, grant it what `SHOW GRANTS FOR public`
+  lists, and drop the account with `DROP USER public`.
+- A procedure with no owner (created while authentication was off) has no rights for its SQL. Its body also
+  calls only functions that `PUBLIC` may execute: a `CALL` of a procedure whose body calls another function
+  fails with `ProcedureOwnerMissing` before the body runs. `ALTER PROCEDURE … OWNER TO` fixes both.
+- With authentication off, the statements work and nothing is checked.
+- In a cluster, upgrade all nodes before the first `GRANT` or `REVOKE` for `PUBLIC`. A node on an older version
+  cannot apply that schema change. An older node ignores the grants to users.
 
 ## 5. What the engine enforces
 
@@ -318,13 +433,18 @@ With auth enabled, each statement is checked before it is executed.
   with the message "the request did not declare which privilege it needs", it is a server defect. A
   grant is not missing. Please report it.
 - **C# extensions** — `CREATE TRIGGER` and `DROP TRIGGER` need `ALTER` on the table, the same as
-  `ALTER TABLE`. `CALL` requires a superuser, because procedures do not have a grant model yet. SQL
-  that a trigger or a procedure executes is checked with the privileges of the user whose statement
-  fired or called it. `SHOW EXTENSIONS` and `CREATE`, `ALTER` and `DROP EXTENSION` require a
+  `ALTER TABLE`. `CALL` of a procedure of an extension needs `EXECUTE` on the extension, which no user has by
+  default (see [EXECUTE on functions and procedures](#execute-on-functions-and-procedures)). SQL that a trigger or a procedure of an extension executes is checked with the
+  privileges of the user whose statement fired or called it. `SHOW EXTENSIONS` and `CREATE`, `ALTER` and `DROP EXTENSION` require a
   superuser. An installed extension decides which operator-deployed code the statements of the
   database may execute. For more information, see [csharp-extensions.md](csharp-extensions.md).
+- **Inline C#** — `CREATE FUNCTION` and `CREATE PROCEDURE` need `CREATE` on the database. To replace, drop or
+  change the owner of one, a user must be its owner or a superuser. `ALTER PROCEDURE … OWNER TO` another user
+  needs a superuser. Any user can call an inline function, until `EXECUTE` is revoked from `PUBLIC`. Only the
+  owner, superusers and users with `EXECUTE` can `CALL` an inline procedure. The SQL of an inline trigger or procedure is checked with the privileges of its owner.
 - **User / database administration** — `CREATE/ALTER/DROP USER`, `GRANT`/`REVOKE`, and database
-  lifecycle DDL require superuser. So do the HTTP routes `/create-db`, `/drop-db` and `/close-db`.
+  lifecycle DDL require superuser. One exception: the owner of an inline function or procedure can grant and
+  revoke `EXECUTE` on it. So do the HTTP routes `/create-db`, `/drop-db` and `/close-db`.
   Closing is in that list because it rolls back all transactions that are active in that database on
   the node.
 - **Cluster routes** — `/v1/cluster/health` answers when no credential is sent. This lets an
@@ -338,8 +458,8 @@ With auth enabled, each statement is checked before it is executed.
   applies to all statements executed in that database, `FROM`-less `SELECT` and `SHOW TABLES`
   included. It also applies to all transports: SQL over HTTP and gRPC, the typed rows API, and the
   batch stream. Any difference between the two answers would let a caller test whether a database
-  exists. A grant reaches into the database when it is global, on the database, or on any single table
-  in it. With such a grant, a statement that needs more than it gives is refused with
+  exists. A grant reaches into the database when it is global, on the database, or on any single table,
+  function, procedure or extension in it. With such a grant, a statement that needs more than it gives is refused with
   `403 Insufficient privilege` as usual. Statements that ignore the current database (`SHOW DATABASES`,
   `SHOW TABLES FROM db`, `SHOW GRANTS`, `CREATE USER`, …) are not affected by it.
 - **Database-level reads** — `SHOW DATABASE` (name and comment) and `SHOW ORPHAN TABLES` (the tables
@@ -357,7 +477,7 @@ With auth enabled, each statement is checked before it is executed.
   - A **table** is listed when the caller has *any* privilege on it — `INSERT`-only is enough to see
     the name. A `db.*` or `*.*` grant lists all tables in scope; superuser lists all objects.
   - A **database** is listed when the caller has a grant reaching into it: global, on the database,
-    or on any single table in it. Seeing the database name does not widen what `SHOW TABLES` then
+    or on any single table, function, procedure or extension in it. Seeing the database name does not widen what `SHOW TABLES` then
     lists for it.
   - A `LIKE` pattern and the visibility filter both apply. The pattern does not widen the result.
   - `SHOW TABLES FROM db` (or `IN db`) lists the tables of the named database. It does not use the

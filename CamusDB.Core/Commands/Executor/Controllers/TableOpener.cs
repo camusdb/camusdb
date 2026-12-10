@@ -49,7 +49,20 @@ internal sealed class TableOpener
         this.indexUsage = indexUsage;
     }
 
-    public async ValueTask<TableDescriptor> Open(DatabaseDescriptor database, string tableName)
+    public ValueTask<TableDescriptor> Open(DatabaseDescriptor database, string tableName) =>
+        Open(database, tableName, waitForPendingChangeSet: true);
+
+    /// <summary>
+    /// Opens <paramref name="tableName"/>. When the change set of a committing transaction changes the table,
+    /// the open waits for its publish or its abort and resolves the name again
+    /// (<see cref="Catalogs.Transactional.PendingChangeSetWait"/>).
+    ///
+    /// <para><paramref name="waitForPendingChangeSet"/> is false for a caller that holds the DDL gate semaphore
+    /// of the database. The publish needs that semaphore, so such a caller is refused at once with the
+    /// retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/> instead of waiting for a publish that
+    /// cannot come.</para>
+    /// </summary>
+    public async ValueTask<TableDescriptor> Open(DatabaseDescriptor database, string tableName, bool waitForPendingChangeSet)
     {
         if (string.IsNullOrEmpty(tableName))
             throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, "Invalid or empty table name");
@@ -103,8 +116,11 @@ internal sealed class TableOpener
         // The transaction's own statements read its private schema, which has no pending change set.
         if (database.Schema.PendingChangeSet is { } pending && pending.Affects(tableSchema.Id))
         {
-            await WaitForChangeSetToEndAsync(database, pending, tableName).ConfigureAwait(false);
-            return await Open(database, tableName).ConfigureAwait(false);
+            if (!waitForPendingChangeSet)
+                throw Catalogs.Transactional.PendingChangeSetWait.Refusal(database, pending, tableName);
+
+            await Catalogs.Transactional.PendingChangeSetWait.WaitForEndAsync(database, pending, tableName).ConfigureAwait(false);
+            return await Open(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
         }
 
         // Per-table privilege enforcement. This is the universal chokepoint for a table access — every
@@ -152,31 +168,6 @@ internal sealed class TableOpener
 
     public ValueTask<TableDescriptor> Open(DatabaseDescriptor database, TableSource tableSource) =>
         Open(database, tableSource.TableName);
-
-    /// <summary>
-    /// Waits until the pending change set <paramref name="pending"/> of <paramref name="database"/> is
-    /// published or aborted. The wait is normally one KV commit and one schema-log round trip; after a
-    /// crash of the committing node it lasts until the resolver ends the change set. Gives up with the
-    /// retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/> a little after the resolver delay.
-    /// </summary>
-    private static async Task WaitForChangeSetToEndAsync(DatabaseDescriptor database, Catalogs.Models.PendingSchemaChangeSet pending, string tableName)
-    {
-        long deadline = Environment.TickCount64 + database.Options.TransactionalDdlResolveAfterMs + 15_000;
-        int delayMs = 2;
-
-        while (database.SharedSchema.PendingChangeSet is { } current
-               && string.Equals(current.ChangeSetId, pending.ChangeSetId, StringComparison.Ordinal))
-        {
-            if (Environment.TickCount64 >= deadline)
-                throw new CamusDBException(
-                    CamusDBErrorCodes.TransactionMustRetry,
-                    $"Table '{tableName}' of database '{database.Name}' is part of the schema changes of a committing " +
-                    $"transaction (change set {pending.ChangeSetId}) that are not published yet; retry the statement");
-
-            await Task.Delay(delayMs).ConfigureAwait(false);
-            delayMs = Math.Min(delayMs * 2, 100);
-        }
-    }
 
     /// <summary>
     /// Resolves a table's schema, treating a miss as a possible symptom of a stale in-memory

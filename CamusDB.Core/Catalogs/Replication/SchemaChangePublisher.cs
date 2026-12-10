@@ -156,45 +156,57 @@ internal sealed class SchemaChangePublisher
             : null;
 
         byte[] bytes = SchemaChangeLogEntryCodec.Encode(entry);
-        SchemaReplicationResult result = await database.Kahuna.ReplicateSchemaChangeAsync(database.Id, bytes, CancellationToken.None).ConfigureAwait(false);
 
-        if (result.Outcome != SchemaReplicationOutcome.Committed)
-            throw new CamusDBException(
-                RefusalCodeFor(result.Outcome),
-                $"Schema change '{entry.Op}' for database '{database.Name}' was not committed: {result.Outcome} {result.Status}" +
-                (result.Outcome == SchemaReplicationOutcome.NotLeader
-                    ? "; the schema leader moved while the change was in flight and nothing was committed, retry the statement"
-                    : "")
-            );
-
-        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-        while (DateTime.UtcNow < deadline)
+        // From the send to the end of the entry checkpoint, the stored version can be below the applied one
+        // because this proposal has not written its checkpoint yet. The schema leader's catch-up of the
+        // checkpoint leaves such a gap to the proposal.
+        database.EnterSchemaProposal();
+        try
         {
-            if (database.Schema.SchemaVersion >= entry.ToVersion && SchemaDeltaApplier.WasSchemaDeltaApplied(database.Schema, entry))
-                break;
+            SchemaReplicationResult result = await database.Kahuna.ReplicateSchemaChangeAsync(database.Id, bytes, CancellationToken.None).ConfigureAwait(false);
 
-            await Task.Delay(25).ConfigureAwait(false);
+            if (result.Outcome != SchemaReplicationOutcome.Committed)
+                throw new CamusDBException(
+                    RefusalCodeFor(result.Outcome),
+                    $"Schema change '{entry.Op}' for database '{database.Name}' was not committed: {result.Outcome} {result.Status}" +
+                    (result.Outcome == SchemaReplicationOutcome.NotLeader
+                        ? "; the schema leader moved while the change was in flight and nothing was committed, retry the statement"
+                        : "")
+                );
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (database.Schema.SchemaVersion >= entry.ToVersion && SchemaDeltaApplier.WasSchemaDeltaApplied(database.Schema, entry))
+                    break;
+
+                await Task.Delay(25).ConfigureAwait(false);
+            }
+
+            if (database.Schema.SchemaVersion < entry.ToVersion || !SchemaDeltaApplier.WasSchemaDeltaApplied(database.Schema, entry))
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInternalOperation,
+                    $"Timed out waiting for local schema apply for database '{database.Name}' version {entry.ToVersion}"
+                );
+
+            // Committed, but applied as a refusal: a delta committed ahead of this one moved the schema
+            // this one was validated against. Every node refused it, so nothing changed anywhere and there
+            // is no checkpoint to persist; the caller is told why. See SchemaDeltaRefusedException.
+            if (database.Schema.FindRefusal(entry) is { } refusal)
+                throw new CamusDBException(refusal.Code, refusal.Message);
+
+            // Persist the durable KV checkpoint from this proposer context — NOT from the schema
+            // apply callback, which runs inside the schema partition's commit pipeline and would
+            // deadlock when its KV writes re-enter the same partition. The committed schema log is
+            // already the source of truth; the checkpoint is a load-time optimization, so on a
+            // persist failure we retry and then surface a typed error.
+            await checkpoints.PersistSchemaCheckpointWithRetryAsync(
+                database, entry, droppedTableId, droppedViewId, droppedSequenceId, changeSetDeltas).ConfigureAwait(false);
         }
-
-        if (database.Schema.SchemaVersion < entry.ToVersion || !SchemaDeltaApplier.WasSchemaDeltaApplied(database.Schema, entry))
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInternalOperation,
-                $"Timed out waiting for local schema apply for database '{database.Name}' version {entry.ToVersion}"
-            );
-
-        // Committed, but applied as a refusal: a delta committed ahead of this one moved the schema
-        // this one was validated against. Every node refused it, so nothing changed anywhere and there
-        // is no checkpoint to persist; the caller is told why. See SchemaDeltaRefusedException.
-        if (database.Schema.FindRefusal(entry) is { } refusal)
-            throw new CamusDBException(refusal.Code, refusal.Message);
-
-        // Persist the durable KV checkpoint from this proposer context — NOT from the schema
-        // apply callback, which runs inside the schema partition's commit pipeline and would
-        // deadlock when its KV writes re-enter the same partition. The committed schema log is
-        // already the source of truth; the checkpoint is a load-time optimization, so on a
-        // persist failure we retry and then surface a typed error.
-        await checkpoints.PersistSchemaCheckpointWithRetryAsync(
-            database, entry, droppedTableId, droppedViewId, droppedSequenceId, changeSetDeltas).ConfigureAwait(false);
+        finally
+        {
+            database.ExitSchemaProposal();
+        }
 
         SchemaGateResult gate = await database.Kahuna.WaitForSchemaGateAsync(
             database.Id,
@@ -256,11 +268,16 @@ internal sealed class SchemaChangePublisher
     /// tables and can still land.</item>
     /// <item><see cref="SchemaOp.PublishChangeSet"/>: the success of <c>COMMIT</c> says that the schema
     /// changes are visible on every live node.</item>
+    /// <item>The three changes of what <c>PUBLIC</c> may execute: the success of <c>REVOKE EXECUTE … FROM PUBLIC</c>
+    /// says that no node lets a user without a grant call the routine. A call that reads no table, such as
+    /// <c>SELECT f(1)</c> or <c>CALL p()</c>, meets no table fence on a node that did not apply the entry, and
+    /// that node checks the old record.</item>
     /// </list>
     /// Every other entry keeps the quorum backstop: the next proposal waits for every live node anyway.
     /// </summary>
     private static bool RequiresEveryLiveNode(SchemaOp op) =>
-        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet;
+        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet
+            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute;
 
     /// <summary>
     /// What the post-commit gate of <paramref name="entry"/> asks of each node beside the applied version.

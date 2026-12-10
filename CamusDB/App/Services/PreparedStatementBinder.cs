@@ -83,6 +83,8 @@ public static class PreparedStatementBinder
         NodeType.ShowExtensions or
         NodeType.ShowFunctions or
         NodeType.ShowCreateFunction or
+        NodeType.ShowProcedures or
+        NodeType.ShowCreateProcedure or
         NodeType.ShowTriggers or
         NodeType.ShowCreateTrigger or
         NodeType.ShowClusterSettings or
@@ -120,7 +122,7 @@ public static class PreparedStatementBinder
                 "Only SELECT, INSERT, UPDATE, DELETE, SHOW, CANCEL QUERY and KILL TRANSACTION statements can be prepared; " +
                 "schema and database administration statements must be sent inline");
 
-        return new PreparedStatement(database, sql, ast.nodeType, PlaceholderCollector.Collect(ast));
+        return new PreparedStatement(database, sql, ast.nodeType, PlaceholderCollector.Collect(ast), StatementScope.IsServerLevelQuery(ast));
     }
 
     /// <summary>

@@ -47,6 +47,13 @@ public sealed record DerivedTableSource(
     public string? ViewName { get; init; }
 
     /// <summary>
+    /// The body of the view this derived table was expanded from, as the parser made it, or null for a derived
+    /// table the user wrote. The binder reads the function calls from it and checks them against the owner of
+    /// the view, on every read. <see cref="Query"/> holds the same calls in many places.
+    /// </summary>
+    public SQLParser.NodeAst? ViewBody { get; init; }
+
+    /// <summary>
     /// The set-returning function this derived table stands for, or null for a subquery or an
     /// expanded view. When it is set, <see cref="Query"/> is the inner shell
     /// <c>SELECT column FROM function(...)</c>: it is never bound or executed as a query, and the

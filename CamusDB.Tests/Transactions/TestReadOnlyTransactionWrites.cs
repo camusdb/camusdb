@@ -673,6 +673,10 @@ internal sealed class TestReadOnlyStatementRuleNames
     [TestCase(NodeType.CommentOnColumn, "COMMENT")]
     [TestCase(NodeType.RefreshMaterializedView, "REFRESH MATERIALIZED VIEW")]
     [TestCase(NodeType.CreateOrReplaceFunction, "CREATE FUNCTION")]
+    [TestCase(NodeType.CreateProcedure, "CREATE PROCEDURE")]
+    [TestCase(NodeType.CreateOrReplaceProcedure, "CREATE PROCEDURE")]
+    [TestCase(NodeType.DropProcedure, "DROP PROCEDURE")]
+    [TestCase(NodeType.AlterProcedureOwnerTo, "ALTER PROCEDURE")]
     [TestCase(NodeType.AlterSequenceRenameTo, "ALTER SEQUENCE")]
     public void CommandName_NamesTheVerbAndTheObjectType(NodeType nodeType, string expected) =>
         Assert.That(ReadOnlyStatementRule.CommandName(nodeType), Is.EqualTo(expected));

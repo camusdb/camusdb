@@ -27,11 +27,16 @@ namespace CamusDB.App.Services;
 /// <para>Instances are immutable and are shared across concurrent executions without
 /// synchronization; nothing in this record may become mutable without revisiting that.</para>
 /// </summary>
+/// <param name="ServerLevel">
+/// <see cref="StatementScope.IsServerLevelQuery(NodeAst)"/> of the statement, which the root node alone does not
+/// answer for <c>SHOW GRANTS FOR PUBLIC</c>.
+/// </param>
 public sealed record PreparedStatement(
     string Database,
     string Sql,
     NodeType RootNodeType,
-    string[] ParameterNames)
+    string[] ParameterNames,
+    bool ServerLevel = false)
 {
     /// <summary>Number of values a valid execution of this statement must supply.</summary>
     public int ParameterCount => ParameterNames.Length;

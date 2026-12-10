@@ -778,7 +778,7 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
 
     /// <summary>
     /// Ends the overlay: lookups fall back to the shared schema, the compiled code that the owner's
-    /// functions and triggers hold goes back to the engine, and the DDL lock is freed. Safe to call twice.
+    /// functions, procedures and triggers hold goes back to the engine, and the DDL lock is freed. Safe to call twice.
     /// </summary>
     internal async Task CloseAsync()
     {
@@ -788,8 +788,9 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
         state = OverlayState.Closed;
         TransactionSchemaScope.OverlayClosed();
 
-        // Only the catalog of functions: the tables and their triggers are shared with the live schema.
+        // Only the catalogs of functions and procedures: the tables and their triggers are shared with the live schema.
         Schema.FunctionCatalog.Dispose();
+        Schema.ProcedureCatalog.Dispose();
         ReleaseTriggerBindings();
 
         await ddlLock.ReleaseAsync().ConfigureAwait(false);
@@ -881,10 +882,12 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             // The catalog record of a sequence. Its counter is not transactional: the statement creates it
             // and a rollback removes it, and a change or a drop of it waits for the publish.
             SchemaOp.CreateSequence or SchemaOp.DropSequence or SchemaOp.RenameSequence or SchemaOp.AlterSequence or
-            // An extension, a function and a trigger are records; the code they name is compiled and called
+            // An extension, a function, a procedure and a trigger are records; the code they name is compiled and called
             // through the catalog that holds the record.
             SchemaOp.CreateExtension or SchemaOp.UpdateExtension or SchemaOp.DropExtension or
             SchemaOp.CreateFunction or SchemaOp.ReplaceFunction or SchemaOp.DropFunction or SchemaOp.SetFunctionOwner or
+            SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner or
+            SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute or
             SchemaOp.CreateTrigger or SchemaOp.DropTrigger or
             // Read no row and change none: a check that ends, and how later writes store a value.
             SchemaOp.DropCheckConstraint or SchemaOp.SetColumnStorage => true,

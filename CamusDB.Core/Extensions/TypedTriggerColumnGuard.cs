@@ -15,7 +15,7 @@ namespace CamusDB.Core.Extensions;
 /// The proposer-side check that keeps a typed trigger's row mapping valid: a column that a typed
 /// trigger (<c>ICamusTrigger&lt;TRow&gt;</c>) maps cannot be dropped or renamed while the trigger exists,
 /// so a trigger that works cannot start failing because of a schema change. The same holds for an
-/// inline trigger whose C# body names the column (<see cref="Inline.InlineTriggerBodyReferences"/>):
+/// inline trigger whose C# body names the column (<see cref="Inline.InlineBodyReferences"/>):
 /// after the drop or the rename the body would no longer compile, and every write to the table would
 /// fail.
 ///
@@ -106,7 +106,7 @@ internal static class TypedTriggerColumnGuard
         {
             if (trigger.RowColumns is { } mapped && mapped.Contains(column, StringComparer.OrdinalIgnoreCase))
                 (users ??= []).Add(trigger.Name);
-            else if (inlineBodies && trigger.IsInline && Inline.InlineTriggerBodyReferences.NamesColumn(trigger.Source, column))
+            else if (inlineBodies && trigger.IsInline && Inline.InlineBodyReferences.NamesColumn(trigger.Source, column))
                 (bodies ??= []).Add(trigger.Name);
         }
 

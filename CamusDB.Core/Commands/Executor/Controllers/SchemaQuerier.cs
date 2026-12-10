@@ -1112,9 +1112,9 @@ internal sealed class SchemaQuerier
     /// Returns one row per stored grant for <paramref name="user"/>: the display object
     /// (<c>*.*</c> / <c>db.*</c> / <c>db.table</c>) and the comma-joined privilege names. These are the
     /// grants as stored, not the effective (broader-scope-expanded) set. A user with no grants yields
-    /// no rows.
+    /// no rows. A grant that <paramref name="isDroppedRoutine"/> selects shows <see cref="DroppedRoutinePrivileges"/>.
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowGrants(string user, IReadOnlyList<GrantRecord> grants)
+    internal async IAsyncEnumerable<QueryResultRow> ShowGrants(string user, IReadOnlyList<GrantRecord> grants, Func<GrantRecord, bool>? isDroppedRoutine = null)
     {
         await Task.CompletedTask;
 
@@ -1124,7 +1124,37 @@ internal sealed class SchemaQuerier
             {
                 { "user", new ColumnValue(ColumnType.String, user) },
                 { "object", new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
+                { "privileges", new ColumnValue(ColumnType.String, PrivilegesText(grant, isDroppedRoutine)) }
+            });
+        }
+    }
+
+    /// <summary>
+    /// What <c>SHOW GRANTS</c> shows as the privileges of a grant of <c>EXECUTE</c> on a routine that was dropped,
+    /// or dropped and created again. The grant gives nothing. <c>GRANT</c> does not accept this text, so a tool
+    /// that copies the grants back cannot give the access to a new routine of the same name by mistake.
+    /// <c>REVOKE EXECUTE ON ... FROM</c> the user removes it.
+    /// </summary>
+    internal const string DroppedRoutinePrivileges = "EXECUTE (routine dropped)";
+
+    private static string PrivilegesText(GrantRecord grant, Func<GrantRecord, bool>? isDroppedRoutine) =>
+        isDroppedRoutine is not null && isDroppedRoutine(grant) ? DroppedRoutinePrivileges : PrivilegeText.Format(grant.Privileges);
+
+    /// <summary>
+    /// Returns one row per routine of a database that every user may execute, for
+    /// <c>SHOW GRANTS FOR PUBLIC</c>, in the columns of <see cref="ShowGrants"/>.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowPublicGrants(IReadOnlyList<PublicExecuteGrant> grants)
+    {
+        await Task.CompletedTask;
+
+        foreach (PublicExecuteGrant grant in grants)
+        {
+            yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "user", new ColumnValue(ColumnType.String, ExecutableRoutine.Public) },
+                { "object", new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
+                { "privileges", new ColumnValue(ColumnType.String, grant.FunctionsOnly ? "EXECUTE (functions only)" : "EXECUTE") }
             });
         }
     }
@@ -1172,7 +1202,7 @@ internal sealed class SchemaQuerier
     /// <c>SHOW USERS</c> exists alongside this: an account's existence is that statement's subject, and
     /// a grant listing that invented a placeholder row for one would be lying about a grant.</para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ShowAllGrants(AuthCatalogSnapshot snapshot)
+    internal async IAsyncEnumerable<QueryResultRow> ShowAllGrants(AuthCatalogSnapshot snapshot, Func<GrantRecord, bool>? isDroppedRoutine = null)
     {
         await Task.CompletedTask;
 
@@ -1184,7 +1214,7 @@ internal sealed class SchemaQuerier
                 {
                     { "user",       new ColumnValue(ColumnType.String, grant.User) },
                     { "object",     new ColumnValue(ColumnType.String, grant.Scope.DisplayObject()) },
-                    { "privileges", new ColumnValue(ColumnType.String, PrivilegeText.Format(grant.Privileges)) }
+                    { "privileges", new ColumnValue(ColumnType.String, PrivilegesText(grant, isDroppedRoutine)) }
                 });
             }
         }
@@ -1826,7 +1856,7 @@ internal sealed class SchemaQuerier
         foreach (InlineFunctionDefinition function in database.Schema.Functions.Values.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
         {
             System.Text.StringBuilder arguments = new();
-            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, function);
+            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, function.Parameters);
 
             yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
             {
@@ -1848,7 +1878,7 @@ internal sealed class SchemaQuerier
 
         string prefix = database.Name + ".";
 
-        foreach (string label in runtime.Unloading())
+        foreach (string label in runtime.Unloading(procedures: false))
         {
             if (!label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -1869,6 +1899,77 @@ internal sealed class SchemaQuerier
         }
     }
 
+
+    /// <summary>
+    /// Lists the procedures that <c>CALL</c> can run in a database: the inline procedures and the procedures of
+    /// the installed extensions, then the code of dropped or replaced inline procedures that is still in
+    /// memory. See <c>DerivedTableSchemaBuilder.ShowProceduresSchema</c>. The last column is node-local: each
+    /// node compiles a procedure at its own first <c>CALL</c>.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowProcedures(DatabaseDescriptor database, Extensions.Inline.InlineFunctionRuntime? runtime)
+    {
+        await Task.CompletedTask;
+
+        // One read of the schema, so the records and their states belong together.
+        Schema schema = database.Schema;
+        List<(string Name, QueryResultRow Row)> rows = [];
+
+        foreach (InlineProcedureDefinition procedure in schema.Procedures.Values)
+        {
+            System.Text.StringBuilder arguments = new();
+            Extensions.Inline.InlineFunctionSignature.AppendParameters(arguments, procedure.Parameters);
+
+            rows.Add((procedure.Name, new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "name",          new ColumnValue(ColumnType.String, procedure.Name) },
+                { "arguments",     new ColumnValue(ColumnType.String, arguments.ToString()) },
+                { "form",          new ColumnValue(ColumnType.String, procedure.Language) },
+                { "extension",     ColumnValue.Null },
+                { "owner",         Text(procedure.Owner) },
+                { "generation",    new ColumnValue(ColumnType.Integer64, procedure.Generation) },
+                { "source_sha256", new ColumnValue(ColumnType.String, procedure.SourceSha256) },
+                { "rule_revision", new ColumnValue(ColumnType.Integer64, procedure.RuleRevision) },
+                { "created_at",    new ColumnValue(ColumnType.String, IsoFromUnixMs(procedure.CreatedAt.L)) },
+                { "state",         new ColumnValue(ColumnType.String, schema.ProcedureCatalog.CompileStateOf(procedure)) },
+            })));
+        }
+
+        foreach (ExtensionDefinition extension in schema.Extensions.Values)
+        {
+            foreach (string name in Members(extension, ExtensionMemberKind.Procedure))
+                rows.Add((name, ProcedureNameRow(name, form: "extension", extension.Name, state: null)));
+        }
+
+        foreach ((_, QueryResultRow row) in rows.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
+            yield return row;
+
+        if (runtime is null)
+            yield break;
+
+        string prefix = database.Name + ".";
+
+        foreach (string label in runtime.Unloading(procedures: true))
+        {
+            if (label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                yield return ProcedureNameRow(label[prefix.Length..], form: null, extension: null, state: "unloading");
+        }
+    }
+
+    /// <summary>A row of <c>SHOW PROCEDURES</c> that describes no inline record: every column that comes from one is NULL.</summary>
+    private static QueryResultRow ProcedureNameRow(string name, string? form, string? extension, string? state) =>
+        new(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "name",          new ColumnValue(ColumnType.String, name) },
+            { "arguments",     ColumnValue.Null },
+            { "form",          Text(form) },
+            { "extension",     Text(extension) },
+            { "owner",         ColumnValue.Null },
+            { "generation",    ColumnValue.Null },
+            { "source_sha256", ColumnValue.Null },
+            { "rule_revision", ColumnValue.Null },
+            { "created_at",    ColumnValue.Null },
+            { "state",         Text(state) },
+        });
 
     /// <summary>
     /// Lists the row triggers of a database, or of one table, in both forms. See

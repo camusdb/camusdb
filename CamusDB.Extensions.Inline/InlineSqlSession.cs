@@ -13,8 +13,8 @@ using CamusDB.Extensions;
 namespace CamusDB.Extensions.Inline;
 
 /// <summary>
-/// The SQL session of an inline trigger body: <c>Sql</c> in the body. It wraps the session the
-/// server gives a trigger (<see cref="ISqlSession"/>) with two changes.
+/// The SQL session of an inline trigger or procedure body: <c>Sql</c> in the body. It wraps the session
+/// the server gives the body (<see cref="ISqlSession"/>) with two changes.
 ///
 /// <para><b>Typed parameters.</b> The contract's session takes its parameters as
 /// <c>IReadOnlyDictionary&lt;string, object?&gt;</c>. A body cannot use <c>object</c> as a type
@@ -37,7 +37,7 @@ public sealed class InlineSqlSession
 
     private Dictionary<string, object?>? parameters;
 
-    /// <summary>Wraps <paramref name="inner"/>, the session the server built with the rights the trigger runs with.</summary>
+    /// <summary>Wraps <paramref name="inner"/>, the session the server built with the rights the body runs with.</summary>
     public InlineSqlSession(ISqlSession inner, TriggerBudget budget)
     {
         this.inner = inner ?? throw new ArgumentNullException(nameof(inner));

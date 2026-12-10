@@ -175,6 +175,34 @@ public sealed class TestInlineFunctionStatementTimeout : InlineFunctionTestBase
     }
 
     [Test]
+    public async Task AnEndlessProcedure_StopsAtTheStatementDeadline_NotAtItsOwnBudget()
+    {
+        (string db, CommandExecutor executor) = await Start(callTimeoutMs: 30_000);
+        long before = await Sum(executor, db);
+
+        await ExecDdl(executor, db,
+            "CREATE PROCEDURE endless() LANGUAGE csharp AS $$ await Sql.ExecuteAsync(\"UPDATE t SET v = 0 WHERE id = 1\"); while (true) { } $$");
+
+        await Stopped(() => ExecNonQuery(executor, db, "CALL endless()"), StatementTimeoutMs);
+        Assert.AreEqual(before, await Sum(executor, db), "the write of a stopped CALL is not kept");
+    }
+
+    [Test]
+    public async Task TheSqlAProcedureRuns_HasTheDeadlineOfTheCall()
+    {
+        (string db, CommandExecutor executor) = await Start();
+
+        // The time goes into the SQL, which the budget of the body does not count.
+        await ExecDdl(executor, db,
+            "CREATE PROCEDURE chatty() LANGUAGE csharp AS $$\n" +
+            "    for (int i = 0; i < 1000000; i++)\n" +
+            "        await Sql.QueryAsync(\"SELECT count(*) FROM t\");\n" +
+            "$$");
+
+        await Stopped(() => ExecNonQuery(executor, db, "CALL chatty()"), StatementTimeoutMs);
+    }
+
+    [Test]
     public async Task AnEndlessTrigger_StopsAtTheStatementDeadline_NotAtItsOwnBudget()
     {
         (string db, CommandExecutor executor) = await Start(callTimeoutMs: 30_000);

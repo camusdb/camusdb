@@ -230,7 +230,11 @@ public sealed class TestSchemaOpCoverage
             // Answered from the installed-extension records: an extension touches no relation.
             SchemaOp.CreateExtension, SchemaOp.UpdateExtension, SchemaOp.DropExtension,
             // Answered from the inline function records, by name, creation time and generation.
-            SchemaOp.CreateFunction, SchemaOp.ReplaceFunction, SchemaOp.DropFunction, SchemaOp.SetFunctionOwner
+            SchemaOp.CreateFunction, SchemaOp.ReplaceFunction, SchemaOp.DropFunction, SchemaOp.SetFunctionOwner,
+            // Answered from the inline procedure records, in the same way.
+            SchemaOp.CreateProcedure, SchemaOp.ReplaceProcedure, SchemaOp.DropProcedure, SchemaOp.SetProcedureOwner,
+            // Answered from the record of the extension, the function or the procedure.
+            SchemaOp.SetExtensionPublicExecute, SchemaOp.SetFunctionPublicExecute, SchemaOp.SetProcedurePublicExecute
         ];
 
         // A structurally checked op answers "not applied" against an empty schema even when the

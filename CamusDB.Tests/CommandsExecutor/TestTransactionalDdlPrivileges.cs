@@ -33,6 +33,7 @@ public sealed class TestTransactionalDdlPrivileges : SharedNodeBaseTest
         {
             TransactionalDdlEnabled = true,
             InlineTriggersEnabled = true,
+            InlineProceduresEnabled = true,
             CoordinatorJobSweepIntervalMs = 0,
         };
 
@@ -56,7 +57,7 @@ public sealed class TestTransactionalDdlPrivileges : SharedNodeBaseTest
     private static Task Run(CommandExecutor executor, KvTransaction tx, string db, string sql, Principal principal)
     {
         ExecuteSQLTicket ticket = new(tx, db, sql, null, principal);
-        return sql.StartsWith("INSERT", StringComparison.Ordinal) ? executor.ExecuteNonSQLQuery(ticket) : executor.ExecuteDDLSQL(ticket);
+        return sql.StartsWith("INSERT", StringComparison.Ordinal) || sql.StartsWith("CALL", StringComparison.Ordinal) ? executor.ExecuteNonSQLQuery(ticket) : executor.ExecuteDDLSQL(ticket);
     }
 
     private static async Task Autocommit(CommandExecutor executor, DatabaseDescriptor database, string sql, Principal principal)
@@ -258,6 +259,41 @@ public sealed class TestTransactionalDdlPrivileges : SharedNodeBaseTest
         Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code, refused.Message);
         StringAssert.Contains($"Missing Select privilege on table '{database.Name}.{parent}'", refused.Message);
         await database.Transactions.RollbackAsync(tx);
+    }
+
+    /// <summary>
+    /// A procedure of the transaction belongs to its creator, and its SQL runs with the creator's rights in
+    /// the private schema. Without the CREATE privilege the statement is refused inside a transaction too.
+    /// </summary>
+    [Test]
+    public async Task AProcedureOfTheTransaction_HasTheOwnerAndTheRightsOfItsCreator()
+    {
+        const string allowed = "CREATE PROCEDURE fill() LANGUAGE csharp AS $$ await Sql.ExecuteAsync(\"INSERT INTO t (id, v) VALUES (9, 9)\"); $$";
+        const string denied = "CREATE PROCEDURE wipe() LANGUAGE csharp AS $$ await Sql.ExecuteAsync(\"DELETE FROM p WHERE id = 2\"); $$";
+
+        (DatabaseDescriptor database, CommandExecutor executor, Principal root, Principal user) =
+            await SetupAsync(withObjects: true, "CREATE ON {0}.*", "INSERT ON {0}.t");
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        await Run(executor, tx, database.Name, allowed, user);
+        await Run(executor, tx, database.Name, "CALL fill()", user);
+        await Run(executor, tx, database.Name, denied, user);
+
+        // The superuser's call in the same transaction lends the body nothing.
+        CamusDBException refused = Refused(() => Run(executor, tx, database.Name, "CALL wipe()", root));
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code, refused.Message);
+        await database.Transactions.RollbackAsync(tx);
+
+        KvTransaction again = await BeginSessionAsync(database);
+        await Run(executor, again, database.Name, allowed, user);
+        await database.Transactions.CommitAsync(again);
+        Assert.AreEqual(user.UserId, database.Schema.Procedures["fill"].OwnerId);
+
+        (DatabaseDescriptor other, CommandExecutor otherExecutor, _, Principal reader) = await SetupAsync(withObjects: true, "INSERT ON {0}.*");
+        KvTransaction third = await BeginSessionAsync(other);
+        refused = Refused(() => Run(otherExecutor, third, other.Name, allowed, reader));
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code, refused.Message);
+        await other.Transactions.RollbackAsync(third);
     }
 
     /// <summary>

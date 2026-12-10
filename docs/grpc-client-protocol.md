@@ -355,7 +355,10 @@ also the same token the REST `/login` route issues, and the two surfaces are int
   `"<="`, `"LIKE"`, etc. — and it mirrors the engine's filter operators exactly. This means that the
   operators match what the executor supports. Multiple filters combine as the engine defines (AND).
 - `OrderBy { column_name, direction }` where `direction` is `ORDER_ASCENDING` (0) or
-  `ORDER_DESCENDING` (1).
+  `ORDER_DESCENDING` (1). A key with an empty `column_name` returns `INVALID_ARGUMENT`
+  (`camus-error-code` = `CADB0400`, InvalidInput). A key on a column that the table does not have
+  returns `INVALID_ARGUMENT` (`camus-error-code` = `CADB0404`, UnknownColumn). The `orderBy` keys of the
+  HTTP `/query` endpoint, `{"columnName", "type"}`, follow the same rules, and `type` is 0 or 1.
 - **`UpdateRows` and `DeleteRows` need at least one filter.** A request that has an empty filter list
   returns `INVALID_ARGUMENT` (`camus-error-code` = `CADB0400`, InvalidInput), and no row is changed.
   SQL has the same safety rule: an `UPDATE` or `DELETE` must have a `WHERE` clause. The rule prevents
@@ -717,7 +720,7 @@ Domain errors are surfaced in one of two ways, depending on the call shape.
 | `INVALID_ARGUMENT` | Bad client input | invalid input, SQL syntax error, invalid AST, unknown column, unknown type, value too long, schema limit exceeded, statement too deeply nested (`CADB0413`), invalid JSON text or a document nested too deep (`CADB0418`, `CADB0419`), a NOT NULL violation, a CHECK constraint violation, a C# extension function, trigger or procedure that threw (`CADB0809`, `CADB0818`, `CADB0822`), trigger DDL refusals (`CADB0811`-`CADB0813`, `CADB0816`), extension nesting too deep (`CADB0819`), a statement that an extension's SQL session does not allow (`CADB0820`), an extension that caught an error from the SQL it issued (`CADB0823`), an extension or version this node does not load (`CADB0828`), a required extension that is not installed (`CADB0831`) |
 | `OUT_OF_RANGE` | A value outside its type's range | NUMERIC out of range (`CADB0417`), INT64 out of range (`CADB0420`), float overflow or underflow (`CADB0421`), a NUMERIC that does not fit an extension's `decimal` (`CADB0810`) |
 | `NOT_FOUND` | Missing object | database/table/index doesn't exist, unknown key, no running query with the id given to `CANCEL QUERY` (`CADB0551`), no open transaction with the id given to `KILL TRANSACTION` (`CADB0566`), unknown trigger on `DROP TRIGGER` (`CADB0815`), unknown procedure on `CALL` (`CADB0821`), extension not installed (`CADB0830`) |
-| `ALREADY_EXISTS` | Duplicate | duplicate unique key, duplicate primary key, database/table already exists, trigger already exists (`CADB0814`), extension already installed (`CADB0829`) |
+| `ALREADY_EXISTS` | Duplicate | duplicate unique key, duplicate primary key, database/table already exists, trigger already exists (`CADB0814`), extension already installed (`CADB0829`), inline procedure already exists (`CADB0851`) |
 | `FAILED_PRECONDITION` | Non-retryable transaction/state precondition | transaction already completed, database has live descendants, `CANCEL QUERY` of a write (`CADB0552`), a statement or commit in a transaction that `KILL TRANSACTION` ended (`CADB0565`; a `ROLLBACK` of it succeeds), a commit of a rollback-only transaction (`CADB0824`), a write in a read-only transaction (`CADB0849`), a read in a branch database at a snapshot older than its fork (`CADB0850`), a trigger's SQL changing a row its statement still holds (`CADB0825`), an extension name conflict, dependents or a node that does not have the build (`CADB0832`, `CADB0833`, `CADB0835`) |
 | `CANCELLED` | `CANCEL QUERY` stopped the statement | query cancelled (`CADB0554`) |
 | `DEADLINE_EXCEEDED` | `KILL TRANSACTION` is in effect, and its rollback has not ended yet | kill pending (`CADB0568`); the transaction runs no further statement and cannot commit. The rollback waits for a running statement, or is in progress, and releases the locks when it ends. Send the same kill again to learn how it ended |

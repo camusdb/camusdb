@@ -659,11 +659,17 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
     /// For a background check that must not stall behind an open DDL transaction: the resume of a staged
     /// job that a transaction owns, which needs to know that no DDL transaction is open.
     /// </summary>
+    internal static Task<TransactionalDdlLock?> TryAcquireAsync(
+        DatabaseDescriptor database, ILogger? logger, CancellationToken cancellationToken = default) =>
+        TryAcquireAsync(database.Kahuna.Kahuna, ResourceOf(database.Id), logger, cancellationToken);
+
+    /// <summary>
+    /// <see cref="TryAcquireAsync(DatabaseDescriptor, ILogger?, CancellationToken)"/> for the lock named
+    /// <paramref name="resource"/> on <paramref name="kahuna"/>.
+    /// </summary>
     internal static async Task<TransactionalDdlLock?> TryAcquireAsync(
-        DatabaseDescriptor database, ILogger? logger, CancellationToken cancellationToken = default)
+        IKahuna kahuna, string resource, ILogger? logger, CancellationToken cancellationToken = default)
     {
-        IKahuna kahuna = database.Kahuna.Kahuna;
-        string resource = ResourceOf(database.Id);
         byte[] owner = NewOwner();
 
         for (int transient = 1; ; transient++)
@@ -691,45 +697,84 @@ internal sealed class TransactionalDdlLock : IAsyncDisposable
     }
 
     /// <summary>
+    /// How long <see cref="ConfirmHeldAsync"/> keeps asking while Kahuna gives no answer about the holder.
+    /// Half of the lease: every step of a holder extends the lease, so the lock is still this holder's for
+    /// all of this wait unless Kahuna says otherwise. It is longer than the 10 seconds for which Kahuna keeps
+    /// a lock entry waiting on a proposal that got no completion, during which every extension of that lock
+    /// is answered as waiting for replication.
+    /// </summary>
+    internal const int ConfirmWaitMs = LeaseMs / 2;
+
+    /// <summary>The longest pause between two attempts of <see cref="ConfirmHeldAsync"/>.</summary>
+    private const int ConfirmMaxPauseMs = 100;
+
+    /// <summary>
     /// Asks Kahuna whether the lock still belongs to this holder, and extends its lease when it does. For a
     /// DDL transaction that is about to do work that only the holder may do, such as the removal of the
     /// elements it staged: the renewer notices a lost lock only at its next interval, so
-    /// <see cref="IsLost"/> can still be false after the lease lapsed while the node was stopped. False when
-    /// the lock was released, was lost, or when Kahuna gave no answer; the caller then acts as a transaction
-    /// without the lock.
+    /// <see cref="IsLost"/> can still be false after the lease lapsed while the node was stopped.
+    ///
+    /// <para>Kahuna gives three kinds of answer. <c>Extended</c>: the lock is this holder's, true. Another
+    /// owner, no lock, or busy: the lock is lost, false, and <see cref="IsLost"/> is set. Anything else says
+    /// nothing about the holder: the extension waits for replication, the partition of the lock has no
+    /// confirmed leader, the lock's actor gave no response, or the call threw. That is asked again for up to
+    /// <paramref name="waitMs"/>, because every extension is a replicated write, and a store that is slow for
+    /// half a second must not read as a lost lock: the statement would be refused although the transaction
+    /// holds the lock. When the wait ends with no answer the result is false, <see cref="IsLost"/> stays
+    /// clear, and a warning names the last answer; the caller then acts as a transaction without the lock.</para>
+    ///
+    /// <para>False at once when the lock was released or is known to be lost.</para>
     /// </summary>
-    internal async Task<bool> ConfirmHeldAsync()
+    internal async Task<bool> ConfirmHeldAsync(int waitMs = ConfirmWaitMs)
     {
         if (Volatile.Read(ref released) != 0 || IsLost)
             return false;
 
-        try
+        long started = Environment.TickCount64;
+        LockResponseType last = LockResponseType.MustRetry;
+        Exception? thrown = null;
+
+        for (int attempt = 1; ; attempt++)
         {
-            for (int transient = 1; ; transient++)
+            try
             {
-                (LockResponseType type, _) = await kahuna.LocateAndTryExtendLock(
+                (last, _) = await kahuna.LocateAndTryExtendLock(
                     resource, owner, LeaseMs, LockDurability.Persistent, CancellationToken.None).ConfigureAwait(false);
 
-                if (type == LockResponseType.Extended)
+                thrown = null;
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+            }
+
+            if (thrown is null)
+            {
+                if (last == LockResponseType.Extended)
                     return true;
 
-                if (type is LockResponseType.MustRetry or LockResponseType.WaitingForReplication && transient < MaxTransientRetries)
+                if (last is LockResponseType.InvalidOwner or LockResponseType.LockDoesNotExist or LockResponseType.Busy)
                 {
-                    await Task.Delay(transient * 10).ConfigureAwait(false);
-                    continue;
-                }
+                    if (Interlocked.Exchange(ref lost, 1) == 0)
+                        logger?.LogWarning("The DDL lock {Resource} was lost before its holder ended; its commit checks the schema base instead", resource);
 
-                if (type is LockResponseType.InvalidOwner or LockResponseType.LockDoesNotExist or LockResponseType.Busy
-                    && Interlocked.Exchange(ref lost, 1) == 0)
-                    logger?.LogWarning("The DDL lock {Resource} was lost before its holder ended; its commit checks the schema base instead", resource);
+                    return false;
+                }
+            }
+
+            long waited = Environment.TickCount64 - started;
+
+            if (waited >= waitMs || Volatile.Read(ref released) != 0)
+            {
+                logger?.LogWarning(
+                    thrown,
+                    "The DDL lock {Resource} could not be confirmed: {Attempts} attempt(s) over {WaitedMs} ms got no answer about its holder, the last one {Answer}; its holder acts as one without the lock",
+                    resource, attempt, waited, thrown is null ? last.ToString() : thrown.GetType().Name);
 
                 return false;
             }
-        }
-        catch (Exception ex)
-        {
-            logger?.LogWarning(ex, "The DDL lock {Resource} could not be confirmed", resource);
-            return false;
+
+            await Task.Delay(Math.Min(attempt * 10, ConfirmMaxPauseMs)).ConfigureAwait(false);
         }
     }
 

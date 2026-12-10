@@ -180,14 +180,19 @@ public sealed class TestClusterImmediateTableDrop
     /// <summary>
     /// The schema leader's checkpoint of the drop fails every attempt, so the table key stays on disk and no
     /// purge record is written. The other nodes applied the drop and hold it as pending. After the leadership
-    /// moves, the next schema change of the new leader writes that checkpoint before it moves the persisted
-    /// version past the drop, and its sweep purges the data.
+    /// moves, that checkpoint is written by the node that takes the leadership, when it catches up the stored
+    /// version, or else by the checkpoint of the new leader's next schema change, which finds the persisted version
+    /// behind it. Either write deletes the table key and writes the purge record, and the sweep purges the data.
     /// </summary>
-    [Test]
-    public async Task ADropWhoseCheckpointFailedOnTheLeader_IsCheckpointedByTheNextLeader()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ADropWhoseCheckpointFailedOnTheLeader_IsCheckpointedByTheNextLeader(bool leaderCatchesUp)
     {
         (InProcessSchemaCluster cluster, string db, InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node follower, string rowSpace, string indexSpace) = await PrepareAsync();
         await using InProcessSchemaCluster _ = cluster;
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            node.Executor.Catalogs.TestSkipCheckpointCatchUp = !leaderCatchesUp;
 
         string tableId = leader.Database!.Schema.Tables["base"].Id!;
 
@@ -203,17 +208,34 @@ public sealed class TestClusterImmediateTableDrop
 
         await leader.Executor.DeferredPurgesForTests.WaitForScheduledRunsForTestsAsync();
 
-        Assert.IsTrue(await TableKeyExistsAsync(leader.Database, tableId), "the failed checkpoint left the table key");
-        Assert.AreEqual(0, await CountPurgeRecordsAsync(leader.Database), "and wrote no record");
-        Assert.AreEqual(RowCount, await CountKeysAsync(leader.Database, rowSpace, rowSpace + "/"), "so no purge started");
+        Assert.IsTrue(leader.Database.SchemaSubsystemDegraded, "every attempt of the checkpoint failed");
+
+        // The degraded leader gives up the leadership, and a node that takes it may write the checkpoint at once.
+        if (!leaderCatchesUp)
+        {
+            Assert.IsTrue(await TableKeyExistsAsync(leader.Database, tableId), "the failed checkpoint left the table key");
+            Assert.AreEqual(0, await CountPurgeRecordsAsync(leader.Database), "and wrote no record");
+            Assert.AreEqual(RowCount, await CountKeysAsync(leader.Database, rowSpace, rowSpace + "/"), "so no purge started");
+        }
 
         await cluster.WaitForSchemaConvergenceAsync(db, leader.Database.Schema.SchemaVersion);
         await cluster.TransferSchemaLeadershipAsync(db, follower);
 
-        await AutocommitAsync(follower, db, "CREATE TABLE other (id int64 PRIMARY KEY)", ddl: true);
+        if (leaderCatchesUp)
+        {
+            long deadline = Environment.TickCount64 + 15_000;
+            while (await TableKeyExistsAsync(follower.Database!, tableId) && Environment.TickCount64 < deadline)
+                await Task.Delay(50);
 
-        Assert.IsFalse(await TableKeyExistsAsync(follower.Database!, tableId), "the new leader's checkpoint deleted the table key");
-        Assert.AreEqual(1, await CountPurgeRecordsAsync(follower.Database!), "and wrote the purge record");
+            Assert.IsFalse(await TableKeyExistsAsync(follower.Database!, tableId), "the new leader's catch-up deleted the table key");
+        }
+        else
+        {
+            await AutocommitAsync(follower, db, "CREATE TABLE other (id int64 PRIMARY KEY)", ddl: true);
+
+            Assert.IsFalse(await TableKeyExistsAsync(follower.Database!, tableId), "the new leader's checkpoint deleted the table key");
+            Assert.AreEqual(1, await CountPurgeRecordsAsync(follower.Database!), "and wrote the purge record");
+        }
 
         await follower.Executor.SweepCoordinatorJobsForTests();
 

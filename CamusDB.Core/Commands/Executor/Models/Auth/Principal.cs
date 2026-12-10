@@ -77,6 +77,29 @@ public sealed class Principal
         return false;
     }
 
+    /// <summary>
+    /// True when this principal holds a grant of <see cref="Privilege.Execute"/> on the routine
+    /// <paramref name="routineId"/> of <paramref name="databaseId"/>, or is a superuser. This is the grant of
+    /// the user only. Who else may call a routine (its owner, and every user when <c>PUBLIC</c> has the
+    /// privilege) is decided where the record of the routine is known.
+    /// </summary>
+    public bool HasExecuteGrant(string databaseId, GrantScopeKind kind, string routineId)
+    {
+        if (IsSuperuser)
+            return true;
+
+        foreach (GrantRecord grant in grants)
+        {
+            if ((grant.Privileges & Privilege.Execute) != 0
+                && grant.Scope.Kind == kind
+                && grant.Scope.DatabaseId == databaseId
+                && string.Equals(grant.Scope.RoutineId, routineId, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>True when this principal may administer users and grants (superuser only, for now).</summary>
     public bool CanAdministerUsers => IsSuperuser;
 
@@ -152,14 +175,89 @@ public sealed class Principal
     }
 
     /// <summary>
+    /// True when grants of <c>EXECUTE</c> on routines are the only grants that let this principal see
+    /// <paramref name="databaseId"/>. The database open then also asks <see cref="HasLiveRoutineGrant"/>, so a
+    /// grant on a dropped routine does not keep the database, and its routines for <c>PUBLIC</c>, open to the user.
+    /// </summary>
+    internal bool SeesDatabaseOnlyThroughRoutines(string databaseId)
+    {
+        if (IsSuperuser)
+            return false;
+
+        bool throughRoutine = false;
+
+        foreach (GrantRecord grant in grants)
+        {
+            if ((grant.Privileges & (Privilege.All | Privilege.Execute)) == Privilege.None)
+                continue;
+
+            if (grant.Scope.Kind == GrantScopeKind.Global)
+                return false;
+
+            if (grant.Scope.DatabaseId != databaseId)
+                continue;
+
+            if (!GrantScope.IsRoutine(grant.Scope.Kind))
+                return false;
+
+            throughRoutine = true;
+        }
+
+        return throughRoutine;
+    }
+
+    /// <summary>The databases that <see cref="SeesDatabaseOnlyThroughRoutines"/> is true for.</summary>
+    internal IReadOnlySet<string> DatabasesSeenOnlyThroughRoutines()
+    {
+        HashSet<string> ids = new(StringComparer.Ordinal);
+
+        if (IsSuperuser)
+            return ids;
+
+        foreach (GrantRecord grant in grants)
+        {
+            if ((grant.Privileges & Privilege.Execute) != 0 && GrantScope.IsRoutine(grant.Scope.Kind)
+                && !ids.Contains(grant.Scope.DatabaseId) && SeesDatabaseOnlyThroughRoutines(grant.Scope.DatabaseId))
+                ids.Add(grant.Scope.DatabaseId);
+        }
+
+        return ids;
+    }
+
+    /// <summary>
+    /// A copy of this principal without the grants that <paramref name="remove"/> selects. A listing of databases
+    /// uses it to leave out the grants that give nothing.
+    /// </summary>
+    internal Principal WithoutGrants(Func<GrantRecord, bool> remove) =>
+        new(UserName, IsSuperuser, [.. grants.Where(grant => !remove(grant))], UserId);
+
+    /// <summary>True when this principal holds a grant of <c>EXECUTE</c> on a routine of <paramref name="schema"/> that still exists.</summary>
+    internal bool HasLiveRoutineGrant(string databaseId, Schema schema)
+    {
+        foreach (GrantRecord grant in grants)
+        {
+            if ((grant.Privileges & Privilege.Execute) != 0 && GrantScope.IsRoutine(grant.Scope.Kind)
+                && grant.Scope.DatabaseId == databaseId && ExecutableRoutine.IsLive(grant.Scope, schema))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// True when this principal should see <paramref name="databaseId"/> in <c>SHOW DATABASES</c>.
     ///
     /// <para>Unlike <see cref="HasAnyPrivilege"/> this deliberately looks *upward* as well as
     /// downward: a grant on a single table inside the database makes the database itself visible,
     /// because a caller who may touch <c>db.t</c> has to be able to discover <c>db</c> to reach it.
     /// Only the database's identity is revealed — which tables it contains is still filtered
-    /// per-table by <c>SHOW TABLES</c>.</para>
+    /// per-table by <c>SHOW TABLES</c>. A grant of <c>EXECUTE</c> on one routine counts for the same
+    /// reason: without it, the user could not call the routine.</para>
     /// </summary>
+    /// <remarks>
+    /// A grant of <c>EXECUTE</c> on a routine that was dropped still counts here, because the routines are not
+    /// known at this point. The database open checks it (<see cref="SeesDatabaseOnlyThroughRoutines"/>).
+    /// </remarks>
     public bool CanSeeDatabase(string databaseId)
     {
         if (IsSuperuser)
@@ -168,14 +266,14 @@ public sealed class Principal
         foreach (GrantRecord grant in grants)
         {
             // As in HasAnyPrivilege: MONITOR alone reveals no database.
-            if ((grant.Privileges & Privilege.All) == Privilege.None)
+            if ((grant.Privileges & (Privilege.All | Privilege.Execute)) == Privilege.None)
                 continue;
 
             if (grant.Scope.Kind == GrantScopeKind.Global)
                 return true;
 
-            // Database- and table-scoped grants both name their database, and either one is enough
-            // to make that database discoverable.
+            // Database-, table- and routine-scoped grants all name their database, and any one is
+            // enough to make that database discoverable.
             if (grant.Scope.DatabaseId == databaseId)
                 return true;
         }

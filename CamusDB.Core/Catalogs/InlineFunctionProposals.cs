@@ -70,12 +70,14 @@ internal sealed class InlineFunctionProposals
 
                 checkReplace(database.Schema, existing, function);
 
-                // The function stays the same function: a drop is matched on the creation time, and the
-                // owner changes only through ALTER FUNCTION ... OWNER TO.
+                // The function stays the same function: a drop and a grant are matched on the creation
+                // time, the owner changes only through ALTER FUNCTION ... OWNER TO, and who may call it
+                // only through GRANT and REVOKE.
                 function.Name = existing.Name;
                 function.CreatedAt = existing.CreatedAt;
                 function.Owner = existing.Owner;
                 function.OwnerId = existing.OwnerId;
+                function.PublicExecute = existing.PublicExecute;
                 function.Generation = existing.Generation + 1;
 
                 entry = SchemaChangeEntryFactory.ReplaceFunctionEntry(database, function, existing.Generation);

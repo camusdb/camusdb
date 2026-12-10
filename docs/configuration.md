@@ -141,6 +141,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `inline_function_compile_timeout_ms` | — | `10000` |
 | `inline_function_compile_concurrency` | — | `2` |
 | `inline_triggers_enabled` | — | `false` (accept `CREATE TRIGGER ... LANGUAGE csharp`; see [Inline functions](#inline-functions)) |
+| `inline_procedures_enabled` | — | `false` (accept `CREATE PROCEDURE ... LANGUAGE csharp`; see [Inline functions](#inline-functions)) |
 | `max_inline_functions_per_database` | — | `256` |
 | `kahuna.*` | — | mode-specific baseline |
 
@@ -233,9 +234,10 @@ server compiles it in memory. For the full description, see
 | `inline_function_source_limit_bytes` | `65536` | cluster | The largest body, in UTF-8 bytes. Must be greater than 0. |
 | `inline_function_compile_timeout_ms` | `10000` | node | The longest one compile may take, the wait for a compile slot included. Must be greater than 0. |
 | `inline_function_compile_concurrency` | `2` | node | How many functions the node compiles at the same time. Each compile uses one core. Must be greater than 0. |
-| `max_inline_functions_per_database` | `256` | cluster | The most inline functions in one database. `0` or less disables the limit. |
-| `max_inline_definitions_per_user_per_minute` | `60` | cluster | The most `CREATE [OR REPLACE] FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp` statements that one user who is not a superuser can execute per minute on a node. The next one returns `CADB0848`. A runtime setting. `0` or less disables the limit. See [Compile rate](csharp-extensions.md#compile-rate). |
+| `max_inline_functions_per_database` | `256` | cluster | The most inline functions in one database, and the most inline procedures. Each kind has its own count. `0` or less disables the limit. |
+| `max_inline_definitions_per_user_per_minute` | `60` | cluster | The most `CREATE [OR REPLACE] FUNCTION`, `CREATE [OR REPLACE] PROCEDURE` and `CREATE TRIGGER ... LANGUAGE csharp` statements, together, that one user who is not a superuser can execute per minute on a node. The next one returns `CADB0848`. A runtime setting. `0` or less disables the limit. See [Compile rate](csharp-extensions.md#compile-rate). |
 | `inline_triggers_enabled` | `false` | cluster | Accept `CREATE TRIGGER ... LANGUAGE csharp`. It is separate from `inline_functions_enabled`. A trigger body can execute SQL, and a function body cannot. With `false` the statement returns `CADB0841`. Triggers that exist continue to fire. One fire of a trigger body for one row has the time, memory and array limits above. See [Triggers in C#](csharp-extensions.md#triggers-in-c). |
+| `inline_procedures_enabled` | `false` | cluster | Accept `CREATE PROCEDURE ... LANGUAGE csharp`. It is separate from the two settings above. With `false` the statement returns `CADB0841`. Procedures that exist can be called as before. One `CALL` has the time, memory and array limits above, and the time of its SQL is not part of them. See [Procedures in C#](csharp-extensions.md#procedures-in-c). |
 
 Give the cluster-scope settings the same value on all nodes. A statement must pass or fail the
 same way on any node. A call over its time, memory or array limit makes its statement return

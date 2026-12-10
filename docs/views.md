@@ -492,6 +492,10 @@ The following rules give the details.
   PostgreSQL. If you revoke that grant, reads of the outer view fail from then on. If you grant it
   again, they work, and you don't need to replace the view. The reader does not need a grant on the
   inner view.
+- **The functions of a view body are the owner's too.** When the body calls an inline function or a function
+  of an extension, the owner of the view needs `EXECUTE` on it. This is checked on each read. The reader does
+  not need it. Every user has `EXECUTE` on a function by default; see
+  [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 - **Views are grantable objects**: `GRANT SELECT ON db.my_view TO someone`. To drop, rename, replace
   or describe a view, you need a grant on it. `SHOW VIEWS` lists only the views the caller can reach.
 - **Materialized views are not affected by any of this.** Their rows were computed at refresh time.

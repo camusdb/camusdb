@@ -4,8 +4,9 @@ CamusDB can run your own C# code as SQL scalar functions, as aggregate functions
 functions in `FROM`, as row triggers, and as stored procedures. The code ships as a .NET assembly (a DLL) that the operator deploys next to the server
 and lists in the configuration. The server loads it when it starts.
 
-A scalar function can also be written in SQL, with C# source in the statement and no file to
-deploy: see [Inline functions](#inline-functions). That form does not need a superuser.
+A scalar function, a trigger and a procedure can also be written in SQL, with C# source in the statement
+and no file to deploy: see [Inline functions](#inline-functions), [Triggers in C#](#triggers-in-c) and
+[Procedures in C#](#procedures-in-c). That form does not need a superuser.
 
 The DLL is **not stored in the database** and is not replicated between nodes. Each node loads
 the files named in its configuration. This makes the extension **available** on that node. A
@@ -22,7 +23,9 @@ that need the extension return an error on that node (see [Installing an extensi
   - [Aggregate functions](#aggregate-functions)
   - [Triggers](#triggers)
   - [Typed trigger rows](#typed-trigger-rows)
+  - [Triggers in C#](#triggers-in-c)
   - [Procedures](#procedures)
+  - [Procedures in C#](#procedures-in-c)
   - [The SQL session](#the-sql-session)
 - [Installing an extension in a database](#installing-an-extension-in-a-database)
 - [Deployment](#deployment)
@@ -402,7 +405,10 @@ engine loads each extension into a separate load context.
 
 **Privileges.** `CREATE TRIGGER` and `DROP TRIGGER` need the `ALTER` privilege on the table, the same
 as `ALTER TABLE`. The owner of an inline trigger can also drop it when the owner does not have `ALTER`; see
-[Triggers in C#](#triggers-in-c).
+[Triggers in C#](#triggers-in-c). `CREATE TRIGGER` also needs `EXECUTE` on the extension of the trigger
+type, or on the inline functions that an inline body calls. Every user has that privilege by default. A
+writer of the table does not need it. See
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 
 **Cluster mode.** Trigger DDL replicates through the schema log to all nodes. It must be executed on
 the database's **schema leader**, the same as view and sequence DDL. On a follower, the statement
@@ -638,15 +644,164 @@ CALL transfer(@from, @to, 10 * 3);
 
 - Arguments are evaluated before the procedure starts (parameters, expressions and functions are
   allowed) and arrive as values of the [value mapping](#value-mapping), or `null` for SQL NULL. A
-  call outside `MinArguments`..`MaxArguments` fails before any procedure code is executed.
+  call outside `MinArguments`..`MaxArguments` fails before any argument is evaluated.
 - The procedure is part of the statement's transaction. Everything it writes commits or rolls back
   with the `CALL`; an exception rolls back all of it, and the statement returns `CADB0822`.
 - The result of `CALL` is the total number of rows its SQL changed. It returns no result set in this
   version.
 - `CALL` is a no-rows statement: send it to `/execute-sql-non-query` or to gRPC `ExecuteNonQuery`.
   It is not preparable.
-- `CALL` requires a **superuser** in this version, because there is no grant model for procedures
-  yet. `CALL` is not a reserved word.
+- `CALL` of a procedure of an extension needs the `EXECUTE` privilege on the extension. Only superusers have it
+  by default. `GRANT EXECUTE ON EXTENSION geo TO app` gives it to a user; see
+  [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures). The SQL of
+  the procedure is executed with the rights of the caller.
+- `CALL` is not a reserved word.
+
+### Procedures in C#
+
+A procedure can also be a C# method body in `CREATE PROCEDURE`. This form needs no extension DLL. The
+server compiles the body in memory, with the same pipeline and the same rules as an
+[inline trigger](#triggers-in-c). A user with the `CREATE` privilege on the database creates one; no
+superuser is necessary. The setting `inline_procedures_enabled` must be on (see
+[configuration](configuration.md#inline-functions)).
+
+```sql
+CREATE PROCEDURE transfer(source STRING, target STRING, amount INT64) LANGUAGE csharp AS $$
+    if (amount is not > 0)
+        throw new ArgumentException("the amount must be positive");
+
+    await Sql.Set("n", source).Set("a", amount)
+             .ExecuteAsync("UPDATE accounts SET balance = balance - @a WHERE name = @n");
+    await Sql.Set("n", target).Set("a", amount)
+             .ExecuteAsync("UPDATE accounts SET balance = balance + @a WHERE name = @n");
+
+    var rows = await Sql.Set("n", source).QueryAsync("SELECT balance FROM accounts WHERE name = @n");
+    if (rows.Count == 1 && rows[0].GetInt64("balance") < 0)
+        throw new InvalidOperationException("insufficient funds");
+$$;
+
+CALL transfer('alice', 'bob', 30);
+DROP PROCEDURE transfer;
+```
+
+These are the statements.
+
+```
+CREATE [OR REPLACE] PROCEDURE name ( [parameter TYPE [, ...]] )
+    LANGUAGE csharp
+    AS $$ body $$
+
+DROP PROCEDURE [IF EXISTS] name
+ALTER PROCEDURE name OWNER TO user
+CALL name ( [argument [, ...]] )
+SHOW PROCEDURES
+SHOW CREATE PROCEDURE name
+```
+
+- **The name** is a plain identifier, case-insensitive. Put a keyword between backquotes in all statements:
+  ``CREATE PROCEDURE `order`() …`` and ``CALL `order`()``. Functions and procedures of all kinds share one
+  name space. A name that a function, an aggregate, a table function, another procedure or a member of a
+  loaded extension already uses returns `CADB0851`. In the other direction, `CREATE FUNCTION` with the
+  name of a procedure returns `CADB0842`, and `CREATE EXTENSION` with a member of that name returns
+  `CADB0832`. There are no overloads.
+- **Parameters** have the types of an [inline function](#the-statements), and the nullable C# type of each:
+  `long?`, `string?`, `IReadOnlyList<T?>?`. A NULL argument arrives as `null`, and the body is executed.
+  The number of arguments must be equal to the number of parameters. The server converts an argument to
+  the type of its parameter as it does for a function call. A wrong number returns `CADB0400` before an
+  argument is evaluated, and a wrong type returns it before the body starts. The names `Sql`, `ProcedureName` and `await` are not accepted for a parameter.
+- **The result** of `CALL` is the total number of rows the body's SQL changed. The body returns nothing:
+  `return;` ends it, and the statement has no `RETURNS` clause.
+- **`CREATE OR REPLACE`** keeps the owner. It can change the parameters, because no other object of the
+  schema can call a procedure.
+
+**What the body sees.** The body can use the names in this table, and the types of
+[an inline function](#what-a-body-can-use).
+
+| Name | Type | Notes |
+| --- | --- | --- |
+| The parameters | nullable C# types | Local variables. The body can change them. |
+| `Sql` | `InlineSqlSession` | As in a trigger: `Set(name, value)` once for each parameter, then `await ExecuteAsync(sql)` or `await QueryAsync(sql)`. The SQL text must be a constant, for the same reason as in a trigger. Write `await` directly before each call. |
+| `ProcedureName` | `string` | |
+| The inline functions that the body calls | methods | One method for each function, with the types of its signature. |
+
+`DateTime.UtcNow` and `Guid.NewGuid()` follow the rules of a trigger body, and so does the position of
+`await`. One rule is stricter than in a trigger: each call of `ExecuteAsync` and `QueryAsync` must have its
+`await` in the same expression. `CREATE PROCEDURE` refuses a body that drops the task or keeps it in a
+variable (`CADB0839`). The `CALL` ends when the body ends, so a statement that nobody waits for could use the
+transaction after that. The session accepts
+`SELECT`, `INSERT`, `UPDATE` and `DELETE`. A body cannot `CALL` another procedure, execute DDL, or
+commit. Its SQL is part of the transaction of the `CALL` (see [The SQL session](#the-sql-session)).
+
+**Who can call it.** The owner of the procedure, superusers, and users with the `EXECUTE` privilege. Another
+user gets `CADB0517`. The owner or a superuser gives the privilege:
+
+```sql
+GRANT EXECUTE ON PROCEDURE transfer TO teller;
+GRANT EXECUTE ON PROCEDURE transfer TO PUBLIC;   -- every user
+```
+
+The body then changes the tables with the owner's rights, and the caller needs no grant on them. Grant a
+procedure only when its body limits what a caller can do. The owner also needs `EXECUTE` on the inline
+functions that the body calls. See
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
+
+**Rights.** The SQL of the body is executed with the rights of the procedure's owner, for all callers.
+The author of an inline procedure is not always a superuser. If the caller's rights were used, a `CALL`
+by a superuser would execute the author's SQL with superuser rights.
+
+- `current_user()` in the SQL of the body returns the owner.
+- The server reads the owner's grants at each `CALL`. A `GRANT` or a `REVOKE` takes effect at the next one.
+- When the owner is dropped, the `CALL` returns `CADB0852`, also for a superuser and also when a new user
+  has the old name. A superuser gives the procedure a new owner with `ALTER PROCEDURE … OWNER TO`.
+- A procedure that was created while authentication was off has no owner. After authentication is turned
+  on, only a superuser or a user with `EXECUTE` can call it, and each statement that its body sends through `Sql` returns
+  `CADB0852` until a superuser gives it an owner.
+- In a new branch, the owner has no grant until one is given.
+
+`CREATE OR REPLACE PROCEDURE`, `DROP PROCEDURE` and `ALTER PROCEDURE` need the owner or a superuser.
+**`OWNER TO` another user needs a superuser.** The body then has that user's rights. Without this rule, an
+author could give a body to a superuser and wait until a superuser calls it. A replace by a superuser does
+not change the owner.
+
+**Budgets.** One `CALL` has the time, memory and array budgets of one function call, and a `CALL` over a
+budget returns `CADB0840`. The time and the memory of the statements that the body sends are not part of
+the budget. `statement_timeout_ms` covers the complete `CALL`, its SQL included. All writes of a stopped
+`CALL` are discarded.
+
+**Errors.** A body that does not compile is refused at `CREATE PROCEDURE` with `CADB0838`, and a body that
+uses something not allowed is refused with `CADB0839`. A `throw` in the body fails the `CALL` with
+`CADB0822` and the exception's message. If the body catches the error of its SQL and returns, the `CALL`
+fails anyway (`CADB0823`). This includes a SQL text that does not parse and a statement that the session
+refuses. With `inline_procedures_enabled` off, `CREATE PROCEDURE` is refused with
+`CADB0841`; existing procedures can be called as before. `CREATE [OR REPLACE] PROCEDURE` counts against the
+same rate as `CREATE FUNCTION` (see [Compile rate](#compile-rate)).
+
+**Functions that a body calls.** `DROP FUNCTION`, and a `CREATE OR REPLACE FUNCTION` that changes the
+types, are refused with `CADB0844` while the body of a procedure calls the function. A call in C# counts, and
+a call in the SQL of the body counts too. `CREATE PROCEDURE` finds the names and stores them with the
+procedure.
+
+- In C#, the check works on the text of the body, as it does for a trigger: a local variable with the name of
+  a function that exists also counts. A parameter with that name does not.
+- In SQL, the function can be created after the procedure. The server binds the SQL when the `CALL` executes
+  it. A function or an aggregate of an extension, and a table function, count as well: `DROP EXTENSION` is
+  refused while the SQL of a procedure calls one (see
+  [Installing an extension in a database](#installing-an-extension-in-a-database)).
+
+A replace that changes only the body of the function takes effect at the next `CALL`. A `CALL` uses one
+version of the procedure and of the functions that it calls in C#, also when a transaction that changes both
+commits at the same time.
+
+**Listing.** `SHOW PROCEDURES` lists the procedures that `CALL` can execute in the current database, in
+both forms: `name`, `arguments`, `form` (`csharp` or `extension`), `extension`, `owner`, `generation`,
+`source_sha256`, `rule_revision`, `created_at` and `state`. For a procedure of an extension only `name`,
+`form` and `extension` have a value. The state is per node, as for
+[a function](#in-a-cluster). `SHOW CREATE PROCEDURE name` gives the statement that creates an inline
+procedure again. For a procedure of an extension it returns an error that names the extension. Both need
+`SELECT` or `CREATE` on the database.
+
+**In a cluster** a procedure has the rules of [a function](#in-a-cluster). The DDL is executed on the
+schema leader, the schema log carries the source text, and each node compiles the body at its first `CALL`.
 
 ### The SQL session
 
@@ -656,9 +811,14 @@ code.
 - `ExecuteAsync` takes an `INSERT`, `UPDATE` or `DELETE` and returns the number of changed rows.
   `QueryAsync` takes a `SELECT` and returns copies of the rows. You can use the copies after the
   call.
+- `QueryAsync` keeps the complete result in memory. A result over `max_buffered_result_rows` or
+  `max_buffered_result_bytes` returns `CADB0556`, as it does for a buffered response (see
+  [request-resource-limits.md](request-resource-limits.md)). The limit is for one query. Add a `WHERE` clause
+  or `LIMIT` to read less.
 - DDL and transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`) are refused with `CADB0820`.
 - The SQL is executed **with the privileges of the user** whose statement fired the trigger or called
-  the procedure. An [inline trigger](#triggers-in-c) is different: its SQL uses its owner's rights.
+  the procedure. An [inline trigger](#triggers-in-c) and an [inline procedure](#procedures-in-c) are
+  different: their SQL uses the owner's rights.
   This means that all users who write a table with a DLL trigger that writes to an audit table need
   `INSERT` on that audit table. Give them `INSERT` only. Do not give `ALL PRIVILEGES`: a user who can
   also `UPDATE` or `DELETE` the audit table can change its history. If the writers must not have even
@@ -672,7 +832,8 @@ code.
 - **An error from the session ends the calling statement, even if your code catches it.** A failed
   statement in a transaction aborts the transaction, as in PostgreSQL (see
   `transactions-locking-and-isolation.md`, §9.4). That rule covers the session's SQL too: the session
-  marks the transaction on each failure of its SQL. This means that a trigger or procedure that
+  marks the transaction on each failure of its SQL. A text that does not parse and a statement that the
+  session refuses (`CADB0820`) are failures too. This means that a trigger or procedure that
   catches the error and returns fails its statement with `CADB0823` anyway. Later statements on the
   transaction are refused, and its commit rolls it back with `CADB0824`.
 - Byte arrays are copied in both directions. Changing an array that `GetBytes`, a function argument
@@ -703,6 +864,10 @@ nodes of a cluster change at the same schema version, and the change survives a 
 mode the statements are executed on the database's schema leader, the same as trigger DDL. Only a
 superuser may run them.
 
+After `CREATE EXTENSION`, every user can call the functions of the extension, and only superusers can `CALL`
+its procedures. `GRANT` and `REVOKE EXECUTE ON EXTENSION` change both; see
+[EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
+
 - **The IF forms.** `CREATE EXTENSION IF NOT EXISTS` is a no-op when the extension is installed. It
   does not change the installed version, even when it names another version; use
   `ALTER EXTENSION ... UPDATE` for that. When the extension is not installed, it acts as
@@ -721,8 +886,9 @@ superuser may run them.
   `Requires` list is not installed. `DROP EXTENSION` is not allowed while another installed extension
   requires this one.
 - **Dependencies.** `DROP EXTENSION` returns `CADB0833` while a column default, a CHECK constraint, a
-  view, a materialized view or a trigger uses one of the extension's members (a view or a
-  materialized view can also call its aggregates and table functions). The error lists those objects.
+  view, a materialized view, a trigger or the SQL of an [inline procedure](#procedures-in-c) uses one of the
+  extension's members (a view, a materialized view and a procedure can also call its aggregates and table
+  functions). The error lists those objects.
   Drop them first; there is no `CASCADE`. `ALTER EXTENSION ... UPDATE` is refused the same way when
   the target version does not define a member that such an object uses.
 - **Triggers follow the extension.** A trigger names its extension. The version and the hash are
@@ -932,7 +1098,7 @@ SHOW CREATE FUNCTION name
 - **`CREATE OR REPLACE`** leaves the function's owner and the objects that call it in place. It
   returns `CADB0844` in two cases.
   - the parameter types or the result type change, while a view, a materialized view, a CHECK
-    constraint or the body of an inline trigger calls the function;
+    constraint or the body of an inline trigger or procedure calls the function;
   - the body, a parameter name or the NULL rule changes, while a CHECK constraint calls the
     function.
 
@@ -943,7 +1109,7 @@ SHOW CREATE FUNCTION name
   rows against the new body. A replace with the same text is not a change and passes. Views and
   materialized views see a new body at their next evaluation.
 - **`DROP FUNCTION`** returns an error while a view, a materialized view, a CHECK constraint or the body of
-  an inline trigger calls the function (`CADB0844`). A column default is not in that list. An inline
+  an inline trigger or procedure calls the function (`CADB0844`). A column default is not in that list. An inline
   function is deterministic. This means that the default is computed once when the table is
   created, and the table stores that value.
 
@@ -1040,7 +1206,7 @@ system then does not have to stop the process.
 
 The limits of the compiler are `inline_function_source_limit_bytes` (64 KiB for one body),
 `inline_function_compile_timeout_ms` (10 s), `inline_function_compile_concurrency` (2 compiles at a
-time on a node) and `max_inline_functions_per_database` (256). A body may be nested at most 128
+time on a node) and `max_inline_functions_per_database` (256 functions, and as many procedures). A body may be nested at most 128
 levels deep. A compile that goes over a limit fails its statement. A compile that waited too long for
 a slot, or that stopped at its time limit, is tried again after 30 seconds. A compile that does not
 stop within 2 seconds after its time limit is kept as a failure on that node: each statement that
@@ -1061,9 +1227,9 @@ source hash. This means that a body that finds a new way to be slow can occupy a
 
 These limits bound one compile. `max_inline_definitions_per_user_per_minute` (60) bounds how often one
 user starts them. It counts the statements that compile C# on the node that executes them:
-`CREATE FUNCTION`, `CREATE OR REPLACE FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp`. Each of
-them compiles the body there. Each node then compiles a new or replaced function or trigger again
-at its next call or fire. Without this limit, a loop of `CREATE OR REPLACE FUNCTION`, or of
+`CREATE [OR REPLACE] FUNCTION`, `CREATE [OR REPLACE] PROCEDURE` and `CREATE TRIGGER ... LANGUAGE csharp`.
+Each of them compiles the body there. Each node then compiles a new or replaced function, procedure or
+trigger again at its next call or fire. Without this limit, a loop of `CREATE OR REPLACE FUNCTION`, or of
 `DROP FUNCTION` and `CREATE FUNCTION`, would occupy the compile slots of all nodes and change the
 schema for as long as the loop continued.
 
@@ -1073,7 +1239,7 @@ schema for as long as the loop continued.
 - A statement counts when it reaches the compile, whether or not the body compiles: a body that
   returns `CADB0838` used the same compile. A statement refused before the compile, for a missing
   privilege, a name that is taken or a type that is not accepted, does not count.
-- Functions and triggers share one count. Alternating them does not double the rate.
+- Functions, procedures and triggers share one count. Alternating them does not increase the rate.
 - Superusers are not limited, and with authentication off nobody is: a superuser, and with
   authentication off any client, can already drop the database. Load a dump with many functions as
   a superuser, or raise the setting while it loads.
@@ -1111,12 +1277,16 @@ build, with the same globalization mode (the server image uses the invariant mod
   `ALTER FUNCTION ... OWNER TO` need the owner or a superuser. A replace changes the meaning of
   each view and CHECK that calls the function. This means that a grant is not enough. When the owner's account is
   dropped, only a superuser can change the function.
-- A function does not run with its owner's rights. It reads no table and no setting. This means that
-  any user who can run a statement can call a function in it.
+- A function does not run with its owner's rights. It reads no table and no setting. For this reason, any
+  user who can run a statement can call a function in it by default. To limit a function, its owner or a
+  superuser runs `REVOKE EXECUTE ON FUNCTION name FROM PUBLIC`, and then grants `EXECUTE` to users; see
+  [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
+- `EXECUTE` does not hide the body. A user with `SELECT` on the database can read it with
+  `SHOW CREATE FUNCTION`.
 - `SHOW FUNCTIONS` and `SHOW CREATE FUNCTION` need `SELECT` or `CREATE` on the database.
-- **Do not put a secret in a body.** The source text of a function or of an inline trigger is
-  stored in the schema and written to the logical dump. `SHOW CREATE FUNCTION` and
-  `SHOW CREATE TRIGGER` show it to all users with `SELECT` on the database. A key, a salt or a password in a body
+- **Do not put a secret in a body.** The source text of an inline function, trigger or procedure is
+  stored in the schema and written to the logical dump. `SHOW CREATE FUNCTION`, `SHOW CREATE TRIGGER` and
+  `SHOW CREATE PROCEDURE` show it to all users with `SELECT` on the database. A key, a salt or a password in a body
   is visible to all of them.
 
 ### In a cluster
@@ -1237,7 +1407,7 @@ and its members at startup.
 | `CADB0818` | A trigger threw; the writes of the statement are discarded (HTTP 400) |
 | `CADB0819` | Triggers and procedures nested more than 16 levels (HTTP 400) |
 | `CADB0820` | The SQL session refused a statement that is not SELECT, INSERT, UPDATE or DELETE (HTTP 400) |
-| `CADB0821` | `CALL` named a procedure that no installed extension defines (HTTP 404) |
+| `CADB0821` | `CALL`, `DROP PROCEDURE`, `ALTER PROCEDURE` or `SHOW CREATE PROCEDURE` named a procedure the database does not have: no `CREATE PROCEDURE` and no installed extension defined it (HTTP 404) |
 | `CADB0822` | A procedure threw; everything the `CALL` wrote rolls back (HTTP 400) |
 | `CADB0823` | A trigger or procedure caught an error from its own SQL and returned; the statement fails (HTTP 400) |
 | `CADB0824` | A commit of a transaction in which an extension's SQL failed; roll it back (HTTP 409) |
@@ -1253,13 +1423,15 @@ and its members at startup.
 | `CADB0834` | The database installed an extension build that this node does not load (HTTP 503) |
 | `CADB0835` | A live node does not load the target build of `CREATE` or `ALTER EXTENSION` (HTTP 409) |
 | `CADB0836` | A typed trigger's row class does not fit the table; the message lists all problems (HTTP 400) |
-| `CADB0838` | The body of an inline function does not compile, or the compile ran out of time; the message lists the compiler's errors (HTTP 400) |
-| `CADB0839` | The body or the signature of an inline function uses something an inline function may not use; the message lists all findings (HTTP 400) |
-| `CADB0840` | A call of an inline function went over its time, memory, array or stack budget (HTTP 400) |
-| `CADB0841` | `CREATE FUNCTION` while `inline_functions_enabled` is off, `CREATE TRIGGER ... LANGUAGE csharp` while `inline_triggers_enabled` is off, or either on a build with no compiler (HTTP 400) |
-| `CADB0842` | The function exists, or another function, aggregate, table function or extension member has the name (HTTP 409) |
+| `CADB0838` | The body of an inline function, trigger or procedure does not compile, or the compile ran out of time; the message lists the compiler's errors (HTTP 400) |
+| `CADB0839` | The body or the signature of an inline function, trigger or procedure uses something that is not allowed there; the message lists all findings (HTTP 400) |
+| `CADB0840` | A call of an inline function or procedure, or a fire of an inline trigger, went over its time, memory, array or stack budget (HTTP 400) |
+| `CADB0841` | `CREATE FUNCTION` while `inline_functions_enabled` is off, `CREATE TRIGGER ... LANGUAGE csharp` while `inline_triggers_enabled` is off, `CREATE PROCEDURE` while `inline_procedures_enabled` is off, or any of them on a build with no compiler (HTTP 400) |
+| `CADB0842` | The function exists, or another function, procedure, aggregate, table function or extension member has the name (HTTP 409) |
 | `CADB0843` | `DROP FUNCTION`, `ALTER FUNCTION` or `SHOW CREATE FUNCTION` named a function the database does not have (HTTP 404) |
-| `CADB0844` | A view, a materialized view, a CHECK constraint or an inline trigger body calls the function, or a CHECK constraint calls a function whose body a replace changes; the message lists them (HTTP 409) |
-| `CADB0845` | This node could not compile an inline function that a statement called, or an inline trigger that a statement fired (HTTP 503) |
+| `CADB0844` | A view, a materialized view, a CHECK constraint, or the body of an inline trigger or procedure calls the function, or a CHECK constraint calls a function whose body a replace changes; the message lists them (HTTP 409) |
+| `CADB0845` | This node could not compile an inline function or procedure that a statement called, or an inline trigger that a statement fired (HTTP 503) |
 | `CADB0846` | An inline trigger runs its SQL as its owner, and the owner no longer exists, or the trigger has no owner because it was created while authentication was off (HTTP 403) |
-| `CADB0848` | A user ran more `CREATE [OR REPLACE] FUNCTION` and `CREATE TRIGGER ... LANGUAGE csharp` statements than `max_inline_definitions_per_user_per_minute` allows; the message says when the next one can run (HTTP 429) |
+| `CADB0848` | A user ran more `CREATE [OR REPLACE] FUNCTION`, `CREATE [OR REPLACE] PROCEDURE` and `CREATE TRIGGER ... LANGUAGE csharp` statements than `max_inline_definitions_per_user_per_minute` allows; the message says when the next one can run (HTTP 429) |
+| `CADB0851` | The procedure exists, or a function, an aggregate, a table function or an extension member has the name (HTTP 409) |
+| `CADB0852` | An inline procedure runs its SQL as its owner, and the owner no longer exists, or the procedure has no owner because it was created while authentication was off (HTTP 403) |

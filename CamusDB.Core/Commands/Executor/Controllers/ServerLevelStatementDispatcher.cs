@@ -215,7 +215,8 @@ internal sealed class ServerLevelStatementDispatcher
                 }
 
             // User and grant administration lives in the shared _system/auth keyspace and opens no
-            // database of its own (a table-scoped GRANT opens its target database itself, inside Grant).
+            // database of its own (a GRANT on a table or a routine opens its target database itself,
+            // inside Grant).
             case NodeType.CreateUser:
             case NodeType.CreateUserIfNotExists:
                 await userAdmin.CreateUser(sqlExecutor.CreateCreateUserTicket(ticket, ast)).ConfigureAwait(false);
@@ -233,7 +234,18 @@ internal sealed class ServerLevelStatementDispatcher
             case NodeType.Grant:
             case NodeType.Revoke:
                 {
-                    ExecuteDDLSQLResult granted = await userAdmin.Grant(sqlExecutor.CreateGrantTicket(ast)).ConfigureAwait(false);
+                    GrantTicket grant = sqlExecutor.CreateGrantTicket(ast, ticket.DatabaseName, ticket.Principal) with
+                    {
+                        Transaction = ticket.TxnState is { IsSessionOwned: true } tx ? tx : null,
+                    };
+
+                    // A change for PUBLIC is a part of the transaction: a SET TRANSACTION after it is not the
+                    // first statement. Both the DDL and the no-rows entry points come here, and return before
+                    // their own marker. A grant to a user commits apart from the transaction.
+                    if (grant.ToPublic && grant.Transaction is { } joined)
+                        joined.MarkStatementExecuted();
+
+                    ExecuteDDLSQLResult granted = await userAdmin.Grant(grant).ConfigureAwait(false);
                     return ServerLevelOutcome.Succeeded(granted.Warning);
                 }
 
