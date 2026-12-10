@@ -22,6 +22,7 @@ using CamusDB.App.Models;
 using CamusDB.App.Services;
 using CamusDB.Core.Transactions;
 using CamusDB.Tests.CommandsExecutor;
+using CamusDB.Tests.Diagnostics;
 
 namespace CamusDB.Tests.Dashboard;
 
@@ -60,7 +61,8 @@ public class TestDashboardEndpoints : BaseTest
             options,
             TestNode!,
             gauge ?? new ForegroundRequestGauge(),
-            new PreparedStatementRegistry(options))
+            new PreparedStatementRegistry(options),
+            NodeStatsTestFactory.Create(executor, TestNode!))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };
@@ -313,6 +315,53 @@ public class TestDashboardEndpoints : BaseTest
     }
 
     /// <summary>
+    /// A caller who may not see a database must not be able to load it. The refusal is the answer of a
+    /// name that does not exist, and the database stays out of memory. A caller with a grant still gets
+    /// the list, and that request opens the database.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task TableDrillDownRefusesBeforeTheDatabaseOpens()
+    {
+        CamusDBOptions guarded = Options with { AuthenticationEnabled = true };
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase(guarded);
+
+        await executor.CloseDatabase(new CloseDatabaseTicket(dbname));
+        Assert.IsFalse(executor.IsDatabaseResident(database.Id), "closed before the request");
+
+        DashboardController As(Principal principal)
+        {
+            DashboardController controller = CreateController(executor, guarded);
+            controller.HttpContext.Items["camus.principal"] = principal;
+            return controller;
+        }
+
+        Principal stranger = new("dash_stranger", isSuperuser: false, grants: []);
+
+        foreach (string name in new[] { dbname, "no_such_database" })
+        {
+            JsonResult hidden = (JsonResult)await As(stranger).GetTables(name);
+            Assert.AreEqual(StatusCodes.Status404NotFound, hidden.StatusCode, name);
+            Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, ((DashboardFailureResponse)hidden.Value!).Code, name);
+        }
+
+        Assert.IsFalse(executor.IsDatabaseResident(database.Id), "a refused request must not load the database");
+
+        Principal reader = new("dash_reader", isSuperuser: false, grants:
+        [
+            new GrantRecord
+            {
+                User = "dash_reader",
+                Scope = new GrantScope { Kind = GrantScopeKind.Database, DatabaseId = database.Id },
+                Privileges = Privilege.Select,
+            },
+        ]);
+
+        Assert.AreEqual(dbname, Payload<DashboardTablesResponse>(await As(reader).GetTables(dbname)).Database);
+        Assert.IsTrue(executor.IsDatabaseResident(database.Id), "a granted request opens it");
+    }
+
+    /// <summary>
     /// A polling page must leave no trace. This drives every timer-driven endpoint and then asserts
     /// the two signals that would reveal one: the foreground gauge that makes auto-analyze back off,
     /// and the coordinator that tracks open transactions.
@@ -330,6 +379,11 @@ public class TestDashboardEndpoints : BaseTest
         for (int round = 0; round < 3; round++)
         {
             await controller.GetSummary();
+            await controller.GetNodeStats();
+            await controller.GetStatementStats();
+            await controller.GetPartitions();
+            await controller.GetActivity();
+            await controller.GetConnections();
             await controller.GetMetrics();
             await controller.GetDatabases();
             await controller.GetConfig();
@@ -426,10 +480,15 @@ public class TestDashboardEndpoints : BaseTest
         DashboardController controller = CreateController(executor, off);
 
         Assert.IsInstanceOf<NotFoundResult>(await controller.GetSummary());
+        Assert.IsInstanceOf<NotFoundResult>(await controller.GetNodeStats());
+        Assert.IsInstanceOf<NotFoundResult>(await controller.GetStatementStats());
+        Assert.IsInstanceOf<NotFoundResult>(await controller.GetPartitions());
+        Assert.IsInstanceOf<NotFoundResult>(await controller.GetConnections());
         Assert.IsInstanceOf<NotFoundResult>(await controller.GetMetrics());
         Assert.IsInstanceOf<NotFoundResult>(await controller.GetDatabases());
         Assert.IsInstanceOf<NotFoundResult>(await controller.GetConfig());
         Assert.IsInstanceOf<NotFoundResult>(await controller.GetTables(dbname));
+        Assert.IsInstanceOf<NotFoundResult>(await controller.GetIndexUsage(dbname));
     }
 
     /// <summary>
@@ -441,13 +500,19 @@ public class TestDashboardEndpoints : BaseTest
     public async Task NetworkCallerIsRefusedWhenAuthenticationIsOff()
     {
         CamusDBOptions anonymous = Options with { AuthenticationEnabled = false };
-        (string _, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase(anonymous);
+        (string dbname, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase(anonymous);
 
         DashboardController remote = CreateController(executor, anonymous, IPAddress.Parse("192.168.10.8"));
         JsonResult refused = (JsonResult)await remote.GetSummary();
 
         Assert.AreEqual(CamusDBErrorCodes.GetHttpStatus(CamusDBErrorCodes.InsufficientPrivilege), refused.StatusCode);
         Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ((DashboardFailureResponse)refused.Value!).Code);
+
+        foreach (IActionResult result in new[] { await remote.GetNodeStats(), await remote.GetStatementStats(), await remote.GetIndexUsage(dbname), await remote.GetPartitions(), await remote.GetConnections() })
+        {
+            Assert.AreEqual(StatusCodes.Status403Forbidden, ((JsonResult)result).StatusCode);
+            Assert.IsInstanceOf<DashboardFailureResponse>(((JsonResult)result).Value);
+        }
 
         // The same engine serves loopback.
         DashboardController local = CreateController(executor, anonymous, IPAddress.Loopback);
@@ -471,13 +536,18 @@ public class TestDashboardEndpoints : BaseTest
         foreach ((string name, IActionResult result) in new (string, IActionResult)[]
         {
             ("summary", await rebound.GetSummary()),
+            ("node stats", await rebound.GetNodeStats()),
+            ("statement stats", await rebound.GetStatementStats()),
             ("metrics", await rebound.GetMetrics()),
             ("databases", await rebound.GetDatabases()),
             ("tables", await rebound.GetTables(dbname)),
+            ("index usage", await rebound.GetIndexUsage(dbname)),
             ("config", await rebound.GetConfig()),
             ("slow queries", await rebound.GetSlowQueries()),
             ("cluster", await rebound.GetCluster()),
+            ("partitions", await rebound.GetPartitions()),
             ("activity", await rebound.GetActivity(null)),
+            ("connections", await rebound.GetConnections()),
         })
         {
             JsonResult refused = (JsonResult)result;

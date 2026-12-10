@@ -28,7 +28,7 @@ them with `SET CLUSTER SETTING`, and the change applies to the next request. A r
 | `max_open_explicit_transactions` | `10000` | Explicit transactions open at one time on this node | CADB0558, HTTP 503 |
 | `max_client_connections` | `10000` | Client connections open at one time on this node | The connection is closed |
 | `max_databases` | `10000` | Databases in the registry | CADB0408, HTTP 400 |
-| `cluster_activity_max_concurrent_fan_outs` | `8` | `SHOW CLUSTER QUERIES` / `CONNECTIONS` running at one time | CADB0558, HTTP 503 |
+| `cluster_activity_max_concurrent_fan_outs` | `8` | `SHOW CLUSTER QUERIES` / `CONNECTIONS` / `TRANSACTIONS` / `INDEX USAGE` running at one time, and the dashboard's reads of the cluster | CADB0558, HTTP 503 |
 
 ## Recursive queries
 

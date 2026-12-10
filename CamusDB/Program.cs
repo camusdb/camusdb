@@ -402,8 +402,8 @@ if (config.IsClusterMode)
             services.GetRequiredService<CamusDB.Core.Config.PeerEndpointResolver>(),
             camusOptions.NodeSecret));
 
-    // Activity channel: SHOW CLUSTER QUERIES / CONNECTIONS ask every peer for its own rows, and a
-    // CANCEL QUERY for a peer's statement goes to that peer.
+    // Activity channel: the SHOW CLUSTER forms and the dashboard ask every peer for its own rows,
+    // index counters and node stats, and a CANCEL QUERY for a peer's statement goes to that peer.
     builder.Services.AddSingleton<CamusDB.Core.Diagnostics.IClusterActivityTransport>(services =>
         new CamusDB.Core.Diagnostics.HttpClusterActivityTransport(
             new HttpClient(),
@@ -578,9 +578,10 @@ builder.Services.AddHostedService<ExpiredSessionReaper>();
 // handle has no such event, so an idle timeout is what keeps abandoned ones from accumulating.
 builder.Services.AddHostedService<PreparedStatementReaper>();
 
-// Node stats (GetNodeStats, GET /v1/admin/stats): the sampler measures CPU, load, host memory and the
-// engine's on-disk size on a background tick, and the collector answers from that plus the engine's
-// shared data-volume monitor, so a call never probes more than the write gate already does.
+// Node stats (GetNodeStats, GET /v1/admin/stats, the dashboard's Overview): the sampler measures CPU,
+// load, host memory and the engine's on-disk size on a background tick, and the collector answers from
+// that plus the engine's shared data-volume monitor, so a call never probes more than the write gate
+// already does.
 builder.Services.AddSingleton<CamusDB.Core.Diagnostics.NodeResourceSampler>(services =>
     new CamusDB.Core.Diagnostics.NodeResourceSampler(
         CamusDB.Core.Diagnostics.NodeStoragePaths.From(camusOptions, services.GetRequiredService<EmbeddedKahuna>().Options),

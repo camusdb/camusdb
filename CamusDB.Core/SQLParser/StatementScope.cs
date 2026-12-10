@@ -192,7 +192,7 @@ public static class StatementScope
         NodeType.ShowFunctions or NodeType.ShowCreateFunction or
         NodeType.ShowProcedures or NodeType.ShowCreateProcedure or
         NodeType.ShowTriggers or NodeType.ShowCreateTrigger or
-        NodeType.ShowOrphanTables or NodeType.ShowIndexUsage ||
+        NodeType.ShowOrphanTables or NodeType.ShowIndexUsage or NodeType.ShowClusterIndexUsage ||
 
         IsServerLevelQuery(nodeType);
 

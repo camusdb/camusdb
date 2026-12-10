@@ -24,26 +24,44 @@ The page has a top bar, a sidebar of views, and the open view.
 
 | View | Content | Refresh |
 | --- | --- | --- |
-| Overview | The node band (endpoint, role, readiness, cluster mode, authentication, version, uptime, data directory, and the load strip), then tiles for open transactions, running statements, cluster status and the newest slow queries | 5 s (activity), 15 s (slow queries) |
-| Activity | Open transactions and running statements, with cancel and kill | 5 s on this node; on demand for the cluster |
+| Overview | The node band (endpoint, role, readiness, cluster mode, authentication, version, uptime, data directory, and the load strip), then tiles for open transactions, running statements, cluster status, node resources (disk, CPU, memory) and the newest slow queries | 5 s (activity, node resources), 15 s (slow queries) |
+| Activity | Open transactions and running statements, with cancel and kill, and the open client connections | 5 s on this node; on demand for the cluster |
 | Slow queries | The newest statements over the slow-query threshold | 15 s |
+| Top statements | The statements that used the most time in total, with calls, mean time, rows read, errors, and marks for full scans, spills and plan changes | 15 s |
 | Metrics | A curated slice of the node's instruments, with rates | 5 s |
-| Cluster | The committed membership roster | 10 s |
+| Cluster | Two tabs: the committed membership roster with the disk, CPU and memory of each member, and the Raft partitions with their leader, load and follower lag | 10 s, the open tab only; disk, CPU and memory when the Members tab opens and on Refresh |
 | Databases | The registry, and the relations of the selected database | 30 s; relations on selection |
+| Indexes | Reads and writes of each index of one selected database, on this node or on every node, with a mark on an index that only takes writes | on selection and on Refresh |
 | Backups | The backups this node lists | 60 s |
 | Settings | The resolved settings, and the live cluster-settings overlay | once |
 
 The top bar refreshes every `dashboard_refresh_seconds` (2 s by default) whatever view is open.
 
+### One node or the cluster
+
+A view shows the node that serves the page unless this table says otherwise.
+
+| What | Covers the cluster |
+| --- | --- |
+| Activity: Transactions, Statements, Connections | With the Cluster scope |
+| Indexes | With the Cluster scope |
+| Cluster, Members tab: disk, CPU and memory | Always: each member answers for itself |
+| Cluster, Members tab: the roster | Always: it is the committed membership |
+| Databases | Always for the registry. The Memory column is this node's. |
+| Cluster, Partitions tab | Every partition is listed, but the follower lag is known only for the ones this node leads |
+| Overview, Slow queries, Top statements, Metrics | No. Open the dashboard on each node. |
+
+A read that asks the other nodes runs on demand, and never on a timer.
+
 ### Parts of a list view
 
 Every view with a list has the same parts, in this order.
 
-1. **Header.** The view's title and its controls (on Activity, the This node / Cluster switch).
+1. **Header.** The view's title and its controls (on Activity and Indexes, the This node / Cluster switch).
 2. **Summary line.** The count of rows, when they were read ("Captured 3 s ago"), and a search box.
    When a refresh fails, the time turns amber ("Not refreshing · last reading 40 s ago") and the
    rows stay as they were. The search filters the rows already loaded and sends no request.
-3. **Tabs**, where a view has two lists.
+3. **Tabs**, where a view has more than one list.
 4. **Table.** Select a column header to sort by it; select it again to reverse the order. Values
    that refresh are monospaced. An empty value is a dash.
 5. **Detail drawer.** Select a row to open its details beside the table (over the view on a narrow
@@ -67,15 +85,17 @@ labels a screen reader announces.
 
 ### Polling
 
-Only the open view polls, plus the top bar. Leaving a view stops its timers. A browser tab in the
+Only the open view polls, plus the top bar. Leaving a view stops its timers. The Indexes view has no
+timer, and no timer asks the peers for anything. A browser tab in the
 background polls nothing. A view the session may not read (a 403) shows one line and stops asking,
 and the other views keep working.
 
 ## Activity
 
-The Activity view lists what this node, or the whole cluster, runs now. It reads
-`SHOW [CLUSTER] TRANSACTIONS` and `SHOW [CLUSTER] QUERIES` through the engine, so the rows, their
-privilege filter and the masking of credentials in SQL text are the statements' own. See
+The Activity view lists what this node, or the whole cluster, runs now, and which clients are
+connected. It reads `SHOW [CLUSTER] TRANSACTIONS`, `SHOW [CLUSTER] QUERIES` and
+`SHOW [CLUSTER] CONNECTIONS` through the engine, so the rows, their privilege filter and the masking
+of credentials in SQL text are the statements' own. See
 [Running queries, connections and transactions](query-activity.md) for every column.
 
 ### Transactions
@@ -106,19 +126,51 @@ time, the rows returned so far, the kind, the user, the database and the SQL. It
 time, longest first. The dashboard's own refreshes are not listed.
 
 The drawer shows every column, the statement's transaction (a link to its row on the Transactions
-tab when it is an open explicit transaction) and the full SQL.
+tab when it is an open explicit transaction), its connection (a link to the Connections tab) and the
+full SQL.
 
-With `query_activity_enabled` off the tab says the list is switched off. Open transactions are
-still listed.
+With `query_activity_enabled` off the tab says the list is switched off. Open transactions and
+connections are still listed.
+
+### Connections
+
+One row per open connection to the HTTP, HTTPS and gRPC client ports: the client address, the node
+(cluster scope only), the idle time, the active statements, the age, the user of the last statement,
+the requests, the protocol and the open streams. Connections that run statements come first, then
+the longest idle. An application that leaves connections open shows as many rows with one address and
+long idle times.
+
+- **This page.** The mark names the connection that carried the last reading of the list. A browser can
+  hold several connections to the node, and the others have no mark. The statement that reads the
+  list is not counted as active.
+- **Node-to-node connections.** Other nodes call this node on the same HTTP port. Those rows are
+  hidden, and they are not in the tab's count. The button under the table says how many there are and
+  shows them, with a Kind column.
+- **200 rows.** The list holds at most 200 rows, clients before node-to-node connections. A line under
+  the table says how many are missing. The counts cover all connections.
+
+The drawer shows every column and the connection's running statements, each with a link to its row on
+the Statements tab.
+
+With `query_activity_enabled` off the connections are still listed, but their running statements are
+not known. The Active statements column shows a dash, and Idle includes the time a statement runs.
+
+The list is read only while its tab is open, and the tab shows its count only then.
+
+One gRPC client with one channel is one row, however many statements it runs at once. The tab has no
+action: closing a connection does not end a transaction in CamusDB. To end one, use the Transactions
+tab. Connections to the Raft port are not listed.
 
 ### This node and Cluster
 
 **This node** reads the node's own lists, makes no call to a peer, and refreshes every 5 seconds.
 
-**Cluster** asks every peer for both lists on each refresh, and each refresh takes one slot of
-`cluster_activity_max_concurrent_fan_outs`. Several open tabs on a timer could take the slots that an
-operator's own `SHOW CLUSTER …` needs, so cluster scope refreshes on demand: when you select it,
-after a cancel or a kill, and when you press Refresh. The header shows when it was fetched. If the
+**Cluster** asks every peer for the transactions and the statements on each refresh, and for the
+connections only while the Connections tab is open. The lists are read one after the other, and each
+read takes one slot of `cluster_activity_max_concurrent_fan_outs`. Several open tabs on a timer could
+take the slots that an operator's own `SHOW CLUSTER …` needs, so cluster scope refreshes on demand:
+when you select it, after a cancel or a kill, and when you press Refresh. The connections are also
+read when you first open their tab in this scope. The header shows when it was fetched. If the
 node refuses a refresh because too many cluster lists run at once (`CADB0558`), the rows stay and
 are marked stale.
 
@@ -194,6 +246,24 @@ ends a transaction runs `KILL TRANSACTION` over the SQL endpoints instead.
 The id is bound as a parameter (`CANCEL QUERY @id`, `KILL TRANSACTION @id`) and is never part of the
 SQL text. A missing id, or one longer than 64 characters, answers 400. Any other id that names no
 statement or transaction answers `CADB0551` or `CADB0566`, as it does over SQL.
+
+## Reading the node resources
+
+The Overview has one tile per disk volume, one for CPU and one for memory. They are the values of
+[node stats](node-stats.md) for this node, refreshed every 5 seconds. A separate Raft log volume has a tile
+of its own.
+
+- **Disk** shows the available space, the used share, the size of the engine's files and the write
+  watermark. **Writes are blocked** means that the data volume is below the watermark and that the node
+  refuses writes with `CADB0536`. **Low** means that less than four times the watermark is left.
+  **Nearly full** means that 90% of the volume is used.
+- **CPU** is the share of all processors that this process used, normally over the last minute. The load
+  averages below it are the host's.
+- **Memory** is the working set of the process against the memory of the host or the container, and the
+  managed heap against its limit.
+- **A dash** is a value that the node could not read. The reason is under it.
+
+For the same values of every member, open the [Members tab](#reading-the-members-tab).
 
 ## Reading the Memory column
 
@@ -291,31 +361,134 @@ has all of it. The view also says when older entries have been overwritten. This
 list is not mistaken for a complete history.
 
 Polling this view does not disturb what it shows. `SHOW SLOW QUERIES` is not itself recorded. The
-Activity view's `SHOW QUERIES` and `SHOW TRANSACTIONS` are recorded only when they cross the
-threshold, as any statement is.
+Activity view's `SHOW QUERIES`, `SHOW TRANSACTIONS` and `SHOW CONNECTIONS` are recorded only when they
+cross the threshold, as any statement is.
+
+## Reading the Top statements view
+
+The slow query log shows single statements over a threshold. This view shows the statements that use
+the most time in total, which can be statements that are fast each time. It reads
+[`SHOW STATEMENT STATS`](statement-stats.md), so statements that differ only in their literals are one
+row.
+
+- **Recording is off by default.** The view then says so. `SET CLUSTER SETTING
+  statement_stats_enabled = true` starts recording with the next statement. When recording is turned
+  off again, the totals stay and the view says that recording has stopped.
+- **Every value is a total since the statement was first seen on this node.** The share compares a row
+  with all the statements the node holds, including the ones that are not shown.
+- **The view shows 200 rows**, the ones with the highest total time, and counts the rest.
+- **A full table counts no new statement.** The view then shows how many executions were not counted.
+  The number comes from [`SHOW ENGINE STATS`](engine-stats.md), so it is absent when
+  `engine_metrics_enabled` is off.
+
+Polling this view does not change it, because the `SHOW` statements are not recorded.
+
+## Reading the Indexes view
+
+Select a database to list its indexes with what was counted for each. **This node** reads
+[`SHOW INDEX USAGE`](index-usage.md), the counts of the node that serves the page. **Cluster** reads
+[`SHOW CLUSTER INDEX USAGE`](index-usage.md#cluster-form) and adds up the counts of every node.
+
+- **The view reads on demand.** The read opens the database on this node, as reading its relations
+  does. It happens when you select a database, when you open a link that names one
+  (`#/indexes/shop`), when you change the scope, and when you press Refresh. The header shows the time of
+  the last read. Cluster scope opens the database on this node only.
+- **The order** is the indexes with the "no reads" mark first, then the rest, each by writes. The view
+  shows 200 rows and counts the rest.
+- **The "no reads since" mark** is on an index that took writes and served no statement read and no
+  constraint read since the time it names. A unique index and the primary key never have the mark,
+  because they enforce a constraint. An index whose name starts with `~` never has it, because it
+  belongs to the engine.
+- **In This node scope the counts are this node's.** An index with the mark can be in use through another
+  node. Select Cluster before you drop it.
+- **In Cluster scope the mark needs every node.** It is there only when every member of the cluster
+  answered, every one counts, and none of them read the index. The drawer lists what each node counted.
+  The time in the mark is the latest of the nodes' starting times, so every node counted from then on.
+- **A node that did not answer** is named under the table, with its error. The counts of the other nodes
+  stay, no index has the mark, and "Without reads" is unknown.
+- **Check that the time in the mark covers the whole workload**, including monthly jobs. A restart sets
+  the counts of a node to 0. A node that left the cluster took its counts with it.
+- **With `index_usage_enabled` off**, the earlier counts stay, the view says that counting is off and on
+  which node, and no index has the mark. After counting is turned on again, the reads made in between are
+  missing from the counts, and the mark does not show that.
+
+## Reading the Members tab
+
+The Members tab of the Cluster view lists the committed roster. The roster refreshes every 10 seconds and
+comes from this node.
+
+Available disk, CPU and memory come from each member itself, the values of
+[node stats](node-stats.md). This node asks every member for them when the tab opens and when you press
+Refresh resources. The time of that read is in the header, because the values can be older than the
+roster beside them.
+
+- **The Resources column** has the state of the disks: **writes blocked** when the data volume is below
+  its free-space watermark (`CADB0536`), **low** when less than four times the watermark is left,
+  **nearly full** when 90% of a volume is used, and **ok** otherwise. The drawer has the disks, the
+  engine files, the CPU, the memory, the uptime and the version of the member.
+- **A member that did not answer** says so in that column, and its drawer has the error. Its values are a
+  dash. The roster can still list it as a voter, because a node that is down stays a member.
+- **A dash beside a member that answered** is a value that its node could not read. The drawer has the
+  reason.
+- **CPU** is the share of all processors of that member that its process used, normally over the last
+  minute ([how it is measured](node-stats.md#cpu)).
+
+## Reading the Partitions tab
+
+The Partitions tab of the Cluster view lists the Raft partitions as this node sees them. It reads
+[`SHOW PARTITIONS`](show-partitions.md), whose page describes every value.
+
+- **The order** is the partitions with stalled followers first, then the largest follower lag. The tab
+  shows 200 rows and counts the rest.
+- **Follower lag is known only to a partition's leader.** The summary line says how many partitions this
+  node leads. For the others the lag is a dash, and the drawer says that the leader reports it. Open the
+  tab on every node to see the lag of the whole cluster.
+- **The lag leaves out a follower that has not answered the current leader.** When a node stops, the
+  partitions that it led get a new leader, and that leader does not count the stopped node. The lag of
+  those partitions stays low while the node is down. The partitions that the node only followed show
+  the growing lag.
+- **The tab has no limit for a lag that is too large.** A lag of 1 is usual, also on an idle cluster. A
+  lag that grows between refreshes is a follower that falls behind.
+- **A dimmed 0** in write rate, WAL queue or commit wait is on a partition that another node leads. The
+  value comes from the leader's load report, and 0 means idle or no report. Load reports are off by
+  default, so these columns are 0 on every node but the leader until they are turned on
+  ([how to turn them on](show-partitions.md#leader-columns)).
+- **An unknown leader** means that this node does not know it, as during an election.
+
+Marks in the State column: **follower stalled**, **awaiting placement**, **splitting** and **draining**.
 
 ## What a non-superuser sees
 
-Four views need a superuser. Three of them need one because the statements behind them do.
-[`MONITOR`](sql-authentication.md#4-granting-privileges) opens two of them, because it opens their statements.
+Six views need a superuser. Five of them need one because the statements behind them do.
+[`MONITOR`](sql-authentication.md#4-granting-privileges) opens five of them, because it opens their
+statements.
 
 | View | Statement | Opens with `MONITOR` |
 | --- | --- | --- |
 | **Metrics** | `SHOW ENGINE STATS` | Yes |
 | **Settings** | `SHOW VARIABLES` and `SHOW CLUSTER SETTINGS` | No: `SHOW CLUSTER SETTINGS` needs a superuser |
 | **Slow queries** | `SHOW SLOW QUERIES` | Yes, with the literals of other users shown as `?` |
+| **Top statements** | `SHOW STATEMENT STATS` | Yes, with the literals of other users shown as `?` |
+| **Indexes** | `SHOW [CLUSTER] INDEX USAGE` | Yes, in both scopes |
+| **Cluster** | The roster, `SHOW PARTITIONS`, and the node stats of every member | Yes |
 
 Those outputs describe the node's security posture, limits and workload volume. A per-database grant
-cannot scope this down. Also, the slow-query rows carry the literal SQL text of statements other
-users ran. This text can contain values from tables the reader is not granted access to. The fourth
+cannot scope this down. Also, the slow-query and top-statement rows carry the literal SQL text of statements other
+users ran. This text can contain values from tables the reader is not granted access to. The sixth
 view, **Cluster**, names each peer endpoint. This is the same kind of topology that `SHOW ENGINE STATS`
-is gated for. Its data comes from `/v1/dashboard/cluster`, which applies the same access rule as
-`/v1/cluster/membership`.
+is gated for. Its Members tab reads `/v1/dashboard/cluster`, which accepts a superuser or `MONITOR`, and
+its Partitions tab runs `SHOW PARTITIONS`, which has the same rule. The cluster admin route
+`/v1/cluster/membership` returns the same roster and still needs a superuser.
 
-Any other authenticated user sees those four views replaced by one line of explanation. The Activity
-view lists their own transactions and statements only, and the Databases view lists the databases
-that user may already reach. An account with `MONITOR` sees the views that it opens, every row of the
-Activity view, and every database.
+The **node resources** tiles on the Overview need a superuser or the `MONITOR` privilege
+(`GRANT MONITOR ON *.* TO <user>`), the rule of [node-stats.md](node-stats.md). Other users see one line
+in place of the tiles. The same values of the other members are on the Members tab, under the same rule.
+
+Any other authenticated user sees those six views replaced by one line of explanation. The Indexes view
+shows its line after a database is selected. The Activity view lists their own transactions, statements
+and connections only, and the Databases view lists the databases that user may already reach. An account
+with `MONITOR` sees the views that it opens, every row of the Activity view, and every database. It
+cancels and kills only its own statements and transactions.
 
 ## Settings
 
@@ -344,8 +517,11 @@ Both settings appear in `SHOW VARIABLES` and on the Settings view, like the othe
 
 **Almost every number is node-local.** The load counters describe this process. The metrics come
 from this process's instruments. Readiness and the stalled-partition warning describe this node's
-view. Even the cluster roster shows only the partitions this node leads. The Activity view's cluster
-scope is the one exception. Open the dashboard on each node for a picture of the fleet.
+view. [One node or the cluster](#one-node-or-the-cluster) lists what covers the cluster. For the rest,
+open the dashboard on each node.
+
+**The statement and index counts start at zero on a restart.** They are in memory. The Top statements and
+Indexes views show the time from which each row has been counted.
 
 **The Activity view does not show which transaction blocks which statement.** An idle transaction
 with writes is the usual cause, and the mark on its row says so, but the view cannot name the

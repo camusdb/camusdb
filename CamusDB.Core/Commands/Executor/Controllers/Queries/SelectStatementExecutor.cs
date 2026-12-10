@@ -1158,6 +1158,24 @@ internal sealed class SelectStatementExecutor
                     return (database, schemaQuerier.ShowIndexUsage(database, indexUsage, LocalNodeLabel(), usageTable));
                 }
 
+            case NodeType.ShowClusterIndexUsage:
+                {
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowClusterIndexUsageSchema;
+
+                    string? clusterUsageTable = ast.leftAst?.yytext;
+                    TableSchema? clusterUsageSchema = null;
+                    if (clusterUsageTable is not null && !database.Schema.Tables.TryGetValue(clusterUsageTable, out clusterUsageSchema))
+                        throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{clusterUsageTable}' does not exist");
+
+                    // Names come from this node's catalog and counts from each node's memory, so no peer
+                    // opens the database for this.
+                    List<NodeAnswer<NodeIndexUsage>> usageByNode = await queryActivityService.GatherIndexUsageAsync(
+                        database.Id, clusterUsageSchema?.Id, ticket.CancellationToken).ConfigureAwait(false);
+
+                    return (database, schemaQuerier.ShowClusterIndexUsage(database, usageByNode, clusterUsageTable));
+                }
+
             case NodeType.ShowStatistics:
                 {
                     if (schemaOut is not null)

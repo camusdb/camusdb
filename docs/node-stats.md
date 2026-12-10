@@ -17,7 +17,9 @@ Both transports return the same fields. The REST field names are the camel-case 
 field names (`available_bytes` becomes `availableBytes`).
 
 In a cluster, the call answers for **the node that receives it**. To monitor a cluster, call each
-node.
+node. The operator dashboard is the exception: the Members tab of its Cluster view asks every member
+for these values through one node, with the same access rule
+([operator-dashboard.md](operator-dashboard.md#reading-the-members-tab)).
 
 ## 1. Calling it
 
@@ -193,6 +195,7 @@ correct in that case. This is because the probe reads the volume where the path 
 - The gRPC contract: [grpc-client-protocol.md](grpc-client-protocol.md) and
   [`camus_sql.proto`](../CamusDB.Grpc.Contracts/Protos/camus_sql.proto)
 - The .NET client: [grpc-dotnet-client.md](grpc-dotnet-client.md)
-- The browser dashboard, which shows a different view of the same node:
+- The browser dashboard, which shows the disk, CPU and memory values of its node on the Overview, and
+  of every member on the Cluster view:
   [operator-dashboard.md](operator-dashboard.md)
 - The same watermark applied to query spill files: [spill-to-disk.md](spill-to-disk.md)

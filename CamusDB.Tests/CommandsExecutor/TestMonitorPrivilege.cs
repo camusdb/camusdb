@@ -297,8 +297,11 @@ internal sealed class TestMonitorPrivilege : BaseTest
             AssertRefused(() => Rows(ex, "", view, reader), view);
         }
 
-        await Rows(ex, db, "SHOW INDEX USAGE", mon);
-        AssertRefused(() => Rows(ex, db, "SHOW INDEX USAGE", reader), "SHOW INDEX USAGE");
+        foreach (string form in new[] { "SHOW INDEX USAGE", "SHOW CLUSTER INDEX USAGE" })
+        {
+            await Rows(ex, db, form, mon);
+            AssertRefused(() => Rows(ex, db, form, reader), form);
+        }
 
         // MONITOR does not reach the views of the configuration overlay and of the loaded code.
         AssertRefused(() => Rows(ex, "", "SHOW CLUSTER SETTINGS", mon), "SHOW CLUSTER SETTINGS");

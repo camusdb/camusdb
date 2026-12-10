@@ -10,7 +10,9 @@ using System.Globalization;
 using System.Text;
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.Config;
 using CamusDB.Core.Diagnostics;
 using CamusDB.Core.SQLParser;
@@ -1600,6 +1602,80 @@ internal sealed class SchemaQuerier
     {
         await Task.CompletedTask;
 
+        foreach ((string table, TableSchema schema, TableIndexSchema index) in ListedIndexes(database, onlyTable))
+        {
+            IndexUsageCounters? counters = registry.Find(database.Id, schema.Id ?? "")?.Find(index.KvId);
+
+            yield return new QueryResultRow(default, IndexUsageColumns(
+                node, database.Name, table, index,
+                counters?.Reads ?? 0, counters?.ConstraintReads ?? 0, counters?.EntriesRead ?? 0, counters?.Writes ?? 0,
+                counters?.LastReadAt, counters?.TrackedSince ?? registry.StartedAtUtc));
+        }
+    }
+
+    /// <summary>
+    /// Renders <c>SHOW CLUSTER INDEX USAGE</c>: one row per node that did not answer, then for each index
+    /// of <see cref="ShowIndexUsage"/> one row per node that did.
+    ///
+    /// <para>The index list is this node's catalog for every node, also for a node that never opened the
+    /// table. Such a node has no counter for the index, and its row has zero counts since the node
+    /// started, as in the node-local statement.</para>
+    ///
+    /// <para>The error rows come first and do not depend on the table filter, because a list without them
+    /// would look complete.</para>
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowClusterIndexUsage(
+        DatabaseDescriptor database, List<NodeAnswer<NodeIndexUsage>> answers, string? onlyTable)
+    {
+        await Task.CompletedTask;
+
+        List<(string Node, NodeIndexUsage Usage, Dictionary<(string TableId, string IndexId), IndexUsageCount> Counts)> answered = new(answers.Count);
+
+        foreach (NodeAnswer<NodeIndexUsage> answer in answers)
+        {
+            if (answer.Value is { } usage)
+            {
+                Dictionary<(string, string), IndexUsageCount> counts = new(usage.Counts.Count);
+                foreach (IndexUsageCount count in usage.Counts)
+                    counts[(count.TableId, count.IndexId)] = count;
+
+                answered.Add((answer.Node, usage, counts));
+                continue;
+            }
+
+            Dictionary<string, ColumnValue> error = new(StringComparer.OrdinalIgnoreCase);
+            foreach (DerivedColumnSchema column in DerivedTableSchemaBuilder.ShowClusterIndexUsageSchema)
+                error[column.Name] = ColumnValue.Null;
+
+            error["node"] = new ColumnValue(ColumnType.String, answer.Node);
+            error["error"] = new ColumnValue(ColumnType.String, answer.Error ?? "");
+            yield return new QueryResultRow(default, error);
+        }
+
+        foreach ((string table, TableSchema schema, TableIndexSchema index) in ListedIndexes(database, onlyTable))
+        {
+            foreach ((string node, NodeIndexUsage usage, Dictionary<(string, string), IndexUsageCount> counts) in answered)
+            {
+                counts.TryGetValue((schema.Id ?? "", index.KvId), out IndexUsageCount? count);
+
+                Dictionary<string, ColumnValue> row = IndexUsageColumns(
+                    node, database.Name, table, index,
+                    count?.Reads ?? 0, count?.ConstraintReads ?? 0, count?.EntriesRead ?? 0, count?.Writes ?? 0,
+                    count?.LastReadAt, count?.TrackedSince ?? usage.StartedAt);
+
+                row["counting"] = ColumnValue.FromBool(usage.Counting);
+                row["error"] = ColumnValue.Null;
+                yield return new QueryResultRow(default, row);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The indexes both index usage statements list, in catalog order: the readable ones of every table
+    /// but the staging relation of a materialized view refresh.
+    /// </summary>
+    private static IEnumerable<(string Table, TableSchema Schema, TableIndexSchema Index)> ListedIndexes(DatabaseDescriptor database, string? onlyTable)
+    {
         foreach (KeyValuePair<string, TableSchema> table in database.Schema.Tables)
         {
             if (onlyTable is not null && !string.Equals(table.Key, onlyTable, StringComparison.OrdinalIgnoreCase))
@@ -1608,33 +1684,32 @@ internal sealed class SchemaQuerier
             if (MaterializedViewNaming.IsStagingRelation(table.Key) || table.Value.Indexes is not { Count: > 0 } live)
                 continue;
 
-            TableIndexUsage? usage = registry.Find(database.Id, table.Value.Id ?? "");
-
             foreach (TableIndexSchema index in live)
             {
-                if (!SchemaElementStateRules.IsReadable(index))
-                    continue;
-
-                IndexUsageCounters? counters = usage?.Find(index.KvId);
-                DateTime? lastRead = counters?.LastReadAt;
-
-                yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
-                {
-                    { "node",             new ColumnValue(ColumnType.String, node) },
-                    { "database",         new ColumnValue(ColumnType.String, database.Name) },
-                    { "table",            new ColumnValue(ColumnType.String, table.Key) },
-                    { "index",            new ColumnValue(ColumnType.String, index.Name) },
-                    { "unique",           ColumnValue.FromBool(index.Type == IndexType.Unique || index.Name == CamusDBConstants.PrimaryKeyInternalName) },
-                    { "reads",            new ColumnValue(ColumnType.Integer64, counters?.Reads ?? 0) },
-                    { "constraint_reads", new ColumnValue(ColumnType.Integer64, counters?.ConstraintReads ?? 0) },
-                    { "entries_read",     new ColumnValue(ColumnType.Integer64, counters?.EntriesRead ?? 0) },
-                    { "last_read_at",     lastRead is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, FormatUtc(lastRead.Value)) },
-                    { "writes",           new ColumnValue(ColumnType.Integer64, counters?.Writes ?? 0) },
-                    { "tracked_since",    new ColumnValue(ColumnType.String, FormatUtc(counters?.TrackedSince ?? registry.StartedAtUtc)) },
-                });
+                if (SchemaElementStateRules.IsReadable(index))
+                    yield return (table.Key, table.Value, index);
             }
         }
     }
+
+    /// <summary>The columns both index usage statements have.</summary>
+    private static Dictionary<string, ColumnValue> IndexUsageColumns(
+        string node, string database, string table, TableIndexSchema index,
+        long reads, long constraintReads, long entriesRead, long writes, DateTime? lastRead, DateTime trackedSince)
+        => new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "node",             new ColumnValue(ColumnType.String, node) },
+            { "database",         new ColumnValue(ColumnType.String, database) },
+            { "table",            new ColumnValue(ColumnType.String, table) },
+            { "index",            new ColumnValue(ColumnType.String, index.Name) },
+            { "unique",           ColumnValue.FromBool(index.Type == IndexType.Unique || index.Name == CamusDBConstants.PrimaryKeyInternalName) },
+            { "reads",            new ColumnValue(ColumnType.Integer64, reads) },
+            { "constraint_reads", new ColumnValue(ColumnType.Integer64, constraintReads) },
+            { "entries_read",     new ColumnValue(ColumnType.Integer64, entriesRead) },
+            { "last_read_at",     lastRead is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, FormatUtc(lastRead.Value)) },
+            { "writes",           new ColumnValue(ColumnType.Integer64, writes) },
+            { "tracked_since",    new ColumnValue(ColumnType.String, FormatUtc(trackedSince)) },
+        };
 
     /// <summary>ISO-8601 UTC with milliseconds, the format every diagnostic statement uses.</summary>
     private static string FormatUtc(DateTime value)

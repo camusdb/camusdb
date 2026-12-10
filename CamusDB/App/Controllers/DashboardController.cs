@@ -15,6 +15,7 @@ using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using CamusDB.App.Models;
@@ -23,9 +24,11 @@ using CamusDB.App.Services;
 namespace CamusDB.App.Controllers;
 
 /// <summary>
-/// The data behind the browser operator dashboard: node identity and load, a curated slice of the
-/// engine's own metrics, the database registry, one database's relations, the configuration, and the
-/// running statements and open transactions. Two action routes cancel a query or kill a transaction.
+/// The data behind the browser operator dashboard: node identity and load, the node's disk, CPU and
+/// memory, a curated slice of the engine's own metrics, the slow queries and the statements that use
+/// the most time, the cluster roster and the Raft partitions, the database registry, one database's
+/// relations and the use of its indexes, the configuration, and the running statements, open
+/// transactions and client connections. Two action routes cancel a query or kill a transaction.
 ///
 /// <para><b>The read routes change nothing.</b> No read endpoint writes, opens a transaction, or
 /// takes a lock. The page polls them on a timer, and every open browser tab multiplies whatever one
@@ -46,9 +49,11 @@ namespace CamusDB.App.Controllers;
 ///
 /// <para><b>Privilege comes from the statements, not from here.</b> The metrics and configuration
 /// panels run <c>SHOW ENGINE STATS</c>, <c>SHOW VARIABLES</c> and <c>SHOW CLUSTER SETTINGS</c>
-/// through the executor, so the superuser bar those statements already enforce applies unchanged and
-/// cannot drift from a second copy. A refusal surfaces as a normal failure envelope, which the page
-/// renders as one line inside that panel while every other panel keeps working.</para>
+/// through the executor, so the bar those statements already enforce applies unchanged and
+/// cannot drift from a second copy. Node stats have no statement; that endpoint calls
+/// <see cref="NodeStatsCollector.EnsureAuthorized"/>, the rule <c>/v1/admin/stats</c> uses. A refusal
+/// surfaces as a normal failure envelope, which the page renders as one line inside that panel while
+/// every other panel keeps working.</para>
 /// </summary>
 [ApiController]
 public sealed class DashboardController : CommandsController
@@ -125,6 +130,24 @@ public sealed class DashboardController : CommandsController
     /// </summary>
     private const int MaxSlowQuerySqlLength = 300;
 
+    /// <summary>
+    /// Statement shapes the top-statements view is served. A node can hold thousands; the ones past
+    /// this many have the lowest total time, and their count is reported.
+    /// </summary>
+    private const int MaxStatementStatsRows = 200;
+
+    /// <summary>Characters of sample SQL per statement shape.</summary>
+    private const int MaxStatementStatsSqlLength = 300;
+
+    /// <summary>Indexes the indexes view is served per database. What the cap drops is reported.</summary>
+    private const int MaxIndexUsageRows = 200;
+
+    /// <summary>Partitions the partitions tab is served. What the cap drops is reported.</summary>
+    private const int MaxPartitionRows = 200;
+
+    /// <summary>First character of an index name that belongs to the engine: the primary key (<c>~pk</c>) and the index of a foreign key (<c>~fk_…</c>).</summary>
+    private const char EngineIndexPrefix = '~';
+
     /// <summary>Bounds on the served refresh interval, so a typo cannot produce a hot loop.</summary>
     private const int MinRefreshSeconds = 1;
     private const int MaxRefreshSeconds = 300;
@@ -142,6 +165,8 @@ public sealed class DashboardController : CommandsController
 
     private readonly PreparedStatementRegistry preparedStatements;
 
+    private readonly NodeStatsCollector nodeStats;
+
     public DashboardController(
         CommandExecutor executor,
         HttpTransactionCoordinator transactions,
@@ -149,12 +174,14 @@ public sealed class DashboardController : CommandsController
         CamusDBOptions options,
         EmbeddedKahuna kahuna,
         ForegroundRequestGauge foregroundRequests,
-        PreparedStatementRegistry preparedStatements)
+        PreparedStatementRegistry preparedStatements,
+        NodeStatsCollector nodeStats)
         : base(executor, transactions, logger, options)
     {
         this.kahuna = kahuna;
         this.foregroundRequests = foregroundRequests;
         this.preparedStatements = preparedStatements;
+        this.nodeStats = nodeStats;
     }
 
     /// <summary>
@@ -212,13 +239,68 @@ public sealed class DashboardController : CommandsController
     }
 
     /// <summary>
+    /// Disk, CPU and memory of this node (<c>scope=node</c>), for the Overview tiles: the same body as
+    /// <c>GET /v1/admin/stats</c>, from the same collector. With <c>scope=cluster</c>, the same values of
+    /// every member, for the members tab (<see cref="DashboardClusterNodeStatsResponse"/>).
+    ///
+    /// <para>The page needs its own route because the session cookie authenticates dashboard routes
+    /// only, and <c>/v1/admin/stats</c> takes a bearer token.</para>
+    ///
+    /// <para>The bar is a superuser or the MONITOR privilege, which is lower than the superuser bar of
+    /// the metrics and settings panels. <see cref="DashboardSummaryResponse.CanReadPrivileged"/> is
+    /// false for a MONITOR account, so the page decides from this endpoint's 403.</para>
+    ///
+    /// <para>The collector answers from cached samples, so a poll scans no directory and takes no
+    /// lock.</para>
+    ///
+    /// <para>Cluster scope makes one request per peer and takes a slot of
+    /// <c>cluster_activity_max_concurrent_fan_outs</c>, so the page asks for it on demand only. The
+    /// privilege is checked here and only here: a peer answers the node secret.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/node-stats")]
+    public async Task<IActionResult> GetNodeStats([FromQuery] string? scope = null)
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            bool cluster = IsClusterScope(scope);
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+            NodeStatsCollector.EnsureAuthorized(principal, options.AuthenticationEnabled);
+
+            if (!cluster)
+                return new JsonResult(AdminStatsResponse.From(nodeStats.Collect()));
+
+            DashboardClusterNodeStatsResponse response = new() { Node = ResolveLocalEndpoint() };
+
+            foreach (NodeAnswer<NodeStats> answer in await executor.QueryActivityService
+                .GatherNodeStatsAsync(HttpContext.RequestAborted).ConfigureAwait(false))
+                response.Members.Add(new DashboardMemberStats(answer.Node, answer.Value, answer.Error));
+
+            return new JsonResult(response);
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    /// <summary>
     /// The committed membership roster, for the cluster panel.
     ///
     /// <para>It exists because the browser cannot read <c>/v1/cluster/membership</c>: that route takes
     /// the bearer header only, and the page authenticates with the session cookie, which is accepted on
     /// dashboard routes alone so that no write route can be forged cross-site. Both routes build the
-    /// same answer and hold it to the same bar — superuser when authentication is on — because the
-    /// roster names every peer endpoint in the cluster.</para>
+    /// same answer. This one accepts a superuser or the MONITOR privilege when authentication is on,
+    /// the bar of <c>SHOW PARTITIONS</c>, whose leaders and replica sets name the same peer endpoints.
+    /// The admin route keeps the superuser bar of the cluster admin API.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/cluster")]
@@ -233,9 +315,9 @@ public sealed class DashboardController : CommandsController
             if (options.AuthenticationEnabled)
             {
                 Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
-                if (principal is null || !principal.IsSuperuser)
+                if (principal is null || !principal.CanMonitorNode)
                     throw new CamusDBException(
-                        CamusDBErrorCodes.InsufficientPrivilege, "Cluster topology requires a superuser");
+                        CamusDBErrorCodes.InsufficientPrivilege, "Cluster topology requires a superuser or the MONITOR privilege");
             }
 
             return new JsonResult(ClusterController.BuildMembership(kahuna.Raft));
@@ -248,6 +330,108 @@ public sealed class DashboardController : CommandsController
         {
             return Unexpected(e);
         }
+    }
+
+    /// <summary>
+    /// The Raft partitions as this node sees them, for the partitions tab of the cluster view.
+    ///
+    /// <para>The privilege gate is the one of <c>SHOW PARTITIONS</c>. The statement reads the node's
+    /// in-memory Raft state, calls no peer and opens no database, so the page may poll it.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/partitions")]
+    public async Task<IActionResult> GetPartitions()
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+            List<DashboardPartitionRow> rows = new();
+
+            await foreach (QueryResultRow row in RunServerStatementAsync("SHOW PARTITIONS", principal).ConfigureAwait(false))
+                rows.Add(new DashboardPartitionRow(
+                    Id: Integer(row, "partition_id"),
+                    Kind: Text(row, "kind"),
+                    State: Text(row, "state"),
+                    Routing: NullableText(row, "routing"),
+                    HashStart: NullableInteger(row, "hash_start"),
+                    HashEnd: NullableInteger(row, "hash_end"),
+                    Generation: NullableInteger(row, "generation"),
+                    Leader: NullableText(row, "leader"),
+                    LeaderSource: NullableText(row, "leader_source"),
+                    LeaderIsLocal: Flag(row, "leader_is_local"),
+                    HostedLocally: Flag(row, "hosted_locally"),
+                    Term: NullableInteger(row, "term"),
+                    CommitIndex: NullableInteger(row, "commit_index"),
+                    ReplicationFactor: NullableInteger(row, "replication_factor"),
+                    Voters: Text(row, "voters"),
+                    Learners: Text(row, "learners"),
+                    Removing: Text(row, "removing"),
+                    AwaitingPlacement: Flag(row, "awaiting_placement"),
+                    LogOpsPerSecond: Number(row, "log_ops_per_sec"),
+                    WalQueueDepth: NullableInteger(row, "wal_queue_depth"),
+                    CommitWaitMs: Number(row, "commit_wait_ms"),
+                    MaxFollowerLag: NullableInteger(row, "max_follower_lag"),
+                    StalledFollowers: NullableInteger(row, "stalled_followers")));
+
+            return new JsonResult(PartitionsResponseOf(rows, ResolveLocalEndpoint(), kahuna.IsClusterMode));
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    /// <summary>
+    /// Orders, counts and caps the partitions. A partition with stalled followers comes first, then the
+    /// one with the largest lag. A null is unknown, so it sorts after every number, including 0. The
+    /// counts cover the rows that the cap leaves out.
+    /// </summary>
+    internal static DashboardPartitionsResponse PartitionsResponseOf(List<DashboardPartitionRow> rows, string node, bool clusterMode)
+    {
+        int led = 0;
+        int unknownLeader = 0;
+
+        foreach (DashboardPartitionRow row in rows)
+        {
+            if (row.LeaderIsLocal)
+                led++;
+
+            if (row.Leader is null)
+                unknownLeader++;
+        }
+
+        rows.Sort(static (a, b) =>
+        {
+            // Nullable.Compare puts null below every value, so the reversed order puts it last.
+            int compared = Nullable.Compare(b.StalledFollowers, a.StalledFollowers);
+            if (compared == 0)
+                compared = Nullable.Compare(b.MaxFollowerLag, a.MaxFollowerLag);
+
+            return compared != 0 ? compared : a.Id.CompareTo(b.Id);
+        });
+
+        int total = rows.Count;
+        if (total > MaxPartitionRows)
+            rows.RemoveRange(MaxPartitionRows, total - MaxPartitionRows);
+
+        return new DashboardPartitionsResponse
+        {
+            Node = node,
+            ClusterMode = clusterMode,
+            Partitions = total,
+            Led = led,
+            UnknownLeader = unknownLeader,
+            Omitted = total - rows.Count,
+            Rows = rows,
+        };
     }
 
     /// <summary>
@@ -328,7 +512,7 @@ public sealed class DashboardController : CommandsController
     /// The newest entries in this node's slow query log.
     ///
     /// <para>It runs <c>SHOW SLOW QUERIES</c> through the executor rather than reading the log
-    /// directly, so the statement's superuser gate applies unchanged. Reading the ring here would
+    /// directly, so the statement's privilege gate and its masking apply unchanged. Reading the ring here would
     /// mean a second copy of that rule, and a second copy is what eventually disagrees with the
     /// first — on a surface whose rows carry other users' SQL text.</para>
     ///
@@ -406,6 +590,129 @@ public sealed class DashboardController : CommandsController
         {
             return Unexpected(e);
         }
+    }
+
+    /// <summary>
+    /// The statement shapes that used the most time on this node since each was first seen.
+    ///
+    /// <para>It runs <c>SHOW STATEMENT STATS</c> through the executor, so that statement's privilege
+    /// gate and its masking apply. The statement also runs when recording is off, because turning
+    /// <c>statement_stats_enabled</c> off keeps the totals already taken.</para>
+    ///
+    /// <para>The statement orders its rows by coefficient of variation. They are ordered here by total
+    /// time before the cap, so the cap drops the shapes that matter least to this view, and the total
+    /// is summed over all of them first.</para>
+    ///
+    /// <para>The <c>SHOW</c> family is not recorded, so polling adds nothing to what it reads.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/statement-stats")]
+    public async Task<IActionResult> GetStatementStats()
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            List<(double TotalMs, QueryResultRow Row)> shapes = new();
+            double totalMs = 0;
+
+            await foreach (QueryResultRow row in RunServerStatementAsync("SHOW STATEMENT STATS", principal).ConfigureAwait(false))
+            {
+                double shapeMs = Number(row, "total_ms") ?? 0;
+                totalMs += shapeMs;
+                shapes.Add((shapeMs, row));
+            }
+
+            // Ties are broken by the row's key, so two polls of an idle node cut at the same shape.
+            shapes.Sort(static (a, b) =>
+            {
+                int compared = b.TotalMs.CompareTo(a.TotalMs);
+                if (compared == 0)
+                    compared = string.CompareOrdinal(Text(a.Row, "database"), Text(b.Row, "database"));
+
+                return compared != 0 ? compared : string.CompareOrdinal(Text(a.Row, "shape_id"), Text(b.Row, "shape_id"));
+            });
+
+            int shown = Math.Min(shapes.Count, MaxStatementStatsRows);
+
+            DashboardStatementStatsResponse response = new()
+            {
+                RecordingEnabled = options.StatementStatsEnabled,
+                Node = ResolveLocalEndpoint(),
+                Capacity = options.StatementStatsMaxShapes,
+                Shapes = shapes.Count,
+                TotalMs = totalMs,
+                Omitted = shapes.Count - shown,
+                Rows = new List<DashboardStatementStatsRow>(shown),
+            };
+
+            for (int i = 0; i < shown; i++)
+                response.Rows.Add(StatementStatsRowOf(shapes[i].Row));
+
+            // A table that holds nothing has refused nothing, so an unused feature costs one statement.
+            if (shapes.Count > 0 && options.EngineMetricsEnabled)
+                response.UncountedExecutions = await ReadUncountedExecutionsAsync(principal).ConfigureAwait(false);
+
+            return new JsonResult(response);
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    private DashboardStatementStatsRow StatementStatsRowOf(QueryResultRow row)
+    {
+        string sql = Text(row, "sample_sql");
+
+        // The engine cuts the sample to slow_query_log_max_sql_length and keeps no flag for it. A
+        // sample of exactly that length is taken as cut.
+        bool truncated = sql.Length > MaxStatementStatsSqlLength || sql.Length == options.SlowQueryLogMaxSqlLength;
+
+        return new DashboardStatementStatsRow(
+            Database: Text(row, "database"),
+            ShapeId: Text(row, "shape_id"),
+            Kind: Text(row, "kind"),
+            Calls: Integer(row, "calls"),
+            Errors: Integer(row, "errors"),
+            Retries: Integer(row, "retries"),
+            TotalMs: Number(row, "total_ms") ?? 0,
+            SumSqMs: Number(row, "sum_sq_ms") ?? 0,
+            MinMs: Number(row, "min_ms") ?? 0,
+            MaxMs: Number(row, "max_ms") ?? 0,
+            MeanMs: Number(row, "mean_ms") ?? 0,
+            StddevMs: Number(row, "stddev_ms") ?? 0,
+            Cv: Number(row, "cv") ?? 0,
+            RowsRead: Integer(row, "rows_read"),
+            RowsReturned: Integer(row, "rows_returned"),
+            FullScans: Integer(row, "full_scans"),
+            Spills: Integer(row, "spills"),
+            PlanChanges: Integer(row, "plan_changes"),
+            LastPlan: NullableText(row, "last_plan"),
+            FirstSeenAt: Text(row, "first_seen_at"),
+            LastSeenAt: Text(row, "last_seen_at"),
+            Truncated: truncated,
+            Sql: sql.Length > MaxStatementStatsSqlLength ? sql[..MaxStatementStatsSqlLength] : sql);
+    }
+
+    /// <summary>
+    /// Executions the full statement table refused, or null when the node does not report the counter.
+    /// The statement itself has no column for it.
+    /// </summary>
+    private async Task<long?> ReadUncountedExecutionsAsync(Principal? principal)
+    {
+        await foreach (QueryResultRow row in RunServerStatementAsync("SHOW ENGINE STATS LIKE 'statement_stats.dropped'", principal).ConfigureAwait(false))
+            return Integer(row, "count");
+
+        return null;
     }
 
     /// <summary>
@@ -517,6 +824,221 @@ public sealed class DashboardController : CommandsController
     }
 
     /// <summary>
+    /// How statements used each index of one database, on this node (<c>scope=node</c>) or on every member
+    /// (<c>scope=cluster</c>), the indexes that only take writes first.
+    ///
+    /// <para><b>Never call this from a refresh timer.</b> It opens a <c>DatabaseDescriptor</c>, with the
+    /// effect on idle eviction that <see cref="GetTables"/> describes. The client requests it on a
+    /// selection and on its refresh button. Cluster scope also makes one request per peer. It opens the
+    /// database on this node only.</para>
+    ///
+    /// <para>The privilege gate is the one of <c>SHOW [CLUSTER] INDEX USAGE</c>, a superuser or the MONITOR
+    /// privilege, and it is checked before the database opens (see <see cref="RunDatabaseStatementAsync"/>).
+    /// Any other caller with a grant on the database gets 403. One with no grant gets the 404 of a name
+    /// that is not registered, so the route does not tell which databases exist.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/databases/{database}/index-usage")]
+    public async Task<IActionResult> GetIndexUsage(string database, [FromQuery] string? scope = null)
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            bool cluster = IsClusterScope(scope);
+
+            if (string.IsNullOrWhiteSpace(database))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "A database name is required");
+
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            DashboardIndexUsageResponse response = new()
+            {
+                Scope = cluster ? "cluster" : "node",
+                Database = database,
+                Node = ResolveLocalEndpoint(),
+            };
+
+            if (cluster)
+                await ReadClusterIndexUsageAsync(response, database, principal).ConfigureAwait(false);
+            else
+                await ReadNodeIndexUsageAsync(response, database, principal).ConfigureAwait(false);
+
+            List<DashboardIndexUsageRow> rows = response.Rows;
+            foreach (DashboardIndexUsageRow row in rows)
+                response.WithoutReads += row.NoReads ? 1 : 0;
+
+            rows.Sort(static (a, b) =>
+            {
+                int compared = b.NoReads.CompareTo(a.NoReads);
+                if (compared == 0)
+                    compared = b.Writes.CompareTo(a.Writes);
+                if (compared == 0)
+                    compared = string.CompareOrdinal(a.Table, b.Table);
+
+                return compared != 0 ? compared : string.CompareOrdinal(a.Index, b.Index);
+            });
+
+            response.Indexes = rows.Count;
+            if (rows.Count > MaxIndexUsageRows)
+            {
+                response.Omitted = rows.Count - MaxIndexUsageRows;
+                rows.RemoveRange(MaxIndexUsageRows, response.Omitted);
+            }
+
+            return new JsonResult(response);
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    private async Task ReadNodeIndexUsageAsync(DashboardIndexUsageResponse response, string database, Principal? principal)
+    {
+        response.CountingEnabled = options.IndexUsageEnabled;
+
+        await foreach (QueryResultRow row in RunDatabaseStatementAsync(database, "SHOW INDEX USAGE", principal).ConfigureAwait(false))
+        {
+            DashboardIndexUsageRow usage = new(
+                Table: Text(row, "table"),
+                Index: Text(row, "index"),
+                Unique: Flag(row, "unique"),
+                Reads: Integer(row, "reads"),
+                ConstraintReads: Integer(row, "constraint_reads"),
+                EntriesRead: Integer(row, "entries_read"),
+                Writes: Integer(row, "writes"),
+                LastReadAt: NullableText(row, "last_read_at"),
+                TrackedSince: Text(row, "tracked_since"),
+                NoReads: false);
+
+            response.Rows.Add(usage with { NoReads = response.CountingEnabled && OnlyTakesWrites(usage) });
+        }
+    }
+
+    private async Task ReadClusterIndexUsageAsync(DashboardIndexUsageResponse response, string database, Principal? principal)
+    {
+        List<QueryResultRow> rows = [];
+        await foreach (QueryResultRow row in RunDatabaseStatementAsync(database, "SHOW CLUSTER INDEX USAGE", principal).ConfigureAwait(false))
+            rows.Add(row);
+
+        // The roster of a standalone node can name quorum witnesses, which serve no statements.
+        IEnumerable<string> roster = kahuna.IsClusterMode
+            ? kahuna.Raft.GetMembership().Members.Select(static member => member.Endpoint)
+            : [];
+
+        MergeClusterIndexUsage(response, rows, roster);
+    }
+
+    /// <summary>
+    /// Adds up the rows of <c>SHOW CLUSTER INDEX USAGE</c> into one row per index.
+    ///
+    /// <para><b>When an index can be flagged.</b> "No reads" is a claim about the whole cluster, so it
+    /// needs a full answer: every member of the committed roster is in the sums, and every one of them
+    /// counts. If a member is missing or has <c>index_usage_enabled</c> off, no index is flagged, because
+    /// that member can be the one that reads it.</para>
+    ///
+    /// <para>The roster is compared as well as the error rows. The statement asks the peers this node has
+    /// in its Raft peer list, and that list is refreshed on its own schedule, so it can miss a member that
+    /// joined a moment ago.</para>
+    /// </summary>
+    /// <param name="roster">The endpoints of the committed roster, or nothing on a standalone node.</param>
+    internal static void MergeClusterIndexUsage(
+        DashboardIndexUsageResponse response, IEnumerable<QueryResultRow> rows, IEnumerable<string> roster)
+    {
+        Dictionary<(string Table, string Index), (bool Unique, List<DashboardIndexUsageNodeRow> Nodes)> byIndex = new();
+        HashSet<string> known = new(StringComparer.Ordinal);
+
+        foreach (QueryResultRow row in rows)
+        {
+            string node = Text(row, "node");
+            string? error = NullableText(row, "error");
+
+            if (known.Add(node))
+                response.Nodes.Add(new DashboardIndexUsageNode(node, error is null ? Flag(row, "counting") : null, error));
+
+            if (error is not null)
+                continue;
+
+            (string, string) key = (Text(row, "table"), Text(row, "index"));
+            if (!byIndex.TryGetValue(key, out (bool Unique, List<DashboardIndexUsageNodeRow> Nodes) index))
+                byIndex[key] = index = (Flag(row, "unique"), []);
+
+            index.Nodes.Add(new DashboardIndexUsageNodeRow(
+                Node: node,
+                Reads: Integer(row, "reads"),
+                ConstraintReads: Integer(row, "constraint_reads"),
+                EntriesRead: Integer(row, "entries_read"),
+                Writes: Integer(row, "writes"),
+                LastReadAt: NullableText(row, "last_read_at"),
+                TrackedSince: Text(row, "tracked_since")));
+        }
+
+        // Without an index there is no row of a node that answered, so nothing says who did. There is
+        // also nothing to flag.
+        if (byIndex.Count > 0)
+        {
+            foreach (string member in roster)
+            {
+                if (known.Add(member))
+                    response.Nodes.Add(new DashboardIndexUsageNode(member, Counting: null, "Not asked: it is in the roster, and this node does not have it as a peer yet"));
+            }
+        }
+
+        response.CountingEnabled = response.Nodes.TrueForAll(static node => node.Counting != false);
+        bool complete = response.Nodes.TrueForAll(static node => node.Counting == true);
+
+        foreach (((string table, string index), (bool unique, List<DashboardIndexUsageNodeRow> nodes)) in byIndex)
+        {
+            DashboardIndexUsageRow usage = MergeNodes(table, index, unique, nodes);
+            response.Rows.Add(usage with { NoReads = complete && OnlyTakesWrites(usage) });
+        }
+    }
+
+    /// <summary>
+    /// One row for an index from the counts of each node. The times are ISO-8601 UTC text of one fixed
+    /// length, so their ordinal order is their time order.
+    /// </summary>
+    private static DashboardIndexUsageRow MergeNodes(string table, string index, bool unique, IReadOnlyList<DashboardIndexUsageNodeRow> nodes)
+    {
+        long reads = 0, constraintReads = 0, entriesRead = 0, writes = 0;
+        string? lastRead = null;
+        string trackedSince = "";
+
+        foreach (DashboardIndexUsageNodeRow node in nodes)
+        {
+            reads += node.Reads;
+            constraintReads += node.ConstraintReads;
+            entriesRead += node.EntriesRead;
+            writes += node.Writes;
+
+            if (node.LastReadAt is not null && string.CompareOrdinal(node.LastReadAt, lastRead) > 0)
+                lastRead = node.LastReadAt;
+            if (string.CompareOrdinal(node.TrackedSince, trackedSince) > 0)
+                trackedSince = node.TrackedSince;
+        }
+
+        return new DashboardIndexUsageRow(
+            table, index, unique, reads, constraintReads, entriesRead, writes, lastRead, trackedSince, NoReads: false, nodes);
+    }
+
+    /// <summary>
+    /// Whether the counts show an index that cost writes and served nothing. Three kinds of index are
+    /// never reported, because zero reads do not make them removable: a unique index and the primary key
+    /// enforce a constraint also when nothing reads them, and an index that belongs to the engine cannot
+    /// be dropped on its own.
+    /// </summary>
+    private static bool OnlyTakesWrites(DashboardIndexUsageRow usage) =>
+        usage is { Reads: 0, ConstraintReads: 0, Writes: > 0, Unique: false }
+        && !usage.Index.StartsWith(EngineIndexPrefix);
+
+    /// <summary>
     /// Resolved configuration plus the live cluster-settings overlay. Superuser only, because both
     /// underlying statements are — the whole configuration surface describes this node's security
     /// posture and limits, which no per-database grant scopes down.
@@ -605,14 +1127,7 @@ public sealed class DashboardController : CommandsController
 
         try
         {
-            bool cluster;
-            if (string.IsNullOrEmpty(scope) || string.Equals(scope, "node", StringComparison.Ordinal))
-                cluster = false;
-            else if (string.Equals(scope, "cluster", StringComparison.Ordinal))
-                cluster = true;
-            else
-                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "scope must be 'node' or 'cluster'");
-
+            bool cluster = IsClusterScope(scope);
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
 
             DashboardActivityResponse response = new()
@@ -679,6 +1194,73 @@ public sealed class DashboardController : CommandsController
 
             CapInto(response.Transactions, transactions);
             CapInto(response.Statements, statements);
+
+            return new JsonResult(response);
+        }
+        catch (CamusDBException e)
+        {
+            return Failure(e);
+        }
+        catch (Exception e)
+        {
+            return Unexpected(e);
+        }
+    }
+
+    /// <summary>
+    /// The open client connections of this node (<c>scope=node</c>) or of every member
+    /// (<c>scope=cluster</c>), from <c>SHOW [CLUSTER] CONNECTIONS</c>.
+    ///
+    /// <para><b>Separate from <see cref="GetActivity"/> because of its cost.</b> Cluster scope makes one
+    /// more request per peer and takes one more slot of
+    /// <c>cluster_activity_max_concurrent_fan_outs</c>. An operator who looks at transactions does not
+    /// pay for a list that is not open.</para>
+    ///
+    /// <para><b>The poll does not count itself.</b> The <c>SHOW CONNECTIONS</c> of this request is a
+    /// running statement on the connection that carried the request.
+    /// <see cref="WithoutOwnPoll"/> takes it out of that row's count. Without that, the page's own
+    /// connection would always look busy and sort first.</para>
+    ///
+    /// <para>The order and the cap are in <see cref="FillConnections"/>.</para>
+    /// </summary>
+    [HttpGet]
+    [Route("/v1/dashboard/connections")]
+    public async Task<IActionResult> GetConnections([FromQuery] string? scope = null)
+    {
+        IActionResult? refusal = RefuseIfUnavailable();
+        if (refusal is not null)
+            return refusal;
+
+        try
+        {
+            bool cluster = IsClusterScope(scope);
+            Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            DashboardConnectionsResponse response = new()
+            {
+                Scope = cluster ? "cluster" : "node",
+                Node = ResolveLocalEndpoint(),
+                Rows = options.AuthenticationEnabled && principal?.CanMonitorNode != true ? "own" : "all",
+                StatementsCounted = options.QueryActivityEnabled,
+                CapturedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+
+            string? ownConnection = Core.Diagnostics.StatementOrigin.Current?.Connection?.Id;
+
+            List<DashboardConnectionRow> connections = [];
+            try
+            {
+                await foreach (QueryResultRow row in RunServerStatementAsync(
+                    cluster ? ShowClusterConnectionsSql : ShowConnectionsSql, principal).ConfigureAwait(false))
+                    connections.Add(WithoutOwnPoll(ReadConnectionRow(row), ownConnection, options.QueryActivityEnabled));
+            }
+            catch (CamusDBException e)
+            {
+                connections.Clear();
+                RecordListFailure(response.Connections, e);
+            }
+
+            FillConnections(response, connections);
 
             return new JsonResult(response);
         }
@@ -796,6 +1378,11 @@ public sealed class DashboardController : CommandsController
     private const string ShowClusterTransactionsSql = "SHOW CLUSTER TRANSACTIONS";
     private const string ShowQueriesSql = "SHOW QUERIES";
     private const string ShowClusterQueriesSql = "SHOW CLUSTER QUERIES";
+    private const string ShowConnectionsSql = "SHOW CONNECTIONS";
+    private const string ShowClusterConnectionsSql = "SHOW CLUSTER CONNECTIONS";
+
+    /// <summary>The <c>kind</c> of a connection that another node opened.</summary>
+    private const string PeerConnectionKind = "peer";
 
     /// <summary>
     /// Ceiling on each activity list. A busy node can run thousands of statements at once, and a
@@ -809,6 +1396,21 @@ public sealed class DashboardController : CommandsController
 
     /// <summary>Largest action body read. A body holds one id; anything larger is not a dashboard request.</summary>
     private const int MaxActionBodyBytes = 4096;
+
+    /// <summary>
+    /// True for <c>cluster</c>, false for <c>node</c> or no value. Any other value is refused, so a
+    /// misspelled scope never passes for the answer of the other one.
+    /// </summary>
+    private static bool IsClusterScope(string? scope)
+    {
+        if (string.IsNullOrEmpty(scope) || string.Equals(scope, "node", StringComparison.Ordinal))
+            return false;
+
+        if (string.Equals(scope, "cluster", StringComparison.Ordinal))
+            return true;
+
+        throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "scope must be 'node' or 'cluster'");
+    }
 
     private static DashboardTransactionRow ReadTransactionRow(QueryResultRow row)
     {
@@ -867,6 +1469,85 @@ public sealed class DashboardController : CommandsController
             Error = NullableText(row, "error"),
         };
     }
+
+    private static DashboardConnectionRow ReadConnectionRow(QueryResultRow row) => new()
+    {
+        ConnectionId = Text(row, "connection_id"),
+        Node = Text(row, "node"),
+        ClientAddress = NullableText(row, "client_address"),
+        Protocol = NullableText(row, "protocol"),
+        Kind = NullableText(row, "kind"),
+        User = NullableText(row, "user_name"),
+        OpenedAt = NullableText(row, "opened_at"),
+        AgeMs = Number(row, "age_ms"),
+        IdleMs = Number(row, "idle_ms"),
+        Requests = Integer(row, "requests"),
+        ActiveStatements = Integer(row, "active_queries"),
+        OpenStreams = Integer(row, "open_streams"),
+        Error = NullableText(row, "error"),
+    };
+
+    /// <summary>
+    /// Flags the connection that carried this request and takes this request's own statement out of
+    /// its count. With <paramref name="statementsCounted"/> false the statement was never registered,
+    /// so there is nothing to take out.
+    /// </summary>
+    private static DashboardConnectionRow WithoutOwnPoll(DashboardConnectionRow row, string? ownConnection, bool statementsCounted)
+    {
+        if (ownConnection is null || !string.Equals(row.ConnectionId, ownConnection, StringComparison.Ordinal))
+            return row;
+
+        row.CarriedThisRequest = true;
+        if (statementsCounted && row.ActiveStatements > 0)
+            row.ActiveStatements--;
+
+        return row;
+    }
+
+    /// <summary>
+    /// Counts <paramref name="connections"/>, sorts them and fills the capped list of
+    /// <paramref name="response"/>.
+    ///
+    /// <para>Peer error rows come first, then the clients by active statements and by idle time, then
+    /// the node-to-node connections. The page hides the node-to-node rows until the operator asks for
+    /// them, and they are idle for long times. Sorted among the clients, they would push client rows
+    /// past the cap and leave the page with fewer rows than it can show.</para>
+    /// </summary>
+    internal static void FillConnections(DashboardConnectionsResponse response, List<DashboardConnectionRow> connections)
+    {
+        foreach (DashboardConnectionRow connection in connections)
+        {
+            if (connection.Error is not null)
+                continue;
+
+            if (IsPeer(connection))
+                response.Peers++;
+            else
+                response.Clients++;
+        }
+
+        connections.Sort(static (a, b) =>
+        {
+            int byError = (b.Error is not null).CompareTo(a.Error is not null);
+            if (byError != 0)
+                return byError;
+
+            int byKind = IsPeer(a).CompareTo(IsPeer(b));
+            if (byKind != 0)
+                return byKind;
+
+            int byActive = b.ActiveStatements.CompareTo(a.ActiveStatements);
+            if (byActive != 0)
+                return byActive;
+
+            return (b.IdleMs ?? 0).CompareTo(a.IdleMs ?? 0);
+        });
+
+        CapInto(response.Connections, connections);
+    }
+
+    private static bool IsPeer(DashboardConnectionRow row) =>
+        string.Equals(row.Kind, PeerConnectionKind, StringComparison.Ordinal);
 
     /// <summary>
     /// True for the row of the <c>SHOW QUERIES</c> this request runs. It is the only statement on
@@ -1072,21 +1753,20 @@ public sealed class DashboardController : CommandsController
     /// Runs a SHOW statement that needs a database context. This opens a descriptor — see
     /// <see cref="GetTables"/> for why that must stay off the refresh timer.
     ///
-    /// <para>Unlike the server-level statements, this one <b>must</b> carry a transaction: the
-    /// executor marks the transaction as having run a statement before it dispatches, so a null
-    /// here is a null reference rather than a shortcut. What it carries is the cheapest kind there
-    /// is — a synthetic read-only transaction at timestamp zero, which reads the latest committed
-    /// value per key. It makes no round trip to Kahuna to begin, takes no locks, and needs no
-    /// commit or rollback, so an unattended page polling it adds no coordinator traffic.</para>
+    /// <para><b>The executor opens the database, never this method.</b> The executor checks the caller
+    /// first, so a refused caller loads no descriptor. Taking the transaction from the database, as the
+    /// SQL endpoints do, would open it before that check.</para>
+    ///
+    /// <para>The statement must carry a transaction, because the executor marks it as having run a
+    /// statement before it dispatches. This one is synthetic and read-only, at timestamp zero. It makes
+    /// no round trip to Kahuna, takes no locks, and needs no commit or rollback. It has no snapshot, so
+    /// use this method only for a statement that reads the in-memory catalog and the node's
+    /// counters.</para>
     /// </summary>
     private async IAsyncEnumerable<QueryResultRow> RunDatabaseStatementAsync(string database, string sql, Principal? principal)
     {
-        KvTransaction readOnly = await transactions
-            .BeginReadOnlyAsync(database)
-            .ConfigureAwait(false);
-
         ExecuteSQLTicket ticket = new(
-            txnState: readOnly,
+            txnState: KvTransaction.CreateReadOnly(),
             database: database,
             sql: sql,
             parameters: null,
@@ -1218,6 +1898,12 @@ public sealed class DashboardController : CommandsController
 
     private static long Integer(QueryResultRow row, string column) =>
         row.Row.TryGetValue(column, out ColumnValue? value) ? value.LongValue : 0;
+
+    /// <summary>Reads an integer cell whose NULL means "unknown", which must not become a 0.</summary>
+    private static long? NullableInteger(QueryResultRow row, string column) =>
+        row.Row.TryGetValue(column, out ColumnValue? value) && value.Type != ColumnType.Null
+            ? value.LongValue
+            : null;
 
     /// <summary>
     /// Reads a nullable numeric cell. <c>SHOW ENGINE STATS</c> leaves total/min/max/last as SQL NULL
