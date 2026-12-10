@@ -172,7 +172,7 @@ public sealed class QueryActivityRegistry
             if (!viewer.CanSee(entry.UserName, entry.UserId))
                 continue;
 
-            rows.Add(entry.ToRow(node, maxSql));
+            rows.Add(entry.ToRow(node, maxSql, maskLiterals: !viewer.SeesTextOf(entry.UserName, entry.UserId)));
         }
 
         rows.Sort(static (a, b) => a.StartedAt.CompareTo(b.StartedAt));
@@ -244,6 +244,10 @@ public sealed class QueryActivityRegistry
             !string.Equals(entry.Id, queryId, StringComparison.Ordinal) ||
             !requester.CanSee(entry.UserName, entry.UserId))
             return QueryCancelOutcome.NotFound;
+
+        // A holder of MONITOR sees the statements of other users, and may cancel only its own.
+        if (!requester.CanActOn(entry.UserName, entry.UserId))
+            return QueryCancelOutcome.NotPermitted;
 
         return entry.RequestCancel();
     }
@@ -654,9 +658,11 @@ public sealed class QueryActivityEntry
     /// <summary>Records the row count of a statement that returns no cursor, before it ends.</summary>
     public void SetRowsAffected(long rows) => Volatile.Write(ref rowsReturned, rows);
 
-    internal QueryActivityRow ToRow(string node, int maxSqlLength)
+    /// <param name="maskLiterals">True when the reader may see the row and not the values in its SQL text
+    /// (see <see cref="ActivityViewer.SeesTextOf"/>). The mask runs on the whole text, before the cut.</param>
+    internal QueryActivityRow ToRow(string node, int maxSqlLength, bool maskLiterals)
     {
-        string sql = SqlCredentialRedactor.Redact(Sql);
+        string sql = maskLiterals ? SqlLiteralMasker.Apply(Sql) : SqlCredentialRedactor.Redact(Sql);
         if (sql.Length > maxSqlLength)
             sql = sql[..maxSqlLength];
 
@@ -800,6 +806,14 @@ public enum QueryCancelOutcome
     /// has not ended yet, so it is not known to be a read.
     /// </summary>
     NotCancellable,
+
+    /// <summary>
+    /// The requester sees the statement but may not cancel it: a holder of <c>MONITOR</c> who is not a
+    /// superuser, and the statement of another user. Only a requester with
+    /// <see cref="ActivityViewer.MonitorsAll"/> gets this answer, and only a node that sends that flag
+    /// sends such a requester, so a node of an older build never receives it.
+    /// </summary>
+    NotPermitted,
 }
 
 /// <summary>
@@ -810,10 +824,18 @@ public enum QueryCancelOutcome
 /// user sees only the rows whose user is their own: by user id when both sides have one, else by
 /// name.</para>
 ///
+/// <para>A holder of <c>MONITOR</c> who is not a superuser has <see cref="MonitorsAll"/>. It sees every
+/// row, but it sees the SQL text of the row of another user only through
+/// <see cref="SqlLiteralMasker"/>, and it cancels and kills only its own statements and transactions.
+/// So three checks exist: <see cref="CanSee"/> for a row, <see cref="SeesTextOf"/> for its full SQL
+/// text, and <see cref="CanActOn"/> for a cancel or a kill.</para>
+///
 /// <para>It is a plain value so a peer can receive it over the node-secret channel and apply the
-/// same rule to its own rows.</para>
+/// same rule to its own rows. A peer of an older build does not read <see cref="MonitorsAll"/>: it
+/// reads <see cref="SeesAll"/> as false and gives only the rows of the viewer, which is the safe
+/// answer.</para>
 /// </summary>
-public readonly record struct ActivityViewer(bool SeesAll, string? UserName, string? UserId)
+public readonly record struct ActivityViewer(bool SeesAll, string? UserName, string? UserId, bool MonitorsAll = false)
 {
     /// <summary>A viewer that sees every row.</summary>
     public static ActivityViewer All => new(true, null, null);
@@ -824,15 +846,33 @@ public readonly record struct ActivityViewer(bool SeesAll, string? UserName, str
         if (!authenticationEnabled || principal is null)
             return authenticationEnabled ? new ActivityViewer(false, null, null) : All;
 
-        return principal.IsSuperuser ? All : new ActivityViewer(false, principal.UserName, principal.UserId);
+        if (principal.IsSuperuser)
+            return All;
+
+        return new ActivityViewer(false, principal.UserName, principal.UserId, MonitorsAll: principal.CanMonitorNode);
     }
 
     /// <summary>True when this viewer may see a row owned by the given user.</summary>
-    public bool CanSee(string? ownerName, string? ownerId)
-    {
-        if (SeesAll)
-            return true;
+    public bool CanSee(string? ownerName, string? ownerId) => SeesAll || MonitorsAll || Owns(ownerName, ownerId);
 
+    /// <summary>
+    /// True when this viewer may see the SQL text of a row of the given user as it was written. A viewer
+    /// that may see the row and not its text gets the text from <see cref="SqlLiteralMasker"/>.
+    /// </summary>
+    public bool SeesTextOf(string? ownerName, string? ownerId) => SeesAll || Owns(ownerName, ownerId);
+
+    /// <summary>True when this viewer may cancel a statement, or kill a transaction, of the given user.</summary>
+    public bool CanActOn(string? ownerName, string? ownerId) => SeesAll || Owns(ownerName, ownerId);
+
+    /// <summary>
+    /// The SQL text this viewer gets for a row of the given user: <paramref name="sql"/>, or its masked
+    /// form when the viewer may not see the full text.
+    /// </summary>
+    public string TextFor(string sql, string? ownerName, string? ownerId)
+        => SeesTextOf(ownerName, ownerId) ? sql : SqlLiteralMasker.Apply(sql);
+
+    private bool Owns(string? ownerName, string? ownerId)
+    {
         if (UserId is not null && ownerId is not null)
             return string.Equals(UserId, ownerId, StringComparison.Ordinal);
 

@@ -66,7 +66,8 @@ public sealed class AuthController : CommandsController
         }
         catch (CamusDBException e)
         {
-            AuthAudit.LoginFailed(logger, TryReadAccount(), HttpContext.Connection.RemoteIpAddress?.ToString() ?? "", e.Code);
+            AuthAudit.LoginFailed(logger, TryReadAccount(), HttpContext.Connection.RemoteIpAddress?.ToString() ?? "", e.Code, e.Message);
+            AuthAudit.WriteRetryAfter(Response, e);
 
             return new JsonResult(new LoginResponse("failed", code: e.Code, message: e.Message))
             {

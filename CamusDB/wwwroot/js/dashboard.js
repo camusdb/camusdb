@@ -1274,7 +1274,7 @@
         var host = document.getElementById('tile-slow');
         host.innerHTML = '';
         host.appendChild(failure.status === 403
-          ? box('Superuser only', ' The slow query log carries other users\' SQL text.')
+          ? box('Superuser or MONITOR only', ' The slow query log carries other users\' SQL text.')
           : box('Not refreshing', ' ' + (failure.message || 'The node did not answer.')));
       },
     });
@@ -1842,7 +1842,7 @@
     return createListView({
       name: 'slow-queries', prefix: 'slow', title: 'Slow queries',
       url: '/v1/dashboard/slow-queries', intervalMs: 15000,
-      refusalTitle: 'Superuser only',
+      refusalTitle: 'Superuser or MONITOR only',
       list: {
         noun: 'slow query',
         rowId: function (row) { return String(row.seq); },
@@ -1939,7 +1939,7 @@
     return createListView({
       name: 'metrics', prefix: 'metrics', title: 'Metrics',
       url: '/v1/dashboard/metrics', intervalMs: 5000,
-      refusalTitle: 'Superuser only',
+      refusalTitle: 'Superuser or MONITOR only',
       list: {
         noun: 'instrument',
         rowId: function (row) { return row.metric + '|' + row.tags; },

@@ -64,12 +64,41 @@ public sealed class TransactionActivity
     /// <summary>The id of the user who owns the transaction, or null.</summary>
     public string? OwnerId => Volatile.Read(ref owner)?.Id;
 
-    /// <summary>True when <paramref name="viewer"/> may see and kill this transaction.</summary>
+    /// <summary>
+    /// True when <paramref name="viewer"/> may see this transaction. Whether it may also kill it is
+    /// <see cref="KillableBy"/>, and whether it sees the full text of the last statement is
+    /// <see cref="LastSqlFor"/>.
+    /// </summary>
     public bool VisibleTo(ActivityViewer viewer)
     {
         // One read of the owner: the same pair decides visibility. Two reads could see two owners.
         TransactionOwner? current = Volatile.Read(ref owner);
         return viewer.CanSee(current?.Name, current?.Id);
+    }
+
+    /// <summary>
+    /// True when <paramref name="viewer"/> may kill this transaction: a superuser, or its owner. A holder
+    /// of <c>MONITOR</c> sees the transactions of other users and may not kill them.
+    /// </summary>
+    public bool KillableBy(ActivityViewer viewer)
+    {
+        TransactionOwner? current = Volatile.Read(ref owner);
+        return viewer.CanActOn(current?.Name, current?.Id);
+    }
+
+    /// <summary>
+    /// The text of the last statement as <paramref name="viewer"/> may read it, before the cut to the
+    /// length of the view: the text with the password literals masked, or, for a viewer that may not see
+    /// the full text, the text with each literal masked. Null when the transaction ran no statement.
+    /// </summary>
+    internal string? LastSqlFor(ActivityViewer viewer)
+    {
+        string? sql = LastSql;
+        if (sql is null)
+            return null;
+
+        TransactionOwner? current = Volatile.Read(ref owner);
+        return viewer.SeesTextOf(current?.Name, current?.Id) ? SqlCredentialRedactor.Redact(sql) : SqlLiteralMasker.Apply(sql);
     }
 
     /// <summary>
@@ -217,6 +246,13 @@ public enum TransactionKillOutcome
     /// back.
     /// </summary>
     Finalizing,
+
+    /// <summary>
+    /// The requester sees the transaction but may not kill it: a holder of <c>MONITOR</c> who is not a
+    /// superuser, and the transaction of another user. As with <see cref="QueryCancelOutcome.NotPermitted"/>,
+    /// only a node that sends <see cref="ActivityViewer.MonitorsAll"/> receives this answer.
+    /// </summary>
+    NotPermitted,
 }
 
 /// <summary>

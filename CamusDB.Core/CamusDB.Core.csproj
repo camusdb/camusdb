@@ -9,7 +9,7 @@
          net11.0 is the engine for a server or a test run built with -p:CamusDBTestFramework=net11.0.
          A net11.0 target needs the .NET 11 SDK to restore, also when only net10.0 is built. -->
     <TargetFrameworks>net10.0;net11.0;net10.0-browser</TargetFrameworks>
-    <Version>0.20.0</Version>
+    <Version>0.20.1</Version>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

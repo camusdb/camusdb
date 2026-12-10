@@ -23,7 +23,7 @@
          nodes at 128 workers, and an idle node holds 100 to 250 MiB more memory.
          DOTNET_GCDynamicAdaptationMode in the environment overrides the value written here. -->
     <GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>
-    <Version>0.20.0</Version>
+    <Version>0.20.1</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- English resources only: the C# compiler that CamusDB.Core references for inline SQL functions
          ships 13 resource assemblies, and the server reports its diagnostics in English. -->

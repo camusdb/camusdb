@@ -104,8 +104,19 @@ public sealed class Principal
     public bool CanAdministerUsers => IsSuperuser;
 
     /// <summary>
-    /// True when this principal may read the node's own resource state (<c>GetNodeStats</c>,
-    /// <c>GET /v1/admin/stats</c>): a superuser, or a holder of <see cref="Privilege.Monitor"/>.
+    /// True when this principal may read the node-wide diagnostics: a superuser, or a holder of
+    /// <see cref="Privilege.Monitor"/>. The diagnostics are the node's own resource state
+    /// (<c>GetNodeStats</c>, <c>GET /v1/admin/stats</c>), the diagnostic views (<c>SHOW ENGINE STATS</c>,
+    /// <c>SHOW VARIABLES</c>, <c>SHOW SLOW QUERIES</c>, <c>SHOW STATEMENT STATS</c>, <c>SHOW INDEX USAGE</c>,
+    /// <c>SHOW PARTITIONS</c>, and every row of the activity lists), and the catalog: every database and
+    /// table is visible (<see cref="CanSeeDatabase"/>, <see cref="HasAnyPrivilege"/>), and the table
+    /// statements that read no row (<c>DESCRIBE</c>, <c>SHOW INDEXES</c>, <c>SHOW STATISTICS</c> and a plain
+    /// <c>EXPLAIN</c> with no subquery) run on each table.
+    ///
+    /// <para>MONITOR gives no access to a row. A holder that is not a superuser reads the SQL text of
+    /// another user only with its literals masked, gets no column bounds from <c>SHOW STATISTICS</c>, and
+    /// cannot cancel or kill the work of another user. See <c>StatementAuthorizer</c> for where each
+    /// rule is applied.</para>
     ///
     /// <para>Only a global grant counts. The grant validator refuses MONITOR at any narrower scope, so
     /// a database- or table-scoped grant that carries the bit can exist only if a record was written
@@ -138,19 +149,20 @@ public sealed class Principal
     /// read it.
     ///
     /// <para>Scope covering follows <see cref="HasPrivilege"/>: a global grant makes everything
-    /// visible, a database grant makes every table in that database visible. A null
+    /// visible, a database grant makes every table in that database visible. <c>MONITOR</c> makes every
+    /// table visible too, because a monitoring account reads the statistics of each table. A null
     /// <paramref name="tableId"/> therefore only matches global/database grants, so an object whose id
     /// is unknown is listed only when the caller has database-wide (or broader) access.</para>
     /// </summary>
     public bool HasAnyPrivilege(string databaseId, string? tableId)
     {
-        if (IsSuperuser)
+        if (IsSuperuser || CanMonitorNode)
             return true;
 
         foreach (GrantRecord grant in grants)
         {
-            // Only object privileges make an object visible. A MONITOR-only grant on *.* reads node
-            // resource state and must not make every table listable.
+            // Only object privileges make an object visible. A grant of EXECUTE on a routine names a
+            // routine, not a table.
             if ((grant.Privileges & Privilege.All) == Privilege.None)
                 continue;
 
@@ -181,7 +193,8 @@ public sealed class Principal
     /// </summary>
     internal bool SeesDatabaseOnlyThroughRoutines(string databaseId)
     {
-        if (IsSuperuser)
+        // MONITOR makes every database visible, so a grant on a dropped routine cannot hide one.
+        if (IsSuperuser || CanMonitorNode)
             return false;
 
         bool throughRoutine = false;
@@ -211,7 +224,7 @@ public sealed class Principal
     {
         HashSet<string> ids = new(StringComparer.Ordinal);
 
-        if (IsSuperuser)
+        if (IsSuperuser || CanMonitorNode)
             return ids;
 
         foreach (GrantRecord grant in grants)
@@ -260,12 +273,12 @@ public sealed class Principal
     /// </remarks>
     public bool CanSeeDatabase(string databaseId)
     {
-        if (IsSuperuser)
+        // MONITOR reveals every database, as it reveals every table (see HasAnyPrivilege).
+        if (IsSuperuser || CanMonitorNode)
             return true;
 
         foreach (GrantRecord grant in grants)
         {
-            // As in HasAnyPrivilege: MONITOR alone reveals no database.
             if ((grant.Privileges & (Privilege.All | Privilege.Execute)) == Privilege.None)
                 continue;
 

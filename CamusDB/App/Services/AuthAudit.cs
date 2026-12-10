@@ -40,12 +40,31 @@ public static class AuthAudit
     ///
     /// <para>The account is recorded as it arrived, not normalized, because the operator reading this
     /// is matching it against what a client sent.</para>
+    ///
+    /// <para><paramref name="reason"/> is the message of the server's own refusal, never text from the
+    /// request. It tells apart refusals that share a code: <c>CADB0518</c> is a busy key derivation, the
+    /// per-source rate limit, or the per-account rate limit.</para>
     /// </summary>
-    public static void LoginFailed(ILogger<ICamusDB> logger, string account, string source, string code)
+    public static void LoginFailed(ILogger<ICamusDB> logger, string account, string source, string code, string? reason = null)
     {
-        if (logger.IsEnabled(LogLevel.Warning))
-            logger.LogWarning(
-                "Login failed for {Account} from {Source}: {Code}", account, source, code);
+        if (!logger.IsEnabled(LogLevel.Warning))
+            return;
+
+        if (string.IsNullOrEmpty(reason))
+            logger.LogWarning("Login failed for {Account} from {Source}: {Code}", account, source, code);
+        else
+            logger.LogWarning("Login failed for {Account} from {Source}: {Code} ({Reason})", account, source, code, reason);
+    }
+
+    /// <summary>
+    /// Sets the HTTP <c>Retry-After</c> header, in whole seconds rounded up, when a refused login carries
+    /// <see cref="CamusDBException.RetryAfter"/>. A client that waits that long does not send logins the
+    /// rate limiter would refuse again. The gRPC login sends the same value as a trailer.
+    /// </summary>
+    public static void WriteRetryAfter(HttpResponse response, CamusDBException refusal)
+    {
+        if (refusal.RetryAfter is { } wait && wait > TimeSpan.Zero)
+            response.Headers.RetryAfter = ((long)Math.Ceiling(wait.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>

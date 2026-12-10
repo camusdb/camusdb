@@ -122,6 +122,30 @@ the bootstrap credentials are kept in the environment. Turning it off relaxes **
 check: requests need a valid bearer token as before, and all grants are enforced. Do not turn it off on
 a node that clients can reach directly — a bearer token in the clear is easy to steal.
 
+### Login refusals
+
+The server refuses a login with `CADB0518` (HTTP `429`, gRPC `RESOURCE_EXHAUSTED`) for one of four
+reasons. The message names the reason.
+
+| Message | Reason | Retry time |
+| --- | --- | --- |
+| `Authentication is busy; retry shortly` | All `LoginKdfMaxConcurrency` password checks were in use for 2 seconds, or 8 logins for each of them already waited. | None. Retry after a short, randomized wait. |
+| `Too many authentication attempts for this account; retry later` | More than `LoginMaxAttemptsPerMinute` logins for one account from one address in the current one-minute window. | The time until the window starts again. |
+| `Too many authentication attempts from this address; retry later` | More than `LoginMaxAttemptsPerSourcePerMinute` logins from one address, for all accounts together, in the current window. | The time until the window starts again. |
+| `Authentication is saturated; retry later` | The limiter tracks `LoginRateLimitMaxEntries` addresses already. | None. |
+
+- The retry time is sent as the HTTP `Retry-After` header, in whole seconds, and as the gRPC
+  `camus-retry-after-ms` trailer. A login sent before that time is refused again, and the refusal
+  counts as an attempt. The .NET driver holds the refusal until that time and sends no login.
+- A busy refusal does not count against the rate limits, because it checked no password. A client
+  that logs in with many accounts at once, for example one account for each database, gets busy
+  refusals until password checks are free. It does not lose all its accounts to the per-address limit
+  for the rest of the minute.
+- The server log records each login with the account and the source address:
+  `Login succeeded for {Account} from {Source}` at Information, and
+  `Login failed for {Account} from {Source}: {Code} ({Reason})` at Warning. The password is never
+  logged.
+
 ## 3. Managing users
 
 All user and grant statements are **server-level** (no `databaseName` context needed) and require the
@@ -231,9 +255,10 @@ session. With authentication off, name the user explicitly.
 <other>` is refused with `InsufficientPrivilege`. The refusal is the same whether or not that account
 exists. This means that it cannot be used to enumerate the catalog. Your own grants are always
 readable, by either spelling. The output is the full privilege layout of the account named: which
-databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES` and
-`SHOW ENGINE STATS` are held to the same bar for the same reason, and so are `SHOW PARTITIONS` and
-`SHOW SLOW QUERIES`.
+databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES`,
+`SHOW ENGINE STATS`, `SHOW PARTITIONS`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS` and
+`SHOW INDEX USAGE` describe the whole node for the same reason. They require a superuser or the
+`MONITOR` privilege.
 
 The privileges fall into five groups.
 
@@ -244,9 +269,8 @@ The privileges fall into five groups.
 - `MONITOR`: server-level, see below.
 - `EXECUTE`: on an extension, a function or a procedure, see [below](#execute-on-functions-and-procedures).
 
-**`MONITOR`** lets an account that is not a superuser read the node's disk, CPU and memory through the
-node stats call (gRPC `GetNodeStats`, REST `GET /v1/admin/stats`). For more information, see
-[node-stats.md](node-stats.md).
+**`MONITOR`** lets an account that is not a superuser read the diagnostics of the node. A monitoring
+tool or a DBA agent uses it, so that its account cannot read or change data.
 
 ```sql
 GRANT MONITOR ON *.* TO monitoring;
@@ -257,9 +281,44 @@ REVOKE MONITOR ON *.* FROM monitoring;
   `InvalidPrivilege` (`CADB0515`).
 - It is not part of `ALL PRIVILEGES`. Grant it by name. `REVOKE ALL PRIVILEGES ON *.*` leaves it in
   place, and `REVOKE MONITOR ON *.*` removes it.
-- It gives no data access and no catalog visibility. An account that has only `MONITOR` cannot read
-  a table, and `SHOW DATABASES` and `SHOW TABLES` list no objects for it.
 - `SHOW GRANTS` shows it as `MONITOR`, or as `ALL PRIVILEGES, MONITOR` next to a full grant.
+
+An account with `MONITOR` can do these operations:
+
+- Read the disk, CPU and memory of the node through the node stats call (gRPC `GetNodeStats`, REST
+  `GET /v1/admin/stats`). See [node-stats.md](node-stats.md).
+- Run `SHOW ENGINE STATS`, `SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`,
+  `SHOW INDEX USAGE` and `SHOW PARTITIONS`.
+- Read all rows of `SHOW QUERIES`, `SHOW TRANSACTIONS` and `SHOW CONNECTIONS`, on each node of the
+  cluster.
+- See every database and table: `SHOW DATABASES` and `SHOW TABLES` list them all.
+- Run `DESCRIBE`, `SHOW INDEXES` and `SHOW STATISTICS FOR` on each table.
+- Run a plain `EXPLAIN`, `EXPLAIN (LOGICAL)` or `EXPLAIN (PHYSICAL)` of a `SELECT` on each table, when
+  the statement has no subquery, derived table, common table expression or set operation.
+
+`MONITOR` gives no access to a row. The limits that follow keep a value stored in a table away from
+the account:
+
+- `SELECT`, a write and DDL need their own grants. Without them, the account gets
+  `InsufficientPrivilege` (`CADB0517`).
+- `CANCEL QUERY` and `KILL TRANSACTION` of the work of another user are refused with
+  `InsufficientPrivilege`. The account can cancel and kill its own work.
+- In the SQL text of another user, each literal shows as `?`, and comments are removed. This applies
+  to `sql` in `SHOW SLOW QUERIES` and `SHOW QUERIES`, `sample_sql` in `SHOW STATEMENT STATS`, and
+  `last_sql` in `SHOW TRANSACTIONS`. A `LIKE` filter on these views reads the masked text. In `sql` and
+  `last_sql`, the text of the account's own statements shows as written. A row of
+  `SHOW STATEMENT STATS` has no owner, so its `sample_sql` is always masked for the account.
+- `SHOW STATISTICS FOR` shows `min_value` and `max_value` as `NULL` for a table that the account
+  cannot `SELECT`. The counts, the histogram size and the dates show as usual.
+- `EXPLAIN (ANALYZE)` runs the statement, and an `EXPLAIN` with a subquery runs the subquery while it
+  makes the plan. Both need `SELECT`. The planner also does not read rows of a table that the account
+  cannot `SELECT` when it estimates a join.
+
+The row estimates in a plan come from the table statistics. They can show how frequent a value is,
+but they show no stored value.
+
+`SHOW CREATE TABLE`, `SHOW RANGES`, `SHOW CLUSTER SETTINGS`, `SHOW EXTENSIONS`, `SHOW USERS` and the
+cluster placement route `GET /v1/cluster/placement` are not part of `MONITOR`.
 
 **Scopes** go from broadest to narrowest, with precedence `*.* ⊃ db.* ⊃ db.table`.
 
@@ -405,7 +464,8 @@ With auth enabled, each statement is checked before it is executed.
 
 - **Authentication** — a missing/invalid/expired token is `401 Unauthenticated`. All authentication
   failures (unknown user, wrong password, bad token) return the same shape to avoid account
-  enumeration. Logins are rate-limited per account.
+  enumeration. Logins are rate-limited per account and per source address (see
+  [Login refusals](#login-refusals)).
 - **Authorization** — the statement's privilege is checked against **each table it touches**, by
   immutable id, at the table-resolution chokepoint. This means that joins, subqueries, semi-joins and
   `EXPLAIN` require the privilege on **each** referenced table. A `db.orders`-only grant authorizes
@@ -621,7 +681,8 @@ trade-off. The table shows their defaults.
 | `ExpiredSessionRetentionMs` | 5 min | How long the session sweep retains an expired session record. A live gRPC batch stream uses the record at the moment of expiry to tell an expired session from a revoked one (§5a). Keep it well above inter-node clock skew. |
 | `PasswordHashIterations` | 600,000 | PBKDF2-HMAC-SHA256 work factor (stored per credential, so raising it does not break existing hashes). |
 | `LoginKdfMaxConcurrency` | 8 | Cap on concurrent password verifications. A login flood cannot exhaust CPU. |
-| `LoginMaxAttemptsPerMinute` | 20 | Login rate limit for one account from one source address (`429` on exceed). Successful logins count too. |
+| `LoginMaxAttemptsPerMinute` | 20 | Login rate limit for one account from one source address (`429` on exceed). Successful logins count too. A login refused as busy does not. |
+| `LoginMaxAttemptsPerSourcePerMinute` | 200 | Login rate limit for one source address, for all accounts together (`429` on exceed). Keep it well above `LoginMaxAttemptsPerMinute`: a proxy, a NAT gateway or a pod with one account for each database sends the logins of many accounts from one address. |
 | `RequireTlsWhenAuthEnabled` | true | Refuse plaintext requests, with or without a credential (loopback exempt). Settable via `require_tls_when_auth_enabled` in `config.yml` or `--require-tls-when-auth-enabled true\|false`. |
 
 ## 7. Quick start (single host)

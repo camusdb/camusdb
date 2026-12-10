@@ -358,6 +358,44 @@ internal sealed class TestQueryActivityRegistry
     }
 
     [Test]
+    public void MonitorSeesEveryStatement_MaskedForOtherUsers_AndCancelsOnlyItsOwn()
+    {
+        QueryActivityRegistry registry = NewRegistry();
+        GrantRecord monitorGrant = new()
+        {
+            User = "mon",
+            Scope = new GrantScope { Kind = GrantScopeKind.Global, DatabaseId = "", TableId = "" },
+            Privileges = Privilege.Monitor,
+        };
+        Principal mon = new("mon", isSuperuser: false, grants: [monitorGrant], userId: "u-mon");
+        Principal bob = new("bob", isSuperuser: false, grants: [], userId: "u-bob");
+
+        QueryActivityEntry monEntry = registry.Begin(
+            Ticket("SELECT name FROM items WHERE name = 'mine'", principal: mon), cancellable: true, executing: false)!;
+        QueryActivityEntry bobEntry = registry.Begin(
+            Ticket("SELECT name FROM items WHERE email = 'bob@example.com' AND id = 42", principal: bob), cancellable: true, executing: false)!;
+
+        ActivityViewer monView = ActivityViewer.For(mon, authenticationEnabled: true);
+        Assert.That(monView.MonitorsAll, Is.True);
+        Assert.That(monView.SeesAll, Is.False);
+
+        Dictionary<string, string> sqlById = registry.SnapshotQueries(monView).ToDictionary(r => r.QueryId, r => r.Sql);
+        Assert.That(sqlById[monEntry.Id], Is.EqualTo("SELECT name FROM items WHERE name = 'mine'"), "its own statement is shown as written");
+        Assert.That(sqlById[bobEntry.Id], Is.EqualTo("SELECT name FROM items WHERE email = ? AND id = ?"));
+
+        // The superuser still reads the text as written.
+        Assert.That(registry.SnapshotQueries(ActivityViewer.All).Single(r => r.QueryId == bobEntry.Id).Sql, Does.Contain("bob@example.com"));
+
+        // MONITOR sees the statement of another user and may not cancel it.
+        Assert.That(registry.TryCancel(bobEntry.Id, monView), Is.EqualTo(QueryCancelOutcome.NotPermitted));
+        Assert.That(bobEntry.CancellationToken.IsCancellationRequested, Is.False);
+        Assert.That(registry.TryCancel(monEntry.Id, monView), Is.EqualTo(QueryCancelOutcome.Cancelled));
+
+        monEntry.End();
+        bobEntry.End();
+    }
+
+    [Test]
     public void SqlIsRedactedThenTruncatedWhenRead()
     {
         QueryActivityRegistry registry = NewRegistry(CamusDBOptions.Default with { QueryActivityMaxSqlLength = 40 });
