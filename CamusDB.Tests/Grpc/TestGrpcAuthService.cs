@@ -146,6 +146,28 @@ internal sealed class TestGrpcAuthService : BaseTest
             Ctx(reply.Token)));
     }
 
+    /// <summary>
+    /// A login refused by the rate limiter carries the time until its window starts again, in the
+    /// <c>camus-retry-after-ms</c> trailer. A client holds the refusal that long instead of sending logins
+    /// the limiter would refuse again.
+    /// </summary>
+    [Test]
+    public async Task Login_RateLimited_CarriesTheRetryAfterTrailer()
+    {
+        await EnableAuthAsync(Options with { LoginMaxAttemptsPerMinute = 1 });
+
+        await LoginAsync("root", "root-password");
+
+        RpcException ex = Assert.ThrowsAsync<RpcException>(async () => await LoginAsync("root", "root-password"))!;
+
+        Assert.That(ex.StatusCode, Is.EqualTo(StatusCode.ResourceExhausted));
+        Assert.That(ex.Trailers.GetValue("camus-error-code"), Is.EqualTo(CamusDBErrorCodes.TooManyAuthAttempts));
+
+        string? retryAfter = ex.Trailers.GetValue("camus-retry-after-ms");
+        Assert.That(retryAfter, Is.Not.Null, "a rate-limit refusal must say when to retry");
+        Assert.That(long.Parse(retryAfter!), Is.InRange(1, 60_001));
+    }
+
     [Test]
     public async Task Login_WrongPassword_Unauthenticated()
     {

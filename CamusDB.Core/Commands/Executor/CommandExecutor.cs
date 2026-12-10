@@ -977,6 +977,9 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>The UPDATE controller, so a test can install its interleaving hook.</summary>
     internal RowUpdater RowUpdaterForTests => rowUpdater;
 
+    /// <summary>Test-only access to the authentication service, for its key-derivation slots.</summary>
+    internal AuthService AuthServiceForTests => RequireAuthService();
+
     /// <summary>The DELETE controller, so a test can install its interleaving hook.</summary>
     internal RowDeleter RowDeleterForTests => rowDeleter;
 

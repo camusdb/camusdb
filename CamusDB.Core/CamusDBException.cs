@@ -12,6 +12,17 @@ public class CamusDBException : Exception
 {
     public string Code { get; }
 
+    /// <summary>
+    /// How long the caller should wait before it sends the same request again, when the server knows.
+    /// Null when the server gives no time.
+    ///
+    /// <para>The transports send it to the client: gRPC as the <c>camus-retry-after-ms</c> trailer, and the
+    /// login routes as the HTTP <c>Retry-After</c> header. A login refused by the rate limiter sets it to
+    /// the time until the window that refused it starts again. A client that retries sooner gets the same
+    /// refusal, and each refused attempt costs the server a request.</para>
+    /// </summary>
+    public TimeSpan? RetryAfter { get; init; }
+
     public CamusDBException(string code, string? msg) : base(msg)
     {
         Code = code;

@@ -708,6 +708,10 @@ Domain errors are surfaced in one of two ways, depending on the call shape.
   `camus-error-message`.
   - `camus-error-code` — the `CADBxxxx` domain code.
   - `camus-error-message` — the human-readable message.
+  - `camus-retry-after-ms` — present only when the server knows when the same request can succeed: a
+    whole number of milliseconds. Today only a login refused by the rate limiter (`CADB0518`) carries
+    it, with the time until the limiter's window starts again. A login sent sooner is refused again.
+    See `docs/sql-authentication.md`, "Login refusals".
   No stack traces ever cross the wire. Unexpected (non-domain) failures map to `INTERNAL` with code
   `CADB0000` and a generic message.
 - **Batched ops (`BatchExecute`):** as an in-band `BatchError { code, message }` on the op's
@@ -726,7 +730,7 @@ Domain errors are surfaced in one of two ways, depending on the call shape.
 | `DEADLINE_EXCEEDED` | `KILL TRANSACTION` is in effect, and its rollback has not ended yet | kill pending (`CADB0568`); the transaction runs no further statement and cannot commit. The rollback waits for a running statement, or is in progress, and releases the locks when it ends. Send the same kill again to learn how it ended |
 | `UNAVAILABLE` | The node that may own a statement or a transaction did not answer a cancel or a kill, or this node cannot run the statement | query owner unreachable (`CADB0553`); the cancel can be sent again. Transaction owner unreachable (`CADB0567`); the transaction may still be open, and the kill can be sent again. A statement uses an extension the database installed and this node does not load in that build (`CADB0834`), or a trigger's type that the installed version does not define (`CADB0817`); a node that deploys the right file can run it |
 | `ABORTED` | **Retryable** transaction family | transaction conflict (`CADB0502`), must-retry (`CADB0504`), lifetime exceeded (`CADB0505`), finalize unresolved (`CADB0509`); also `SELECT … FOR UPDATE NOWAIT` on a row another transaction has locked (`CADB0555`), which ends the transaction but is **not** retried for you (§8.2) |
-| `RESOURCE_EXHAUSTED` | Permanent for this op | mutation limit exceeded, spill storage unavailable, AFTER-trigger rows over the byte budget (`CADB0826`), statement timeout (`CADB0562`), inline C# compile rate (`CADB0848`) |
+| `RESOURCE_EXHAUSTED` | Permanent for this op | mutation limit exceeded, spill storage unavailable, AFTER-trigger rows over the byte budget (`CADB0826`), statement timeout (`CADB0562`), inline C# compile rate (`CADB0848`), a login refused as busy or by the rate limiter (`CADB0518`; the rate limiter adds `camus-retry-after-ms`) |
 | `INTERNAL` | Unexpected server error | `CADB0000`; the rollback of a transaction that `KILL TRANSACTION` ended failed (`CADB0569`), and the storage node releases its locks when its session expires |
 
 ### 8.2 The retryable family — how to retry (read `camus-error-code`)

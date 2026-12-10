@@ -98,7 +98,8 @@ public sealed class DashboardAuthController : CommandsController
         }
         catch (CamusDBException e)
         {
-            AuthAudit.LoginFailed(logger, attemptedAccount ?? "", source, e.Code);
+            AuthAudit.LoginFailed(logger, attemptedAccount ?? "", source, e.Code, e.Message);
+            AuthAudit.WriteRetryAfter(Response, e);
 
             return new JsonResult(new DashboardLoginResponse
             {

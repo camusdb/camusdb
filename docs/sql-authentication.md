@@ -122,6 +122,30 @@ the bootstrap credentials are kept in the environment. Turning it off relaxes **
 check: requests need a valid bearer token as before, and all grants are enforced. Do not turn it off on
 a node that clients can reach directly — a bearer token in the clear is easy to steal.
 
+### Login refusals
+
+The server refuses a login with `CADB0518` (HTTP `429`, gRPC `RESOURCE_EXHAUSTED`) for one of four
+reasons. The message names the reason.
+
+| Message | Reason | Retry time |
+| --- | --- | --- |
+| `Authentication is busy; retry shortly` | All `LoginKdfMaxConcurrency` password checks were in use for 2 seconds, or 8 logins for each of them already waited. | None. Retry after a short, randomized wait. |
+| `Too many authentication attempts for this account; retry later` | More than `LoginMaxAttemptsPerMinute` logins for one account from one address in the current one-minute window. | The time until the window starts again. |
+| `Too many authentication attempts from this address; retry later` | More than `LoginMaxAttemptsPerSourcePerMinute` logins from one address, for all accounts together, in the current window. | The time until the window starts again. |
+| `Authentication is saturated; retry later` | The limiter tracks `LoginRateLimitMaxEntries` addresses already. | None. |
+
+- The retry time is sent as the HTTP `Retry-After` header, in whole seconds, and as the gRPC
+  `camus-retry-after-ms` trailer. A login sent before that time is refused again, and the refusal
+  counts as an attempt. The .NET driver holds the refusal until that time and sends no login.
+- A busy refusal does not count against the rate limits, because it checked no password. A client
+  that logs in with many accounts at once, for example one account for each database, gets busy
+  refusals until password checks are free. It does not lose all its accounts to the per-address limit
+  for the rest of the minute.
+- The server log records each login with the account and the source address:
+  `Login succeeded for {Account} from {Source}` at Information, and
+  `Login failed for {Account} from {Source}: {Code} ({Reason})` at Warning. The password is never
+  logged.
+
 ## 3. Managing users
 
 All user and grant statements are **server-level** (no `databaseName` context needed) and require the
@@ -405,7 +429,8 @@ With auth enabled, each statement is checked before it is executed.
 
 - **Authentication** — a missing/invalid/expired token is `401 Unauthenticated`. All authentication
   failures (unknown user, wrong password, bad token) return the same shape to avoid account
-  enumeration. Logins are rate-limited per account.
+  enumeration. Logins are rate-limited per account and per source address (see
+  [Login refusals](#login-refusals)).
 - **Authorization** — the statement's privilege is checked against **each table it touches**, by
   immutable id, at the table-resolution chokepoint. This means that joins, subqueries, semi-joins and
   `EXPLAIN` require the privilege on **each** referenced table. A `db.orders`-only grant authorizes
@@ -621,7 +646,8 @@ trade-off. The table shows their defaults.
 | `ExpiredSessionRetentionMs` | 5 min | How long the session sweep retains an expired session record. A live gRPC batch stream uses the record at the moment of expiry to tell an expired session from a revoked one (§5a). Keep it well above inter-node clock skew. |
 | `PasswordHashIterations` | 600,000 | PBKDF2-HMAC-SHA256 work factor (stored per credential, so raising it does not break existing hashes). |
 | `LoginKdfMaxConcurrency` | 8 | Cap on concurrent password verifications. A login flood cannot exhaust CPU. |
-| `LoginMaxAttemptsPerMinute` | 20 | Login rate limit for one account from one source address (`429` on exceed). Successful logins count too. |
+| `LoginMaxAttemptsPerMinute` | 20 | Login rate limit for one account from one source address (`429` on exceed). Successful logins count too. A login refused as busy does not. |
+| `LoginMaxAttemptsPerSourcePerMinute` | 200 | Login rate limit for one source address, for all accounts together (`429` on exceed). Keep it well above `LoginMaxAttemptsPerMinute`: a proxy, a NAT gateway or a pod with one account for each database sends the logins of many accounts from one address. |
 | `RequireTlsWhenAuthEnabled` | true | Refuse plaintext requests, with or without a credential (loopback exempt). Settable via `require_tls_when_auth_enabled` in `config.yml` or `--require-tls-when-auth-enabled true\|false`. |
 
 ## 7. Quick start (single host)
