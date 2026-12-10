@@ -331,6 +331,14 @@ public sealed class TestKeyRangeLoadSplitStandalone : KeyRangeLoadSplitFixture
 /// silent. The two tests below remove the attempt instead of racing it. The first keeps the range
 /// too small to divide; the second makes the hot key dominate the histogram before the range grows
 /// past the floor, so the very first attempt already refuses.</para>
+///
+/// <para>The row range is not alone on its partition. Every index space of the table is placed with
+/// the row space, and the seed inserts give each index range recorded writes. In each load window the
+/// load branch tries one range of the partition, the one with the most recorded writes, and it tries a
+/// range in its indivisible cooldown only when no other range of the partition has recorded writes. The
+/// hot range is therefore refused at most once per cooldown. The fixture shortens the cooldown so the
+/// steady phase sees the refusal repeat, and the load writes only the hot row key, so the row range is
+/// the most written range each time its cooldown ends.</para>
 /// </summary>
 [TestFixture]
 [NonParallelizable]
@@ -378,6 +386,13 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
         // on the pass: the count branch is off, and no transaction lives long enough to meet the
         // reapers the same interval paces.
         options.CollectionInterval = TimeSpan.FromMinutes(10);
+
+        // After a refusal the hot range is in its indivisible cooldown, and the load branch passes it
+        // over while an index range of the same partition has recorded writes. With the five-minute
+        // default the counter moves once and then stays still for longer than any budget here. One
+        // second lets the steady phase see a second refusal. The same option caps the drain-refusal
+        // backoff, which the shorter value also ends sooner.
+        options.RangeSplitIndivisibleCooldown = TimeSpan.FromSeconds(1);
     }
 
     [Test]
@@ -441,8 +456,8 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
     ///
     /// <para>The counter is read between bursts rather than concurrently, because attempts only fire
     /// while the load predicate holds; the bursts are what create the attempts. Once the guard has
-    /// refused, the hot key's dominance only grows, so further load must keep producing refusals
-    /// and must not move a single boundary.</para>
+    /// refused, the hot key's dominance only grows, so each window that tries the hot range after its
+    /// indivisible cooldown must refuse it again, and no load may move a boundary.</para>
     /// </summary>
     private async Task AssertHotKeyIsRefusedAndNeverSplitAsync(string db, CommandExecutor executor, string keySpace)
     {
@@ -468,9 +483,10 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
             executor, db, IndivisibleRefusalsMetric, refusals, TimeSpan.FromSeconds(10));
 
         Assert.That(refusalsSteady, Is.GreaterThan(refusals),
-            $"'{IndivisibleRefusalsMetric}' moved once and then went quiet under continued load. The " +
-            "guard must keep refusing for as long as the hot key dominates, or an operator watching " +
-            "the counter would conclude the workload changed when it did not.");
+            $"'{IndivisibleRefusalsMetric}' moved once and then went quiet under continued load, for " +
+            "longer than the node's one-second indivisible cooldown. The guard must keep refusing for " +
+            "as long as the hot key dominates, or an operator watching the counter would conclude the " +
+            "workload changed when it did not.");
 
         Assert.That(Descriptors(keySpace), Has.Count.EqualTo(descriptorsBefore),
             "Concentrated load must not divide the range: a split cannot relieve a single hot key, " +
@@ -482,6 +498,12 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
     /// <paramref name="untilCommitted"/> updates committed when a count is given, and returns the
     /// number that committed. The write-frequency histogram collapses onto one key as it runs, so
     /// every candidate boundary becomes maximally lopsided.
+    ///
+    /// <para>The statement writes the label back with the value it already has. An UPDATE rewrites
+    /// the row key even when no value changes, and it writes no index entry because no indexed column
+    /// changes, so every write lands on the hot row key. An update of <c>amount</c> would also write
+    /// the amount index on each commit, and that index range could then carry more recorded writes
+    /// than the row range and be the range the load branch tries.</para>
     /// </summary>
     private static async Task<int> HammerOneRowAsync(
         string db, CommandExecutor executor, TimeSpan budget, int? untilCommitted = null)
@@ -490,7 +512,7 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
         Stopwatch elapsed = Stopwatch.StartNew();
         int committed = 0;
 
-        for (long value = 0; elapsed.Elapsed < budget && committed < (untilCommitted ?? int.MaxValue); value++)
+        while (elapsed.Elapsed < budget && committed < (untilCommitted ?? int.MaxValue))
         {
             KvTransaction? tx = null;
 
@@ -499,7 +521,7 @@ public sealed class TestKeyRangeHotKeyRefusalStandalone : KeyRangeLoadSplitFixtu
                 tx = await database.Transactions.BeginAsync();
 
                 await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
-                    tx, db, $"UPDATE readings SET amount = {value} WHERE label = 'reading-0'", null));
+                    tx, db, "UPDATE readings SET label = 'reading-0' WHERE label = 'reading-0'", null));
 
                 await database.Transactions.CommitAsync(tx);
                 committed++;
