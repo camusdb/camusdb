@@ -346,6 +346,11 @@
 
   function orDash(value) { return value === null || value === undefined || value === '' ? '—' : String(value); }
 
+  // A member's raft node id. The roster of a new cluster lists the other initial members with the id
+  // 0 until each reports its own by joining, which a member started with the others never does, so 0
+  // means "not reported".
+  function nodeIdOf(row) { return row.nodeId > 0 ? row.nodeId : null; }
+
   function yesNo(value) { return value ? 'yes' : 'no'; }
 
   /**
@@ -1056,12 +1061,18 @@
       : (expanded ? 'Collapse the sidebar' : 'Expand the sidebar'));
   }
 
-  function closeSideIfOverlay() {
+  // Closes the narrow sidebar panel. Escape and the backdrop pass returnFocus, so keyboard focus
+  // moves from a link of the closed panel back to the toggle that opened it. Navigation passes
+  // nothing, because the router focuses the new view's heading.
+  function closeSideIfOverlay(returnFocus) {
     var app = document.getElementById('app');
     if (!app || !app.classList.contains('side-open')) return false;
+    var hadFocus = returnFocus === true && document.activeElement &&
+      document.activeElement.closest && document.activeElement.closest('.side');
     app.classList.remove('side-open');
     document.getElementById('side-backdrop').hidden = true;
     paintSideToggle();
+    if (hadFocus) sideToggle().focus();
     return true;
   }
 
@@ -1088,7 +1099,7 @@
       paintSideToggle();
     });
 
-    document.getElementById('side-backdrop').addEventListener('click', closeSideIfOverlay);
+    document.getElementById('side-backdrop').addEventListener('click', function () { closeSideIfOverlay(true); });
 
     var onChange = function () { closeSideIfOverlay(); paintSideToggle(); };
     if (narrow.addEventListener) narrow.addEventListener('change', onChange);
@@ -1107,7 +1118,7 @@
       var list = view && view.list ? view.list() : null;
 
       if (event.key === 'Escape') {
-        if (closeSideIfOverlay()) { event.preventDefault(); return; }
+        if (closeSideIfOverlay(true)) { event.preventDefault(); return; }
         if (list && list.action && list.action.confirming) {
           list.keep();
           event.preventDefault();
@@ -2777,14 +2788,14 @@
           cell: function (r) { return resourceCell(r, workingSetOf(r), bytes(workingSetOf(r))); } },
         { key: 'role', label: 'Role', value: function (r) { return r.role; },
           cell: function (r) { var cell = element('td'); cell.appendChild(memberRole(r)); return cell; } },
-        { key: 'node', label: 'Node', align: 'right', value: function (r) { return r.nodeId; }, cell: function (r) { return td('r num', r.nodeId); } },
+        { key: 'node', label: 'Node', align: 'right', value: nodeIdOf, cell: function (r) { return td('r num', orDash(nodeIdOf(r))); } },
         { key: 'joined', label: 'Joined at version', align: 'right', value: function (r) { return r.joinedVersion; },
           cell: function (r) { return td('r num', orDash(r.joinedVersion)); } },
       ],
       renderBody: function (row, host) {
         host.appendChild(kv([
           ['Endpoint', row.endpoint],
-          ['Node id', String(row.nodeId)],
+          ['Node id', nodeIdOf(row) === null ? 'not reported' : String(row.nodeId)],
           ['Role', memberRole(row)],
           ['Joined at membership version', orDash(row.joinedVersion)],
           ['This node', summary && summary.localEndpoint === row.endpoint ? 'yes' : 'no'],

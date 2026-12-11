@@ -467,6 +467,46 @@ public class TestDashboardEndpoints : BaseTest
     }
 
     /// <summary>
+    /// The panel needs a superuser, because <c>SHOW CLUSTER SETTINGS</c> does. A MONITOR account may run
+    /// <c>SHOW VARIABLES</c>, yet both it and a plain account must be refused with the superuser bar,
+    /// so the refusal does not suggest that MONITOR opens the panel.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task ConfigRefusesEveryoneButASuperuser_WithTheSuperuserBar()
+    {
+        CamusDBOptions guarded = Options with { AuthenticationEnabled = true };
+        (string _, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase(guarded);
+
+        Principal monitor = new("dash_monitor", isSuperuser: false, grants:
+        [
+            new GrantRecord
+            {
+                User = "dash_monitor",
+                Scope = new GrantScope { Kind = GrantScopeKind.Global, DatabaseId = "" },
+                Privileges = Privilege.Monitor,
+            },
+        ]);
+
+        foreach (Principal principal in new[] { new Principal("dash_reader", isSuperuser: false, grants: []), monitor })
+        {
+            DashboardController controller = CreateController(executor, guarded);
+            controller.HttpContext.Items["camus.principal"] = principal;
+
+            JsonResult refusal = (JsonResult)await controller.GetConfig();
+            DashboardFailureResponse body = (DashboardFailureResponse)refusal.Value!;
+
+            Assert.AreEqual(StatusCodes.Status403Forbidden, refusal.StatusCode, principal.UserName);
+            Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, body.Code, principal.UserName);
+            Assert.AreEqual("Cluster settings require a superuser", body.Message, principal.UserName);
+        }
+
+        DashboardController asRoot = CreateController(executor, guarded);
+        asRoot.HttpContext.Items["camus.principal"] = new Principal("root", isSuperuser: true, grants: []);
+        Assert.IsNotEmpty(Payload<DashboardConfigResponse>(await asRoot.GetConfig()).Variables);
+    }
+
+    /// <summary>
     /// With the dashboard switched off the whole surface answers 404, matching its page. A 403 would
     /// advertise a surface the operator chose to remove.
     /// </summary>

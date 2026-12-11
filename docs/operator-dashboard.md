@@ -433,6 +433,10 @@ roster beside them.
   reason.
 - **CPU** is the share of all processors of that member that its process used, normally over the last
   minute ([how it is measured](node-stats.md#cpu)).
+- **Node** is the member's raft node id. A dash means the member has not reported it. The node that
+  creates the roster of a new cluster knows only its own id and lists the other members of
+  `--initial-cluster` by endpoint. A member reports its id when it joins later, so in a cluster whose
+  members started together only the first node has an id, on every node's dashboard.
 
 ## Reading the Partitions tab
 
