@@ -99,6 +99,9 @@
     <!-- Lets tests reach host-internal types (e.g. the per-stream prepared-statement store) to
          exercise boundaries that are impractical through the public surface alone. -->
     <InternalsVisibleTo Include="CamusDB.Tests" />
+    <!-- The in-process cluster tests read the readiness answer (ClusterController.BuildHealth) of
+         a node whose peers they stopped. -->
+    <InternalsVisibleTo Include="CamusDB.Cluster.Tests" />
   </ItemGroup>
   
   <ItemGroup>

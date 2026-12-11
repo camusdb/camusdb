@@ -125,6 +125,10 @@
   <ItemGroup>
     <PackageReference Include="K4os.Compression.LZ4" Version="1.3.8" />
     <PackageReference Include="Kahuna.Core" Version="1.20.5" />
+    <!-- Kahuna.Core 1.20.5 depends on Kommander 1.16.3 or later. The readiness probe needs
+         IRaft.GetPartitionLeaderStatus, which Kommander 1.16.4 added. Remove this reference once
+         Kahuna.Core depends on Kommander 1.16.4 or later. -->
+    <PackageReference Include="Kommander" Version="1.16.4" />
     <!-- .NET 11 ships this assembly in Microsoft.NETCore.App, and the SDK warns (NU1510) when a
          net11.0 target references the package. -->
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" Condition="'$(CamusDBNet11OrLater)' != 'true'" />

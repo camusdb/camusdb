@@ -176,6 +176,7 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
         Assert.AreEqual("", health.LocalRole, "the node's roster role is topology");
         Assert.AreEqual(0, health.HostedPartitions);
         Assert.IsEmpty(health.StalledPartitions, "a stalled partition's id names a partition");
+        Assert.IsNull(health.LeaderlessPartitions, "a leaderless partition's id names a partition");
     }
 
     [Test]
@@ -188,6 +189,10 @@ internal sealed class TestClusterAndAdminRouteAccess : BaseTest
 
         Assert.AreEqual(full.LocalRole, health.LocalRole);
         Assert.AreEqual(full.HostedPartitions, health.HostedPartitions);
+
+        // The node leads every partition, so none is leaderless and readiness holds.
+        Assert.IsNull(health.LeaderlessPartitions);
+        Assert.IsTrue(health.Ready);
     }
 
     [Test]

@@ -63,7 +63,10 @@ internal sealed record ShowPartitionsRow(
 /// node's own belief for a hosted partition, and the newest gossiped load report for a partition it
 /// does not host. Kommander also answers from gossip for a hosted partition that has no local belief
 /// yet. A null leader means "unknown". Load-report gossip can be off, and then a node that does not
-/// host a partition never knows its leader.</para>
+/// host a partition never knows its leader. A hosted partition that has had no reachable leader past
+/// Kommander's leaderless threshold (<see cref="IRaft.GetPartitionLeaderStatus"/>) also reads null:
+/// its belief still names the last leader, which on the minority side of a split can be a dead
+/// node.</para>
 ///
 /// <para><b>Follower health exists on the leader only.</b> Only the leader records what each follower
 /// acknowledged, so the follower columns are null on every other node. A follower that has not
@@ -165,6 +168,14 @@ internal static class ShowPartitionsReader
             {
                 leader = localEndpoint;
                 leaderSource = LeaderSourceLocal;
+            }
+            else if (hosted && ReadLeaderlessForLong(raft, partitionId))
+            {
+                // Past the leaderless threshold the hint is a stale belief: on the minority side no
+                // election succeeds, the term does not change, and the belief stays on a node that
+                // may be gone.
+                leader = null;
+                leaderSource = null;
             }
             else
             {
@@ -380,6 +391,22 @@ internal static class ShowPartitionsReader
         try
         {
             return await raft.AmILeaderQuick(partitionId).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when this node has had no reachable leader for the hosted partition past Kommander's
+    /// leaderless threshold. False when the read fails, so the row falls back to the leader hint.
+    /// </summary>
+    private static bool ReadLeaderlessForLong(IRaft raft, int partitionId)
+    {
+        try
+        {
+            return raft.GetPartitionLeaderStatus(partitionId) is { LeaderlessForLong: true };
         }
         catch (Exception)
         {

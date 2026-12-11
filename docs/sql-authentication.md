@@ -508,8 +508,9 @@ With auth enabled, each statement is checked before it is executed.
   Closing is in that list because it rolls back all transactions that are active in that database on
   the node.
 - **Cluster routes** — `/v1/cluster/health` answers when no credential is sent. This lets an
-  orchestrator probe work. However, only a superuser sees its `localRole`, `hostedPartitions` and
-  `stalledPartitions` fields. `/v1/cluster/membership`, `/v1/cluster/placement`,
+  orchestrator probe work. However, only a superuser sees its `localRole`, `hostedPartitions`,
+  `stalledPartitions`, `leaderlessPartitions` and storage fault fields. See
+  [cluster-health.md](cluster-health.md). `/v1/cluster/membership`, `/v1/cluster/placement`,
   `/v1/cluster/backfill-status` and `/v1/cluster/snapshot-status` require a superuser. They name peer
   endpoints, partitions and leaders. `/v1/cluster/leave` and `/v1/cluster/replication-factor` require
   a superuser, and are loopback-only when authentication is off.

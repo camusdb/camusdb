@@ -309,7 +309,8 @@ statement, in the health check, and in the node's Raft role.
   is not retryable. It never means "no rows".
 - `/v1/cluster/health` answers 503 with `ready: false`. With authentication on, only a superuser sees
   `storageFault` (the engine's message, which names the file) and `partitionStorageFaults` (one line
-  for each hosted partition with a storage verdict).
+  for each hosted partition with a storage verdict). See [cluster-health.md](cluster-health.md) for
+  everything `ready` covers.
 - The node withholds its candidacy and steps down where it leads. It never closes, reopens or rewrites
   the damaged files.
 

@@ -69,10 +69,14 @@ public sealed class ClusterController : CommandsController
     /// node answers HTTP (and membership queries) long before cluster initialization completes, so
     /// <c>/ping</c> alone cannot distinguish "up" from "able to serve".
     ///
+    /// <para>Not ready also covers the minority side of a network split: the system partition, or more
+    /// than half of the partitions this node hosts, has had no reachable leader past the leaderless
+    /// threshold (see <see cref="LeaderlessPartitionsBlockReadiness"/>).</para>
+    ///
     /// <para>Exempt from authentication, because a probe has no credential. With authentication on,
-    /// only a superuser sees <c>LocalRole</c>, <c>HostedPartitions</c>, <c>StalledPartitions</c>
-    /// and the storage fault texts; everyone else gets the status code, <c>Ready</c>, <c>Initialized</c>
-    /// and <c>CommitStalled</c>.
+    /// only a superuser sees <c>LocalRole</c>, <c>HostedPartitions</c>, <c>StalledPartitions</c>,
+    /// <c>LeaderlessPartitions</c> and the storage fault texts; everyone else gets the status code,
+    /// <c>Ready</c>, <c>Initialized</c> and <c>CommitStalled</c>.
     /// The stalled bit stays public on purpose: it is the one signal a monitor alarms on, and it names
     /// no partition, peer or endpoint.</para>
     /// </summary>
@@ -759,6 +763,9 @@ public sealed class ClusterController : CommandsController
             storageFault = "The storage health of this node could not be read.";
         }
 
+        (List<ClusterLeaderlessPartitionModel>? leaderlessPartitions, bool leaderlessBlocksReadiness) =
+            initialized ? ReadLeaderlessPartitions(raft) : (null, false);
+
         // Neither NotMember (evicted while down) nor Leaving (decommissioned, on its way out) is a
         // serving role: reporting a decommissioned node as ready would keep load balancers routing
         // to a node the cluster already dropped.
@@ -768,12 +775,14 @@ public sealed class ClusterController : CommandsController
                 && localRole != nameof(ClusterMemberRole.NotMember)
                 && localRole != nameof(ClusterMemberRole.Leaving)
                 && storageFault is null
-                && partitionStorageFaults is null,
+                && partitionStorageFaults is null
+                && !leaderlessBlocksReadiness,
             Initialized = initialized,
             LocalRole = localRole,
             HostedPartitions = hostedPartitions,
             StorageFault = storageFault,
             PartitionStorageFaults = partitionStorageFaults,
+            LeaderlessPartitions = leaderlessPartitions,
         };
 
         // Replication liveness, joined into health so a stalled partition is externally
@@ -828,6 +837,84 @@ public sealed class ClusterController : CommandsController
 
         return response;
     }
+
+    /// <summary>
+    /// Lists the partitions this node hosts that have had no reachable leader past Kommander's
+    /// leaderless threshold, and decides whether they make the node not ready
+    /// (<see cref="LeaderlessPartitionsBlockReadiness"/>). The system partition counts as a hosted
+    /// partition. Kommander answers <c>null</c> for a partition this node does not host, so a
+    /// partition that moves away between the map read and its status read is not counted.
+    ///
+    /// <para>Fail-open: a failure reading the statuses reports no leaderless partition and leaves
+    /// readiness to the other checks. The status read is cheap, does not wait for a partition
+    /// executor and answers <c>null</c> for a missing partition, so a failure is unexpected, and an
+    /// unexpected failure is no evidence that the node cannot reach a leader.</para>
+    /// </summary>
+    private static (List<ClusterLeaderlessPartitionModel>? Partitions, bool BlocksReadiness) ReadLeaderlessPartitions(IRaft raft)
+    {
+        List<ClusterLeaderlessPartitionModel>? leaderless = null;
+        bool systemLeaderless = false;
+        int hosted = 0;
+
+        try
+        {
+            RaftPartitionLeaderStatus? system = raft.GetPartitionLeaderStatus(RaftSystemConfig.SystemPartition);
+            if (system is not null)
+            {
+                hosted++;
+
+                if (system.LeaderlessForLong)
+                {
+                    systemLeaderless = true;
+                    (leaderless ??= []).Add(ToLeaderlessModel(RaftSystemConfig.SystemPartition, system));
+                }
+            }
+
+            foreach (RaftPartitionRange range in raft.GetPartitionMap())
+            {
+                // The system partition is not a map entry; skip it here too so it cannot count twice.
+                if (range.State == RaftPartitionState.Removed || range.PartitionId == RaftSystemConfig.SystemPartition)
+                    continue;
+
+                RaftPartitionLeaderStatus? status = raft.GetPartitionLeaderStatus(range.PartitionId);
+                if (status is null)
+                    continue;
+
+                hosted++;
+
+                if (status.LeaderlessForLong)
+                    (leaderless ??= []).Add(ToLeaderlessModel(range.PartitionId, status));
+            }
+        }
+        catch (Exception)
+        {
+            return (null, false);
+        }
+
+        return (leaderless, LeaderlessPartitionsBlockReadiness(systemLeaderless, leaderless?.Count ?? 0, hosted));
+    }
+
+    private static ClusterLeaderlessPartitionModel ToLeaderlessModel(int partitionId, RaftPartitionLeaderStatus status) => new()
+    {
+        PartitionId = partitionId,
+        LeaderlessMs = status.LeaderlessMs,
+        LeaderlessThresholdMs = status.LeaderlessThresholdMs,
+    };
+
+    /// <summary>
+    /// The readiness rule for partitions without a reachable leader. The node is not ready when the
+    /// system partition is leaderless, or when more than half of the partitions it hosts are (the
+    /// system partition counted in both numbers). That is how the minority side of a network split
+    /// looks, and a load balancer should send its clients to the majority side.
+    ///
+    /// <para>Fewer leaderless partitions leave readiness alone. A partition with no leader anywhere is
+    /// leaderless on every one of its replicas, so a stricter rule would take all of them out of the
+    /// load balancer, while each still serves the partitions that have a leader. Every roster voter
+    /// hosts the system partition, so it is the clearest sign of the minority side; the cost is that a
+    /// system partition with no leader anywhere makes every node not ready.</para>
+    /// </summary>
+    internal static bool LeaderlessPartitionsBlockReadiness(bool systemPartitionLeaderless, int leaderlessPartitions, int hostedPartitions) =>
+        systemPartitionLeaderless || (long)leaderlessPartitions * 2 > hostedPartitions;
 
     /// <summary>
     /// The partition ids worth querying for replication diagnostics: the system partition plus

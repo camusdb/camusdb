@@ -41,7 +41,7 @@ One row for each partition. Partition 0 is the first row; the data partitions fo
 | `hash_start` | int64 | Start of the hash range. NULL for partition 0 and for an unrouted partition. |
 | `hash_end` | int64 | End of the hash range. NULL for partition 0 and for an unrouted partition. |
 | `generation` | int64 | Map generation, the split, merge and move fence. NULL for partition 0. |
-| `leader` | string | Leader endpoint. **NULL means that the leader is unknown. It does not mean that the partition has no leader.** |
+| `leader` | string | Leader endpoint. **NULL means that this node knows no leader it can reach. Another node can still know one.** |
 | `leader_source` | string | `local` or `gossip`. NULL when `leader` is NULL. See [Leader columns](#leader-columns). |
 | `leader_is_local` | bool | This node hosts the partition and believes that it leads it. |
 | `hosted_locally` | bool | This node hosts the partition. |
@@ -83,7 +83,13 @@ hint comes from.
   claim. The column shows `local` in that case too.
 - `gossip`: this node does not host the partition. The value is the newest load report in which a
   peer claims the partition.
-- NULL: this node knows no leader.
+- NULL: this node knows no leader it can reach.
+
+When this node hosts a partition and has heard from no leader for it for longer than the leaderless
+threshold (3 × `kahuna.end_election_timeout_ms`), `leader` is NULL. The belief of the node still
+names the last leader, and on the minority side of a network split that can be a node that is gone.
+The [health probe](cluster-health.md#partitions-without-a-leader) lists the same partitions in
+`leaderlessPartitions`.
 
 A node learns the leaders of the partitions that it does not host only from load-report gossip.
 Gossip is on when `replication_factor` is above 0, when `enable_leader_balancer` or
@@ -128,7 +134,7 @@ columns are NULL.
 | Column | NULL when |
 |--------|-----------|
 | `routing`, `hash_start`, `hash_end`, `generation` | Partition 0, which is not an entry of the hash-routing map. `hash_start` and `hash_end` are also NULL for an unrouted partition. |
-| `leader`, `leader_source` | This node knows no leader. |
+| `leader`, `leader_source` | This node knows no leader, or it hosts the partition and has heard from no leader for it past the leaderless threshold. |
 | `term` | This node does not host the partition. It is also NULL for partition 0. Kommander does not give the term of the system partition. |
 | `commit_index` | This node does not host the partition, or the partition has not committed any entry. |
 | `max_follower_lag` | This node does not lead the partition, or no follower has reported. |

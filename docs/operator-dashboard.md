@@ -14,7 +14,8 @@ the node.
 The page has a top bar, a sidebar of views, and the open view.
 
 - **Top bar.** The node's endpoint, its Raft role and its status (Ready, Not serving, Starting or
-  Replication stalled), so every view names the node it describes. On the right are the theme
+  Replication stalled), so every view names the node it describes. Ready follows the
+  [health probe](cluster-health.md#what-ready-covers). On the right are the theme
   control and, with authentication on, the signed-in user and Sign out.
 - **Sidebar.** One entry per view. The toggle at the left of the top bar collapses it to icons; the
   browser remembers the choice. Below 900 px wide the sidebar is a panel that the same toggle opens
