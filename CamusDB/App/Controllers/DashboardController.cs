@@ -1039,9 +1039,10 @@ public sealed class DashboardController : CommandsController
         && !usage.Index.StartsWith(EngineIndexPrefix);
 
     /// <summary>
-    /// Resolved configuration plus the live cluster-settings overlay. Superuser only, because both
-    /// underlying statements are — the whole configuration surface describes this node's security
-    /// posture and limits, which no per-database grant scopes down.
+    /// Resolved configuration plus the live cluster-settings overlay. Superuser only, because
+    /// <c>SHOW CLUSTER SETTINGS</c> is. <c>SHOW VARIABLES</c> also accepts the MONITOR privilege, so the
+    /// cluster settings run first: a refused caller then reads the bar of the whole panel, and a MONITOR
+    /// account is not told that MONITOR is enough.
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/config")]
@@ -1057,18 +1058,10 @@ public sealed class DashboardController : CommandsController
 
             DashboardConfigResponse response = new();
 
-            await foreach (QueryResultRow row in RunServerStatementAsync("SHOW VARIABLES", principal).ConfigureAwait(false))
-                response.Variables.Add(new DashboardVariableRow(
-                    Name: Text(row, "variable"),
-                    Value: Text(row, "value"),
-                    Default: Text(row, "default"),
-                    Source: Text(row, "source"),
-                    Mutability: Text(row, "mutability"),
-                    Scope: Text(row, "scope")));
-
             // An engine composed without a cluster-settings service rejects the statement. That is a
             // shape of this deployment, not a fault, so it is reported as a flag: throwing here would
-            // blank a panel that has perfectly good variables to show.
+            // blank a panel that has perfectly good variables to show. A refused caller is not caught
+            // here and gets the superuser bar.
             try
             {
                 await foreach (QueryResultRow row in RunServerStatementAsync("SHOW CLUSTER SETTINGS", principal).ConfigureAwait(false))
@@ -1081,6 +1074,15 @@ public sealed class DashboardController : CommandsController
             {
                 response.OverlayAvailable = false;
             }
+
+            await foreach (QueryResultRow row in RunServerStatementAsync("SHOW VARIABLES", principal).ConfigureAwait(false))
+                response.Variables.Add(new DashboardVariableRow(
+                    Name: Text(row, "variable"),
+                    Value: Text(row, "value"),
+                    Default: Text(row, "default"),
+                    Source: Text(row, "source"),
+                    Mutability: Text(row, "mutability"),
+                    Scope: Text(row, "scope")));
 
             return new JsonResult(response);
         }

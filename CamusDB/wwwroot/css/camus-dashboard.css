@@ -682,15 +682,17 @@ td.sql { max-width: 26rem; overflow: hidden; text-overflow: ellipsis; white-spac
   .strip > div:nth-child(n+3) { border-top: 1px solid rgba(111, 180, 255, 0.18); }
   .nav-links { display: none; }
 
-  /* The sidebar becomes an off-canvas panel opened from the top bar's toggle. */
+  /* The sidebar becomes an off-canvas panel opened from the top bar's toggle. A closed panel is
+     hidden as well as moved, so its links leave the tab order; the hiding waits for the slide out. */
   .app, :root[data-side="collapsed"] .app { grid-template-columns: minmax(0, 1fr); }
   .side {
     position: fixed; top: var(--nav-h); bottom: 0; left: 0;
     width: min(var(--side-w), 85vw); height: auto;
     transform: translateX(-100%);
-    transition: transform 160ms ease;
+    visibility: hidden;
+    transition: transform 160ms ease, visibility 0s linear 160ms;
   }
-  .app.side-open .side { transform: none; }
+  .app.side-open .side { transform: none; visibility: visible; transition: transform 160ms ease, visibility 0s; }
   :root[data-side="collapsed"] .side-nav span { display: inline; }
   :root[data-side="collapsed"] .side-foot { display: flex; }
   :root[data-side="collapsed"] .side-nav a { justify-content: flex-start; padding: .5rem .65rem; }
