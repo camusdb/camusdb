@@ -26,7 +26,9 @@ namespace CamusDB.Extensions;
 ///
 /// <para><b>Errors.</b> An error of the session ends the calling statement, also when your code catches it:
 /// a statement that fails, a text that does not parse, and a statement that is not allowed. Await each call
-/// before your code returns. The transaction can end when it returns.</para>
+/// where you make it. When your code returns, the server waits for the statements of the session that still
+/// run before it continues the calling statement, so such a statement's rows and its error still count.
+/// Two statements of one session that run at the same time share one transaction.</para>
 ///
 /// <para><b>Parameters.</b> A placeholder <c>@name</c> in the SQL takes the value of the
 /// dictionary entry <c>name</c> (without the <c>@</c>). Values are plain CLR values of the value

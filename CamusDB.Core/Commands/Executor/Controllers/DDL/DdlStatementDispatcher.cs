@@ -911,8 +911,8 @@ internal sealed class DdlStatementDispatcher
 
             case NodeType.AlterExtensionUpdate:
                 {
-                    await extensionDdl.UpdateAsync(database, ast).ConfigureAwait(false);
-                    return new ExecuteDDLSQLResult(database, true);
+                    string? addedMembers = await extensionDdl.UpdateAsync(database, ast).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, true, 0, addedMembers);
                 }
 
             case NodeType.DropExtension:

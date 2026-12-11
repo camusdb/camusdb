@@ -232,8 +232,13 @@ internal sealed class SchemaElementReplicator
     /// table still exists with the id the statement resolved, it is a plain table, and the name is free.
     /// The lock is released before the replication, which must never run under it.
     /// </summary>
+    /// <param name="check">
+    /// Runs under the schema lock with the live schema, after the table and name checks. The DDL repeats its
+    /// <c>EXECUTE</c> check here, so a <c>REVOKE ... FROM PUBLIC</c> that applied while the statement compiled
+    /// the body or waited for the leader refuses the trigger. It throws to refuse.
+    /// </param>
     internal async Task ReplicateCreateTriggerAsync(
-        DatabaseDescriptor database, string tableName, string tableId, TriggerDefinition trigger)
+        DatabaseDescriptor database, string tableName, string tableId, TriggerDefinition trigger, Action<Schema>? check = null)
     {
         SchemaChangeLogEntry entry;
 
@@ -248,6 +253,8 @@ internal sealed class SchemaElementReplicator
                 throw new CamusDBException(
                     CamusDBErrorCodes.TriggerAlreadyExists,
                     $"Table '{tableName}' already has a trigger named '{trigger.Name}'");
+
+            check?.Invoke(database.Schema);
 
             entry = SchemaChangeEntryFactory.CreateTriggerEntry(database, table, trigger);
             SchemaDeltaApplier.ValidateSchemaDelta(database, entry);

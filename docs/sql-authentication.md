@@ -399,11 +399,18 @@ statement, at each execution. The result cache and the prepared forms of a state
 | A function that the body of an inline procedure calls | The owner of the procedure, at each `CALL` |
 
 A default, a CHECK constraint or a trigger that exists continues to work after its creator loses the
-privilege. A view does not: a read returns `CADB0517`, with the name of the owner, until the owner has the
-privilege again.
+privilege, for every writer of its table. A `REVOKE` therefore does not stop that code: drop or change the
+object to stop it. A CHECK constraint also tells a writer whether the function accepts a value that the
+writer chose. Each `REVOKE` on a function or an extension returns a warning that names the objects that
+call it: CHECK constraints, function defaults, triggers, views, materialized views and procedures. (A
+default with arguments, such as `DEFAULT (f(1))`, is computed once by `CREATE TABLE` and stored as a value,
+so it does not call the function.) A view does not continue to work: a read returns `CADB0517`, with the
+name of the owner, until the owner has the privilege again.
 
 **The rights of the SQL in the code.** The SQL of an inline procedure is executed with the rights of its
-**owner**. This means that `GRANT EXECUTE` on it also lends those rights, for what the body does. The SQL of a
+**owner**. This means that `GRANT EXECUTE` on it also lends those rights, for what the body does. Give a
+procedure that other users call an owner with only the privileges its body needs, not a superuser.
+`GRANT EXECUTE … TO PUBLIC` on a procedure that a superuser owns returns a warning. The SQL of a
 procedure of an extension is executed with the rights of the **caller**. This means that the caller also needs
 the privileges on the tables.
 
@@ -417,8 +424,10 @@ The rules below complete the description.
 - `EXECUTE` is not part of `ALL PRIVILEGES`, and there is no form for `db.*` or `*.*`. Each of these forms, and
   each other privilege on a function, is refused with `InvalidPrivilege` (`CADB0515`).
 - `REVOKE` from a user returns a warning when the user can still call the object, through `PUBLIC` or as the
-  owner.
+  owner. Each `REVOKE` also names the objects that still call the function or the extension (see above).
 - A grant stays with one object. `CREATE OR REPLACE`, `ALTER EXTENSION … UPDATE` and `OWNER TO` keep the grants.
+  A grant on an extension covers the members that a new version adds, so `ALTER EXTENSION … UPDATE` returns a
+  warning that names them.
   An object that is dropped and created again has none, and has the default for `PUBLIC`. `SHOW GRANTS` continues
   to list the grant on the dropped object, with the privileges `EXECUTE (routine dropped)`. That grant gives
   nothing. It also does not make the database visible: a user whose only grants on a database are such grants is

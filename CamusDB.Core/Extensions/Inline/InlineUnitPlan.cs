@@ -65,6 +65,13 @@ internal sealed class InlineUnitPlan
     /// </summary>
     public ISet<string>? CalledStubs { get; init; }
 
+    /// <summary>
+    /// Whether the symbol check refuses a call of a statement method of the session that is not the operand of
+    /// an <c>await</c>. A procedure always has the rule. The compile of <c>CREATE TRIGGER</c> sets it, and the
+    /// compile of a stored trigger at its first fire does not: bodies stored before the rule must still fire.
+    /// </summary>
+    public bool AwaitStatements { get; init; }
+
     /// <summary>Names the body sees as values with small types, for the bound of the type growth check.</summary>
     public required IReadOnlyList<string> ParameterNames { get; init; }
 

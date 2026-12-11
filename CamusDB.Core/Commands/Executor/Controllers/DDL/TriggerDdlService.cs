@@ -92,10 +92,16 @@ internal sealed class TriggerDdlService
         ExtensionTriggerType type = FindInstalledTriggerType(database, typeName);
 
         // The trigger runs for every writer of the table with no check of its own, so the user who puts it
-        // there needs the privilege on its extension.
-        if (database.Schema.Extensions.TryGetValue(type.Source.Name, out ExtensionDefinition? extension))
-            Auth.RoutineAuthorization.RequireExtensionMember(
-                database, extension, ExtensionMemberKind.Trigger, type.FullName, ticket.Principal);
+        // there needs the privilege on its extension. Checked again under the schema lock, against the record
+        // of the extension that the delta is built against.
+        void RequireTypePrivilege(Schema schema)
+        {
+            if (schema.Extensions.TryGetValue(type.Source.Name, out ExtensionDefinition? extension))
+                Auth.RoutineAuthorization.RequireExtensionMember(
+                    database, extension, ExtensionMemberKind.Trigger, type.FullName, ticket.Principal);
+        }
+
+        RequireTypePrivilege(database.Schema);
 
         List<string>? rowColumns = type.RowType is null ? null : CheckRowMapping(type, table);
 
@@ -112,7 +118,7 @@ internal sealed class TriggerDdlService
             CreatedAt = Now(),
         };
 
-        await catalogs.ReplicateCreateTriggerAsync(database, table.Name, table.Id, trigger).ConfigureAwait(false);
+        await catalogs.ReplicateCreateTriggerAsync(database, table.Name, table.Id, trigger, RequireTypePrivilege).ConfigureAwait(false);
     }
 
     private async Task CreateInlineAsync(
@@ -137,7 +143,8 @@ internal sealed class TriggerDdlService
         // a trigger has a method for each function of the database, so the check uses the methods that the
         // compiler bound: a call, a method group, and a call through `this`, and not a local of the same name.
         IReadOnlyList<InlineFunctionDefinition> called = runtime.ValidateTrigger(source, ticket.CancellationToken);
-        Auth.RoutineAuthorization.RequireFunctions(database, called.Select(function => function.Name), ticket.Principal);
+        string[] calledNames = [.. called.Select(function => function.Name)];
+        Auth.RoutineAuthorization.RequireFunctions(database, calledNames, ticket.Principal);
 
         await RequireSchemaLeaderAsync(database, "CREATE TRIGGER").ConfigureAwait(false);
 
@@ -156,7 +163,11 @@ internal sealed class TriggerDdlService
             CreatedAt = Now(),
         };
 
-        await catalogs.ReplicateCreateTriggerAsync(database, table.Name, table.Id, trigger).ConfigureAwait(false);
+        // Again under the schema lock: the compile and the leader check take time, and a REVOKE ... FROM PUBLIC
+        // on a function can apply in between.
+        await catalogs.ReplicateCreateTriggerAsync(
+            database, table.Name, table.Id, trigger,
+            _ => Auth.RoutineAuthorization.RequireFunctions(database, calledNames, ticket.Principal)).ConfigureAwait(false);
     }
 
     /// <summary>

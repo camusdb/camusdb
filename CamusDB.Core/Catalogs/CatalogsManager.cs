@@ -589,8 +589,9 @@ public sealed class CatalogsManager
         DatabaseDescriptor database,
         string tableName,
         string tableId,
-        TriggerDefinition trigger)
-        => await elements.ReplicateCreateTriggerAsync(database, tableName, tableId, trigger).ConfigureAwait(false);
+        TriggerDefinition trigger,
+        Action<Schema>? check = null)
+        => await elements.ReplicateCreateTriggerAsync(database, tableName, tableId, trigger, check).ConfigureAwait(false);
 
     /// <summary>Proposes <c>CREATE EXTENSION</c>; see <see cref="ExtensionCatalog.CreateExtensionAsync"/>.</summary>
     internal async Task CreateExtensionAsync(DatabaseDescriptor database, ExtensionDefinition extension)

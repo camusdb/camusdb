@@ -206,9 +206,19 @@ internal static class ProcedureRunner
 
         try
         {
-            await body().ConfigureAwait(false);
+            try
+            {
+                await body().ConfigureAwait(false);
+            }
+            finally
+            {
+                // A procedure of an extension can start a statement and return without awaiting it. The CALL
+                // ends with that statement; see ExtensionSqlSession.
+                await session.WaitForStatementsAsync().ConfigureAwait(false);
+            }
 
-            // The procedure caught an error from its own SQL and returned; see ExtensionSqlSession.
+            // The procedure caught an error from its own SQL and returned, or returned before a statement it
+            // started failed; see ExtensionSqlSession.
             if (session.Failure is { } failure)
                 throw new CamusDBException(
                     CamusDBErrorCodes.ExtensionCaughtSqlError,

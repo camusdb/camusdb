@@ -185,6 +185,37 @@ public sealed class TestExtensionPackaging : ExtensionTestBase
         Assert.AreEqual(CamusDBErrorCodes.ExtensionNotInstalled, await Code(() => ExecDdl(executor, db, "ALTER EXTENSION nope UPDATE")));
     }
 
+    // A grant of EXECUTE is on the whole extension and an update keeps it, so the members a new version adds are
+    // callable by every holder at once. The result names them.
+    [Test]
+    public async Task Update_WarnsAboutTheMembersItAdds()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabase(WithExtensions("Fixture.Good", "Fixture.GoodV2"));
+
+        async Task<string?> Warning(string sql)
+        {
+            DatabaseDescriptor database = await executor.OpenDatabase(db);
+            KvTransaction tx = await database.Transactions.BeginAsync();
+            string? warning = (await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, db, sql, null))).Warning;
+            await database.Transactions.CommitAsync(tx);
+            return warning;
+        }
+
+        await ExecDdl(executor, db, "CREATE EXTENSION good VERSION '2.0.0'");
+
+        // 1.0.0 defines fx_v1_only and V1OnlyTrigger, which 2.0.0 does not.
+        string? added = await Warning("ALTER EXTENSION good UPDATE TO '1.0.0'");
+        Assert.IsNotNull(added);
+        StringAssert.StartsWith("Extension 'good' 1.0.0 adds ", added);
+        StringAssert.Contains("function fx_v1_only", added);
+        StringAssert.Contains($"trigger type {Fixture}V1OnlyTrigger", added);
+        StringAssert.Contains("every user with a grant on it can use them now, and every user can use ", added);
+        StringAssert.EndsWith(" through PUBLIC.", added, "PUBLIC has every kind but procedures by default");
+
+        Assert.IsNull(await Warning("ALTER EXTENSION good UPDATE TO '2.0.0'"), "an update that only removes members adds nothing");
+        Assert.IsNull(await Warning("ALTER EXTENSION good UPDATE TO '2.0.0'"), "an update to the installed version changes nothing");
+    }
+
     [Test]
     public async Task Update_IsRefusedWhenTheTargetLacksAMemberInUse()
     {

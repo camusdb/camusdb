@@ -12,7 +12,10 @@ using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Extensions;
+using CamusDB.Core.SQLParser;
 using Kommander.Time;
+using Microsoft.Extensions.Logging;
 
 namespace CamusDB.Core.CommandsExecutor.Controllers.Auth;
 
@@ -27,6 +30,12 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Auth;
 /// <para><b>Who may grant.</b> A superuser, for every routine. The owner, for an inline function or an inline
 /// procedure: the SQL of a procedure runs with the owner's rights, so the owner decides who may use them. An
 /// extension has no owner.</para>
+///
+/// <para><b>Warnings.</b> A statement that leaves a way to the code open says so in its result. A
+/// <c>REVOKE</c> names what still lets the user call the routine (<c>PUBLIC</c>, ownership), and the schema
+/// objects that call it and keep running it after the <c>REVOKE</c> (<see cref="StoredCallersWarning"/>). A
+/// <c>GRANT ... TO PUBLIC</c> on a procedure that a superuser owns says that every user now runs SQL with
+/// superuser rights.</para>
 ///
 /// <para><b>Any node.</b> A change for <c>PUBLIC</c> is one schema delta, and the publisher sends it to the
 /// schema leader, as for a view. Inside an explicit transaction it is a part of the transaction, as every
@@ -59,9 +68,12 @@ internal sealed class RoutineGrantService
         using DatabaseUseHandle _ = database.Use();
 
         return ticket.ToPublic
-            ? await SetPublicAsync(database, ticket).ConfigureAwait(false)
+            ? await SetPublicAsync(database, ticket, authCatalog).ConfigureAwait(false)
             : await GrantToUserAsync(database, ticket, authCatalog).ConfigureAwait(false);
     }
+
+    /// <summary>The most stored callers one warning names; the rest are counted.</summary>
+    private const int MaxNamedCallers = 20;
 
     /// <summary>The routines of <paramref name="databaseName"/> that every user may execute, by kind and then by name.</summary>
     internal async Task<IReadOnlyList<PublicExecuteGrant>> ListPublicAsync(string databaseName)
@@ -93,7 +105,7 @@ internal sealed class RoutineGrantService
         ];
     }
 
-    private async Task<string?> SetPublicAsync(DatabaseDescriptor database, GrantTicket ticket)
+    private async Task<string?> SetPublicAsync(DatabaseDescriptor database, GrantTicket ticket, Func<Task<AuthCatalog>> authCatalog)
     {
         ticket.Transaction?.RequireReadWriteMode(ticket.Revoke ? "REVOKE" : "GRANT");
 
@@ -129,9 +141,90 @@ internal sealed class RoutineGrantService
             await catalogs.StepDownIfRequestedAsync(database).ConfigureAwait(false);
         }
 
-        return ticket.Revoke && !changed
-            ? $"REVOKE removed nothing: PUBLIC has no EXECUTE on {routine.ToScope(database).DisplayObject()}."
-            : null;
+        if (!ticket.Revoke)
+            return changed ? await AfterApplyAsync(() => SuperuserProcedureWarningAsync(database, routine, authCatalog)).ConfigureAwait(false) : null;
+
+        return Join(
+            changed ? null : $"REVOKE removed nothing: PUBLIC has no EXECUTE on {routine.ToScope(database).DisplayObject()}.",
+            await AfterApplyAsync(() => Task.FromResult(StoredCallersWarning(database, routine))).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Computes a warning of a statement whose change already applied. A failure to compute it is logged and
+    /// gives no warning, so that the client is not told that a statement failed after its change committed.
+    /// </summary>
+    private async Task<string?> AfterApplyAsync(Func<Task<string?>> warning)
+    {
+        try
+        {
+            return await warning().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            context.Logger.LogWarning(ex, "A GRANT or REVOKE of EXECUTE applied, and its warning could not be computed");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The warning of a <c>GRANT EXECUTE ... TO PUBLIC</c> on an inline procedure whose owner is a superuser, or
+    /// null. The body's SQL runs with the owner's rights, so every user can now do with superuser rights what the
+    /// body lets a caller do.
+    /// </summary>
+    private static async Task<string?> SuperuserProcedureWarningAsync(
+        DatabaseDescriptor database, ExecutableRoutine routine, Func<Task<AuthCatalog>> authCatalog)
+    {
+        if (routine.Kind != GrantScopeKind.Procedure || !database.Options.AuthenticationEnabled
+            || !database.Schema.Procedures.TryGetValue(routine.Name, out InlineProcedureDefinition? procedure)
+            || procedure.Owner is not { Length: > 0 } ownerName || procedure.OwnerId is not { Length: > 0 } ownerId)
+            return null;
+
+        AuthCatalog auth = await authCatalog().ConfigureAwait(false);
+        UserRecord? owner = await auth.TryGetUserAsync(ownerName).ConfigureAwait(false);
+
+        if (owner is not { IsSuperuser: true } || !string.Equals(owner.Id, ownerId, StringComparison.Ordinal))
+            return null;
+
+        return $"Procedure '{procedure.Name}' runs its SQL with the rights of its owner '{owner.Name}', a superuser, and every user can " +
+               $"now call it. Give it an owner with only the privileges its body needs (ALTER PROCEDURE {procedure.Name} OWNER TO ...), " +
+               "or grant it to named users.";
+    }
+
+    /// <summary>
+    /// The warning of a <c>REVOKE</c> that names the schema objects that call <paramref name="routine"/>, or null
+    /// when none does. A column default, a CHECK constraint and a trigger run the code for every writer of their
+    /// table and check no privilege when they run, so the <c>REVOKE</c> does not stop them: only dropping them
+    /// does. A view and the body of an inline procedure run it with the rights of their owner. A CHECK constraint
+    /// also answers whether the function accepts a value that the writer chose. No object can call a procedure.
+    /// </summary>
+    private static string? StoredCallersWarning(DatabaseDescriptor database, ExecutableRoutine routine)
+    {
+        Schema schema = database.Schema;
+
+        List<string> callers = routine.Kind switch
+        {
+            GrantScopeKind.Function => ExtensionDependencyFinder.FindCallers(schema, routine.Name, SQLParserProcessor.Parse),
+            GrantScopeKind.Extension when schema.Extensions.TryGetValue(routine.Name, out ExtensionDefinition? extension) =>
+                ExtensionDependencyFinder.Find(schema, extension, extension.Members, SQLParserProcessor.Parse),
+            _ => [],
+        };
+
+        if (callers.Count == 0)
+            return null;
+
+        string named = callers.Count <= MaxNamedCallers
+            ? string.Join(", ", callers)
+            : string.Join(", ", callers.Take(MaxNamedCallers)) + $" and {callers.Count - MaxNamedCallers} more";
+
+        return $"These objects call {routine.ToScope(database).DisplayObject()} and still run it for users without EXECUTE: {named}. " +
+               "A default, a CHECK constraint and a trigger are not checked when they run; a view and a procedure are checked " +
+               "against their owner. Drop or change an object to stop it.";
+    }
+
+    private static string? Join(params string?[] parts)
+    {
+        string text = string.Join(' ', parts.Where(part => part is not null));
+        return text.Length == 0 ? null : text;
     }
 
     private async Task<string?> GrantToUserAsync(DatabaseDescriptor database, GrantTicket ticket, Func<Task<AuthCatalog>> authCatalog)
@@ -174,7 +267,10 @@ internal sealed class RoutineGrantService
             shortfall = null;
 
         UserRecord? user = await auth.TryGetUserAsync(ticket.UserName).ConfigureAwait(false);
-        return RevokeWarning(database, routine, user, shortfall);
+
+        return Join(
+            RevokeWarning(database, routine, user, shortfall),
+            await AfterApplyAsync(() => Task.FromResult(StoredCallersWarning(database, routine))).ConfigureAwait(false));
     }
 
     /// <summary>

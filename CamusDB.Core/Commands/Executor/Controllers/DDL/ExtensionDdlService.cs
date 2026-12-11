@@ -90,7 +90,13 @@ internal sealed class ExtensionDdlService
         }
     }
 
-    public async Task UpdateAsync(DatabaseDescriptor database, NodeAst ast)
+    /// <summary>
+    /// Runs <c>ALTER EXTENSION ... UPDATE</c>, and returns the warning for its result, or null. A grant of
+    /// <c>EXECUTE</c> is on the whole extension and the update keeps it, so the members that the new version adds
+    /// are callable at once by every holder of a grant, and by every user where <c>PUBLIC</c> has the privilege.
+    /// The warning names them (<see cref="AddedMembersWarning"/>).
+    /// </summary>
+    public async Task<string?> UpdateAsync(DatabaseDescriptor database, NodeAst ast)
     {
         string name = RequireName(ast);
 
@@ -105,6 +111,7 @@ internal sealed class ExtensionDdlService
         await RequireBuildOnPeersAsync(build).ConfigureAwait(false);
 
         HLCTimestamp now = Now();
+        string? warning = null;
 
         await InDdlGateAsync(database, () => catalogs.UpdateExtensionAsync(database, BuildRecord(build, now, now), (schema, installed, target) =>
         {
@@ -116,7 +123,40 @@ internal sealed class ExtensionDdlService
                     CamusDBErrorCodes.ExtensionHasDependents,
                     $"Cannot update extension '{installed.Name}' from {installed.Version} to {target.Version}: version {target.Version} " +
                     $"does not define members that these objects use: {string.Join(", ", dependents)}");
+
+            // Under the lock, against the record that the update replaces.
+            warning = AddedMembersWarning(installed, target);
         })).ConfigureAwait(false);
+
+        return warning;
+    }
+
+    /// <summary>
+    /// Names the members that <paramref name="target"/> defines and <paramref name="installed"/> does not, and who
+    /// can use them now: the holders of a grant on the extension, and every user for the kinds that
+    /// <c>PUBLIC</c> may execute. Null when the update adds no member.
+    /// </summary>
+    internal static string? AddedMembersWarning(ExtensionDefinition installed, ExtensionDefinition target)
+    {
+        List<ExtensionMemberDefinition> added = ExtensionDependencyFinder.MembersMissingFrom(target, installed);
+
+        if (added.Count == 0)
+            return null;
+
+        string all = string.Join(", ", added.Select(Describe));
+        string open = string.Join(", ", added.Where(member => installed.IsPublicFor(member.Kind)).Select(Describe));
+
+        return $"Extension '{installed.Name}' {target.Version} adds {all}. EXECUTE is granted on the whole extension, so every user " +
+               "with a grant on it can use them now" + (open.Length > 0 ? $", and every user can use {open} through PUBLIC." : ".");
+
+        static string Describe(ExtensionMemberDefinition member) => member.Kind switch
+        {
+            ExtensionMemberKind.Procedure => "procedure " + member.Name,
+            ExtensionMemberKind.Trigger => "trigger type " + member.Name,
+            ExtensionMemberKind.Aggregate => "aggregate " + member.Name,
+            ExtensionMemberKind.TableFunction => "table function " + member.Name,
+            _ => "function " + member.Name,
+        };
     }
 
     public async Task DropAsync(DatabaseDescriptor database, NodeAst ast)

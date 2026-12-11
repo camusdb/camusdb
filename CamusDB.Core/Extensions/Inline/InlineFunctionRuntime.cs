@@ -227,6 +227,8 @@ internal sealed class InlineFunctionRuntime : IDisposable
     /// Compiles and binds a trigger body and unloads it again, as <see cref="Validate"/> does for a
     /// function. <c>CREATE TRIGGER … LANGUAGE csharp</c> calls it on the proposing node. Returns the inline
     /// functions that the body uses, as the compiler bound them, so that the DDL can check <c>EXECUTE</c> on them.
+    /// The body must await each SQL statement where it starts, a rule that the compile of a stored body at its
+    /// first fire does not apply (<see cref="InlineUnitPlan.AwaitStatements"/>).
     /// </summary>
     public IReadOnlyList<InlineFunctionDefinition> ValidateTrigger(InlineTriggerSource source, CancellationToken cancellation)
     {
@@ -234,7 +236,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
         throw NoCompiler();
 #else
         HashSet<string> stubs = new(StringComparer.Ordinal);
-        CompiledInlineFunction compiled = compiler.CompileTrigger(source, cancellation, stubs);
+        CompiledInlineFunction compiled = compiler.CompileTrigger(source, cancellation, stubs, newBody: true);
 
         try
         {

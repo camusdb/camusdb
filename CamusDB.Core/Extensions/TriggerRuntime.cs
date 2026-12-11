@@ -460,6 +460,11 @@ internal sealed record InlineTriggerFire(Func<ITriggerContext, ISqlSession, Task
 /// (<see cref="StatementSessions"/>). The row changes of a BEFORE trigger need no privilege: they are
 /// part of the statement's own write.</para>
 ///
+/// <para><b>A fire ends with its SQL.</b> A trigger can start a statement through its session and return
+/// without awaiting it (a DLL trigger, and an inline body stored before <c>CREATE TRIGGER</c> refused that).
+/// The fire waits for every statement of the session before it reports, so that statement's rows are part of
+/// the write and its failure fails the statement (see <see cref="ExtensionSqlSession"/>).</para>
+///
 /// <para><b>Errors.</b> An exception from trigger code ends the statement as
 /// <see cref="CamusDBErrorCodes.TriggerFailed"/>. A <see cref="CamusDBException"/> raised by the
 /// trigger's own SQL keeps its code (a duplicate key stays a duplicate key), and cancellation passes
@@ -598,18 +603,27 @@ internal sealed class StatementTriggers
 
         try
         {
-            if (trigger.Inline is { } inline)
-                await inline.Fire(context, session).ConfigureAwait(false);
-            else if (trigger.Type!.Typed is { } typed)
-                await typed.FireAsync(
-                    trigger.Type.Instance, context, oldValues, newValues,
-                    timing == TriggerTiming.Before && newRow is { IsWritable: true } ? newRow : null,
-                    trigger.Definition.Name).ConfigureAwait(false);
-            else
-                await ((ICamusTrigger)trigger.Type.Instance).FireAsync(context).ConfigureAwait(false);
+            try
+            {
+                if (trigger.Inline is { } inline)
+                    await inline.Fire(context, session).ConfigureAwait(false);
+                else if (trigger.Type!.Typed is { } typed)
+                    await typed.FireAsync(
+                        trigger.Type.Instance, context, oldValues, newValues,
+                        timing == TriggerTiming.Before && newRow is { IsWritable: true } ? newRow : null,
+                        trigger.Definition.Name).ConfigureAwait(false);
+                else
+                    await ((ICamusTrigger)trigger.Type.Instance).FireAsync(context).ConfigureAwait(false);
+            }
+            finally
+            {
+                // A statement the trigger started and did not await still runs in this transaction. The fire
+                // ends with it, so its failure is seen below and it cannot write after the statement ends.
+                await session.WaitForStatementsAsync().ConfigureAwait(false);
+            }
 
-            // The trigger caught an error from its own SQL and returned: the failed statement may have
-            // left writes staged, so this statement cannot continue.
+            // The trigger caught an error from its own SQL and returned, or returned before a statement it
+            // started failed: the failed statement may have left writes staged, so this statement cannot continue.
             if (session.Failure is { } failure)
                 throw new CamusDBException(
                     CamusDBErrorCodes.ExtensionCaughtSqlError,

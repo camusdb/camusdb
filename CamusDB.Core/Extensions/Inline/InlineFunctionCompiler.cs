@@ -257,7 +257,12 @@ internal sealed class InlineFunctionCompiler : IDisposable
     /// word "Trigger" in the messages. The caller owns the returned context and unloads it.
     /// </summary>
     /// <param name="calledStubs">When set, receives the names of the function stubs that the body uses.</param>
-    public CompiledInlineFunction CompileTrigger(InlineTriggerSource source, CancellationToken cancellation, ISet<string>? calledStubs = null)
+    /// <param name="newBody">
+    /// True for the compile of <c>CREATE TRIGGER</c>: the body must await each statement where it starts
+    /// (<see cref="InlineUnitPlan.AwaitStatements"/>). False for a stored body.
+    /// </param>
+    public CompiledInlineFunction CompileTrigger(
+        InlineTriggerSource source, CancellationToken cancellation, ISet<string>? calledStubs = null, bool newBody = false)
     {
         CheckText("Trigger", source.Name, source.Source);
 
@@ -275,6 +280,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             FinalWrapper = wrapper,
             ParameterNames = [],
             CalledStubs = calledStubs,
+            AwaitStatements = newBody,
         }, cancellation);
     }
 
@@ -543,7 +549,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             throw CompileFailed(plan, compileErrors);
 
         InlineFunctionSymbolReport report = InlineFunctionSymbolChecker.Check(
-            checkedCompilation.GetSemanticModel(tree), bodyMethod, arrayLimit, cancellation, plan.Kind);
+            checkedCompilation.GetSemanticModel(tree), bodyMethod, arrayLimit, cancellation, plan.Kind, plan.AwaitStatements);
 
         if (report.Findings.Count > 0)
             throw Refused(plan, report.Findings);

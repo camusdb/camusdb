@@ -142,6 +142,58 @@ internal sealed class TestExecuteGrants : ExecutePrivilegeTestBase
         StringAssert.Contains("for its functions", await Ddl(ex, db, "REVOKE EXECUTE ON EXTENSION good FROM app", root));
     }
 
+    // A CHECK constraint and a trigger keep running the code after a REVOKE, for every writer of their table. The
+    // REVOKE names them, for PUBLIC and for a user.
+    [Test]
+    public async Task ARevoke_NamesTheObjectsThatStillCallTheRoutine()
+    {
+        (CommandExecutor ex, string db, Principal root, Principal author, _) = await Start();
+
+        await Ddl(ex, db, "CREATE TABLE scored (id INT64 PRIMARY KEY, n INT64 DEFAULT (plus_one(1)), CONSTRAINT positive CHECK (plus_one(n) > 0))", author);
+        await Ddl(ex, db, "CREATE TRIGGER upper ON items BEFORE INSERT EXTERNAL NAME 'CamusDB.Fixtures.Good.UppercaseTrigger'", root);
+
+        string? fromPublic = await Ddl(ex, db, "REVOKE EXECUTE ON FUNCTION plus_one FROM PUBLIC", author);
+        Assert.IsNotNull(fromPublic);
+        StringAssert.StartsWith($"These objects call FUNCTION {db}.plus_one and still run it for users without EXECUTE: ", fromPublic);
+        StringAssert.Contains("CHECK constraint positive on table scored", fromPublic);
+        StringAssert.DoesNotContain("scored.n", fromPublic, "CREATE TABLE computed the default once and stored the value");
+        StringAssert.Contains("Drop or change an object to stop it.", fromPublic);
+
+        string? fromUser = await Ddl(ex, db, "REVOKE EXECUTE ON FUNCTION plus_one FROM app", author);
+        StringAssert.StartsWith($"REVOKE removed nothing: app has no EXECUTE grant on FUNCTION {db}.plus_one. These objects call", fromUser);
+        StringAssert.Contains("CHECK constraint positive on table scored", fromUser);
+
+        // A trigger of an extension fires for every writer of its table after the extension is revoked.
+        string? extension = await Ddl(ex, db, "REVOKE EXECUTE ON EXTENSION good FROM PUBLIC", root);
+        StringAssert.Contains($"These objects call EXTENSION {db}.good", extension);
+        StringAssert.Contains("trigger upper on table items", extension);
+
+        // A procedure has no stored callers.
+        Assert.AreEqual($"REVOKE removed nothing: PUBLIC has no EXECUTE on PROCEDURE {db}.note.",
+            await Ddl(ex, db, "REVOKE EXECUTE ON PROCEDURE note FROM PUBLIC", author));
+    }
+
+    // The SQL of an inline procedure runs with its owner's rights. A procedure that a superuser owns and that every
+    // user may call lends superuser rights to every user, for what its body does.
+    [Test]
+    public async Task AGrantToPublic_OfAProcedureThatASuperuserOwns_Warns()
+    {
+        (CommandExecutor ex, string db, Principal root, Principal author, _) = await Start();
+
+        Assert.IsNull(await Ddl(ex, db, "GRANT EXECUTE ON PROCEDURE note TO PUBLIC", author), "the owner is no superuser");
+        await Ddl(ex, db, "REVOKE EXECUTE ON PROCEDURE note FROM PUBLIC", author);
+
+        await Ddl(ex, db, "ALTER PROCEDURE note OWNER TO root", root);
+
+        string? warning = await Ddl(ex, db, "GRANT EXECUTE ON PROCEDURE note TO PUBLIC", root);
+        Assert.IsNotNull(warning);
+        StringAssert.Contains("Procedure 'note' runs its SQL with the rights of its owner 'root', a superuser, and every user can now call it", warning);
+        StringAssert.Contains("ALTER PROCEDURE note OWNER TO", warning);
+
+        Assert.IsNull(await Ddl(ex, db, "GRANT EXECUTE ON PROCEDURE note TO PUBLIC", root), "a GRANT that changes nothing does not warn again");
+        Assert.IsNull(await Ddl(ex, db, "GRANT EXECUTE ON PROCEDURE note TO app", root), "a grant to a named user is deliberate");
+    }
+
     [Test]
     public async Task WrongForms_AreRefused_WithTheReason()
     {

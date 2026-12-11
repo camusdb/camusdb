@@ -110,12 +110,14 @@ internal sealed class InlineFunctionSymbolReport
 /// methods can only be called, not taken as a delegate. The SQL runs with the owner's rights, and a row
 /// value or an argument comes from whoever writes the table or makes the call: a value joined into the
 /// text would let that user run SQL as the owner. Values go through <c>Sql.Set</c> as parameters.</item>
-/// <item><b>A procedure awaits each SQL statement where it starts.</b> The call of <c>Sql.ExecuteAsync</c>
-/// or <c>Sql.QueryAsync</c> must be the operand of an <c>await</c>. The engine waits for the body and not for
-/// a task that the body dropped: the statement could still use the transaction after the <c>CALL</c> ended,
-/// and its error and its row count would be lost. A body that runs on beside its statement would also run
-/// while its budget stands still. Trigger bodies were accepted without this rule, and a stored one can keep a
-/// task in a local and await it later.</item>
+/// <item><b>A procedure and a new trigger await each SQL statement where it starts.</b> The call of
+/// <c>Sql.ExecuteAsync</c> or <c>Sql.QueryAsync</c> must be the operand of an <c>await</c>. A body that runs on
+/// beside its statement runs while its budget stands still, and two statements of one body would run in the
+/// transaction at the same time. The engine also waits for a statement whose task the body dropped
+/// (<see cref="ExtensionSqlSession.WaitForStatementsAsync"/>), so its rows and its error are not lost. Trigger
+/// bodies were accepted without this rule, so it applies to the compile of <c>CREATE TRIGGER</c> only
+/// (<see cref="InlineUnitPlan.AwaitStatements"/>): a stored body that keeps a task in a local and awaits it
+/// later still compiles at its first fire on every node.</item>
 /// <item><b>Own code.</b> A symbol of the compiled unit itself passes only when it is a local, a
 /// parameter, a lambda or a local function of the body. A body cannot call the method it is in: that
 /// would be a recursion with no budget check.</item>
@@ -165,6 +167,9 @@ internal sealed class InlineFunctionSymbolChecker
 
     private readonly InlineUnitKind kind;
 
+    /// <summary>Whether each call of a statement method of the session must be the operand of an <c>await</c>.</summary>
+    private readonly bool awaitStatements;
+
     /// <summary>The server-written class that holds the body; its own members pass for a body that runs SQL (see <see cref="IsGenerated(ISymbol)"/>).</summary>
     private readonly INamedTypeSymbol wrapper;
 
@@ -189,12 +194,14 @@ internal sealed class InlineFunctionSymbolChecker
     private int suppressed;
 
     private InlineFunctionSymbolChecker(
-        SemanticModel model, IMethodSymbol bodyMethod, BlockSyntax bodyBlock, int bodyStartLine, int arrayLimit, CancellationToken cancellation, InlineUnitKind kind)
+        SemanticModel model, IMethodSymbol bodyMethod, BlockSyntax bodyBlock, int bodyStartLine, int arrayLimit, CancellationToken cancellation,
+        InlineUnitKind kind, bool awaitStatements)
     {
         this.model = model;
         this.bodyMethod = bodyMethod;
         this.bodyBlock = bodyBlock;
         this.kind = kind;
+        this.awaitStatements = awaitStatements;
         wrapper = bodyMethod.ContainingType;
         this.bodyStartLine = bodyStartLine;
         this.arrayLimit = arrayLimit;
@@ -216,14 +223,20 @@ internal sealed class InlineFunctionSymbolChecker
     /// server wrote into its class (the row objects, the session, the function stubs), the implicit instance
     /// they hang on, and <c>await</c> on the session's tasks.
     /// </summary>
+    /// <param name="awaitStatements">
+    /// Refuse a call of <c>Sql.ExecuteAsync</c> or <c>Sql.QueryAsync</c> that is not the operand of an
+    /// <c>await</c>. Always on for a procedure; for a trigger, on for a new body only (see the class summary).
+    /// </param>
     public static InlineFunctionSymbolReport Check(
-        SemanticModel model, MethodDeclarationSyntax method, int arrayLimit, CancellationToken cancellation, InlineUnitKind kind)
+        SemanticModel model, MethodDeclarationSyntax method, int arrayLimit, CancellationToken cancellation, InlineUnitKind kind,
+        bool awaitStatements = false)
     {
         BlockSyntax block = method.Body!;
         IMethodSymbol symbol = model.GetDeclaredSymbol(method, cancellation)!;
         int startLine = block.SyntaxTree.GetLineSpan(block.OpenBraceToken.Span).StartLinePosition.Line;
 
-        InlineFunctionSymbolChecker checker = new(model, symbol, block, startLine, arrayLimit, cancellation, kind);
+        InlineFunctionSymbolChecker checker = new(
+            model, symbol, block, startLine, arrayLimit, cancellation, kind, awaitStatements || kind == InlineUnitKind.Procedure);
 
 
         // First, alone: reading a constant string below makes the compiler build it, and a chain of
@@ -542,7 +555,7 @@ internal sealed class InlineFunctionSymbolChecker
                 CheckOptionalType(invocation.ConstrainedToType, where);
                 CheckCallArguments(invocation.TargetMethod, invocation.Arguments, invocation.Instance?.Type);
 
-                if (kind == InlineUnitKind.Procedure && IsSqlStatementMethod(invocation.TargetMethod) && invocation.Parent is not IAwaitOperation)
+                if (awaitStatements && IsSqlStatementMethod(invocation.TargetMethod) && invocation.Parent is not IAwaitOperation)
                     Refuse(where,
                         $"Sql.{invocation.TargetMethod.Name} must be awaited where it is called: write await Sql.{invocation.TargetMethod.Name}(...). " +
                         "Its task cannot be dropped or kept");

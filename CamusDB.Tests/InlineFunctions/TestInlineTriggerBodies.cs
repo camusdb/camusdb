@@ -251,6 +251,8 @@ public sealed class TestInlineTriggerBodies
         Assert.AreEqual(0, sql.Parameters.Skip(2).Count());
     }
 
+    // A body stored before CREATE TRIGGER required an await where each statement starts still compiles at its
+    // first fire, so a table whose trigger keeps a task in a local stays writable.
     [Test]
     public void AnAwaitOfALocal_ParsesAsAnAwait()
     {
@@ -320,6 +322,26 @@ public sealed class TestInlineTriggerBodies
         Assert.AreEqual(CamusDBErrorCodes.InlineFunctionRefused, refused.Code, refused.Message);
         StringAssert.Contains("must be a constant text", refused.Message);
     }
+
+    // CREATE TRIGGER refuses a body that drops or keeps the task of a statement, as CREATE PROCEDURE does: the
+    // body would run on beside its statement, outside its budget.
+    [TestCase("Sql.ExecuteAsync(\"DELETE FROM x\");")]
+    [TestCase("_ = Sql.QueryAsync(\"SELECT 1\");")]
+    [TestCase("var pending = Sql.ExecuteAsync(\"DELETE FROM x\");")]
+    [TestCase("var pending = Sql.ExecuteAsync(\"DELETE FROM x\");\nvar changed = await pending;\nNEW!.price = changed;")]
+    [TestCase("await (NEW!.id > 1 ? Sql.ExecuteAsync(\"DELETE FROM x\") : Sql.ExecuteAsync(\"DELETE FROM y\"));")]
+    public void ANewBody_ThatDoesNotAwaitAStatementWhereItStarts_IsRefused(string body)
+    {
+        CamusDBException refused = Refusal(body);
+        Assert.AreEqual(CamusDBErrorCodes.InlineFunctionRefused, refused.Code, refused.Message);
+        StringAssert.Contains("must be awaited where it is called", refused.Message);
+    }
+
+    [Test]
+    public void ANewBody_ThatAwaitsInsideAnExpression_IsAccepted() =>
+        Assert.DoesNotThrow(() => runtime.ValidateTrigger(Source(
+            "if ((await Sql.QueryAsync(\"SELECT a FROM x\")).Count == 0)\n" +
+            "    NEW!.price = await Sql.ExecuteAsync(\"DELETE FROM x\") + (await Sql.ExecuteAsync(\"DELETE FROM y\"));"), default));
 
     [Test]
     public void TheSqlSessionMethods_CannotBeTakenAsADelegate()

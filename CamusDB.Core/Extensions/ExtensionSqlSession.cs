@@ -42,6 +42,13 @@ namespace CamusDB.Core.Extensions;
 /// with <see cref="CamusDBErrorCodes.ExtensionCaughtSqlError"/>, and a commit of the marked transaction is
 /// refused.</para>
 ///
+/// <para><b>The caller waits for every statement.</b> A trigger or a procedure can start a statement and return
+/// without awaiting its task. That statement still runs in the transaction, and its failure is recorded only
+/// when it ends. The session therefore counts the statements that run, and the caller awaits
+/// <see cref="WaitForStatementsAsync"/> after the extension returns or throws, before it reads
+/// <see cref="Failure"/>. A statement that fails after the extension returned then still fails the calling
+/// statement, and no statement of the session writes after the caller decided the outcome.</para>
+///
 /// <para><b>A query result is bounded.</b> <see cref="QueryAsync"/> returns all rows in memory, so it stops
 /// at the limits of a buffered response (<see cref="BufferedResultCap"/>). The budget of an inline body does
 /// not count this memory, because it stands still while a statement runs.</para>
@@ -77,6 +84,15 @@ internal sealed class ExtensionSqlSession : ISqlSession
 
     private string? failure;
 
+    /// <summary>Guards <see cref="running"/> and <see cref="idle"/>.</summary>
+    private readonly Lock statementsLock = new();
+
+    /// <summary>The statements of this session that started and have not ended.</summary>
+    private int running;
+
+    /// <summary>Completed when <see cref="running"/> drops to zero; null while nobody waits.</summary>
+    private TaskCompletionSource? idle;
+
     /// <summary>The first error a statement of this session raised, or null. See the class summary.</summary>
     public string? Failure => Volatile.Read(ref failure);
 
@@ -109,54 +125,113 @@ internal sealed class ExtensionSqlSession : ISqlSession
 
     public async Task<long> ExecuteAsync(string sql, IReadOnlyDictionary<string, object?>? parameters = null)
     {
-        RefuseWithoutRights();
+        // Counted before the first await, so the statement is running by the time the call returns its task.
+        StatementStarted();
 
         try
         {
-            if (Classify(sql) is not (NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete))
-                throw Refused(sql, "ExecuteAsync runs INSERT, UPDATE or DELETE");
+            RefuseWithoutRights();
 
-            ExecuteNonSQLResult result = await executor.ExecuteNonSQLQuery(
-                new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
+            try
+            {
+                if (Classify(sql) is not (NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete))
+                    throw Refused(sql, "ExecuteAsync runs INSERT, UPDATE or DELETE");
 
-            Interlocked.Add(ref affectedRows, result.ModifiedRows);
-            return result.ModifiedRows;
+                ExecuteNonSQLResult result = await executor.ExecuteNonSQLQuery(
+                    new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
+
+                Interlocked.Add(ref affectedRows, result.ModifiedRows);
+                return result.ModifiedRows;
+            }
+            catch (Exception ex)
+            {
+                throw Fail(sql, ex);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            throw Fail(sql, ex);
+            // After Fail: a caller that the end of this statement releases reads its failure.
+            StatementEnded();
         }
     }
 
     public async Task<IReadOnlyList<IRow>> QueryAsync(string sql, IReadOnlyDictionary<string, object?>? parameters = null)
     {
-        RefuseWithoutRights();
+        StatementStarted();
 
         try
         {
-            if (Classify(sql) != NodeType.Select)
-                throw Refused(sql, "QueryAsync runs SELECT");
+            RefuseWithoutRights();
 
-            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-                new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
-
-            BufferedResultCap cap = new(executor.Options, "the result of one query of a C# extension", "Read fewer rows: add a WHERE clause or LIMIT.");
-            List<IRow> rows = [];
-
-            // Copied: a cursor row may be backed by a buffer the next row reuses, and the contract
-            // promises rows that outlive the call.
-            await foreach (QueryResultRow row in cursor.ConfigureAwait(false))
+            try
             {
-                cap.Admit(row);
-                rows.Add(new TriggerRow(new Dictionary<string, ColumnValue>(row.Row, StringComparer.OrdinalIgnoreCase)));
-            }
+                if (Classify(sql) != NodeType.Select)
+                    throw Refused(sql, "QueryAsync runs SELECT");
 
-            return rows;
+                (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
+                    new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
+
+                BufferedResultCap cap = new(executor.Options, "the result of one query of a C# extension", "Read fewer rows: add a WHERE clause or LIMIT.");
+                List<IRow> rows = [];
+
+                // Copied: a cursor row may be backed by a buffer the next row reuses, and the contract
+                // promises rows that outlive the call.
+                await foreach (QueryResultRow row in cursor.ConfigureAwait(false))
+                {
+                    cap.Admit(row);
+                    rows.Add(new TriggerRow(new Dictionary<string, ColumnValue>(row.Row, StringComparer.OrdinalIgnoreCase)));
+                }
+
+                return rows;
+            }
+            catch (Exception ex)
+            {
+                throw Fail(sql, ex);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            throw Fail(sql, ex);
+            StatementEnded();
         }
+    }
+
+    /// <summary>
+    /// Completes when no statement of this session runs: at once when none does. The caller of the extension
+    /// awaits it after the extension returned or threw, so a statement whose task the extension dropped
+    /// ends before the caller reads <see cref="Failure"/> and decides the outcome of its statement. It never
+    /// throws: the failure of a statement is recorded in <see cref="Failure"/>. See the class summary.
+    /// </summary>
+    public Task WaitForStatementsAsync()
+    {
+        lock (statementsLock)
+        {
+            if (running == 0)
+                return Task.CompletedTask;
+
+            return (idle ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+    }
+
+    private void StatementStarted()
+    {
+        lock (statementsLock)
+            running++;
+    }
+
+    private void StatementEnded()
+    {
+        TaskCompletionSource? waiter = null;
+
+        lock (statementsLock)
+        {
+            if (--running == 0)
+            {
+                waiter = idle;
+                idle = null;
+            }
+        }
+
+        waiter?.TrySetResult();
     }
 
     /// <summary>Throws the refusal of a refusing session, and records it as the session's failure.</summary>

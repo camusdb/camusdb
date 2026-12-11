@@ -16,6 +16,7 @@ using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Extensions.Inline;
 using CamusDB.Core.Transactions;
 
 namespace CamusDB.Tests.InlineFunctions;
@@ -451,5 +452,113 @@ public sealed class TestInlineTriggers : InlineFunctionTestBase
 
         await ExecNonQuery(executor, db, "INSERT INTO t (name) VALUES ('ab')");
         Assert.AreEqual("AB$$", await Text(executor, db, "SELECT name FROM t"));
+    }
+
+    // ── a body that does not await its statement ──────────────────────────────
+
+    /// <summary>
+    /// Stores an AFTER INSERT inline trigger on posts with <paramref name="body"/> through the schema log, as
+    /// <c>CREATE TRIGGER</c> stored it before it refused a body that does not await each statement where it starts.
+    /// </summary>
+    private static async Task StoreAfterInsertTrigger(CommandExecutor executor, string db, string name, string body)
+    {
+        DatabaseDescriptor database = await executor.OpenDatabase(db);
+
+        TriggerDefinition trigger = new()
+        {
+            Name = name,
+            Timing = TriggerFireTiming.After,
+            Events = TriggerEventSet.Insert,
+            Language = InlineFunctionDefinition.CSharp,
+            Source = body,
+            SourceSha256 = InlineFunctionRuntime.SourceHash(body),
+            LanguageVersion = InlineFunctionRuntime.LanguageVersion,
+            RuleRevision = InlineFunctionAllowList.Revision,
+        };
+
+        await executor.Catalogs.ReplicateCreateTriggerAsync(database, "posts", database.Schema.Tables["posts"].Id!, trigger);
+    }
+
+    // CREATE TRIGGER checks EXECUTE again under the schema lock, through this hook, so a REVOKE that applied
+    // while the statement compiled the body refuses the trigger. A check that throws leaves no trigger.
+    [Test]
+    public async Task TheCreateTriggerCheck_RunsUnderTheLock_AndRefusesTheTrigger()
+    {
+        (string db, CommandExecutor executor) = await Start();
+        DatabaseDescriptor database = await executor.OpenDatabase(db);
+        const string body = "NEW!.slug = \"x\";";
+
+        TriggerDefinition trigger = new()
+        {
+            Name = "late",
+            Timing = TriggerFireTiming.Before,
+            Events = TriggerEventSet.Insert,
+            Language = InlineFunctionDefinition.CSharp,
+            Source = body,
+            SourceSha256 = InlineFunctionRuntime.SourceHash(body),
+            LanguageVersion = InlineFunctionRuntime.LanguageVersion,
+            RuleRevision = InlineFunctionAllowList.Revision,
+        };
+
+        Schema? seen = null;
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(() => executor.Catalogs.ReplicateCreateTriggerAsync(
+            database, "posts", database.Schema.Tables["posts"].Id!, trigger,
+            schema =>
+            {
+                seen = schema;
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "revoked meanwhile");
+            }))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code);
+        Assert.AreSame(database.Schema, seen, "the check sees the live schema");
+        Assert.IsNull(database.Schema.Tables["posts"].Triggers?.SingleOrDefault(t => t.Name == "late"), "nothing was proposed");
+    }
+
+    [Test]
+    public async Task CreateTrigger_RefusesABodyThatDoesNotAwaitAStatement()
+    {
+        (string db, CommandExecutor executor) = await Start();
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(() => ExecDdl(executor, db,
+            "CREATE TRIGGER detached ON posts AFTER INSERT LANGUAGE csharp AS $$ var pending = Sql.ExecuteAsync(\"DELETE FROM audit_log\"); $$"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.InlineFunctionRefused, refused.Code, refused.Message);
+        StringAssert.Contains("must be awaited where it is called", refused.Message);
+    }
+
+    // The statement the body did not await is still running when the body returns. The fire waits for it, so
+    // its rows commit with the INSERT that fired the trigger.
+    [Test]
+    public async Task AStoredBodyThatDoesNotAwait_ItsStatementWritesBeforeTheStatementEnds()
+    {
+        (string db, CommandExecutor executor) = await Start();
+        await StoreAfterInsertTrigger(executor, db, "detached",
+            "var pending = Sql.ExecuteAsync(\"INSERT INTO audit_log (op, detail) SELECT 'orphan', 'r' || g FROM generate_series(1, 2000) g\");");
+
+        await ExecNonQuery(executor, db, "INSERT INTO posts (id, title) VALUES (1, 'a')");
+
+        Assert.AreEqual(1, await Number(executor, db, "SELECT COUNT(*) FROM posts"));
+        Assert.AreEqual(2000, await Number(executor, db, "SELECT COUNT(*) FROM audit_log WHERE op = 'orphan'"));
+    }
+
+    // The statement the body did not await fails on the last row it writes, after the body returned. The failure
+    // still fails the INSERT that fired the trigger, and nothing of either statement is left.
+    [Test]
+    public async Task AStoredBodyThatDoesNotAwait_ALateFailureOfItsStatementFailsTheStatement()
+    {
+        (string db, CommandExecutor executor) = await Start();
+        await ExecDdl(executor, db, "CREATE TABLE taken (id INT64 PRIMARY KEY)");
+        await ExecNonQuery(executor, db, "INSERT INTO taken (id) VALUES (1)");
+        await StoreAfterInsertTrigger(executor, db, "detached",
+            "var pending = Sql.ExecuteAsync(\"INSERT INTO taken (id) SELECT g FROM generate_series(-1000, 1) g\");");
+
+        CamusDBException failed = Assert.ThrowsAsync<CamusDBException>(
+            () => ExecNonQuery(executor, db, "INSERT INTO posts (id, title) VALUES (1, 'a')"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.ExtensionCaughtSqlError, failed.Code, failed.Message);
+        StringAssert.Contains("'detached'", failed.Message);
+        Assert.AreEqual(0, await Number(executor, db, "SELECT COUNT(*) FROM posts"));
+        Assert.AreEqual(1, await Number(executor, db, "SELECT COUNT(*) FROM taken"));
     }
 }

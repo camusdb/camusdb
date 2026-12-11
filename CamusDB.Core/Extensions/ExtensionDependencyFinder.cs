@@ -14,7 +14,8 @@ namespace CamusDB.Core.Extensions;
 /// <summary>
 /// Finds the schema objects of a database that use members of an installed extension, so that
 /// <c>DROP EXTENSION</c> can refuse while they exist and <c>ALTER EXTENSION ... UPDATE</c> can refuse
-/// a version that lacks a member they use.
+/// a version that lacks a member they use. <c>REVOKE EXECUTE</c> names the same objects in its warning,
+/// because they keep running the code after the revoke.
 ///
 /// <para><b>Computed from the schema, not recorded.</b> The objects that can call a member keep the
 /// call in their own definition: a column default names its function, a CHECK constraint and a view

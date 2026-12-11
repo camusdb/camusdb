@@ -551,8 +551,15 @@ await Sql.Set("note", NEW!.note).ExecuteAsync("UPDATE cfg SET v = @note WHERE k 
 **`await` and the budgets.** The body is the body of an `async` method. It can `await` the methods
 of `Sql`, and only those: `Task.Run`, `Task.Delay`, `Task.WhenAll` and the other members of `Task` are
 refused. `await` is allowed in the statements of the body. It is not allowed in a lambda or a local
-function. `DateTime.UtcNow` and `Guid.NewGuid()` are allowed: a trigger is not cached and has side
-effects by nature. The other rules of a function body apply.
+function. Each call of `ExecuteAsync` and `QueryAsync` must have its `await` in the same expression.
+`CREATE TRIGGER` refuses a body that drops the task or keeps it in a variable (`CADB0839`): the body would
+continue while its statement runs, outside its budget. `DateTime.UtcNow` and `Guid.NewGuid()` are
+allowed: a trigger is not cached and has side effects by nature. The other rules of a function body apply.
+
+A trigger created before this rule can keep the task of a statement in a variable, or drop it. It still
+fires. The server waits for each statement that the body started before it ends the fire, so the rows of
+that statement are written with the statement that fired the trigger, and its error fails that statement
+with `CADB0823`.
 
 The budgets of `inline_function_call_timeout_ms`, `inline_function_allocation_limit_bytes` and
 `inline_function_array_limit` apply to one fire of the body for one row. A fire over a budget fails
@@ -725,10 +732,8 @@ SHOW CREATE PROCEDURE name
 | The inline functions that the body calls | methods | One method for each function, with the types of its signature. |
 
 `DateTime.UtcNow` and `Guid.NewGuid()` follow the rules of a trigger body, and so does the position of
-`await`. One rule is stricter than in a trigger: each call of `ExecuteAsync` and `QueryAsync` must have its
-`await` in the same expression. `CREATE PROCEDURE` refuses a body that drops the task or keeps it in a
-variable (`CADB0839`). The `CALL` ends when the body ends, so a statement that nobody waits for could use the
-transaction after that. The session accepts
+`await`: each call of `ExecuteAsync` and `QueryAsync` must have its `await` in the same expression.
+`CREATE PROCEDURE` refuses a body that drops the task or keeps it in a variable (`CADB0839`). The session accepts
 `SELECT`, `INSERT`, `UPDATE` and `DELETE`. A body cannot `CALL` another procedure, execute DDL, or
 commit. Its SQL is part of the transaction of the `CALL` (see [The SQL session](#the-sql-session)).
 
@@ -741,8 +746,10 @@ GRANT EXECUTE ON PROCEDURE transfer TO PUBLIC;   -- every user
 ```
 
 The body then changes the tables with the owner's rights, and the caller needs no grant on them. Grant a
-procedure only when its body limits what a caller can do. The owner also needs `EXECUTE` on the inline
-functions that the body calls. See
+procedure only when its body limits what a caller can do. Give a procedure that other users call an owner
+with only the privileges its body needs, not a superuser: `ALTER PROCEDURE … OWNER TO` a dedicated user.
+`GRANT EXECUTE … TO PUBLIC` on a procedure that a superuser owns returns a warning. The owner also needs
+`EXECUTE` on the inline functions that the body calls. See
 [EXECUTE on functions and procedures](sql-authentication.md#execute-on-functions-and-procedures).
 
 **Rights.** The SQL of the body is executed with the rights of the procedure's owner, for all callers.
@@ -836,6 +843,12 @@ code.
   session refuses (`CADB0820`) are failures too. This means that a trigger or procedure that
   catches the error and returns fails its statement with `CADB0823` anyway. Later statements on the
   transaction are refused, and its commit rolls it back with `CADB0824`.
+- **The calling statement waits for each statement that your code started.** When `FireAsync` or
+  `ExecuteAsync` returns, the server waits for the session's statements that are still running before it
+  continues. Code that starts a statement and does not await it therefore still has its rows written with
+  the calling statement, and an error of that statement fails the calling statement with `CADB0823`.
+  Await each statement where you start it: two statements of one session that run at the same time share
+  one transaction.
 - Byte arrays are copied in both directions. Changing an array that `GetBytes`, a function argument
   or a procedure argument gave you does not change stored data, and the server copies each array you
   pass to it.
