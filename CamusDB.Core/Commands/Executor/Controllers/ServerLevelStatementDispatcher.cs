@@ -103,6 +103,9 @@ internal sealed class ServerLevelStatementDispatcher
     /// <summary>Resolves whose statements the caller of a <c>CANCEL QUERY</c> may stop.</summary>
     private readonly StatementAuthorizer statementAuthorizer;
 
+    /// <summary>Runs <c>COMPLETE EDITION</c>, <c>ROLLBACK EDITION</c> and <c>ALTER EDITION … SET</c>.</summary>
+    private readonly DDL.EditionLifecycleService editionLifecycle;
+
     internal ServerLevelStatementDispatcher(
         ExecutorContext context,
         SqlExecutor sqlExecutor,
@@ -111,9 +114,13 @@ internal sealed class ServerLevelStatementDispatcher
         UserAdminService userAdmin,
         ClusterSettingsService? clusterSettings,
         Diagnostics.QueryActivityService queryActivity,
-        StatementAuthorizer statementAuthorizer
+        StatementAuthorizer statementAuthorizer,
+        DDL.EditionLifecycleService editionLifecycle
     )
     {
+        ArgumentNullException.ThrowIfNull(editionLifecycle);
+        this.editionLifecycle = editionLifecycle;
+
         ArgumentNullException.ThrowIfNull(databaseLifecycle);
         ArgumentNullException.ThrowIfNull(schemaDdl);
         ArgumentNullException.ThrowIfNull(userAdmin);
@@ -292,6 +299,19 @@ internal sealed class ServerLevelStatementDispatcher
             case NodeType.ResetClusterSetting:
                 await ExecuteClusterSettingChangeAsync(ast).ConfigureAwait(false);
                 return ServerLevelOutcome.Done();
+
+            // The lifecycle of a schema edition names its database in the SQL. The service opens it, and runs
+            // each step as an ordinary schema change of that database.
+            case NodeType.CompleteEdition:
+                await editionLifecycle.CompleteAsync(ticket, ast).ConfigureAwait(false);
+                return ServerLevelOutcome.Succeeded();
+
+            case NodeType.RollbackEdition:
+                return ServerLevelOutcome.Succeeded(await editionLifecycle.RollbackAsync(ticket, ast).ConfigureAwait(false));
+
+            case NodeType.AlterEditionSet:
+                await editionLifecycle.SetDeadlineAsync(ticket, ast).ConfigureAwait(false);
+                return ServerLevelOutcome.Succeeded();
 
             default:
                 return ServerLevelOutcome.NotHandled;

@@ -641,22 +641,19 @@ public sealed class TestSchemaRename
     }
 
     [Test]
-    public void ApplySchemaDelta_RenameColumn_SelfRename_ThrowsDuplicateColumn()
+    public void ApplySchemaDelta_RenameColumn_SelfRename_ThrowsInvalidInput()
     {
-        // At the apply level a self-rename (NewName == ElementName) surfaces as
-        // DuplicateColumn: FindIndex locates the column by old name, then
-        // Any(c.Name == NewName) matches that same column — so the "already exists"
-        // guard fires before the replacement. This is a quirk, not the intended error;
-        // the correct "same name" rejection belongs in RenameValidator.
-        // This test pins the current apply-layer behaviour so the validator wiring
-        // doesn't accidentally become the only guard — the apply path still rejects it.
+        // At the apply level a self-rename (NewName == ElementName, same spelling) is refused as
+        // "the same as the current name". The apply path keeps this guard so RenameValidator is not
+        // the only one. A new name that differs only in letter case is a rename of the spelling.
         Schema schema = SchemaWithTable();
 
         CamusDBException? ex = Assert.Throws<CamusDBException>(() =>
             CatalogsManager.ApplySchemaDelta(schema, RenameColumnEntry("robots", "name", "name")));
 
         Assert.NotNull(ex);
-        Assert.AreEqual(CamusDBErrorCodes.DuplicateColumn, ex!.Code);
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex!.Code);
+        StringAssert.Contains("same as the current name", ex.Message);
         // Column must be unchanged.
         Assert.True(schema.Tables["robots"].Columns!.Any(c => c.Name == "name"));
     }

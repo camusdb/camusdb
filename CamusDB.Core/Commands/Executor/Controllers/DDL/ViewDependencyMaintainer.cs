@@ -150,6 +150,9 @@ internal static class ViewDependencyMaintainer
     ///
     /// <para>Idempotent: a body already bound to ids binds to itself, renders identically, and is
     /// skipped, so a replay or a partially-completed conversion re-runs harmlessly.</para>
+    ///
+    /// <para>Views and materialized views both count: the key of the result is the name of the
+    /// dependent, which is a key of <c>Schema.Views</c> or of <c>Schema.Tables</c>.</para>
     /// </remarks>
     public static Dictionary<string, ViewDefinition>? BuildRenameConversions(
         Schema schema,
@@ -165,10 +168,18 @@ internal static class ViewDependencyMaintainer
 
         foreach (string viewName in dependents)
         {
-            if (!schema.Views.TryGetValue(viewName, out ViewSchema? view) || view.Definition is null)
+            // A materialized view keeps its body on its relation, and a body that names its sources in
+            // text breaks at its next refresh after the rename, as a view breaks at its next read.
+            ViewDefinition? definition = schema.Views.TryGetValue(viewName, out ViewSchema? view)
+                ? view.Definition
+                : schema.Tables.TryGetValue(viewName, out TableSchema? relation) && relation.IsMaterializedView
+                    ? relation.ViewDefinition
+                    : null;
+
+            if (definition is null)
                 continue;
 
-            NodeAst body = parse(view.Definition.Sql);
+            NodeAst body = parse(definition.Sql);
             NodeAst rewritten = StoredBodyBinder.BindStoredForm(schema, body);
 
             // Same instance means every relation was already bound by id, so the rename cannot
@@ -180,18 +191,18 @@ internal static class ViewDependencyMaintainer
             rewrites[viewName] = new ViewDefinition
             {
                 Sql = ViewBodyRenderer.RenderSelect(rewritten),
-                Columns = view.Definition.Columns,
-                DependsOnTableIds = view.Definition.DependsOnTableIds,
-                DependsOnViewIds = view.Definition.DependsOnViewIds,
+                Columns = definition.Columns,
+                DependsOnTableIds = definition.DependsOnTableIds,
+                DependsOnViewIds = definition.DependsOnViewIds,
                 // Carried like every other field: a conversion rewrites how the body names its
                 // relations, not what it depends on, and dropping this would silently un-protect
                 // every column the view reads.
-                DependsOnColumnIds = view.Definition.DependsOnColumnIds,
-                CheckOption = view.Definition.CheckOption,
-                Owner = view.Definition.Owner,
+                DependsOnColumnIds = definition.DependsOnColumnIds,
+                CheckOption = definition.CheckOption,
+                Owner = definition.Owner,
                 // Carried explicitly: dropping it would silently strip the view's ownership, and an
                 // owner that no longer resolves fails every read of the view.
-                OwnerId = view.Definition.OwnerId,
+                OwnerId = definition.OwnerId,
             };
         }
 

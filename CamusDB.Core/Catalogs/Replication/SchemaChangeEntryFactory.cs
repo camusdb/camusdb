@@ -207,7 +207,8 @@ internal static class SchemaChangeEntryFactory
                 TableName = ticket.TableName,
                 Kind = SchemaRenameKind.Table,
                 NewName = ticket.NewName,
-                DependentViewDefinitions = dependentViews
+                DependentViewDefinitions = dependentViews,
+                ApplyPreconditions = true
             })
         };
     }

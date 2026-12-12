@@ -39,7 +39,7 @@ public sealed class TableStatistics
 
     /// <summary>
     /// Per-column running min/max observed across inserts and updates.
-    /// Key = column name; value = <see cref="ColumnMinMax"/> with typed <see cref="ScalarBound"/>
+    /// Key = column key (<see cref="ColumnKeyForm"/>); value = <see cref="ColumnMinMax"/> with typed <see cref="ScalarBound"/>
     /// fields. Only indexed columns are tracked; unindexed columns are absent from this dict.
     /// May drift stale on deletes (drift is acceptable — conservative estimates are safe).
     /// </summary>
@@ -48,7 +48,7 @@ public sealed class TableStatistics
 
     /// <summary>
     /// Per-column equi-depth histograms built by <c>ANALYZE TABLE</c>.
-    /// Key = column name; value = histogram with equi-depth buckets.
+    /// Key = column key (<see cref="ColumnKeyForm"/>); value = histogram with equi-depth buckets.
     /// Null when ANALYZE has not been run yet. Not maintained incrementally on DML.
     /// </summary>
     [JsonPropertyName("histograms")]
@@ -56,14 +56,14 @@ public sealed class TableStatistics
 
     /// <summary>
     /// Approximate distinct-value counts per column (NDV), built by <c>ANALYZE TABLE</c>.
-    /// Key = column name; value = approximate NDV. Null when ANALYZE has not been run.
+    /// Key = column key (<see cref="ColumnKeyForm"/>); value = approximate NDV. Null when ANALYZE has not been run.
     /// </summary>
     [JsonPropertyName("columnNdv")]
     public Dictionary<string, long>? ColumnNdv { get; set; }
 
     /// <summary>
     /// Approximate distinct-value counts for multi-column key tuples (composite-index prefixes),
-    /// built by <c>ANALYZE TABLE</c>. Key = comma-joined column names in index-key order
+    /// built by <c>ANALYZE TABLE</c>. Key = comma-joined column keys (<see cref="ColumnKeyForm"/>) in index-key order
     /// (see <see cref="StatisticsManager.KeyTupleSignature"/>). Null when not available.
     /// </summary>
     [JsonPropertyName("keyNdv")]
@@ -113,4 +113,17 @@ public sealed class TableStatistics
     /// </summary>
     [JsonPropertyName("contentsGen")]
     public long ContentsGeneration { get; set; }
+
+    /// <summary>The value of <see cref="ColumnKeyForm"/> for a blob keyed by column id.</summary>
+    public const int ColumnIdKeys = 1;
+
+    /// <summary>
+    /// How the per-column maps are keyed. 0, on a blob written before column-id keys, means column
+    /// names; <see cref="ColumnIdKeys"/> means the keys of <see cref="StatisticsColumnKeys"/>. A reader
+    /// brings a name-keyed blob to the id form with the live layout
+    /// (<see cref="StatisticsColumnKeys.Normalize"/>). <see cref="IndexEntryCounts"/> stays keyed by
+    /// index name in both forms.
+    /// </summary>
+    [JsonPropertyName("colKeys")]
+    public int ColumnKeyForm { get; set; }
 }

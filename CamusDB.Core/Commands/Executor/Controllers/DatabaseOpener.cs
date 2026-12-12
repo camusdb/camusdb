@@ -210,6 +210,10 @@ internal sealed class DatabaseOpener
         // ExtensionFunctionScope). A frame entered for another database ignores this.
         Extensions.ExtensionFunctionScope.Current?.Attach(name, descriptor);
 
+        // The same for the schema edition of the statement. It resolves here, after the visibility check
+        // above, so a request that may not see the database never loads it.
+        await Catalogs.Editions.EditionScope.AttachAsync(name, descriptor).ConfigureAwait(false);
+
         return descriptor;
     }
 

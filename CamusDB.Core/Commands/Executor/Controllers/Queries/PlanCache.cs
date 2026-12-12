@@ -180,10 +180,20 @@ internal sealed class PlanCache
         }
     }
 
-    private static string MakeKey(string databaseId, string shapeId, long extensionStamp) =>
-        extensionStamp == 0
+    /// <summary>
+    /// The key of a plan. A statement bound to the previous edition of a live migration reads other relation
+    /// and column names under the same SQL text, so its plans carry the tag of its view
+    /// (<see cref="Catalogs.Editions.EditionView.CacheTag"/>). The key of every other statement is unchanged.
+    /// </summary>
+    private static string MakeKey(string databaseId, string shapeId, long extensionStamp)
+    {
+        if (Catalogs.Editions.EditionScope.Current is { View: { } view } edition && string.Equals(edition.DatabaseId, databaseId, StringComparison.Ordinal))
+            databaseId = string.Concat(databaseId, view.CacheTag);
+
+        return extensionStamp == 0
             ? string.Concat(databaseId, ":", shapeId)
             : string.Concat(databaseId, "@", extensionStamp.ToString(System.Globalization.CultureInfo.InvariantCulture), ":", shapeId);
+    }
 
     /// <summary>
     /// True when the cached dependency set still describes the current one. Order-insensitive: a

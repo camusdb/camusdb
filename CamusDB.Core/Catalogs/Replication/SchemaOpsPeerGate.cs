@@ -26,6 +26,9 @@ namespace CamusDB.Core.Catalogs.Replication;
 /// (<c>SchemaChangePublisher.RequiresEveryLiveNode</c>) keeps a statement from reporting success while a live
 /// node has not applied it.</para>
 ///
+/// <para><c>BEGIN EDITION</c> calls the strict form, <see cref="RequireEveryPeerKnowsAsync"/>, which also refuses
+/// while a peer does not answer.</para>
+///
 /// <para><b>Which ops.</b> <see cref="IsGuarded"/> lists them. Each statement that proposes a guarded op calls
 /// <see cref="RequirePeersKnowAsync"/> before it takes a lock, and the commit of a transaction's change set checks
 /// its deltas (<see cref="HighestGuarded"/>), because the change set reaches the log at <c>COMMIT</c>.</para>
@@ -69,13 +72,52 @@ internal static class SchemaOpsPeerGate
     /// </summary>
     internal static async Task RequirePeersKnowAsync(EmbeddedKahuna node, SchemaOp op, Func<string, string> describeRefusal)
     {
-        if (!node.IsClusterMode || node.SchemaOpsPeerProbe is not { } probe)
+        (IReadOnlyList<string> peers, SchemaOpsProbeAnswer[] answers)? probed = await ProbePeersAsync(node).ConfigureAwait(false);
+
+        if (probed is not { } result)
             return;
+
+        if (PeersWhere(result.peers, result.answers, answer => answer.LacksOp((int)op)) is { } lacking)
+            throw new CamusDBException(CamusDBErrorCodes.NodeBuildTooOld, describeRefusal(lacking));
+    }
+
+    /// <summary>
+    /// The strict form of <see cref="RequirePeersKnowAsync"/>: it also refuses, with
+    /// <see cref="CamusDBErrorCodes.NodeBuildTooOld"/>, while a roster peer does not answer, because that peer can run
+    /// any build. <paramref name="describeSilence"/> receives the endpoints of those peers, comma separated. A peer that
+    /// answers with a build that cannot apply <paramref name="op"/> is reported first. <c>BEGIN EDITION</c> uses this
+    /// form: a migration stays live for a long time, and an older node that comes back during it stops at the first
+    /// edition entry and applies no later schema change of the database. The cost is that the statement cannot run
+    /// while a roster node is down; remove the node from the roster or bring it back.
+    /// </summary>
+    internal static async Task RequireEveryPeerKnowsAsync(
+        EmbeddedKahuna node, SchemaOp op, Func<string, string> describeRefusal, Func<string, string> describeSilence)
+    {
+        (IReadOnlyList<string> peers, SchemaOpsProbeAnswer[] answers)? probed = await ProbePeersAsync(node).ConfigureAwait(false);
+
+        if (probed is not { } result)
+            return;
+
+        if (PeersWhere(result.peers, result.answers, answer => answer.LacksOp((int)op)) is { } lacking)
+            throw new CamusDBException(CamusDBErrorCodes.NodeBuildTooOld, describeRefusal(lacking));
+
+        if (PeersWhere(result.peers, result.answers, answer => answer.Outcome == SchemaOpsProbeOutcome.Unreachable) is { } silent)
+            throw new CamusDBException(CamusDBErrorCodes.NodeBuildTooOld, describeSilence(silent));
+    }
+
+    /// <summary>
+    /// Asks every roster peer of <paramref name="node"/> in parallel, bounded by one probe timeout. Null when there is
+    /// nothing to ask: standalone mode, no node-to-node channel, or no peer.
+    /// </summary>
+    private static async Task<(IReadOnlyList<string> peers, SchemaOpsProbeAnswer[] answers)?> ProbePeersAsync(EmbeddedKahuna node)
+    {
+        if (!node.IsClusterMode || node.SchemaOpsPeerProbe is not { } probe)
+            return null;
 
         IReadOnlyList<string> peers = node.GetRosterPeerEndpoints();
 
         if (peers.Count == 0)
-            return;
+            return null;
 
         using CancellationTokenSource timeout = new(PeerProbeTimeout);
 
@@ -83,18 +125,21 @@ internal static class SchemaOpsPeerGate
         for (int i = 0; i < probes.Length; i++)
             probes[i] = probe.ProbeSchemaOpsAsync(peers[i], timeout.Token);
 
-        SchemaOpsProbeAnswer[] answers = await Task.WhenAll(probes).ConfigureAwait(false);
+        return (peers, await Task.WhenAll(probes).ConfigureAwait(false));
+    }
 
-        List<string>? lacking = null;
+    /// <summary>The endpoints of the peers whose answer matches, comma separated; null when none matches.</summary>
+    private static string? PeersWhere(IReadOnlyList<string> peers, SchemaOpsProbeAnswer[] answers, Func<SchemaOpsProbeAnswer, bool> matches)
+    {
+        List<string>? found = null;
 
         for (int i = 0; i < answers.Length; i++)
         {
-            if (answers[i].LacksOp((int)op))
-                (lacking ??= []).Add(peers[i]);
+            if (matches(answers[i]))
+                (found ??= []).Add(peers[i]);
         }
 
-        if (lacking is not null)
-            throw new CamusDBException(CamusDBErrorCodes.NodeBuildTooOld, describeRefusal(string.Join(", ", lacking)));
+        return found is null ? null : string.Join(", ", found);
     }
 
     private static int HighestDefinedOp()

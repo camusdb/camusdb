@@ -1,0 +1,143 @@
+/**
+ * This file is part of CamusDB
+ *
+ * For the full copyright and license information, please view the LICENSE.txt
+ * file that was distributed with this source code.
+ */
+
+using Kommander.Time;
+
+namespace CamusDB.Core.Catalogs.Editions;
+
+/// <summary>
+/// One schema edition of a database, persisted under <c>{dbId}/meta/edition:{number}</c>.
+///
+/// <para>An instance is never changed after it is published. An edition delta builds a new record and a
+/// new <see cref="SchemaEditions"/> object, so a reader that holds the old object sees one consistent
+/// state. The setters exist for the JSON reader only.</para>
+///
+/// <para>Every time in the record comes from the proposer of the delta. The applier never reads a clock,
+/// so a replay or a re-delivered entry gives the same record on every node.</para>
+/// </summary>
+public sealed class EditionRecord
+{
+    /// <summary>The number of the edition, monotonic in the database. The implicit baseline edition is 0.</summary>
+    public long Number { get; set; }
+
+    /// <summary>The name a request selects the edition with (<c>database@name</c>). Unique in the database, and never used again.</summary>
+    public string Name { get; set; } = "";
+
+    public EditionState State { get; set; }
+
+    /// <summary>The number of the edition this one was created from, or null for the baseline edition.</summary>
+    public long? ParentNumber { get; set; }
+
+    /// <summary>The time of the transaction that created the edition. Zero for the baseline edition.</summary>
+    public HLCTimestamp CreatedAt { get; set; }
+
+    /// <summary>The time of the last change of <see cref="State"/>.</summary>
+    public HLCTimestamp StateChangedAt { get; set; }
+
+    /// <summary>
+    /// The time after which the previous edition stops accepting requests, or <see cref="HLCTimestamp.Zero"/>
+    /// when the edition has no deadline. Only the leader acts on it, through a delta; no node decides from
+    /// its own clock.
+    /// </summary>
+    public HLCTimestamp Deadline { get; set; }
+
+    /// <summary>The error that stopped the lifecycle job of the edition, or null.</summary>
+    public string? LastError { get; set; }
+
+    /// <summary>
+    /// What the migration of this edition changed, while the migration is live: from the block that created
+    /// the edition until its completion or its rollback ends. Null on every other record. See
+    /// <see cref="EditionMigration"/>.
+    /// </summary>
+    public EditionMigration? Migration { get; set; }
+
+    /// <summary>True for a state in which the migration of the edition is live.</summary>
+    internal bool IsMigrating => State is EditionState.Starting or EditionState.Active or EditionState.Completing or EditionState.RollingBack;
+
+    internal EditionRecord With(
+        EditionState? state = null, HLCTimestamp? stateChangedAt = null, HLCTimestamp? deadline = null,
+        string? lastError = null, bool clearError = false, EditionMigration? migration = null, bool clearMigration = false) => new()
+    {
+        Number = Number,
+        Name = Name,
+        State = state ?? State,
+        ParentNumber = ParentNumber,
+        CreatedAt = CreatedAt,
+        StateChangedAt = stateChangedAt ?? StateChangedAt,
+        Deadline = deadline ?? Deadline,
+        LastError = clearError ? null : lastError ?? LastError,
+        Migration = clearMigration ? null : migration ?? Migration,
+    };
+}
+
+/// <summary>The kind of a relation that a migration renamed, introduced or dropped.</summary>
+public enum EditionRelationKind
+{
+    /// <summary>A table or a materialized view: both are in <c>Schema.Tables</c>.</summary>
+    Table = 0,
+    View = 1,
+    Sequence = 2,
+}
+
+/// <summary>
+/// What the migration of an edition changed. The catalog (<c>Schema.Tables</c>, <c>Views</c>,
+/// <c>Sequences</c>) describes the new edition. The previous edition is the catalog plus this data:
+///
+/// <list type="bullet">
+/// <item>a relation in <see cref="IntroducedIds"/> does not exist in the previous edition;</item>
+/// <item>a relation in <see cref="RenamedRelations"/> has its previous name there;</item>
+/// <item>a column in <see cref="RenamedColumns"/> has its previous name there.</item>
+/// </list>
+///
+/// <para>A relation that the migration dropped is renamed to a hidden name
+/// (<see cref="EditionNames.RetiredName"/>) that no SQL identifier can spell, and its previous name is in
+/// <see cref="RenamedRelations"/>. So it stays in the catalog maps, with its storage, its meta key and its
+/// checkpoints, and the new edition cannot reach it. The completion drops it with an ordinary drop delta;
+/// the rollback renames it back.</para>
+///
+/// <para>The lists are replaced, never changed in place, for the reason <see cref="EditionRecord"/> gives.</para>
+/// </summary>
+public sealed class EditionMigration
+{
+    /// <summary>
+    /// True from the first delta of the block that creates the edition until its last one. While it is
+    /// true, every applied delta of the block is recorded here. The two deltas are in one change set, so no
+    /// delta from outside the block applies while it is true.
+    /// </summary>
+    public bool Recording { get; set; }
+
+    /// <summary>The ids of the relations that the migration created.</summary>
+    public List<string> IntroducedIds { get; set; } = [];
+
+    /// <summary>The relations that the migration renamed or dropped, with their names in the previous edition.</summary>
+    public List<EditionRenamedRelation> RenamedRelations { get; set; } = [];
+
+    /// <summary>The columns that the migration renamed, with their names in the previous edition.</summary>
+    public List<EditionRenamedColumn> RenamedColumns { get; set; } = [];
+
+    internal bool IsEmpty => IntroducedIds.Count == 0 && RenamedRelations.Count == 0 && RenamedColumns.Count == 0;
+}
+
+/// <summary>A relation that a migration renamed or dropped, and its name in the previous edition.</summary>
+public sealed class EditionRenamedRelation
+{
+    public EditionRelationKind Kind { get; set; }
+
+    public string Id { get; set; } = "";
+
+    public string PreviousName { get; set; } = "";
+}
+
+/// <summary>A column that a migration renamed, and its name in the previous edition.</summary>
+public sealed class EditionRenamedColumn
+{
+    public string TableId { get; set; } = "";
+
+    public string ColumnId { get; set; } = "";
+
+    public string PreviousName { get; set; } = "";
+}

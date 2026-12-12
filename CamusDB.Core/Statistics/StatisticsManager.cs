@@ -26,6 +26,9 @@ namespace CamusDB.Core.Statistics;
 /// Row count per table.
 /// Per-index entry counts and per-column (indexed columns only) running min/max.
 ///
+/// Per-column values are keyed by column id (<see cref="StatisticsColumnKeys"/>), and callers pass
+/// column names: each public method translates a name with the layout of the table descriptor it gets.
+///
 /// All values are best-effort estimates — the planner uses them as hints and never relies
 /// on them for correctness.
 ///
@@ -75,7 +78,7 @@ public sealed class StatisticsManager
         public readonly ConcurrentDictionary<string, long> IndexEntries = new(StringComparer.Ordinal);
 
         // Per-column min/max. Only indexed columns are tracked.
-        // Key = column name; value = running min/max.
+        // Key = column key (StatisticsColumnKeys: the column id, so a rename keeps it); value = running min/max.
         public readonly Dictionary<string, ColumnMinMax> ColumnStats = new(StringComparer.Ordinal);
         public readonly object ColumnStatsLock = new();
 
@@ -236,9 +239,12 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
+        if (StatisticsColumnKeys.KeyOf(table.Schema.Columns, columnName) is not { } columnKey)
+            return null;
+
         lock (entry.ColumnStatsLock)
         {
-            return entry.ColumnStats.GetValueOrDefault(columnName);
+            return entry.ColumnStats.GetValueOrDefault(columnKey);
         }
     }
 
@@ -252,10 +258,13 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
+        if (StatisticsColumnKeys.KeyOf(table.Schema.Columns, columnName) is not { } columnKey)
+            return null;
+
         lock (entry.ColumnStatsLock)
         {
             return entry.Histograms is not null &&
-                   entry.Histograms.TryGetValue(columnName, out ColumnHistogram? h) ? h : null;
+                   entry.Histograms.TryGetValue(columnKey, out ColumnHistogram? h) ? h : null;
         }
     }
 
@@ -285,10 +294,13 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
+        if (StatisticsColumnKeys.KeyOf(table.Schema.Columns, columnName) is not { } columnKey)
+            return null;
+
         lock (entry.ColumnStatsLock)
         {
             return entry.ColumnNdv is not null &&
-                   entry.ColumnNdv.TryGetValue(columnName, out long ndv) ? ndv : null;
+                   entry.ColumnNdv.TryGetValue(columnKey, out long ndv) ? ndv : null;
         }
     }
 
@@ -303,10 +315,13 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
+        if (StatisticsColumnKeys.KeyOf(table.Schema.Columns, columnName) is not { } columnKey)
+            return null;
+
         lock (entry.ColumnStatsLock)
         {
             return entry.ColumnNullFraction is not null &&
-                   entry.ColumnNullFraction.TryGetValue(columnName, out double fraction) ? fraction : null;
+                   entry.ColumnNullFraction.TryGetValue(columnKey, out double fraction) ? fraction : null;
         }
     }
 
@@ -320,7 +335,9 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
-        string sig = KeyTupleSignature(columns);
+        if (StatisticsColumnKeys.KeyTupleSignature(table.Schema.Columns, columns) is not { } sig)
+            return null;
+
         lock (entry.ColumnStatsLock)
         {
             return entry.KeyNdv is not null &&
@@ -344,11 +361,16 @@ public sealed class StatisticsManager
         string key = CacheKey(database.Id, table.Id);
         Entry entry = GetOrCreateEntry(database, table, key);
 
+        List<TableColumnSchema>? columns = table.Schema.Columns;
+        Dictionary<string, long>? ndvByKey = columnNdv is null ? null : StatisticsColumnKeys.ToKeys(columns, columnNdv);
+        Dictionary<string, long>? keyNdvByKey = keyNdv is null ? null : StatisticsColumnKeys.SignaturesToKeys(columns, keyNdv);
+        Dictionary<string, double>? nullFractionByKey = columnNullFraction is null ? null : StatisticsColumnKeys.ToKeys(columns, columnNullFraction);
+
         lock (entry.ColumnStatsLock)
         {
-            if (columnNdv is not null) entry.ColumnNdv = columnNdv;
-            if (keyNdv    is not null) entry.KeyNdv    = keyNdv;
-            if (columnNullFraction is not null) entry.ColumnNullFraction = columnNullFraction;
+            if (ndvByKey is not null) entry.ColumnNdv = ndvByKey;
+            if (keyNdvByKey is not null) entry.KeyNdv = keyNdvByKey;
+            if (nullFractionByKey is not null) entry.ColumnNullFraction = nullFractionByKey;
 
             Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
         }
@@ -370,9 +392,11 @@ public sealed class StatisticsManager
         string key = CacheKey(database.Id, table.Id);
         Entry entry = GetOrCreateEntry(database, table, key);
 
+        Dictionary<string, ColumnHistogram> histogramsByKey = StatisticsColumnKeys.ToKeys(table.Schema.Columns, histograms);
+
         lock (entry.ColumnStatsLock)
         {
-            entry.Histograms = histograms;
+            entry.Histograms = histogramsByKey;
 
             Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
         }
@@ -663,6 +687,14 @@ public sealed class StatisticsManager
         foreach (TableIndexSchema ix in GetWritableIndexes(table))
             writableIndexNames.Add(ix.Name);
 
+        // The scan reports column names; the maps hold column keys (StatisticsColumnKeys).
+        List<TableColumnSchema>? columns = table.Schema.Columns;
+        Dictionary<string, ColumnMinMax> scannedMinMaxByKey = StatisticsColumnKeys.ToKeys(columns, scannedMinMax);
+        Dictionary<string, ColumnHistogram> histogramsByKey = StatisticsColumnKeys.ToKeys(columns, histograms);
+        Dictionary<string, long> columnNdvByKey = StatisticsColumnKeys.ToKeys(columns, columnNdv);
+        Dictionary<string, long>? keyNdvByKey = keyNdv is null ? null : StatisticsColumnKeys.SignaturesToKeys(columns, keyNdv);
+        Dictionary<string, double>? nullFractionByKey = columnNullFraction is null ? null : StatisticsColumnKeys.ToKeys(columns, columnNullFraction);
+
         lock (entry.ColumnStatsLock)
         {
             // Row count: apply the scan's correction to the live count (preserving concurrent DML).
@@ -690,16 +722,16 @@ public sealed class StatisticsManager
             // is re-captured by the next DML that touches that column — unlike row/index counts above,
             // there is no cardinality correctness riding on it.
             entry.ColumnStats.Clear();
-            foreach ((string col, ColumnMinMax mm) in scannedMinMax)
+            foreach ((string col, ColumnMinMax mm) in scannedMinMaxByKey)
                 entry.ColumnStats[col] = new ColumnMinMax { Min = mm.Min, Max = mm.Max };
 
             // Histograms / NDV / NULL shares: rebuilt wholesale by ANALYZE (no incremental delta to preserve).
-            entry.Histograms = histograms;
-            entry.ColumnNdv = columnNdv;
-            if (keyNdv is not null)
-                entry.KeyNdv = keyNdv;
-            if (columnNullFraction is not null)
-                entry.ColumnNullFraction = columnNullFraction;
+            entry.Histograms = histogramsByKey;
+            entry.ColumnNdv = columnNdvByKey;
+            if (keyNdvByKey is not null)
+                entry.KeyNdv = keyNdvByKey;
+            if (nullFractionByKey is not null)
+                entry.ColumnNullFraction = nullFractionByKey;
 
             // Staleness: subtract the baseline consumed (so churn during the scan is not lost), record ts.
             ApplyDelta(ref entry.MutationsSinceAnalyze, -baseline.Mutations);
@@ -770,8 +802,9 @@ public sealed class StatisticsManager
         // Collect the set of writable indexes once to avoid repeated dict lookup.
         IReadOnlyList<TableIndexSchema> writableIndexes = GetWritableIndexes(table);
 
+        List<TableColumnSchema>? columns = table.Schema.Columns;
         foreach (Dictionary<string, ColumnValue> row in rowValues)
-            ApplyInsertStats(entry, writableIndexes, row);
+            ApplyInsertStats(entry, writableIndexes, columns, row);
 
         ScheduleFlush(database, table);
     }
@@ -843,7 +876,8 @@ public sealed class StatisticsManager
                 if (newVal.Type is ColumnType.Null)
                     continue; // null does not produce an index entry; don't expand range
 
-                UpdateMinMax(entry.ColumnStats, col, newVal);
+                if (StatisticsColumnKeys.KeyOf(table.Schema.Columns, col) is { } columnKey)
+                    UpdateMinMax(entry.ColumnStats, columnKey, newVal);
             }
         }
 
@@ -1053,7 +1087,7 @@ public sealed class StatisticsManager
             // number; fall through to the blob, which is a correct base missing only this node's
             // recent writes, and to NULLs if that fails too.
             if (_cache.TryGetValue(cacheKey, out Entry? loaded) && loaded.Loaded)
-                return SnapshotEntry(loaded);
+                return WithColumnNames(SnapshotEntry(loaded), table.Schema.Columns);
         }
 
         TableStatistics? persisted;
@@ -1072,7 +1106,8 @@ public sealed class StatisticsManager
         if (persisted is null || persisted.ContentsGeneration != table.Schema.ContentsGeneration)
             return null;
 
-        return FromPersisted(persisted);
+        List<TableColumnSchema>? columns = table.Schema.Columns;
+        return WithColumnNames(FromPersisted(StatisticsColumnKeys.Normalize(persisted, columns)), columns);
     }
 
     /// <summary>
@@ -1129,6 +1164,23 @@ public sealed class StatisticsManager
             FromLocalCache = true,
         };
     }
+
+    /// <summary>
+    /// The view with each column key replaced by the current name of its column, as <c>SHOW STATISTICS</c>
+    /// prints it. A key whose column is gone is left out.
+    /// </summary>
+    private static TableStatisticsView WithColumnNames(TableStatisticsView view, List<TableColumnSchema>? columns) => new()
+    {
+        RowCount = view.RowCount,
+        IndexEntryCounts = view.IndexEntryCounts,
+        ColumnStats = StatisticsColumnKeys.ToNames(columns, view.ColumnStats),
+        Histograms = StatisticsColumnKeys.ToNames(columns, view.Histograms),
+        ColumnNdv = StatisticsColumnKeys.ToNames(columns, view.ColumnNdv),
+        KeyNdv = StatisticsColumnKeys.SignaturesToNames(columns, view.KeyNdv),
+        MutationsSinceAnalyze = view.MutationsSinceAnalyze,
+        LastAnalyzedAt = view.LastAnalyzedAt,
+        FromLocalCache = view.FromLocalCache,
+    };
 
     /// <summary>Projects a persisted blob into the same view shape, for tables this node does not track.</summary>
     private static TableStatisticsView FromPersisted(TableStatistics persisted) => new()
@@ -1212,6 +1264,7 @@ public sealed class StatisticsManager
     private static void ApplyInsertStats(
         Entry entry,
         IReadOnlyList<TableIndexSchema> writableIndexes,
+        List<TableColumnSchema>? columns,
         Dictionary<string, ColumnValue> row)
     {
         lock (entry.ColumnStatsLock)
@@ -1228,8 +1281,9 @@ public sealed class StatisticsManager
                 // Entry count: +1 for this row's contribution to this index.
                 entry.IndexEntries.AddOrUpdate(index.Name, addValue: 1, updateValueFactory: (_, c) => c + 1);
 
-                // Min/max: expand the tracked range.
-                UpdateMinMax(entry.ColumnStats, col, val);
+                // Min/max: expand the tracked range, under the column key.
+                if (StatisticsColumnKeys.KeyOf(columns, col) is { } columnKey)
+                    UpdateMinMax(entry.ColumnStats, columnKey, val);
             }
         }
     }
@@ -1427,6 +1481,7 @@ public sealed class StatisticsManager
             MutationsSinceAnalyze = Interlocked.Read(ref entry.MutationsSinceAnalyze),
             LastAnalyzedAt        = ReadLastAnalyzedAt(entry),
             ContentsGeneration    = entry.ContentsGeneration,
+            ColumnKeyForm         = TableStatistics.ColumnIdKeys,
         };
 
         // The counters in this entry were measured against a generation the relation has since left.
@@ -1491,7 +1546,7 @@ public sealed class StatisticsManager
                     // Merging across generations would add this generation's delta onto the previous
                     // generation's base. The stale blob is overwritten wholesale instead.
                     if (persisted is not null && persisted.ContentsGeneration == snapshot.ContentsGeneration)
-                        toWrite = MergeForFlush(snapshot, persisted, entry);
+                        toWrite = MergeForFlush(snapshot, StatisticsColumnKeys.Normalize(persisted, table.Schema.Columns), entry);
                 }
             }
 
@@ -1561,6 +1616,7 @@ public sealed class StatisticsManager
         TableStatistics merged = new()
         {
             ContentsGeneration = local.ContentsGeneration,
+            ColumnKeyForm = TableStatistics.ColumnIdKeys,
             RowCount = Math.Max(0, persistedRow + (local.RowCount - entry.FlushedRowCount)),
             MutationsSinceAnalyze = Math.Max(0,
                 Math.Max(0, persisted.MutationsSinceAnalyze) + (local.MutationsSinceAnalyze - entry.FlushedMutations)),
@@ -1737,6 +1793,18 @@ public sealed class StatisticsManager
     /// right answer for a relation nobody can find: it matches a legacy blob, so a missing relation
     /// never causes statistics to be silently discarded.
     /// </remarks>
+    /// <summary>The current columns of the relation with id <paramref name="tableId"/>, or null when it is gone.</summary>
+    private static List<TableColumnSchema>? LiveColumns(DatabaseDescriptor database, string tableId)
+    {
+        foreach (Catalogs.Models.TableSchema candidate in database.Schema.Tables.Values)
+        {
+            if (string.Equals(candidate.Id, tableId, StringComparison.Ordinal))
+                return candidate.Columns;
+        }
+
+        return null;
+    }
+
     private static long LiveContentsGeneration(DatabaseDescriptor database, string tableId)
     {
         foreach (Catalogs.Models.TableSchema candidate in database.Schema.Tables.Values)
@@ -1793,6 +1861,9 @@ public sealed class StatisticsManager
 
             if (loaded is not null)
             {
+                // A blob written before column-id keys is keyed by names: bring it to the id keys of the live layout.
+                loaded = StatisticsColumnKeys.Normalize(loaded, LiveColumns(database, tableId));
+
                 MergeBaseIntoEntry(entry, loaded.RowCount >= 0 ? loaded.RowCount : 0);
                 MergeIndexCounts(entry, loaded.IndexEntryCounts);
                 MergeColumnStats(entry, loaded.ColumnStats);
@@ -1950,11 +2021,15 @@ public sealed class StatisticsManager
 
         Interlocked.Exchange(ref entry.RowCount, rowCount);
 
+        List<TableColumnSchema>? columns = table.Schema.Columns;
         lock (entry.ColumnStatsLock)
         {
             entry.ColumnStats.Clear();
             foreach (KeyValuePair<string, ColumnMinMax> kv in columnStats)
-                entry.ColumnStats[kv.Key] = kv.Value;
+            {
+                if (StatisticsColumnKeys.KeyOf(columns, kv.Key) is { } columnKey)
+                    entry.ColumnStats[columnKey] = kv.Value;
+            }
         }
 
         foreach (KeyValuePair<string, long> kv in indexCounts)

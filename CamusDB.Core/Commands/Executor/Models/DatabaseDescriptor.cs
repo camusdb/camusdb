@@ -672,7 +672,79 @@ public sealed record DatabaseDescriptor : IDisposable
     /// schema; everywhere else it is <see cref="SharedSchema"/>. See
     /// <see cref="Catalogs.Transactional.TransactionSchemaScope"/>.
     /// </summary>
-    public Schema Schema => Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.Schema ?? schema;
+    public Schema Schema =>
+        Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.Schema
+        ?? Catalogs.Editions.EditionScope.ViewFor(this)?.Schema
+        ?? schema;
+
+    // The last views of the previous edition, strict and implicit. Each is valid for one shared schema
+    // version and one set of edition records; see EditionViewAsync.
+    private Catalogs.Editions.EditionView? previousEditionView;
+    private Catalogs.Editions.EditionView? implicitEditionView;
+
+    /// <summary>
+    /// The view of the previous edition of the live migration, built again when the shared schema moved
+    /// since the last build. Returns null when the edition records are no longer
+    /// <paramref name="selectedFrom"/>, the records that the caller selected the edition from: a lifecycle
+    /// step ran between the selection and the build, and the caller must select again.
+    ///
+    /// <para>The build reads the shared maps and the edition records under the schema lock, so it copies one
+    /// generation and no apply changes it during the copy. The cache is checked again and written under the
+    /// same lock: statements that miss at the same time wait, and the first build serves them all.</para>
+    /// </summary>
+    internal async ValueTask<Catalogs.Editions.EditionView?> EditionViewAsync(bool isImplicit, Catalogs.Editions.SchemaEditions selectedFrom)
+    {
+        Catalogs.Editions.EditionView? cached = CachedEditionView(isImplicit, selectedFrom);
+        if (cached is not null)
+            return cached;
+
+        await schema.AcquireLockAsync().ConfigureAwait(false);
+        try
+        {
+            if (!ReferenceEquals(schema.Editions, selectedFrom) || selectedFrom.Migration is null)
+                return null;
+
+            cached = CachedEditionView(isImplicit, selectedFrom);
+            if (cached is not null)
+                return cached;
+
+            Catalogs.Editions.EditionView built = Catalogs.Editions.EditionView.Build(schema, selectedFrom, isImplicit);
+
+            if (isImplicit)
+                Volatile.Write(ref implicitEditionView, built);
+            else
+                Volatile.Write(ref previousEditionView, built);
+
+            return built;
+        }
+        finally
+        {
+            schema.ReleaseLock();
+        }
+    }
+
+    private Catalogs.Editions.EditionView? CachedEditionView(bool isImplicit, Catalogs.Editions.SchemaEditions selectedFrom)
+    {
+        Catalogs.Editions.EditionView? cached = isImplicit ? Volatile.Read(ref implicitEditionView) : Volatile.Read(ref previousEditionView);
+
+        return cached is not null && cached.BuiltAtVersion == schema.SchemaVersion && ReferenceEquals(cached.BuiltFrom, selectedFrom)
+            ? cached
+            : null;
+    }
+
+    /// <summary>
+    /// Lets the views of the last migration go once no migration is live, so a database does not keep two
+    /// copies of its catalog after a completion or a rollback. Called by a statement that finds no live
+    /// migration; a statement that still reads a view holds its own reference.
+    /// </summary>
+    internal void ReleaseEditionViews()
+    {
+        if (Volatile.Read(ref previousEditionView) is not null)
+            Volatile.Write(ref previousEditionView, null);
+
+        if (Volatile.Read(ref implicitEditionView) is not null)
+            Volatile.Write(ref implicitEditionView, null);
+    }
 
     /// <summary>
     /// The replicated schema every node shares, whatever the current flow. Code that must never read a
@@ -704,8 +776,10 @@ public sealed record DatabaseDescriptor : IDisposable
     public IQueryResultCache? Cache
     {
         // A statement that reads a transaction's private schema neither reads nor publishes a cached
-        // result: its answers depend on schema no other transaction can see.
-        get => Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this) is null ? cache : null;
+        // result: its answers depend on schema no other transaction can see. A statement bound to the
+        // previous edition of a live migration does not either: the same SQL text names other relations
+        // and columns in the shared schema.
+        get => Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this) is null && Catalogs.Editions.EditionScope.ViewFor(this) is null ? cache : null;
         internal set => cache = value;
     }
 
@@ -730,7 +804,9 @@ public sealed record DatabaseDescriptor : IDisposable
     /// so a descriptor built from a private schema never reaches another transaction.
     /// </summary>
     public ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> TableDescriptors =>
-        Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.TableDescriptors ?? tableDescriptors;
+        Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.TableDescriptors
+        ?? Catalogs.Editions.EditionScope.ViewFor(this)?.TableDescriptors
+        ?? tableDescriptors;
 
     /// <summary>
     /// Contents generations this node's schema apply has detached from a live relation but has not yet
@@ -860,7 +936,9 @@ public sealed record DatabaseDescriptor : IDisposable
     /// for the validation contract each hit must pass.
     /// </summary>
     internal Queries.BoundQueryCache BoundQueries =>
-        Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.BoundQueries ?? boundQueries;
+        Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this)?.BoundQueries
+        ?? Catalogs.Editions.EditionScope.ViewFor(this)?.BoundQueries
+        ?? boundQueries;
 
     private readonly Queries.BoundQueryCache boundQueries = new();
 

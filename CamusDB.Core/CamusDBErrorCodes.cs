@@ -1369,11 +1369,37 @@ public static class CamusDBErrorCodes
     public const string ProcedureOwnerMissing = "CADB0852";
 
     /// <summary>
+    /// A request names a schema edition that it cannot use: the edition does not exist, its migration is
+    /// still starting, it was retired by a later edition, or it was rolled back. The message names the
+    /// edition, its state, the time of its last state change and the current edition. Maps to HTTP 409 and
+    /// gRPC <c>FAILED_PRECONDITION</c>: the request is valid, and the database is not in a state that
+    /// accepts it.
+    /// </summary>
+    public const string EditionNotSelectable = "CADB0853";
+
+    /// <summary>
+    /// <c>BEGIN EDITION</c> names an edition that the database has or had. An edition name is never used
+    /// again, so a client that still names a retired edition gets an error and not a different schema.
+    /// Maps to HTTP 409 and gRPC <c>ALREADY_EXISTS</c>.
+    /// </summary>
+    public const string EditionAlreadyExists = "CADB0854";
+
+    /// <summary>
+    /// The statement needs no live migration, or a migration in another state: <c>BEGIN EDITION</c> while
+    /// another migration is live, an ordinary schema change of a relation that the live migration changed,
+    /// or a <c>COMPLETE</c> or <c>ROLLBACK</c> of an edition in the wrong state. Maps to HTTP 409 and gRPC
+    /// <c>FAILED_PRECONDITION</c>.
+    /// </summary>
+    public const string EditionMigrationActive = "CADB0855";
+
+    /// <summary>
     /// In cluster mode, a schema change is refused before it is proposed, because a node that answers runs an
     /// older build that cannot apply it. Such a node stops at a change it does not know and applies no later
     /// schema change of the database until it is upgraded. Today this guards <c>GRANT</c> and
     /// <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>, as a statement and at the <c>COMMIT</c> of a transaction that holds
-    /// one. The message names the nodes. Upgrade them, then run the statement again. Maps to HTTP 409 and gRPC
+    /// one, and <c>BEGIN EDITION</c>, at the statement and at the <c>COMMIT</c> of its block. <c>BEGIN EDITION</c> is
+    /// also refused while a node does not answer, because that node can run any build. The message names the
+    /// nodes. Upgrade them, or bring them back, then run the statement again. Maps to HTTP 409 and gRPC
     /// <c>FAILED_PRECONDITION</c>.
     /// </summary>
     public const string NodeBuildTooOld = "CADB0856";
@@ -1562,6 +1588,9 @@ public static class CamusDBErrorCodes
         SnapshotPrecedesBranchFork => 400,
         ProcedureAlreadyExists => 409,
         ProcedureOwnerMissing => 403,
+        EditionNotSelectable => 409,
+        EditionAlreadyExists => 409,
+        EditionMigrationActive => 409,
         NodeBuildTooOld => 409,
         _ => 500
 

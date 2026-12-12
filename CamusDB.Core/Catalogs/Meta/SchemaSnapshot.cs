@@ -55,4 +55,10 @@ internal sealed class SchemaSnapshot
     /// recorded as pending, or null. See <see cref="MetaKeys.ChangeSetKeyPrefix"/>.
     /// </summary>
     public byte[]? PendingChangeSetRecord;
+
+    /// <summary>
+    /// The edition records, or null when the database has none (it never ran a migration). See
+    /// <see cref="MetaKeys.EditionKeyPrefix"/>.
+    /// </summary>
+    public CamusDB.Core.Catalogs.Editions.SchemaEditions? Editions;
 }

@@ -455,6 +455,12 @@ public sealed class KvTransaction
     public ITransactionSchemaChanges? SchemaChanges { get; internal set; }
 
     /// <summary>
+    /// The schema edition the first statement of this transaction bound to, or null. Later statements keep its
+    /// edition number; see <see cref="Catalogs.Editions.EditionScope.Select"/>.
+    /// </summary>
+    internal Catalogs.Editions.EditionBinding? EditionBinding { get; set; }
+
+    /// <summary>
     /// Removes the schema pins of one table resource: <paramref name="tableResource"/> itself and every
     /// pin named <c>{tableResource}#…</c>, such as its contents pin. Called when this transaction's own
     /// DDL changes a table it pinned: the pin described the layout before the change, and keeping it

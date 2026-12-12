@@ -112,6 +112,36 @@ internal static class SchemaMetaStore
     /// transaction; the proposer creates or updates it around the replication, and a first
     /// <c>nextval</c> that finds no counter creates one from this record's start value.
     /// </remarks>
+    /// <summary>
+    /// Writes the records of the editions <paramref name="numbers"/> as memory holds them, and the version
+    /// key, in the caller's transaction. A number that memory does not hold is skipped. The records are
+    /// immutable objects, so the write reads one consistent copy without the schema lock.
+    /// </summary>
+    internal static async Task PersistEditionsAsync(DatabaseDescriptor database, IEnumerable<long> numbers, KvTransaction tx)
+    {
+        System.Diagnostics.Debug.Assert(
+            !database.Schema.IsHeldByCurrentFlow,
+            $"PersistEditionsAsync called while Schema lock is held on database '{database.Name}' — no replicated write may run under a schema lock"
+        );
+
+        IKahuna kahuna = database.Kahuna.Kahuna;
+
+        byte[] versionBytes = MetaJsonSerializer.Serialize(database.Schema.SchemaVersion, MetaJsonContext.Default.Int64);
+        await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.VersionKey(database.Id), versionBytes).ConfigureAwait(false);
+
+        if (database.Schema.Editions is not { } editions)
+            return;
+
+        foreach (long number in numbers)
+        {
+            if (editions.Find(number) is not { } record)
+                continue;
+
+            byte[] recordBytes = MetaJsonSerializer.Serialize(record, MetaJsonContext.Default.EditionRecord);
+            await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.EditionKey(database.Id, number), recordBytes).ConfigureAwait(false);
+        }
+    }
+
     internal static async Task PersistSchemaSequenceAsync(DatabaseDescriptor database, SequenceSchema sequenceSchema, KvTransaction tx)
     {
         // Same invariant as PersistSchemaTableAsync: a replicated KV write must never be issued while

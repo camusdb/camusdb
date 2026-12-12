@@ -814,6 +814,18 @@ public class ConfigDefinition
     public int TransactionalDdlResolveAfterMs { get; set; } = 30_000;
 
     /// <summary>
+    /// The largest edition deadline in milliseconds. Maps to <c>CamusDBOptions.EditionMaxDeadlineMs</c>
+    /// (yml <c>edition_max_deadline_ms</c>). Default 30 days.
+    /// </summary>
+    public long EditionMaxDeadlineMs { get; set; } = 30L * 24 * 60 * 60 * 1000;
+
+    /// <summary>
+    /// The smallest edition deadline in milliseconds. Maps to <c>CamusDBOptions.EditionMinDeadlineMs</c>
+    /// (yml <c>edition_min_deadline_ms</c>). Default 60 000.
+    /// </summary>
+    public long EditionMinDeadlineMs { get; set; } = 60_000;
+
+    /// <summary>
     /// Total wall-clock budget in milliseconds for retrying one commit/rollback/close against the
     /// coordinator's non-terminal <c>MustRetry</c> before surfacing CADB0509. &lt;= 0 attempts the
     /// finalize once. Default 15 000 (15 s).
@@ -1509,6 +1521,12 @@ public class ConfigDefinition
             throw Invalid(
                 "'stats_flush_interval_ms' must be >= 0 (interval), 0 (immediate), or -1 " +
                 $"(disabled), got {StatsFlushIntervalMs}");
+
+        if (EditionMinDeadlineMs <= 0)
+            throw Invalid($"'edition_min_deadline_ms' must be > 0, got {EditionMinDeadlineMs}");
+
+        if (EditionMaxDeadlineMs < EditionMinDeadlineMs)
+            throw Invalid($"'edition_max_deadline_ms' ({EditionMaxDeadlineMs}) must be >= 'edition_min_deadline_ms' ({EditionMinDeadlineMs})");
 
         if (TransactionalDdlResolveAfterMs < 0)
             throw Invalid($"'transactional_ddl_resolve_after_ms' must be >= 0 (0 = resolve at the next run), got {TransactionalDdlResolveAfterMs}");

@@ -136,6 +136,17 @@ internal partial class sqlParser
             "EXTENSION <name>, FUNCTION <name> and PROCEDURE <name>")
     };
 
+    /// <summary>
+    /// Checks that a plain identifier in a keyword position is <paramref name="expected"/> (any letter case).
+    /// The edition statements spell EDITION and COMPLETE this way, so these words stay usable as
+    /// names of tables and columns. A different word is a syntax error with <paramref name="guidance"/>.
+    /// </summary>
+    private static void RequireWord(string? word, string expected, string guidance)
+    {
+        if (!string.Equals(word, expected, StringComparison.OrdinalIgnoreCase))
+            throw new CamusDBException(CamusDBErrorCodes.SqlSyntaxError, guidance);
+    }
+
     private const string FlushGuidance = "Expected: FLUSH PRIVILEGES or FLUSH SESSIONS";
 
     private const string CancelGuidance = "Expected: CANCEL QUERY '<query_id>'";

@@ -840,7 +840,7 @@ public sealed class SchemaReplicator
             SchemaOp.SetElementState => HasElementState(schema, DecodePayload<SchemaElementStatePayload>(entry)),
             SchemaOp.AddIndex => HasIndex(schema, DecodePayload<SchemaIndexPayload>(entry)),
             SchemaOp.DropIndex => !HasIndex(schema, DecodePayload<SchemaIndexPayload>(entry)),
-            SchemaOp.RenameTable or SchemaOp.RenameColumn or SchemaOp.RenameIndex => WasRenamed(schema, DecodePayload<SchemaRenamePayload>(entry)),
+            SchemaOp.RenameTable or SchemaOp.RenameColumn or SchemaOp.RenameIndex => SchemaDeltaApplier.WasRenamed(schema, DecodePayload<SchemaRenamePayload>(entry)),
             // A truncate leaves TableSchema.Version alone, so the version fallback below would call a
             // re-delivered entry "already applied" only by accident. Compare the storage id instead.
             SchemaOp.TruncateTable => WasTruncateApplied(schema, DecodePayload<SchemaTruncateTablePayload>(entry)),
@@ -861,6 +861,8 @@ public sealed class SchemaReplicator
             SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            // Edition ops touch no relation; the edition record is the proof.
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => EditionDeltaApplier.WasApplied(schema, entry),
             _ => schema.SchemaVersion >= entry.ToVersion
         };
     }
@@ -876,24 +878,6 @@ public sealed class SchemaReplicator
         // Gone from the schema: dropped after the entry was proposed. ApplyTruncateTable treats that
         // as a no-op, so treating it as applied here keeps the two consistent.
         return true;
-    }
-
-    private static bool WasRenamed(Schema schema, SchemaRenamePayload payload)
-    {
-        return payload.Kind switch
-        {
-            SchemaRenameKind.Table =>
-                schema.Tables.ContainsKey(payload.NewName) && !schema.Tables.ContainsKey(payload.TableName),
-            SchemaRenameKind.Column =>
-                schema.Tables.TryGetValue(payload.TableName, out TableSchema? ct) &&
-                ct.Columns is not null &&
-                ct.Columns.Any(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)),
-            SchemaRenameKind.Index =>
-                schema.Tables.TryGetValue(payload.TableName, out TableSchema? it) &&
-                it.Indexes is not null &&
-                it.Indexes.Any(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)),
-            _ => false
-        };
     }
 
     private static bool HasIndex(Schema schema, SchemaIndexPayload payload)
@@ -962,6 +946,8 @@ public sealed class SchemaReplicator
             // Copied so a dry run of any delta on the clone meets the same pending-change-set rule the
             // live apply meets. The record is immutable, so sharing it is a copy.
             PendingChangeSet = schema.PendingChangeSet,
+            // Immutable as well: an edition delta on the clone replaces the clone's reference only.
+            Editions = schema.Editions,
             Tables = new Dictionary<string, TableSchema>(schema.Tables.Count, schema.Tables.Comparer),
             Views = new Dictionary<string, ViewSchema>(schema.Views.Count, schema.Views.Comparer),
             Sequences = new Dictionary<string, SequenceSchema>(schema.Sequences.Count, schema.Sequences.Comparer)
@@ -1008,7 +994,7 @@ public sealed class SchemaReplicator
     /// definition replaces the whole instance rather than mutating it in place, so sharing is safe
     /// and copying it would only cost.
     /// </summary>
-    private static ViewSchema CloneView(ViewSchema view) => new()
+    internal static ViewSchema CloneView(ViewSchema view) => new()
     {
         Id = view.Id,
         Name = view.Name,

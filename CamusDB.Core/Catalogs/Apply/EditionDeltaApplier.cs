@@ -1,0 +1,456 @@
+/**
+ * This file is part of CamusDB
+ *
+ * For the full copyright and license information, please view the LICENSE.txt
+ * file that was distributed with this source code.
+ */
+
+using CamusDB.Core.Catalogs.Editions;
+using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Models;
+
+namespace CamusDB.Core.Catalogs.Apply;
+
+/// <summary>
+/// Applies the edition deltas (<see cref="SchemaOp.BeginEdition"/>, <see cref="SchemaOp.SetEditionState"/>,
+/// <see cref="SchemaOp.SetEditionDeadline"/>), and records the deltas of a <c>BEGIN EDITION</c> block as the
+/// migration of the new edition (<see cref="RecordBlockDelta"/>).
+///
+/// <para><b>Every change builds a new <see cref="SchemaEditions"/></b> and stores it in
+/// <c>Schema.Editions</c> with one reference write. The apply runs under the schema lock, and a reader
+/// without the lock sees the old object or the new one.</para>
+///
+/// <para><b>Each delta is safe to apply two times.</b> A re-delivered <c>BeginEdition</c> finds its record
+/// and does nothing; a re-delivered state change finds the edition in its new state and does nothing. A
+/// precondition that does not hold for any other reason refuses the delta with a
+/// <see cref="SchemaDeltaRefusedException"/>, the same way on every node.</para>
+///
+/// <para><b>No clock.</b> Every time comes from the payload, which the proposer filled.</para>
+/// </summary>
+internal static class EditionDeltaApplier
+{
+    internal static bool IsEditionOp(SchemaOp op) => op is SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline;
+
+    /// <summary>
+    /// Creates the edition in <see cref="EditionState.Starting"/> with an empty migration that records the
+    /// deltas after it. Refused while another migration is live, and for a name the database used before.
+    /// </summary>
+    internal static void ApplyBeginEdition(Schema schema, SchemaBeginEditionPayload payload)
+    {
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+
+        if (editions.Find(payload.Number) is { } existing)
+        {
+            if (EditionNames.Comparer.Equals(existing.Name, payload.Name))
+                return;
+
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"Edition number {payload.Number} is taken by edition '{existing.Name}'; retry BEGIN EDITION");
+        }
+
+        if (editions.Find(payload.Name) is { } named)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionAlreadyExists,
+                $"Edition '{named.Name}' exists or existed in this database; an edition name is not used again");
+
+        if (editions.Migrating is { } migrating)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionMigrationActive,
+                $"Edition '{migrating.Name}' is {migrating.State}; complete or roll it back before BEGIN EDITION");
+
+        if (editions.Current.Number != payload.ParentNumber)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"The current edition changed to '{editions.Current.Name}' while BEGIN EDITION ran; retry it");
+
+        EditionRecord record = new()
+        {
+            Number = payload.Number,
+            Name = payload.Name,
+            State = EditionState.Starting,
+            ParentNumber = payload.ParentNumber,
+            CreatedAt = payload.CreatedAt,
+            StateChangedAt = payload.CreatedAt,
+            Deadline = payload.Deadline,
+            Migration = new EditionMigration { Recording = true },
+        };
+
+        schema.Editions = editions.With(record);
+    }
+
+    /// <summary>
+    /// Moves an edition, and optionally its parent, to new states. A re-delivered entry finds the edition in
+    /// the new state and does nothing. An edition in a state other than the expected one refuses the delta.
+    /// </summary>
+    internal static void ApplySetEditionState(Schema schema, SchemaEditionStatePayload payload)
+    {
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+
+        if (editions.Find(payload.Number) is not { } record)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionNotSelectable,
+                $"Edition number {payload.Number} does not exist");
+
+        // A step whose expected and new states are the same records an error, or clears it, and changes
+        // nothing else.
+        if (payload.ExpectedState == payload.State)
+        {
+            if (record.State != payload.State)
+                throw new SchemaDeltaRefusedException(
+                    CamusDBErrorCodes.ConcurrentSchemaChange,
+                    $"Edition '{record.Name}' is {record.State}, not {payload.State}; the error was not recorded");
+
+            if (!string.Equals(record.LastError, payload.Error, StringComparison.Ordinal))
+                schema.Editions = editions.With(record.With(stateChangedAt: payload.At, lastError: payload.Error, clearError: payload.Error is null));
+
+            return;
+        }
+
+        if (record.State == payload.State && !(payload.EndsBlock && record.Migration is { Recording: true }))
+            return;
+
+        if (record.State != payload.ExpectedState)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"Edition '{record.Name}' is {record.State}, not {payload.ExpectedState}; the step changed nothing");
+
+        EditionMigration? migration = record.Migration;
+
+        if (payload.EndsBlock && migration is not null)
+            migration = new EditionMigration
+            {
+                Recording = false,
+                IntroducedIds = migration.IntroducedIds,
+                RenamedRelations = migration.RenamedRelations,
+                RenamedColumns = migration.RenamedColumns,
+            };
+
+        EditionRecord changed = record.With(
+            state: payload.State,
+            stateChangedAt: payload.At,
+            lastError: payload.Error,
+            clearError: payload.Error is null,
+            migration: migration,
+            clearMigration: payload.ClearsMigration);
+
+        SchemaEditions next = editions.With(changed);
+
+        if (payload.ParentState is { } parentState && record.ParentNumber is { } parentNumber && next.Find(parentNumber) is { } parent
+            && parent.State != parentState)
+            next = next.With(parent.With(state: parentState, stateChangedAt: payload.At));
+
+        schema.Editions = next;
+    }
+
+    /// <summary>Sets or clears the deadline of an edition. Only an edition whose migration is live has one.</summary>
+    internal static void ApplySetEditionDeadline(Schema schema, SchemaEditionDeadlinePayload payload)
+    {
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+
+        if (editions.Find(payload.Number) is not { } record)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionNotSelectable,
+                $"Edition number {payload.Number} does not exist");
+
+        if (record.Deadline == payload.Deadline)
+            return;
+
+        if (record.State is not (EditionState.Starting or EditionState.Active))
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionNotSelectable,
+                $"Edition '{record.Name}' is {record.State}; only an edition that is starting or active has a deadline");
+
+        schema.Editions = editions.With(record.With(deadline: payload.Deadline));
+    }
+
+    /// <summary>
+    /// The numbers of the edition records that the checkpoint of <paramref name="entry"/> writes: the edition
+    /// the delta names, and its parent.
+    /// </summary>
+    internal static IEnumerable<long> RecordsWrittenBy(Schema schema, SchemaChangeLogEntry entry)
+    {
+        long number = entry.Op switch
+        {
+            SchemaOp.BeginEdition => entry.GetPayload<SchemaBeginEditionPayload>().Number,
+            SchemaOp.SetEditionState => entry.GetPayload<SchemaEditionStatePayload>().Number,
+            _ => entry.GetPayload<SchemaEditionDeadlinePayload>().Number,
+        };
+
+        if (schema.Editions?.Find(number)?.ParentNumber is { } parent)
+            return [number, parent];
+
+        return [number];
+    }
+
+    /// <summary>
+    /// True when <paramref name="entry"/> is applied in <paramref name="schema"/>: the publisher asks this
+    /// after a wait for the local apply, so the answer must hold for a re-delivered entry too.
+    /// </summary>
+    internal static bool WasApplied(Schema schema, SchemaChangeLogEntry entry)
+    {
+        SchemaEditions? editions = schema.Editions;
+
+        switch (entry.Op)
+        {
+            case SchemaOp.BeginEdition:
+            {
+                SchemaBeginEditionPayload payload = entry.GetPayload<SchemaBeginEditionPayload>();
+                return editions?.Find(payload.Number) is { } record && EditionNames.Comparer.Equals(record.Name, payload.Name);
+            }
+            case SchemaOp.SetEditionState:
+            {
+                SchemaEditionStatePayload payload = entry.GetPayload<SchemaEditionStatePayload>();
+                return (editions ?? SchemaEditions.Baseline).Find(payload.Number) is { } record
+                    && record.State == payload.State
+                    && (!payload.EndsBlock || record.Migration is not { Recording: true })
+                    && (payload.ExpectedState != payload.State || string.Equals(record.LastError, payload.Error, StringComparison.Ordinal));
+            }
+            case SchemaOp.SetEditionDeadline:
+            {
+                SchemaEditionDeadlinePayload payload = entry.GetPayload<SchemaEditionDeadlinePayload>();
+                return (editions ?? SchemaEditions.Baseline).Find(payload.Number) is { } record && record.Deadline == payload.Deadline;
+            }
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Records a delta of a <c>BEGIN EDITION</c> block in the migration of the new edition. Called after every
+    /// applied delta; does nothing unless the migration records. Runs under the schema lock, after the delta
+    /// changed the maps.
+    ///
+    /// <list type="bullet">
+    /// <item>A create adds the new relation to the introduced ids.</item>
+    /// <item>A rename of a relation or a column that the migration did not create keeps its first name, the
+    /// name in the previous edition. A second rename keeps the first record. A rename back to that name
+    /// removes the record.</item>
+    /// <item>A drop in a block is a rename to a hidden name (<see cref="EditionNames.RetiredName"/>), so it is
+    /// recorded as a rename.</item>
+    /// </list>
+    /// </summary>
+    internal static void RecordBlockDelta(Schema schema, SchemaChangeLogEntry entry)
+    {
+        if (schema.Editions is not { Migrating: { Migration.Recording: true } record } editions)
+            return;
+
+        if (IsEditionOp(entry.Op))
+            return;
+
+        EditionMigration migration = record.Migration!;
+        EditionMigration? next = null;
+
+        switch (entry.Op)
+        {
+            case SchemaOp.CreateTable or SchemaOp.CreatePopulatedMaterializedView:
+            {
+                string name = entry.GetPayload<SchemaCreateTablePayload>().TableName;
+                if (schema.Tables.TryGetValue(name, out TableSchema? created) && created.Id is { } id)
+                    next = WithIntroduced(migration, id);
+                break;
+            }
+            case SchemaOp.CreateView:
+            {
+                string name = entry.GetPayload<SchemaViewPayload>().ViewName;
+                if (schema.Views.TryGetValue(name, out ViewSchema? created) && created.Id is { } id)
+                    next = WithIntroduced(migration, id);
+                break;
+            }
+            case SchemaOp.CreateSequence:
+            {
+                string name = entry.GetPayload<SchemaSequencePayload>().SequenceName;
+                if (schema.Sequences.TryGetValue(name, out SequenceSchema? created) && created.Id is { } id)
+                    next = WithIntroduced(migration, id);
+                break;
+            }
+            case SchemaOp.RenameTable:
+            {
+                SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
+                if (schema.Tables.TryGetValue(payload.NewName, out TableSchema? renamed) && renamed.Id is { } id)
+                    next = WithRenamedRelation(migration, editions, EditionRelationKind.Table, id, payload.TableName, payload.NewName);
+                break;
+            }
+            case SchemaOp.RenameView:
+            {
+                SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
+                if (schema.Views.TryGetValue(payload.NewName, out ViewSchema? renamed) && renamed.Id is { } id)
+                    next = WithRenamedRelation(migration, editions, EditionRelationKind.View, id, payload.TableName, payload.NewName);
+                break;
+            }
+            case SchemaOp.RenameSequence:
+            {
+                SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
+                if (schema.Sequences.TryGetValue(payload.NewName, out SequenceSchema? renamed) && renamed.Id is { } id)
+                    next = WithRenamedRelation(migration, editions, EditionRelationKind.Sequence, id, payload.TableName, payload.NewName);
+                break;
+            }
+            case SchemaOp.RenameColumn:
+            {
+                SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
+                if (schema.Tables.TryGetValue(payload.TableName, out TableSchema? table) && table.Id is { } tableId
+                    && !editions.IsIntroduced(tableId)
+                    && table.Columns?.Find(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)) is { } column)
+                    next = WithRenamedColumn(migration, tableId, column.Id, payload.ElementName ?? "", payload.NewName);
+                break;
+            }
+        }
+
+        if (next is not null)
+            schema.Editions = editions.With(record.With(migration: next));
+    }
+
+    private static EditionMigration WithIntroduced(EditionMigration migration, string id)
+    {
+        if (migration.IntroducedIds.Contains(id))
+            return migration;
+
+        return new EditionMigration
+        {
+            Recording = migration.Recording,
+            IntroducedIds = [.. migration.IntroducedIds, id],
+            RenamedRelations = migration.RenamedRelations,
+            RenamedColumns = migration.RenamedColumns,
+        };
+    }
+
+    private static EditionMigration? WithRenamedRelation(
+        EditionMigration migration, SchemaEditions editions, EditionRelationKind kind, string id, string oldName, string newName)
+    {
+        // A relation the block created has no name in the previous edition.
+        if (editions.IsIntroduced(id))
+            return null;
+
+        int index = migration.RenamedRelations.FindIndex(r => string.Equals(r.Id, id, StringComparison.Ordinal));
+
+        if (index >= 0)
+        {
+            // Renamed back to its previous name, in the same spelling: the relation is as it was.
+            if (!string.Equals(migration.RenamedRelations[index].PreviousName, newName, StringComparison.Ordinal))
+                return null;
+
+            List<EditionRenamedRelation> without = [.. migration.RenamedRelations];
+            without.RemoveAt(index);
+            return Copy(migration, renamedRelations: without);
+        }
+
+        return Copy(migration, renamedRelations: [.. migration.RenamedRelations, new EditionRenamedRelation { Kind = kind, Id = id, PreviousName = oldName }]);
+    }
+
+    private static EditionMigration? WithRenamedColumn(EditionMigration migration, string tableId, string columnId, string oldName, string newName)
+    {
+        int index = migration.RenamedColumns.FindIndex(c =>
+            string.Equals(c.TableId, tableId, StringComparison.Ordinal) && string.Equals(c.ColumnId, columnId, StringComparison.Ordinal));
+
+        if (index >= 0)
+        {
+            if (!string.Equals(migration.RenamedColumns[index].PreviousName, newName, StringComparison.Ordinal))
+                return null;
+
+            List<EditionRenamedColumn> without = [.. migration.RenamedColumns];
+            without.RemoveAt(index);
+            return Copy(migration, renamedColumns: without);
+        }
+
+        return Copy(migration, renamedColumns: [.. migration.RenamedColumns, new EditionRenamedColumn { TableId = tableId, ColumnId = columnId, PreviousName = oldName }]);
+    }
+
+    private static EditionMigration Copy(
+        EditionMigration migration, List<EditionRenamedRelation>? renamedRelations = null, List<EditionRenamedColumn>? renamedColumns = null) => new()
+    {
+        Recording = migration.Recording,
+        IntroducedIds = migration.IntroducedIds,
+        RenamedRelations = renamedRelations ?? migration.RenamedRelations,
+        RenamedColumns = renamedColumns ?? migration.RenamedColumns,
+    };
+
+    /// <summary>
+    /// Refuses an ordinary schema change of a relation that the active migration renamed or dropped, or whose
+    /// columns it renamed.
+    /// The change would apply to both editions, and the previous edition of the relation would no longer
+    /// match what its clients read. Also refuses a create or a rename that takes a name the migration
+    /// changed: the previous edition still answers to that name, and would hold two relations of one name.
+    /// Checked only while the new edition is <see cref="EditionState.Active"/>: the lifecycle job moves the
+    /// edition to <see cref="EditionState.Completing"/> or <see cref="EditionState.RollingBack"/> before it
+    /// proposes its own renames and drops, and the DDL dispatcher refuses user statements in those states.
+    /// </summary>
+    internal static void RequireNotTouchedByActiveMigration(Schema schema, SchemaChangeLogEntry entry)
+    {
+        if (schema.Editions is not { Migrating: { State: EditionState.Active } migrating, Migration: { } migration } editions)
+            return;
+
+        if (TakenName(entry) is { } taken)
+        {
+            foreach (EditionRenamedRelation previous in migration.RenamedRelations)
+            {
+                if (string.Equals(previous.PreviousName, taken, StringComparison.OrdinalIgnoreCase))
+                    throw new SchemaDeltaRefusedException(
+                        CamusDBErrorCodes.TableAlreadyExists,
+                        $"Relation '{taken}' exists in edition '{editions.Previous?.Name}', which stays in use while edition " +
+                        $"'{migrating.Name}' is active; complete or roll back the edition first");
+            }
+        }
+
+        // Steps of work that started before the change, which change no name and no column that a client
+        // reads: the cut of a TRUNCATE, the refresh of a materialized view, a state step of an index build.
+        if (entry.Op is SchemaOp.TruncateTable or SchemaOp.SetMaterializedViewState or SchemaOp.SetElementState
+            || IsEditionOp(entry.Op) || ChangeSetDeltaApplier.IsChangeSetOp(entry.Op))
+            return;
+
+        // A relation that the migration created is visible in the new edition only, so a change of it
+        // cannot change what a client of the previous edition reads.
+        if (TargetRelationId(schema, entry) is not { } id || editions.IsIntroduced(id) || !editions.Touches(id))
+            return;
+
+        throw new SchemaDeltaRefusedException(
+            CamusDBErrorCodes.EditionMigrationActive,
+            $"The relation is part of the migration of edition '{migrating.Name}'; complete or roll back the edition before you change it again");
+    }
+
+    /// <summary>The relation name that a create or a rename takes, or null for another delta.</summary>
+    private static string? TakenName(SchemaChangeLogEntry entry) => entry.Op switch
+    {
+        SchemaOp.CreateTable => entry.GetPayload<SchemaCreateTablePayload>().TableName,
+        SchemaOp.CreateView => entry.GetPayload<SchemaViewPayload>().ViewName,
+        SchemaOp.CreateSequence => entry.GetPayload<SchemaSequencePayload>().SequenceName,
+        SchemaOp.RenameTable or SchemaOp.RenameView or SchemaOp.RenameSequence => entry.GetPayload<SchemaRenamePayload>().NewName,
+        _ => null,
+    };
+
+    /// <summary>The id of the relation an ordinary delta changes, or null when it changes none or the relation is not found.</summary>
+    internal static string? TargetRelationId(Schema schema, SchemaChangeLogEntry entry)
+    {
+        switch (entry.Op)
+        {
+            case SchemaOp.RenameView:
+            case SchemaOp.DropView:
+            case SchemaOp.ReplaceView:
+            case SchemaOp.SetViewDefinition:
+            {
+                string? name = entry.Op switch
+                {
+                    SchemaOp.RenameView => entry.GetPayload<SchemaRenamePayload>().TableName,
+                    SchemaOp.DropView => entry.GetPayload<SchemaDropViewPayload>().ViewName,
+                    SchemaOp.ReplaceView => entry.GetPayload<SchemaViewPayload>().ViewName,
+                    _ => entry.GetPayload<SchemaSetViewDefinitionPayload>().ViewName,
+                };
+                return name is not null && schema.Views.TryGetValue(name, out ViewSchema? view) ? view.Id : null;
+            }
+            case SchemaOp.RenameSequence:
+            case SchemaOp.DropSequence:
+            {
+                string name = entry.Op == SchemaOp.RenameSequence
+                    ? entry.GetPayload<SchemaRenamePayload>().TableName
+                    : entry.GetPayload<SchemaDropSequencePayload>().SequenceName;
+                return schema.Sequences.TryGetValue(name, out SequenceSchema? sequence) ? sequence.Id : null;
+            }
+            case SchemaOp.AlterSequence:
+                return entry.GetPayload<SchemaAlterSequencePayload>().SequenceId;
+        }
+
+        if (ChangeSetDeltaApplier.TargetTableName(entry) is { } tableName && schema.Tables.TryGetValue(tableName, out TableSchema? table))
+            return table.Id;
+
+        return null;
+    }
+}

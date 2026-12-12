@@ -162,6 +162,7 @@ stat    : select_stmt { $$.n = $1.n; }
         | create_database_stmt { $$.n = $1.n; }
         | drop_database_stmt { $$.n = $1.n; }
         | rename_database_stmt { $$.n = $1.n; }
+        | alter_database_edition_stmt { $$.n = $1.n; }
         | alter_table_stmt { $$.n = $1.n; }
         | show_stmt { $$.n = $1.n; }
         | create_index_stmt { $$.n = $1.n; }
@@ -545,6 +546,18 @@ opt_dml_using : TUSING select_table { $$.n = $2.n; }
 
 begin_stmt : TBEGIN { $$.n = NodeAst.Begin; }
            | TSTART TTRANSACTION { $$.n = NodeAst.Begin; }
+           /* BEGIN EDITION 'name' [WITH (DEADLINE = '…')]. EDITION is a plain identifier, checked here,
+              so that it stays usable as a table or column name. */
+           | TBEGIN TIDENTIFIER string
+             {
+                 RequireWord($2.s, "edition", "Expected: BEGIN EDITION '<name>' [WITH (DEADLINE = '<duration>')]");
+                 $$.n = new(NodeType.BeginEdition, $3.n, null, null, null, null, null, null, null);
+             }
+           | TBEGIN TIDENTIFIER string TWITH LPAREN table_setting_list RPAREN
+             {
+                 RequireWord($2.s, "edition", "Expected: BEGIN EDITION '<name>' [WITH (DEADLINE = '<duration>')]");
+                 $$.n = new(NodeType.BeginEdition, $3.n, $6.n, null, null, null, null, null, null);
+             }
            ;
 
 commit_stmt : TCOMMIT { $$.n = NodeAst.Commit; }             
@@ -984,6 +997,27 @@ rename_database_stmt : TRENAME TDATABASE any_identifier TTO any_identifier { $$.
                      | TALTER TDATABASE any_identifier TRENAME TTO any_identifier { $$.n = new(NodeType.RenameDatabase, $3.n, $6.n, null, null, null, null, null, null); }
                      ;
 
+/* The lifecycle of a schema edition. COMPLETE, EDITION and DEADLINE are plain identifiers, checked in
+   the actions, so that none of them becomes a reserved word. */
+alter_database_edition_stmt
+    : TALTER TDATABASE any_identifier TIDENTIFIER TIDENTIFIER string
+      {
+          RequireWord($4.s, "complete", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>'");
+          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>'");
+          $$.n = new(NodeType.CompleteEdition, $3.n, $6.n, null, null, null, null, null, null);
+      }
+    | TALTER TDATABASE any_identifier TROLLBACK TIDENTIFIER string
+      {
+          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> ROLLBACK EDITION '<edition>'");
+          $$.n = new(NodeType.RollbackEdition, $3.n, $6.n, null, null, null, null, null, null);
+      }
+    | TALTER TDATABASE any_identifier TALTER TIDENTIFIER string TSET LPAREN table_setting_list RPAREN
+      {
+          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> ALTER EDITION '<edition>' SET (DEADLINE = '<duration>')");
+          $$.n = new(NodeType.AlterEditionSet, $3.n, $6.n, $9.n, null, null, null, null, null);
+      }
+    ;
+
 comment_stmt : TCOMMENT TON TTABLE any_identifier TIS comment_value { $$.n = new(NodeType.CommentOnTable, $4.n, $6.n, null, null, null, null, null, null); }
              | TCOMMENT TON TCOLUMN any_identifier TIS comment_value { $$.n = new(NodeType.CommentOnColumn, $4.n, $6.n, null, null, null, null, null, null); }
              | TCOMMENT TON TINDEX any_identifier TIS comment_value { $$.n = new(NodeType.CommentOnIndex, $4.n, $6.n, null, null, null, null, null, null); }
@@ -1398,10 +1432,12 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
                 $$.n = new(NodeType.ShowTriggers, null, null, null, null, null, null, null, null);
             else if (string.Equals($2.s, "partitions", System.StringComparison.OrdinalIgnoreCase))
                 $$.n = new(NodeType.ShowPartitions, null, null, null, null, null, null, null, null);
+            else if (string.Equals($2.s, "editions", System.StringComparison.OrdinalIgnoreCase))
+                $$.n = new(NodeType.ShowEditions, null, null, null, null, null, null, null, null);
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW VARIABLES [LIKE '<pattern>'], SHOW USERS [LIKE '<pattern>'], SHOW QUERIES [LIKE '<pattern>'], SHOW CONNECTIONS, SHOW TRANSACTIONS, SHOW EXTENSIONS, SHOW FUNCTIONS, SHOW PROCEDURES, SHOW TRIGGERS [ON <table>] or SHOW PARTITIONS");
+                    "Expected: SHOW VARIABLES [LIKE '<pattern>'], SHOW USERS [LIKE '<pattern>'], SHOW QUERIES [LIKE '<pattern>'], SHOW CONNECTIONS, SHOW TRANSACTIONS, SHOW EXTENSIONS, SHOW FUNCTIONS, SHOW PROCEDURES, SHOW TRIGGERS [ON <table>], SHOW PARTITIONS or SHOW EDITIONS");
           }
           /* SHOW TRIGGERS ON <table>: TRIGGERS is a plain identifier, checked in the action. */
           | TSHOW TIDENTIFIER TON any_identifier { $$.n = ShowTriggersOnStatement($2.s, $4.n); }

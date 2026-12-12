@@ -107,11 +107,15 @@ internal sealed class SequenceCatalog
         await database.Schema.AcquireLockAsync().ConfigureAwait(false);
         try
         {
-            if (!database.Schema.Sequences.ContainsKey(sequenceName))
+            if (!database.Schema.Sequences.TryGetValue(sequenceName, out SequenceSchema? renamed))
                 throw new CamusDBException(
                     CamusDBErrorCodes.SequenceDoesntExist, $"Sequence '{sequenceName}' does not exist");
 
-            database.Schema.RequireRelationNameAvailable(newName);
+            if (string.Equals(renamed.Name, newName, StringComparison.Ordinal))
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput, $"New sequence name '{newName}' is the same as the current name");
+
+            database.Schema.RequireRelationNameAvailable(newName, renamed);
 
             entry = SchemaChangeEntryFactory.RenameSequenceEntry(database, sequenceName, newName);
             SchemaDeltaApplier.ValidateSchemaDelta(database, entry);

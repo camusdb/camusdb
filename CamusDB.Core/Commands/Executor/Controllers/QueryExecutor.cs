@@ -974,6 +974,7 @@ internal sealed class QueryExecutor
 
         IReadOnlyList<PlacementSpan> spans = gather.Placement.Spans;
         var partialTasks = new Task<List<Dictionary<string, ColumnValue>>>[spans.Count];
+        bool readsShared = Catalogs.Editions.EditionScope.ViewFor(database) is null;
         List<(ObjectIdValue? from, ObjectIdValue? until, int index)> localSpans = [];
 
         // Linked to the request: the workers below already read through this token, so the link
@@ -991,7 +992,10 @@ internal sealed class QueryExecutor
                     CamusDBErrorCodes.InvalidInternalOperation,
                     "Placement span boundary is not a row-id key: " + (span.StartKey ?? span.EndKey));
 
+            // A statement that reads the view of a schema edition computes every span here: the node of a
+            // remote span reads its shared schema, where a column of the view can have another name.
             bool remote = fragmentTransport is not null
+                && readsShared
                 && !span.LeaderIsLocal
                 && span.LeaderEndpoint is not null;
 

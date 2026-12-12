@@ -167,7 +167,12 @@ internal static class WriteShapeDeltaRules
                 return WriteShapeTargets.AppliedTable;
 
             // A re-linked relation comes back without its foreign keys and has no earlier writer. A
-            // renamed or truncated one is caught by the schema-version pin and the contents pin.
+            // truncated one is caught by the contents pin. A rename changes no stored format: row keys and
+            // index keys use the storage id, and an index names its columns by id, so a write planned
+            // before the rename is complete after it. The schema-version pin checks the relation by id, so
+            // the rename does not refuse a writer that used the old name or the name of another schema
+            // edition. A rename inside a change set is still fenced by the publish of that change set
+            // (SchemaReplicator.FenceChangeSetTables).
             case SchemaOp.RelinkTable:
             case SchemaOp.RenameTable:
             case SchemaOp.TruncateTable:
@@ -199,6 +204,10 @@ internal static class WriteShapeDeltaRules
             case SchemaOp.PendingChangeSet:
             case SchemaOp.PublishChangeSet:
             case SchemaOp.AbortChangeSet:
+            // An edition record changes the names that statements see, not what a write must do.
+            case SchemaOp.BeginEdition:
+            case SchemaOp.SetEditionState:
+            case SchemaOp.SetEditionDeadline:
                 return WriteShapeTargets.None;
 
             default:

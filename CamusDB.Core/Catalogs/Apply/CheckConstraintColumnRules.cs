@@ -100,21 +100,33 @@ internal static class CheckConstraintColumnRules
     /// <para>Runs before the rename changes anything: a condition that cannot be rendered throws here and
     /// leaves the table as it was.</para>
     /// </summary>
-    internal static List<CheckConstraintSchema>? WithColumnRenamed(List<CheckConstraintSchema>? checks, string oldName, string newName)
+    internal static List<CheckConstraintSchema>? WithColumnRenamed(List<CheckConstraintSchema>? checks, string oldName, string newName) =>
+        WithColumnsRenamed(checks, new Dictionary<string, string>(1, StringComparer.OrdinalIgnoreCase) { [oldName] = newName });
+
+    /// <summary>
+    /// The constraints of <paramref name="checks"/> with each column reference that is a key of
+    /// <paramref name="renames"/> changed to the value of that key, in one pass. One pass lets two columns
+    /// swap names: a rename of <c>a</c> to <c>b</c> and of <c>b</c> to <c>a</c> does not merge the two
+    /// references. Gives <see langword="null"/> when no constraint reads a renamed column. The keys of
+    /// <paramref name="renames"/> must compare without regard to letter case, as a column lookup does.
+    ///
+    /// <para>The view of a previous schema edition uses this to give the constraints of a copied table the
+    /// previous names of its columns (<see cref="Editions.EditionView"/>).</para>
+    /// </summary>
+    internal static List<CheckConstraintSchema>? WithColumnsRenamed(List<CheckConstraintSchema>? checks, IReadOnlyDictionary<string, string> renames)
     {
-        if (checks is not { Count: > 0 })
+        if (checks is not { Count: > 0 } || renames.Count == 0)
             return null;
 
         List<CheckConstraintSchema>? renamed = null;
-        NodeAst? newReference = null;
 
         for (int i = 0; i < checks.Count; i++)
         {
             CheckConstraintSchema check = checks[i];
             NodeAst? condition = Parse(check);
 
-            List<NodeAst> references = condition is null ? [] : ReferencesTo(condition, oldName);
-            if (references.Count == 0)
+            Dictionary<NodeAst, NodeAst>? replacements = condition is null ? null : ReplacementsFor(condition, renames);
+            if (replacements is null)
             {
                 renamed?.Add(check);
                 continue;
@@ -127,24 +139,38 @@ internal static class CheckConstraintColumnRules
                     renamed.Add(checks[j]);
             }
 
-            newReference ??= Identifier(RenderName(newName));
-
-            Dictionary<NodeAst, NodeAst> replacements = new(references.Count, ReferenceEqualityComparer.Instance);
-            foreach (NodeAst reference in references)
-                replacements[reference] = newReference;
-
             string expression = CheckConditionRenderer.Render(NodeAstWalk.Replace(condition!, replacements));
 
             renamed.Add(new CheckConstraintSchema
             {
                 Name = check.Name,
                 Expression = expression,
-                ReferencedColumns = RenameReferenced(check.ReferencedColumns, oldName, newName),
+                ReferencedColumns = RenameReferenced(check.ReferencedColumns, renames),
                 ParsedCondition = SQLParserProcessor.ParseCondition(expression),
             });
         }
 
         return renamed;
+    }
+
+    /// <summary>
+    /// A new identifier node for each column reference of <paramref name="condition"/> that
+    /// <paramref name="renames"/> renames, or <see langword="null"/> when there is none.
+    /// </summary>
+    private static Dictionary<NodeAst, NodeAst>? ReplacementsFor(NodeAst condition, IReadOnlyDictionary<string, string> renames)
+    {
+        Dictionary<NodeAst, NodeAst>? replacements = null;
+
+        foreach (NodeAst reference in ColumnReferences(condition))
+        {
+            if (reference.yytext is null || !renames.TryGetValue(reference.yytext, out string? newName))
+                continue;
+
+            replacements ??= new(ReferenceEqualityComparer.Instance);
+            replacements[reference] = Identifier(RenderName(newName));
+        }
+
+        return replacements;
     }
 
     /// <summary>True when the condition of <paramref name="check"/> reads <paramref name="columnName"/>.</summary>
@@ -163,10 +189,27 @@ internal static class CheckConstraintColumnRules
 
     /// <summary>
     /// The identifier nodes of <paramref name="condition"/> that reference <paramref name="columnName"/>,
-    /// compared case-insensitively as a column lookup is. Iterative, because an operator chain is a deep
-    /// left-recursive tree.
+    /// compared case-insensitively as a column lookup is.
     /// </summary>
     private static List<NodeAst> ReferencesTo(NodeAst condition, string columnName)
+    {
+        List<NodeAst> found = [];
+
+        foreach (NodeAst reference in ColumnReferences(condition))
+        {
+            if (string.Equals(reference.yytext, columnName, StringComparison.OrdinalIgnoreCase))
+                found.Add(reference);
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// Every column reference of <paramref name="condition"/>: each identifier node except the name of a
+    /// called function and the target type of a CAST. Iterative, because an operator chain is a deep
+    /// left-recursive tree.
+    /// </summary>
+    private static List<NodeAst> ColumnReferences(NodeAst condition)
     {
         List<NodeAst> found = [];
         Stack<NodeAst> pending = new();
@@ -177,8 +220,7 @@ internal static class CheckConstraintColumnRules
             switch (node.nodeType)
             {
                 case NodeType.Identifier:
-                    if (string.Equals(node.yytext, columnName, StringComparison.OrdinalIgnoreCase))
-                        found.Add(node);
+                    found.Add(node);
                     continue;
 
                 // The left child is the function name.
@@ -210,12 +252,12 @@ internal static class CheckConstraintColumnRules
             pending.Push(node);
     }
 
-    private static string[] RenameReferenced(string[] referenced, string oldName, string newName)
+    private static string[] RenameReferenced(string[] referenced, IReadOnlyDictionary<string, string> renames)
     {
         string[] result = new string[referenced.Length];
 
         for (int i = 0; i < referenced.Length; i++)
-            result[i] = string.Equals(referenced[i], oldName, StringComparison.OrdinalIgnoreCase) ? newName : referenced[i];
+            result[i] = renames.TryGetValue(referenced[i], out string? newName) ? newName : referenced[i];
 
         return result;
     }

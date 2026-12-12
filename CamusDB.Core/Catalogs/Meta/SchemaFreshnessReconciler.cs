@@ -124,6 +124,7 @@ internal static class SchemaFreshnessReconciler
                 database.Schema.ExtensionCatalog.Publish(snapshot.Extensions, snapshot.SchemaVersion);
                 database.Schema.PublishInlineCode(snapshot.Functions, snapshot.SchemaVersion, snapshot.Procedures);
                 SchemaLoader.InstallPendingChangeSet(database.Schema, snapshot);
+                database.Schema.Editions = snapshot.Editions;
 
                 if (snapshot.System is not null)
                     database.SystemSchema = snapshot.System;

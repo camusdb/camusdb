@@ -129,6 +129,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.ExtensionAlreadyInstalled => StatusCode.AlreadyExists,
         CamusDBErrorCodes.FunctionAlreadyExists => StatusCode.AlreadyExists,
         CamusDBErrorCodes.ProcedureAlreadyExists => StatusCode.AlreadyExists,
+        CamusDBErrorCodes.EditionAlreadyExists => StatusCode.AlreadyExists,
 
 
         // Failed precondition (non-retryable transaction state)
@@ -136,6 +137,8 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.DatabaseHasLiveDescendants  => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.AnalyzeRequiresNoPendingWrites => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.StatementNotAllowedInTransaction => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.EditionNotSelectable => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.EditionMigrationActive => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesContentsGeneration => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesBranchFork => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.QueryNotCancellable => StatusCode.FailedPrecondition,

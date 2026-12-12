@@ -76,6 +76,7 @@ public static class PreparedStatementBinder
         NodeType.ShowCreateSequence or
         NodeType.ShowEngineStats or
         NodeType.ShowPartitions or
+        NodeType.ShowEditions or
         NodeType.ShowSlowQueries or
         NodeType.ShowStatementStats or
         NodeType.ShowIndexUsage or NodeType.ShowClusterIndexUsage or

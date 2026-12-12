@@ -107,8 +107,9 @@ internal static class SequenceDeltaApplier
                 $"Sequence '{payload.TableName}' does not exist");
         }
 
+        // A new name that differs only in letter case finds the sequence itself, which changes only its spelling.
         if (schema.Tables.ContainsKey(payload.NewName) || schema.Views.ContainsKey(payload.NewName)
-            || schema.Sequences.ContainsKey(payload.NewName))
+            || (schema.Sequences.TryGetValue(payload.NewName, out SequenceSchema? holder) && !ReferenceEquals(holder, sequence)))
             throw new CamusDBException(
                 CamusDBErrorCodes.SequenceAlreadyExists,
                 $"Relation '{payload.NewName}' already exists");

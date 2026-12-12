@@ -85,6 +85,10 @@ internal sealed class SchemaQuerier
             if (table.Value.IsMaterializedView || MaterializedViewNaming.IsStagingRelation(table.Key))
                 continue;
 
+            // A relation that an edition migration dropped keeps a hidden name until the migration ends.
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(table.Key))
+                continue;
+
             if (pattern is not null && !LikeMatch(table.Key, pattern))
                 continue;
 
@@ -113,6 +117,9 @@ internal sealed class SchemaQuerier
             // Omitted rather than refused, exactly as SHOW TABLES treats a table the caller cannot
             // reach: the name itself is the disclosure, so erroring would leak it just as well.
             if (!ViewAuthorization.IsVisible(database, view.Value, principal))
+                continue;
+
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(view.Key))
                 continue;
 
             if (pattern is not null && !LikeMatch(view.Key, pattern))
@@ -151,7 +158,8 @@ internal sealed class SchemaQuerier
 
         foreach (KeyValuePair<string, SequenceSchema> entry in database.Schema.Sequences)
         {
-            if ((pattern is null || LikeMatch(entry.Key, pattern)) && !IsOwnedByAnUnfinishedColumn(database, entry.Value))
+            if ((pattern is null || LikeMatch(entry.Key, pattern)) && !IsOwnedByAnUnfinishedColumn(database, entry.Value)
+                && !CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(entry.Key))
                 listed.Add(entry.Value);
         }
 
@@ -350,7 +358,7 @@ internal sealed class SchemaQuerier
 
         foreach (KeyValuePair<string, TableSchema> relation in database.Schema.Tables)
         {
-            if (!relation.Value.IsMaterializedView)
+            if (!relation.Value.IsMaterializedView || CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(relation.Key))
                 continue;
 
             if (pattern is not null && !LikeMatch(relation.Key, pattern))
@@ -2181,6 +2189,39 @@ internal sealed class SchemaQuerier
     /// <summary>Renders an optional metric component, absent components becoming SQL NULL.</summary>
     private static ColumnValue Float(double? value)
         => value is null ? ColumnValue.Null : new ColumnValue(ColumnType.Float64, value.Value);
+
+    /// <summary>
+    /// Lists the schema editions of <paramref name="database"/> by number, the implicit baseline included.
+    /// <c>is_default</c> marks the edition that a request with no edition uses. <c>last_error</c> is the error
+    /// that stopped the lifecycle job of the edition, if any.
+    /// </summary>
+    internal static IEnumerable<QueryResultRow> ShowEditions(DatabaseDescriptor database)
+    {
+        CamusDB.Core.Catalogs.Editions.SchemaEditions editions = database.SharedSchema.Editions ?? CamusDB.Core.Catalogs.Editions.SchemaEditions.Baseline;
+        long defaultNumber = editions.Migrating is { State: CamusDB.Core.Catalogs.Editions.EditionState.Completing } completing
+            ? completing.Number
+            : editions.Current.Number;
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRecord record in editions.Records)
+        {
+            string? parent = record.ParentNumber is { } parentNumber ? editions.Find(parentNumber)?.Name : null;
+
+            Dictionary<string, ColumnValue> row = new(StringComparer.OrdinalIgnoreCase)
+            {
+                { "number",           new ColumnValue(ColumnType.Integer64, record.Number) },
+                { "name",             new ColumnValue(ColumnType.String, record.Name) },
+                { "state",            new ColumnValue(ColumnType.String, record.State.ToString()) },
+                { "parent",           parent is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, parent) },
+                { "created_at",       new ColumnValue(ColumnType.String, IsoFromUnixMs(record.CreatedAt.L)) },
+                { "state_changed_at", new ColumnValue(ColumnType.String, IsoFromUnixMs(record.StateChangedAt.L)) },
+                { "deadline",         record.Deadline.IsNull() ? ColumnValue.Null : new ColumnValue(ColumnType.String, IsoFromUnixMs(record.Deadline.L)) },
+                { "is_default",       new ColumnValue(ColumnType.Bool, record.Number == defaultNumber) },
+                { "last_error",       record.LastError is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, record.LastError) },
+            };
+
+            yield return new QueryResultRow(default, row);
+        }
+    }
 
     /// <summary>
     /// Lists tables in <paramref name="database"/> that were dropped but retained as recoverable

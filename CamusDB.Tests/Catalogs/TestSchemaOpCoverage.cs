@@ -234,7 +234,9 @@ public sealed class TestSchemaOpCoverage
             // Answered from the inline procedure records, in the same way.
             SchemaOp.CreateProcedure, SchemaOp.ReplaceProcedure, SchemaOp.DropProcedure, SchemaOp.SetProcedureOwner,
             // Answered from the record of the extension, the function or the procedure.
-            SchemaOp.SetExtensionPublicExecute, SchemaOp.SetFunctionPublicExecute, SchemaOp.SetProcedurePublicExecute
+            SchemaOp.SetExtensionPublicExecute, SchemaOp.SetFunctionPublicExecute, SchemaOp.SetProcedurePublicExecute,
+            // Answered from the edition records, by number, state and deadline.
+            SchemaOp.BeginEdition, SchemaOp.SetEditionState, SchemaOp.SetEditionDeadline
         ];
 
         // A structurally checked op answers "not applied" against an empty schema even when the

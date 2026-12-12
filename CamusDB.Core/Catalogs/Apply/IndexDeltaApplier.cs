@@ -104,6 +104,7 @@ internal static class IndexDeltaApplier
     /// Replaces an index entry with a renamed copy, preserving the immutable <c>Id</c>,
     /// <c>ColumnIds</c>, <c>Type</c>, <c>State</c>, and <c>StartOffset</c>.
     /// Does NOT bump <c>TableSchema.Version</c> — indexes are not part of row encoding.
+    /// Refuses an index with no <c>Id</c>: its key space is its name, and a rename would orphan its entries.
     /// </summary>
     internal static TableSchema ApplyRenameIndex(Schema schema, SchemaRenamePayload payload)
     {
@@ -122,10 +123,25 @@ internal static class IndexDeltaApplier
         if (idx < 0)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Index '{payload.ElementName}' does not exist on table '{payload.TableName}'");
 
-        if (indexes.Any(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)))
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Index '{payload.NewName}' already exists on table '{payload.TableName}'");
-
         TableIndexSchema current = indexes[idx];
+
+        // A new name that differs only in letter case names the same index: the rename changes the spelling.
+        TableIndexSchema? holder = indexes.Find(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase));
+        if (holder is not null)
+        {
+            if (!ReferenceEquals(holder, current))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Index '{payload.NewName}' already exists on table '{payload.TableName}'");
+
+            if (string.Equals(current.Name, payload.NewName, StringComparison.Ordinal))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                    $"New index name '{payload.NewName}' is the same as the current name");
+        }
+
+        // An index with no id keys its data by its name (TableIndexSchema.KvId), so a rename would move
+        // it to an empty key space and every read through it would miss its entries.
+        if (string.IsNullOrEmpty(current.Id))
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                $"Cannot rename index '{payload.ElementName}': its entries are stored under its name. Drop it and create it again under the new name.");
 
         if (current.State != SchemaElementState.Public && current.State != SchemaElementState.Absent)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput,

@@ -366,6 +366,8 @@ public static class ConfigResolver
         MaxSerializableTransactionLifetimeMs = config.MaxSerializableTransactionLifetimeMs,
         TransactionalDdlEnabled = config.TransactionalDdlEnabled,
         TransactionalDdlResolveAfterMs = config.TransactionalDdlResolveAfterMs,
+        EditionMaxDeadlineMs = config.EditionMaxDeadlineMs,
+        EditionMinDeadlineMs = config.EditionMinDeadlineMs,
         TransactionFinalizeRetryBudgetMs = config.TransactionFinalizeRetryBudgetMs,
         SequenceRetryBudgetMs = config.SequenceRetryBudgetMs,
         TransactionIdleTimeoutMs = config.TransactionIdleTimeoutMs,

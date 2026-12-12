@@ -316,14 +316,38 @@ internal static class TableDeltaApplier
     /// Re-keys <c>schema.Tables</c> and mutates <c>TableSchema.Name</c> in place. The same
     /// <c>TableSchema</c> instance is preserved so pin/visibility closures keep tracking it.
     /// No version bump — the re-key already invalidates pinned txns (old key gone).
+    ///
+    /// <para>The new name must be free in the whole relation namespace: a view or a sequence that
+    /// holds it would answer for the name first, and the table could no longer be reached. The view
+    /// and sequence check runs only for entries that carry
+    /// <see cref="SchemaRenamePayload.ApplyPreconditions"/>, so an older entry replays as it applied.
+    /// A new name that differs from the current one only in letter case names the same table, and the
+    /// rename then changes only the spelling.</para>
     /// </summary>
     internal static TableSchema ApplyRenameTable(Schema schema, SchemaRenamePayload payload)
     {
         if (!schema.Tables.TryGetValue(payload.TableName, out TableSchema? tableSchema))
             throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{payload.TableName}' does not exist");
 
-        if (schema.Tables.ContainsKey(payload.NewName))
-            throw new CamusDBException(CamusDBErrorCodes.TableAlreadyExists, $"Table '{payload.NewName}' already exists");
+        if (schema.Tables.TryGetValue(payload.NewName, out TableSchema? holder))
+        {
+            if (!ReferenceEquals(holder, tableSchema))
+                throw new CamusDBException(CamusDBErrorCodes.TableAlreadyExists, $"Table '{payload.NewName}' already exists");
+
+            if (string.Equals(tableSchema.Name, payload.NewName, StringComparison.Ordinal))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                    $"New table name '{payload.NewName}' is the same as the current name");
+        }
+        else if (payload.ApplyPreconditions)
+        {
+            if (schema.Views.ContainsKey(payload.NewName))
+                throw new SchemaDeltaRefusedException(
+                    CamusDBErrorCodes.ViewAlreadyExists, $"Relation '{payload.NewName}' already exists");
+
+            if (schema.Sequences.ContainsKey(payload.NewName))
+                throw new SchemaDeltaRefusedException(
+                    CamusDBErrorCodes.SequenceAlreadyExists, $"Relation '{payload.NewName}' already exists");
+        }
 
         // Coordinator jobs are keyed by table name. If any child column or index is
         // mid-ladder (non-terminal state), renaming the table would orphan the job because

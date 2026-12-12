@@ -126,4 +126,11 @@ public readonly struct ExecuteSQLTicket
     /// </summary>
     public ExecuteSQLTicket WithCancellationToken(CancellationToken cancellationToken)
         => new(TxnState, DatabaseName, Sql, Parameters, Principal, cancellationToken, Probe, Routing, RetryableAborts, DiscardReturningRows);
+
+    /// <summary>
+    /// The same ticket for <paramref name="databaseName"/>. Used at the engine boundary, which takes the
+    /// edition off a <c>database@edition</c> name before the ticket is validated.
+    /// </summary>
+    internal ExecuteSQLTicket WithDatabaseName(string databaseName)
+        => new(TxnState, databaseName, Sql, Parameters, Principal, CancellationToken, Probe, Routing, RetryableAborts, DiscardReturningRows);
 }

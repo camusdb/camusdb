@@ -134,6 +134,10 @@ internal sealed class ChangeSetCommitter
         DatabaseDescriptor database = overlay.Database;
         KvTransaction tx = overlay.Owner;
 
+        // An edition block ends here, before the change set is frozen, so its last delta is published with
+        // the rest.
+        await overlay.CloseEditionBlockAsync().ConfigureAwait(false);
+
         if (!overlay.HasChanges)
         {
             // Statements discard an overlay that stays empty, so this is a statement that failed before

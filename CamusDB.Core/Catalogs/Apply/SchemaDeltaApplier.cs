@@ -67,6 +67,11 @@ internal static class SchemaDeltaApplier
         if (schema.PendingChangeSet is { } pending && !ChangeSetDeltaApplier.IsChangeSetOp(entry.Op))
             throw ChangeSetDeltaApplier.RefuseWhilePending(pending, entry.Op);
 
+        // A migration that is active owns the names and the columns it changed in both editions. One check
+        // here covers a single statement, each delta of a change set, and a replay.
+        if (schema.Editions?.Migration is not null)
+            EditionDeltaApplier.RequireNotTouchedByActiveMigration(schema, entry);
+
         TableSchema? tableSchema = entry.Op switch
         {
             SchemaOp.CreateTable or SchemaOp.CreatePopulatedMaterializedView
@@ -118,8 +123,16 @@ internal static class SchemaDeltaApplier
             SchemaOp.PendingChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPending(schema, database, entry)),
             SchemaOp.PublishChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyPublish(schema, database, entry)),
             SchemaOp.AbortChangeSet => ApplyChangeSetOp(() => ChangeSetDeltaApplier.ApplyAbort(schema, entry)),
+            SchemaOp.BeginEdition => ApplyChangeSetOp(() => EditionDeltaApplier.ApplyBeginEdition(schema, SchemaDeltaApplier.DecodePayload<SchemaBeginEditionPayload>(entry))),
+            SchemaOp.SetEditionState => ApplyChangeSetOp(() => EditionDeltaApplier.ApplySetEditionState(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionStatePayload>(entry))),
+            SchemaOp.SetEditionDeadline => ApplyChangeSetOp(() => EditionDeltaApplier.ApplySetEditionDeadline(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionDeadlinePayload>(entry))),
             _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Unknown schema operation '{entry.Op}'")
         };
+
+        // The deltas of a BEGIN EDITION block become the migration data of the new edition. Recorded here,
+        // after the delta changed the maps, so the hook sees the ids of the relations the delta created.
+        if (schema.Editions?.Migration is { Recording: true })
+            EditionDeltaApplier.RecordBlockDelta(schema, entry);
 
         // Same reasoning as the generation bump below, and for the same reason it lives here: every
         // op that can create, drop or rename a relation lands in this method, and a stored view body
@@ -149,8 +162,8 @@ internal static class SchemaDeltaApplier
     }
 
     /// <summary>
-    /// Runs a change-set op inside the switch above, which expects a relation back. A change-set op
-    /// returns none: the publish applies its deltas through this same method, one at a time.
+    /// Runs an op that returns no relation inside the switch above, which expects one back: a change-set
+    /// op (the publish applies its deltas through this same method, one at a time) or an edition op.
     /// </summary>
     private static TableSchema? ApplyChangeSetOp(Action apply)
     {
@@ -226,6 +239,13 @@ internal static class SchemaDeltaApplier
                 view.Generation++;
                 schema.ReplaceViewDependencyEdges(view.Id, before, definition);
             }
+            else if (schema.Tables.TryGetValue(viewName, out TableSchema? relation) && relation.IsMaterializedView)
+            {
+                // A materialized view: the body is read by its next refresh only.
+                ViewDefinition? before = relation.ViewDefinition;
+                relation.ViewDefinition = definition;
+                schema.ReplaceViewDependencyEdges(relation.Id, before, definition);
+            }
         }
     }
 
@@ -277,12 +297,12 @@ internal static class SchemaDeltaApplier
             // wrong place for a RenameView and report "not applied" forever.
             SchemaOp.CreateView or SchemaOp.ReplaceView => schema.Views.ContainsKey(DecodePayload<SchemaViewPayload>(entry).ViewName),
             SchemaOp.DropView => !schema.Views.ContainsKey(DecodePayload<SchemaDropViewPayload>(entry).ViewName),
-            SchemaOp.RenameView => schema.Views.ContainsKey(DecodePayload<SchemaRenamePayload>(entry).NewName),
+            SchemaOp.RenameView => WasViewRenamed(schema, DecodePayload<SchemaRenamePayload>(entry)),
             // Sequence ops read the sequence map for the same reason view ops read the view map: a
             // lookup in Tables would answer "not applied" forever and the proposer would time out.
             SchemaOp.CreateSequence => schema.Sequences.ContainsKey(DecodePayload<SchemaSequencePayload>(entry).SequenceName),
             SchemaOp.DropSequence => !schema.Sequences.ContainsKey(DecodePayload<SchemaDropSequencePayload>(entry).SequenceName),
-            SchemaOp.RenameSequence => schema.Sequences.ContainsKey(DecodePayload<SchemaRenamePayload>(entry).NewName),
+            SchemaOp.RenameSequence => WasSequenceRenamed(schema, DecodePayload<SchemaRenamePayload>(entry)),
             // A truncate does not move TableSchema.Version, so the fallback below would answer
             // "applied" for any unrelated DDL that did. The storage id is the only proof.
             SchemaOp.TruncateTable => WasTruncateApplied(schema, DecodePayload<SchemaTruncateTablePayload>(entry)),
@@ -310,6 +330,8 @@ internal static class SchemaDeltaApplier
             SchemaOp.SetExtensionPublicExecute => ExtensionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
+            // Edition ops touch no relation; the edition record is the proof.
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => EditionDeltaApplier.WasApplied(schema, entry),
             _ => schema.SchemaVersion >= entry.ToVersion
 
         };
@@ -320,23 +342,53 @@ internal static class SchemaDeltaApplier
         && schema.Tables.TryGetValue(payload.TableName, out TableSchema? table)
         && table.ForeignKeys?.Exists(fk => string.Equals(fk.Id, foreignKey.Id, StringComparison.Ordinal)) == true;
 
+    /// <summary>
+    /// True when the table, column or index rename is visible in <paramref name="schema"/>. Names are
+    /// case-insensitive, so a rename that changes only the letter case is applied when the object carries
+    /// the new spelling; any other rename is applied when an object answers to the new name, in any spelling
+    /// a later rename gave it.
+    /// </summary>
     internal static bool WasRenamed(Schema schema, SchemaRenamePayload payload)
     {
+        StringComparison nameComparison = RenameNameComparison(
+            payload, payload.Kind == SchemaRenameKind.Table ? payload.TableName : payload.ElementName);
+
         return payload.Kind switch
         {
             SchemaRenameKind.Table =>
-                schema.Tables.ContainsKey(payload.NewName) && !schema.Tables.ContainsKey(payload.TableName),
+                schema.Tables.TryGetValue(payload.NewName, out TableSchema? renamed) &&
+                string.Equals(renamed.Name, payload.NewName, nameComparison) &&
+                (nameComparison == StringComparison.Ordinal || !schema.Tables.ContainsKey(payload.TableName)),
             SchemaRenameKind.Column =>
                 schema.Tables.TryGetValue(payload.TableName, out TableSchema? ct) &&
                 ct.Columns is not null &&
-                ct.Columns.Any(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)),
+                ct.Columns.Any(c => string.Equals(c.Name, payload.NewName, nameComparison)),
             SchemaRenameKind.Index =>
                 schema.Tables.TryGetValue(payload.TableName, out TableSchema? it) &&
                 it.Indexes is not null &&
-                it.Indexes.Any(ix => string.Equals(ix.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)),
+                it.Indexes.Any(ix => string.Equals(ix.Name, payload.NewName, nameComparison)),
             _ => false
         };
     }
+
+    /// <summary>True when the view rename is visible in <paramref name="schema"/>, with the same case rule as <see cref="WasRenamed"/>.</summary>
+    internal static bool WasViewRenamed(Schema schema, SchemaRenamePayload payload) =>
+        schema.Views.TryGetValue(payload.NewName, out ViewSchema? view)
+        && string.Equals(view.Name, payload.NewName, RenameNameComparison(payload, payload.TableName));
+
+    /// <summary>True when the sequence rename is visible in <paramref name="schema"/>, with the same case rule as <see cref="WasRenamed"/>.</summary>
+    internal static bool WasSequenceRenamed(Schema schema, SchemaRenamePayload payload) =>
+        schema.Sequences.TryGetValue(payload.NewName, out SequenceSchema? sequence)
+        && string.Equals(sequence.Name, payload.NewName, RenameNameComparison(payload, payload.TableName));
+
+    /// <summary>
+    /// Ordinal for a rename that changes only the letter case, because only the spelling shows that it
+    /// landed; case-insensitive for any other rename.
+    /// </summary>
+    private static StringComparison RenameNameComparison(SchemaRenamePayload payload, string? oldName) =>
+        string.Equals(payload.NewName, oldName, StringComparison.OrdinalIgnoreCase)
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
 
     internal static bool HasIndex(Schema schema, SchemaIndexPayload payload)
     {

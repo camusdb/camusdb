@@ -175,6 +175,18 @@ internal static class MetaKeys
     /// </summary>
     internal static string ChangeSetKeyPrefix(string dbId) => $"{dbId}/meta/changeset:";
 
+    /// <summary>
+    /// The prefix of the edition records (<see cref="Editions.EditionRecord"/>). The family sorts before
+    /// <c>table:</c>, so the table scan of a load reads the records before the tables.
+    /// </summary>
+    internal static string EditionKeyPrefix(string dbId) => $"{dbId}/meta/edition:";
+
+    /// <summary>
+    /// The key of one edition record. The number is written with 19 digits, so the keys sort by number.
+    /// </summary>
+    internal static string EditionKey(string dbId, long number) =>
+        $"{EditionKeyPrefix(dbId)}{number.ToString("D19", System.Globalization.CultureInfo.InvariantCulture)}";
+
     internal static string ChangeSetKey(string dbId, string changeSetId) => $"{ChangeSetKeyPrefix(dbId)}{changeSetId}";
 
     /// <summary>The prefix of the decision keys; see <see cref="ChangeSetDecisionKey"/>.</summary>

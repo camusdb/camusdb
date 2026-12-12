@@ -599,6 +599,21 @@ internal static class DerivedTableSchemaBuilder
     // one contents generation a still-live relation stopped reading after a TRUNCATE. For the second,
     // `former_name` is the name of a table that still exists, so an operator reading the list without
     // `kind` would take it for a dropped table.
+    // SHOW EDITIONS: one row per schema edition, the implicit baseline included. Times are UTC ISO-8601 from
+    // the HLC; a deadline, a parent and an error are NULL when the edition has none.
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowEditionsSchema =
+    [
+        new("number",           ColumnType.Integer64),
+        new("name",             ColumnType.String),
+        new("state",            ColumnType.String),
+        new("parent",           ColumnType.String),
+        new("created_at",       ColumnType.String),
+        new("state_changed_at", ColumnType.String),
+        new("deadline",         ColumnType.String),
+        new("is_default",       ColumnType.Bool),
+        new("last_error",       ColumnType.String),
+    ];
+
     internal static readonly IReadOnlyList<DerivedColumnSchema> ShowOrphanTablesSchema =
     [
         new("id",          ColumnType.String),

@@ -162,7 +162,9 @@ internal static class ViewDeltaApplier
                 $"View '{payload.TableName}' does not exist");
         }
 
-        if (schema.Tables.ContainsKey(payload.NewName) || schema.Views.ContainsKey(payload.NewName)
+        // A new name that differs only in letter case finds the view itself, which changes only its spelling.
+        if (schema.Tables.ContainsKey(payload.NewName)
+            || (schema.Views.TryGetValue(payload.NewName, out ViewSchema? holder) && !ReferenceEquals(holder, view))
             || schema.Sequences.ContainsKey(payload.NewName))
             throw new SchemaDeltaRefusedException(
                 CamusDBErrorCodes.ViewAlreadyExists,

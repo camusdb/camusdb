@@ -393,6 +393,30 @@ public enum SchemaOp
     /// <c>SchemaSetPublicExecutePayload</c>), from <c>GRANT</c> or <c>REVOKE EXECUTE ON PROCEDURE ...
     /// PUBLIC</c>.
     /// </summary>
-    SetProcedurePublicExecute = 48
+    SetProcedurePublicExecute = 48,
+
+    /// <summary>
+    /// Create a schema edition (payload: <c>SchemaBeginEditionPayload</c>), from <c>BEGIN EDITION</c>. Only
+    /// the first delta of a change set: the deltas after it, up to the <see cref="SetEditionState"/> that
+    /// ends the block, are recorded as the migration of the new edition. Refused while another migration
+    /// is live, and for a name the database used before.
+    ///
+    /// <para>A node on an older build stops at this op with "Unknown schema operation". No gate refuses
+    /// <c>BEGIN EDITION</c> before every node runs a build that knows it.</para>
+    /// </summary>
+    BeginEdition = 49,
+
+    /// <summary>
+    /// Move editions to new states (payload: <c>SchemaEditionStatePayload</c>): the end of the block that
+    /// created an edition, and each step of its completion and its rollback. Refused when an edition is not
+    /// in the state the proposer expected, so a stale proposal changes nothing.
+    /// </summary>
+    SetEditionState = 50,
+
+    /// <summary>
+    /// Set or clear the deadline of an edition (payload: <c>SchemaEditionDeadlinePayload</c>), from
+    /// <c>ALTER DATABASE … ALTER EDITION … SET (DEADLINE = …)</c>. The proposer computes the absolute time.
+    /// </summary>
+    SetEditionDeadline = 51
 }
 

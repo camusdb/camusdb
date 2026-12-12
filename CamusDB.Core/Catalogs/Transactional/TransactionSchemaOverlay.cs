@@ -453,6 +453,68 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     }
 
     /// <summary>
+    /// True while the transaction runs an edition block: its first delta created an edition whose migration
+    /// still records.
+    /// </summary>
+    internal bool IsEditionBlock =>
+        deltas.Count > 0 && deltas[0].Op == SchemaOp.BeginEdition && Schema.Editions?.Migration is { Recording: true };
+
+    /// <summary>
+    /// A check that the edition block runs at its commit, before it publishes: <c>BEGIN EDITION</c> sets it
+    /// to the check that every node of the cluster knows the edition operations. A throw refuses the commit.
+    /// Null outside an edition block.
+    /// </summary>
+    internal Func<Task>? EditionPublishCheck { get; set; }
+
+    /// <summary>
+    /// Ends the edition block of the transaction at its commit: adds the delta that stops the recording and
+    /// makes the edition <see cref="Editions.EditionState.Active"/>, so the publish of the change set creates
+    /// the edition, applies the migration and activates the edition in one step. A block with no schema
+    /// change after <c>BEGIN EDITION</c> is refused, and the commit fails. Does nothing for a transaction that
+    /// runs no edition block.
+    ///
+    /// <para>The edition is in <see cref="Editions.EditionState.Starting"/> only inside the transaction: a
+    /// migration with renames, creates and drops only has no work to run between the publish and the
+    /// activation.</para>
+    /// </summary>
+    internal async Task CloseEditionBlockAsync()
+    {
+        if (!IsEditionBlock)
+            return;
+
+        Editions.EditionRecord record = Schema.Editions!.Migrating!;
+
+        if (deltas.Count == 1)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"The block of edition '{record.Name}' holds no schema change; an empty edition block is refused");
+
+        if (EditionPublishCheck is { } check)
+            await check().ConfigureAwait(false);
+
+        Kommander.Time.HLCTimestamp now = Database.Kahuna.Raft.HybridLogicalClock.SendOrLocalEvent(Database.Kahuna.Raft.GetLocalNodeId());
+
+        SchemaChangeLogEntry end = new()
+        {
+            Ts = Owner.TransactionId,
+            Database = Database.Id,
+            FromVersion = Schema.SchemaVersion,
+            ToVersion = Schema.SchemaVersion + 1,
+            Op = SchemaOp.SetEditionState,
+            Payload = Replication.SchemaChangeLogEntryCodec.EncodePayload(new SchemaEditionStatePayload
+            {
+                Number = record.Number,
+                ExpectedState = Editions.EditionState.Starting,
+                State = Editions.EditionState.Active,
+                EndsBlock = true,
+                At = now,
+            }),
+        };
+
+        await ApplyStatementDeltaAsync(end).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Refuses a schema statement when the shared schema moved since the private copy was based on it: the
     /// copy shares the tables it did not change, and a staged step on a shared table can be taken over only
     /// from the base the copy was built on. The commit would refuse such a transaction anyway.
@@ -908,6 +970,11 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             // (FORCE, or a branch database) to the purge record its statement added first.
             SchemaOp.DropTable => entry.GetPayload<SchemaDropTablePayload>() is var drop
                 && (drop.Deferred || PurgesTableData(drop.TableName)),
+
+            // The first delta of an edition block, and the delta that ends it. Both are records: the deltas
+            // between them are the migration.
+            SchemaOp.BeginEdition => deltas.Count == 0,
+            SchemaOp.SetEditionState => entry.GetPayload<SchemaEditionStatePayload>().EndsBlock,
 
             _ => false
         };

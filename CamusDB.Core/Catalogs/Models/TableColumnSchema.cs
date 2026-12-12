@@ -176,6 +176,15 @@ public sealed class TableColumnSchema
     }
 
     /// <summary>The same column under another name: every other property, the id included, is kept.</summary>
+    private string? statisticsKey;
+
+    /// <summary>
+    /// The key of this column in the statistics maps (<see cref="Statistics.StatisticsColumnKeys"/>).
+    /// Built from the immutable id, so a rename keeps the statistics of the column, and computed once
+    /// for each instance so the insert path does not allocate it for each row.
+    /// </summary>
+    internal string StatisticsKey => statisticsKey ??= Statistics.StatisticsColumnKeys.Prefix + Id;
+
     internal TableColumnSchema WithName(string name) => new(
         Id, name, Type, NotNull, DefaultValue, State, MaxLength, ArrayElementType, DefaultFunction,
         NotNullConstraintName, Comment, Storage, DefaultSequenceId, IdentityAlways, IntegerBits);

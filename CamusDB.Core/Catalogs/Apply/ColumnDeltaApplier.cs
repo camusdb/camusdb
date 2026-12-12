@@ -86,6 +86,9 @@ internal static class ColumnDeltaApplier
     /// cached for as long as the version it was built under is current (<see cref="Storage.Kv.RowEncoder"/>),
     /// so a plan built for the new version from a past layout with the old name would keep that name
     /// until the version changes again.</para>
+    ///
+    /// <para>Column names are case-insensitive. A new name that differs from the current one only in
+    /// letter case names the same column, and the rename changes only its spelling.</para>
     /// </summary>
     internal static TableSchema ApplyRenameColumn(Schema schema, SchemaRenamePayload payload)
     {
@@ -102,10 +105,20 @@ internal static class ColumnDeltaApplier
         if (idx < 0)
             throw new CamusDBException(CamusDBErrorCodes.UnknownColumn, $"Column '{payload.ElementName}' does not exist in table '{payload.TableName}'");
 
-        if (tableSchema.Columns.Any(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)))
-            throw new CamusDBException(CamusDBErrorCodes.DuplicateColumn, $"Column '{payload.NewName}' already exists in table '{payload.TableName}'");
-
         TableColumnSchema current = tableSchema.Columns[idx];
+
+        // A new name that differs only in letter case names the same column: the rename changes the
+        // spelling. Any other column under the new name is a duplicate.
+        TableColumnSchema? holder = tableSchema.Columns.Find(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase));
+        if (holder is not null)
+        {
+            if (!ReferenceEquals(holder, current))
+                throw new CamusDBException(CamusDBErrorCodes.DuplicateColumn, $"Column '{payload.NewName}' already exists in table '{payload.TableName}'");
+
+            if (string.Equals(current.Name, payload.NewName, StringComparison.Ordinal))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput,
+                    $"New column name '{payload.NewName}' is the same as the current name");
+        }
 
         if (current.State != SchemaElementState.Public && current.State != SchemaElementState.Absent)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput,

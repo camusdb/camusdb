@@ -98,6 +98,7 @@ internal sealed class RowCommandService
 
     private async Task<InsertResult> InsertCore(InsertTicket ticket)
     {
+        DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "INSERT");
         ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
@@ -253,6 +254,7 @@ internal sealed class RowCommandService
 
     private async Task<UpdateResult> UpdateCore(UpdateTicket ticket)
     {
+        DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "UPDATE");
         ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
@@ -298,6 +300,7 @@ internal sealed class RowCommandService
 
     private async Task<DeleteResult> DeleteCore(DeleteTicket ticket)
     {
+        DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "DELETE");
         ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);

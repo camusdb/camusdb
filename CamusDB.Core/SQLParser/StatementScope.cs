@@ -36,6 +36,9 @@ public static class StatementScope
         NodeType.DropDatabase or NodeType.DropDatabaseIfExists or
         NodeType.RenameDatabase or
         NodeType.CommentOnDatabase or
+        // The lifecycle of a schema edition names its database in the SQL, as RENAME DATABASE does. The
+        // dispatcher opens that database itself and runs the step as a job on the schema leader.
+        NodeType.CompleteEdition or NodeType.RollbackEdition or NodeType.AlterEditionSet or
         // Users and grants are server-level: they name their target in the SQL, touch only the shared
         // _system/auth keyspace, and return no DatabaseDescriptor — so no transport opens a database
         // or a transaction for them.
@@ -192,7 +195,8 @@ public static class StatementScope
         NodeType.ShowFunctions or NodeType.ShowCreateFunction or
         NodeType.ShowProcedures or NodeType.ShowCreateProcedure or
         NodeType.ShowTriggers or NodeType.ShowCreateTrigger or
-        NodeType.ShowOrphanTables or NodeType.ShowIndexUsage or NodeType.ShowClusterIndexUsage ||
+        NodeType.ShowOrphanTables or NodeType.ShowIndexUsage or NodeType.ShowClusterIndexUsage or
+        NodeType.ShowEditions ||
 
         IsServerLevelQuery(nodeType);
 

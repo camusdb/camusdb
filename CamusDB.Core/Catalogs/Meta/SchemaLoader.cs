@@ -19,6 +19,8 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using CamusDB.Core.Storage.Kv;
 
+using CamusDB.Core.Catalogs.Editions;
+
 namespace CamusDB.Core.Catalogs.Meta;
 
 /// <summary>
@@ -65,6 +67,7 @@ internal static class SchemaLoader
                 database.Schema.ExtensionCatalog.Publish(snapshot.Extensions, snapshot.SchemaVersion);
                 database.Schema.PublishInlineCode(snapshot.Functions, snapshot.SchemaVersion, snapshot.Procedures);
                 InstallPendingChangeSet(database.Schema, snapshot);
+                database.Schema.Editions = snapshot.Editions;
             }
 
             // Both maps were replaced wholesale above, so the id index has to be built from them
@@ -204,7 +207,7 @@ internal static class SchemaLoader
                 // nothing decodes against it, so it needs no ordering of its own — and a third
                 // pass over the bucket would add a scan to every database open for a family most
                 // databases do not have.
-                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.Procedures, snapshot.PendingChangeSetRecord) = await LoadViewsAndSequencesAsync(database, tx, cancellationToken).ConfigureAwait(false);
+                (snapshot.Views, snapshot.Sequences, snapshot.Extensions, snapshot.Functions, snapshot.Procedures, snapshot.PendingChangeSetRecord, snapshot.Editions) = await LoadViewsAndSequencesAsync(database, tx, cancellationToken).ConfigureAwait(false);
             }
 
             (KeyValueResponseType systemType, ReadOnlyKeyValueEntry? systemEntry) =
@@ -327,7 +330,8 @@ internal static class SchemaLoader
         Dictionary<string, ExtensionDefinition> Extensions,
         Dictionary<string, InlineFunctionDefinition> Functions,
         Dictionary<string, InlineProcedureDefinition> Procedures,
-        byte[]? PendingChangeSetRecord)>
+        byte[]? PendingChangeSetRecord,
+        SchemaEditions? Editions)>
         LoadViewsAndSequencesAsync(DatabaseDescriptor database, KvTransaction tx, CancellationToken cancellationToken)
     {
         Dictionary<string, ViewSchema> views = new(StringComparer.OrdinalIgnoreCase);
@@ -343,7 +347,9 @@ internal static class SchemaLoader
         string functionKeyPrefix = MetaKeys.FunctionKeyPrefix(database.Id);
         string procedureKeyPrefix = MetaKeys.ProcedureKeyPrefix(database.Id);
         string changeSetKeyPrefix = MetaKeys.ChangeSetKeyPrefix(database.Id);
+        string editionKeyPrefix = MetaKeys.EditionKeyPrefix(database.Id);
         byte[]? pendingChangeSetRecord = null;
+        List<EditionRecord>? editionRecords = null;
 
         string versionKey = MetaKeys.VersionKey(database.Id);
         bool sawVersionKey = false;
@@ -423,6 +429,22 @@ internal static class SchemaLoader
                 continue;
             }
 
+            // An edition record. Most databases have none; a database that ran a migration has one for each
+            // edition, the baseline included. The keys sort before the version key, so the completeness check
+            // below covers them.
+            if (key.StartsWith(editionKeyPrefix, StringComparison.Ordinal))
+            {
+                EditionRecord record = MetaJsonSerializer.Deserialize(entry.Value, MetaJsonContext.Default.EditionRecord);
+
+                if (string.IsNullOrWhiteSpace(record.Name))
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.SystemSpaceCorrupt,
+                        $"Edition meta key '{key}' decoded without a name");
+
+                (editionRecords ??= []).Add(record);
+                continue;
+            }
+
             // The pending change set of a committing transaction. At most one exists, because the
             // schema apply refuses a second while one is pending; the checkpoint of its publish or abort
             // deletes it.
@@ -452,7 +474,8 @@ internal static class SchemaLoader
 
         RequireCompleteMetaScan(database, sawVersionKey, "views, sequences, extensions, functions and procedures");
 
-        return (views, sequences, extensions, functions, procedures, pendingChangeSetRecord);
+        return (views, sequences, extensions, functions, procedures, pendingChangeSetRecord,
+            editionRecords is null ? null : new SchemaEditions(editionRecords));
 
     }
 

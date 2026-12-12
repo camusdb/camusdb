@@ -1122,6 +1122,25 @@ public sealed record CamusDBOptions
     public int TransactionalDdlResolveAfterMs { get; init; } = 30_000;
 
     /// <summary>
+    /// The largest deadline, in milliseconds, that <c>BEGIN EDITION … WITH (DEADLINE = …)</c> and
+    /// <c>ALTER DATABASE … ALTER EDITION … SET (DEADLINE = …)</c> accept. Default 30 days.
+    ///
+    /// <para>Runtime: the edition statements read it from the current options snapshot at each statement.
+    /// Cluster scope: nodes that disagree would accept a statement on one node and refuse it on another.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public long EditionMaxDeadlineMs { get; init; } = 30L * 24 * 60 * 60 * 1000;
+
+    /// <summary>
+    /// The smallest deadline, in milliseconds, that the edition statements accept. A deadline shorter than
+    /// a deploy closes the previous edition before the clients that use it can move. Default 1 minute.
+    ///
+    /// <para>Runtime and Cluster scope for the reasons <see cref="EditionMaxDeadlineMs"/> gives.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public long EditionMinDeadlineMs { get; init; } = 60_000;
+
+    /// <summary>
     /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c>, <c>ROLLBACK</c>,
     /// or working-set close against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is
     /// not known yet; retry the same handle". Once the budget is exhausted the finalize surfaces

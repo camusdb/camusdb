@@ -338,6 +338,7 @@ internal sealed class NonQueryStatementDispatcher
         // before a subquery, a lock or a staged write. The RETURNING form sent to the query endpoint,
         // and the SQL of a trigger or a procedure, also come through here.
         ReadOnlyStatementRule.Enforce(ticket.TxnState, ast);
+        EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, ast);
 
         // The subqueries of a plain INSERT, UPDATE or DELETE are planned without view expansion, so
         // the parsed tree is the whole count for them. A source query that reads a view is counted
@@ -392,7 +393,10 @@ internal sealed class NonQueryStatementDispatcher
         // they are exempt from the gate (mirrors ExecuteSQLQuery). A client routes these no-rows
         // statements to whichever endpoint it uses for non-SELECT SQL, which is often this one.
         if (! SetTransactionStatement.IsSetTransactionStatement(ast.nodeType))
+        {
+            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
             ticket.TxnState.MarkStatementExecuted();
+        }
 
         // Retry boundary: two transient errors, two different retry owners.
         //   CADB0503 SchemaCatchingUp — retried HERE, inside ExecuteNonSQLQuery. The fence fires
@@ -801,7 +805,7 @@ internal sealed class NonQueryStatementDispatcher
                 // DDL entry point. A statement that works through one and answers "unknown statement"
                 // through the other is, to that client, indistinguishable from one the server does not
                 // support. Both accept it, with one implementation behind them.
-                if (StatementScope.IsSchemaDdl(ast.nodeType))
+                if (StatementScope.IsSchemaDdl(ast.nodeType) || ast.nodeType == NodeType.BeginEdition)
                 {
                     ExecuteDDLSQLResult ddlResult = await ddlDispatcher.ExecuteDDLSQL(executor, ticket, activity).ConfigureAwait(false);
 

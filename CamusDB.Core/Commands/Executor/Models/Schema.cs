@@ -165,6 +165,29 @@ public sealed class Schema : IDisposable
     public IReadOnlyDictionary<string, InlineProcedureDefinition> Procedures => ProcedureCatalog.Procedures;
 
     /// <summary>
+    /// The schema editions of this database, or null for a database that never ran a migration (its only
+    /// edition is the implicit baseline). An immutable object: an edition delta replaces it under the schema
+    /// lock, and a clone of the schema shares it. See <see cref="CamusDB.Core.Catalogs.Editions.SchemaEditions"/>.
+    ///
+    /// <para>The maps of this schema (<see cref="Tables"/>, <see cref="Views"/>, <see cref="Sequences"/>)
+    /// always describe the newest edition. While a migration is live, the previous edition is these maps plus
+    /// the data of <c>Editions.Migration</c>.</para>
+    /// </summary>
+    public CamusDB.Core.Catalogs.Editions.SchemaEditions? Editions
+    {
+        get => Volatile.Read(ref editions);
+        set
+        {
+            if (value?.Migration is not null)
+                CamusDB.Core.Catalogs.Editions.EditionScope.NoteMigration();
+
+            Volatile.Write(ref editions, value);
+        }
+    }
+
+    private CamusDB.Core.Catalogs.Editions.SchemaEditions? editions;
+
+    /// <summary>
     /// One value that changes whenever the set of functions a statement of this database can call
     /// changes: the installed extensions or the inline functions. The result cache, the bound-query
     /// cache and the plan cache key on it, so none serves work that an older function set computed.
@@ -374,6 +397,7 @@ public sealed class Schema : IDisposable
         views = published.views;
         Sequences = published.Sequences;
         Volatile.Write(ref viewDependencies, published.ViewDependencies);
+        Editions = published.Editions;
 
         RebuildRelationNameIndex();
         RebuildSequenceIdIndex();
@@ -421,7 +445,15 @@ public sealed class Schema : IDisposable
     /// hold <see cref="Semaphore"/> across both, or two concurrent creations of the same name both
     /// pass the check and the second silently overwrites the first.
     /// </remarks>
-    public void RequireRelationNameAvailable(string name)
+    public void RequireRelationNameAvailable(string name) => RequireRelationNameAvailable(name, renamed: null);
+
+    /// <summary>
+    /// The check of <see cref="RequireRelationNameAvailable(string)"/> for a rename of
+    /// <paramref name="renamed"/> (a <see cref="TableSchema"/>, <see cref="ViewSchema"/> or
+    /// <see cref="SequenceSchema"/>). The names are case-insensitive, so a new name that differs from
+    /// the current one only in letter case finds the object itself, which does not count as taken.
+    /// </summary>
+    public void RequireRelationNameAvailable(string name, object? renamed)
     {
         // A name carrying the reserved prefix would shadow the reference a stored view body uses to
         // name a relation, so a body could be made to read something other than what it was bound to.
@@ -431,12 +463,12 @@ public sealed class Schema : IDisposable
                 $"Relation name '{name}' starts with '{StoredRelationRef.Prefix}', which is reserved: " +
                 "stored view definitions use it to refer to a relation by its immutable id");
 
-        if (Tables.TryGetValue(name, out TableSchema? existingTable))
+        if (Tables.TryGetValue(name, out TableSchema? existingTable) && !ReferenceEquals(existingTable, renamed))
             throw new CamusDBException(
                 existingTable.IsMaterializedView ? CamusDBErrorCodes.ViewAlreadyExists : CamusDBErrorCodes.TableAlreadyExists,
                 $"Relation '{name}' already exists");
 
-        if (Views.ContainsKey(name))
+        if (Views.TryGetValue(name, out ViewSchema? existingView) && !ReferenceEquals(existingView, renamed))
             throw new CamusDBException(
                 CamusDBErrorCodes.ViewAlreadyExists,
                 $"Relation '{name}' already exists");
@@ -444,7 +476,7 @@ public sealed class Schema : IDisposable
         // Sequences share the namespace too, so a table cannot be created over a sequence's name
         // and a sequence cannot be created over a table's. Letting them collide would make
         // `nextval('x')` and `SELECT … FROM x` name different objects that answer to one word.
-        if (Sequences.ContainsKey(name))
+        if (Sequences.TryGetValue(name, out SequenceSchema? existingSequence) && !ReferenceEquals(existingSequence, renamed))
             throw new CamusDBException(
                 CamusDBErrorCodes.SequenceAlreadyExists,
                 $"Relation '{name}' already exists");

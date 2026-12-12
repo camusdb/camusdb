@@ -48,6 +48,7 @@ public sealed class TestStatementScopeCompleteness
         [NodeType.CreateDatabaseRelink] = "database-scoped",
         [NodeType.DropDatabase] = "database-scoped",
         [NodeType.DropDatabaseIfExists] = "database-scoped",
+        [NodeType.AlterEditionSet] = "database-scoped: changes the deadline of a schema edition",
         [NodeType.CreateUser] = "server-scoped (auth keyspace)",
         [NodeType.CreateUserIfNotExists] = "server-scoped (auth keyspace)",
         [NodeType.AlterUser] = "server-scoped (auth keyspace)",

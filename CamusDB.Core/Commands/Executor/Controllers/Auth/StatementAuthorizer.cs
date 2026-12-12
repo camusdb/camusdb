@@ -173,10 +173,14 @@ internal sealed class StatementAuthorizer
         }
 
         // Database lifecycle DDL: superuser only (finer database-create privileges are future work).
+        // The edition statements join it: an edition changes which relations and columns every client
+        // of the database resolves, as a database rename changes the name they connect with. The DDL
+        // statements inside a BEGIN EDITION block keep their own checks.
         if (ast.nodeType is NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists
             or NodeType.CreateDatabaseBranch or NodeType.CreateDatabaseBranchIfNotExists
             or NodeType.CreateDatabaseRelink or NodeType.DropDatabase or NodeType.DropDatabaseIfExists
-            or NodeType.RenameDatabase or NodeType.CommentOnDatabase)
+            or NodeType.RenameDatabase or NodeType.CommentOnDatabase
+            or NodeType.BeginEdition or NodeType.CompleteEdition or NodeType.RollbackEdition or NodeType.AlterEditionSet)
         {
             if (!principal.IsSuperuser)
                 throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Database administration requires a superuser");
@@ -823,7 +827,7 @@ internal sealed class StatementAuthorizer
             // A trigger changes what every write to the table does, which is the ALTER TABLE bar.
             or NodeType.CreateTrigger or NodeType.DropTrigger => Privilege.Alter,
         NodeType.ShowTables or NodeType.ShowTablesFrom or NodeType.ShowColumns or NodeType.ShowIndexes or NodeType.ShowCreateTable
-            or NodeType.ShowDatabase or NodeType.ShowOrphanTables => Privilege.Select,
+            or NodeType.ShowDatabase or NodeType.ShowOrphanTables or NodeType.ShowEditions => Privilege.Select,
         // Statistics report bounds drawn from real column values, so reading them is a read of the
         // table's data — the same bar as selecting from it, and deliberately not a superuser gate.
         NodeType.ShowStatistics => Privilege.Select,

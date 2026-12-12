@@ -114,6 +114,9 @@ public sealed class CommandExecutor : IAsyncDisposable
     // The statements dispatched before any database is opened, shared by both SQL entry points.
     private readonly Controllers.ServerLevelStatementDispatcher serverLevelDispatcher;
 
+    /// <summary>Runs the statements of the schema edition lifecycle; see <see cref="Controllers.DDL.EditionLifecycleService"/>.</summary>
+    internal Controllers.DDL.EditionLifecycleService EditionLifecycle { get; }
+
     // Routes a parsed DDL statement to the service that executes it.
     private readonly Controllers.DDL.DdlStatementDispatcher ddlDispatcher;
 
@@ -490,6 +493,35 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// after the check (see <see cref="CamusDB.Core.Extensions.ExtensionScopeFrame"/>). Engine work, a superuser,
     /// and an engine with authentication off use the shared frame.
     /// </summary>
+    /// <summary>
+    /// True when a SQL statement must resolve its schema edition before it runs: its database name names an
+    /// edition, or a database of the process had a live migration. False on every request of a process that
+    /// never saw an edition, which then pays nothing.
+    /// </summary>
+    private static bool NeedsEdition(ExecuteSQLTicket ticket) =>
+        CamusDB.Core.Catalogs.Editions.EditionScope.AnyMigration
+        || (ticket.DatabaseName is { } name && name.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator));
+
+    /// <summary>
+    /// Enters the schema edition of a SQL statement in the calling flow: takes the edition off a
+    /// <c>database@edition</c> name and enters a selection for the database
+    /// (<see cref="CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame"/>). Returns the ticket without the
+    /// edition. Opens nothing: the statement's own open of the database, after its authorization check,
+    /// resolves the selection.
+    /// </summary>
+    private ExecuteSQLTicket EnterEdition(ExecuteSQLTicket ticket)
+    {
+        if (string.IsNullOrEmpty(ticket.DatabaseName))
+            return ticket;
+
+        string name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(ticket.DatabaseName, options.MaxIdentifierLength, out string? edition);
+        if (edition is not null)
+            ticket = ticket.WithDatabaseName(name);
+
+        CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, ticket.TxnState);
+        return ticket;
+    }
+
     private CamusDB.Core.Extensions.ExtensionScopeFrame EnterStatementExtensionScope(ExecuteSQLTicket ticket)
     {
         if (!options.AuthenticationEnabled || ticket.Principal is not { IsSuperuser: false })
@@ -822,9 +854,10 @@ public sealed class CommandExecutor : IAsyncDisposable
         );
         rowCommands = new Controllers.DML.RowCommandService(
             executorContext, rowInserter, rowUpdater, rowDeleter, queryExecutor, sequenceBinder);
+        EditionLifecycle = new Controllers.DDL.EditionLifecycleService(executorContext, catalogs, schemaDdl, sequenceDdl, sqlParserCache);
         serverLevelDispatcher = new Controllers.ServerLevelStatementDispatcher(
             executorContext, sqlExecutor, databaseLifecycle, schemaDdl, userAdmin, clusterSettings,
-            queryActivityService, statementAuthorizer);
+            queryActivityService, statementAuthorizer, EditionLifecycle);
         ddlDispatcher = new Controllers.DDL.DdlStatementDispatcher(
             executorContext,
             catalogs,
@@ -849,7 +882,8 @@ public sealed class CommandExecutor : IAsyncDisposable
             matViewRefresher,
             sequenceDdl,
             authService,
-            clusterSettings
+            clusterSettings,
+            EditionLifecycle
         );
         nonQueryDispatcher = new Controllers.DML.NonQueryStatementDispatcher(
             executorContext,
@@ -1220,6 +1254,12 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// </summary>
     public async Task<ExecuteDDLSQLResult> ExecuteDDLSQL(ExecuteSQLTicket ticket)
     {
+        // Schema DDL binds to the newest edition, whatever edition the request names. A malformed name is
+        // still refused.
+        if (ticket.DatabaseName is { } named && named.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator))
+            ticket = ticket.WithDatabaseName(CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(named, options.MaxIdentifierLength, out _));
+        CamusDB.Core.Catalogs.Editions.EditionScope.Suppress();
+
         EnterStatementExtensionScope(ticket);
 
         // For the length of this statement, a transaction with schema changes reads its private schema.
@@ -1312,6 +1352,10 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// </summary>
     public async Task<ExecuteNonSQLResult> ExecuteNonSQLQuery(ExecuteSQLTicket ticket)
     {
+        // A write reads the catalog of the edition its request names, in this frame and below.
+        if (NeedsEdition(ticket))
+            ticket = EnterEdition(ticket);
+
         EnterStatementExtensionScope(ticket);
 
         // For the length of this statement, a transaction with schema changes reads its private schema.
@@ -2173,6 +2217,31 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// </summary>
     public Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQuery(
         ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut = null, QuerySchemaHolder? schemaOut = null)
+    {
+        if (NeedsEdition(ticket))
+            return ExecuteSQLQueryInEditionAsync(ticket, metaOut, schemaOut);
+
+        return ExecuteSQLQueryCore(ticket, metaOut, schemaOut);
+    }
+
+    /// <summary>
+    /// <see cref="ExecuteSQLQuery"/> for a statement that resolves its schema edition: enters the edition of the
+    /// statement, which the statement's open of the database resolves, and binds the cursor to it, so each row is
+    /// read with the catalog that the plan used.
+    /// </summary>
+    private async Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQueryInEditionAsync(
+        ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut, QuerySchemaHolder? schemaOut)
+    {
+        ticket = EnterEdition(ticket);
+
+        (DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor) =
+            await ExecuteSQLQueryCore(ticket, metaOut, schemaOut).ConfigureAwait(false);
+
+        return (database, CamusDB.Core.Catalogs.Editions.EditionScopedCursor.Bind(cursor, CamusDB.Core.Catalogs.Editions.EditionScope.Current));
+    }
+
+    private Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQueryCore(
+        ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut, QuerySchemaHolder? schemaOut)
     {
         CamusDB.Core.Extensions.ExtensionScopeFrame frame = EnterStatementExtensionScope(ticket);
 

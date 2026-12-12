@@ -789,8 +789,11 @@ internal sealed class QueryScanner
         // then fail to invalidate the cached result.
         string? shippableFilterJson = null;
         string? shippedZoneDataVersion = null;
+        // A statement that reads the view of a schema edition stays local too: the node of a remote span
+        // reads its shared schema, where a column of the view can have another name or be another column.
         if (fragmentTransport is not null
             && plan.DepCollector is null
+            && Catalogs.Editions.EditionScope.ViewFor(plan.Database) is null
             && plan.ExecutionFilter is { } filterAst
             && FragmentFilterShippability.IsShippable(filterAst))
         {

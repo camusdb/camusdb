@@ -255,6 +255,13 @@ statement that proposes one calls the gate before it takes a lock. A transaction
 the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the guarded ops among its
 deltas before it stages anything (§9.2).
 
+`BEGIN EDITION` uses the strict form, `SchemaOpsPeerGate.RequireEveryPeerKnowsAsync`, for the edition
+ops (up to `SetEditionDeadline`). It also refuses with `CADB0856` while a peer does not answer, because
+that peer can run any build. A migration stays live for a long time, and an older node that comes back
+during it stops at the first edition entry. The check runs at the statement and again at the `COMMIT`
+of the edition block. A node that is down therefore blocks `BEGIN EDITION` until it comes back or
+leaves the roster.
+
 `SetElementState` carries a `SchemaElementKind { Column, Index, ForeignKey }` discriminator
 (`SchemaElementStatePayload.ElementKind`, default `Column` so legacy entries deserialize
 correctly). The same delta type therefore advances any kind; the apply path branches on

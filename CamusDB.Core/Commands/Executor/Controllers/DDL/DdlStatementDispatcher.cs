@@ -104,6 +104,9 @@ internal sealed class DdlStatementDispatcher
     /// <summary>Commits and discards the change sets of explicit transactions; see <see cref="ChangeSetCommitter"/>.</summary>
     private readonly ChangeSetCommitter changeSetCommitter;
 
+    /// <summary>Runs <c>BEGIN EDITION</c> and the drops inside an edition block.</summary>
+    private readonly EditionLifecycleService editionLifecycle;
+
     internal DdlStatementDispatcher(
         ExecutorContext context,
         CatalogsManager catalogs,
@@ -128,9 +131,13 @@ internal sealed class DdlStatementDispatcher
         MaterializedViewRefresher matViewRefresher,
         SequenceDdlService sequenceDdl,
         AuthService? authService,
-        ClusterSettingsService? clusterSettings
+        ClusterSettingsService? clusterSettings,
+        EditionLifecycleService editionLifecycle
     )
     {
+        ArgumentNullException.ThrowIfNull(editionLifecycle);
+        this.editionLifecycle = editionLifecycle;
+
         // Guarded because these are captured at construction, not read per call: a collaborator
         // built later in the composing constructor would be captured as null here and only fail
         // much later, deep inside a statement, where the cause is far from the mistake.
@@ -437,6 +444,9 @@ internal sealed class DdlStatementDispatcher
     {
         context.Validator.Validate(ticket);
 
+        // Schema DDL binds to the newest edition, also when a write forwards it from an edition-bound flow.
+        Catalogs.Editions.EditionScope.Suppress();
+
         NodeAst ast = SQLParserProcessor.Parse(ticket.Sql, sqlParserCache);
         activity?.Describe(ast.nodeType);
 
@@ -491,6 +501,31 @@ internal sealed class DdlStatementDispatcher
         await using StatementDdlLock.Share? statementLock = ddlTransaction is null
             ? await AcquireStatementDdlLockAsync(database, ticket, ast).ConfigureAwait(false)
             : null;
+
+        if (ast.nodeType == NodeType.BeginEdition)
+        {
+            await editionLifecycle.BeginAsync(database, ticket, ast, changeSetCommitter).ConfigureAwait(false);
+            return new ExecuteDDLSQLResult(database, true);
+        }
+
+        // An edition block accepts creates, renames and drops; a drop becomes a rename to a hidden name.
+        if (ddlTransaction?.SchemaChanges is TransactionSchemaOverlay { IsEditionBlock: true } block)
+        {
+            EditionLifecycleService.RequireAllowedInBlock(block.Schema, ast);
+
+            if (ast.nodeType is NodeType.DropTable or NodeType.DropTableIfExists or NodeType.DropView or NodeType.DropViewIfExists
+                or NodeType.DropMaterializedView or NodeType.DropMaterializedViewIfExists or NodeType.DropSequence or NodeType.DropSequenceIfExists
+                && await editionLifecycle.RetireInBlockAsync(database, ticket, ast).ConfigureAwait(false) is { } retired)
+                return new ExecuteDDLSQLResult(database, retired);
+        }
+
+        // While a completion or a rollback runs, its job renames and drops relations step by step. A schema
+        // statement between two steps could take a name the job gives back, or change a relation it drops.
+        if (DdlStatementClasses.ClassOf(ast.nodeType) is not null
+            && database.SharedSchema.Editions?.Migrating is { State: Catalogs.Editions.EditionState.Completing or Catalogs.Editions.EditionState.RollingBack } ending)
+            throw new CamusDBException(
+                CamusDBErrorCodes.EditionMigrationActive,
+                $"Edition '{ending.Name}' is {ending.State}; run the schema change after the edition job ends");
 
         switch (ast.nodeType)
         {

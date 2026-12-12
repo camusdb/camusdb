@@ -515,7 +515,13 @@ internal sealed class SchemaCheckpointWriter
             // first for the same reason the view arm is: GetEntryTableName has no answer for them.
             // Extension ops write the extension meta key family, not a table blob, and are checked
             // first for the same reason the sequence arm is.
-            if (ExtensionDeltaApplier.IsExtensionOp(entry.Op))
+            // Edition ops write the edition records: the edition the delta names and its parent, since a state
+            // step can move both and the first migration also writes the baseline record.
+            if (EditionDeltaApplier.IsEditionOp(entry.Op))
+            {
+                await SchemaMetaStore.PersistEditionsAsync(database, EditionDeltaApplier.RecordsWrittenBy(database.Schema, entry), tx).ConfigureAwait(false);
+            }
+            else if (ExtensionDeltaApplier.IsExtensionOp(entry.Op))
             {
                 await SchemaMetaStore.PersistSchemaExtensionAsync(database, ExtensionDeltaApplier.GetExtensionName(entry), tx).ConfigureAwait(false);
             }
@@ -725,8 +731,8 @@ internal sealed class SchemaCheckpointWriter
     }
 
     /// <summary>
-    /// Persists the view bodies a rename rewrote, in the caller's checkpoint transaction. A no-op for
-    /// any other operation, and for a rename nothing depended on.
+    /// Persists the view and materialized-view bodies a rename rewrote, in the caller's checkpoint
+    /// transaction. A no-op for any other operation, and for a rename nothing depended on.
     /// </summary>
     internal async Task PersistRenameDependentViewsAsync(
         DatabaseDescriptor database, SchemaChangeLogEntry entry, KvTransaction tx)
@@ -743,6 +749,8 @@ internal sealed class SchemaCheckpointWriter
         {
             if (database.Schema.Views.TryGetValue(viewName, out ViewSchema? dependent))
                 await SchemaMetaStore.PersistSchemaViewAsync(database, dependent, tx).ConfigureAwait(false);
+            else if (database.Schema.Tables.TryGetValue(viewName, out TableSchema? relation) && relation.IsMaterializedView)
+                await SchemaMetaStore.PersistSchemaTableAsync(database, relation, tx).ConfigureAwait(false);
         }
     }
 
@@ -920,6 +928,16 @@ internal sealed class SchemaCheckpointWriter
 
             byte[] sequenceBytes = MetaJsonSerializer.Serialize(sequence, MetaJsonContext.Default.SequenceSchema);
             await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.SequenceKey(database.Id, sequence.Id), sequenceBytes).ConfigureAwait(false);
+        }
+
+        // Every edition record. Records are never removed, so no stale edition key exists.
+        if (database.Schema.Editions is { } editions)
+        {
+            foreach (CamusDB.Core.Catalogs.Editions.EditionRecord record in editions.Records)
+            {
+                byte[] recordBytes = MetaJsonSerializer.Serialize(record, MetaJsonContext.Default.EditionRecord);
+                await MetaKeyWriter.WriteMetaKey(kahuna, tx, MetaKeys.EditionKey(database.Id, record.Number), recordBytes).ConfigureAwait(false);
+            }
         }
 
         ViewSchema[] views = database.Schema.Views.Values.ToArray();

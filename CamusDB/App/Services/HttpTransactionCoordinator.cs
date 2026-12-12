@@ -154,6 +154,10 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
         if (string.IsNullOrEmpty(databaseName))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "DatabaseName is required to start a transaction");
 
+        // A transaction belongs to the database. The schema edition of a database@edition name binds at the
+        // first statement, which carries the name to the executor.
+        databaseName = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, executor.Options.MaxIdentifierLength, out _);
+
         if (sessionOwned)
             ReserveExplicitSlot();
 
@@ -237,6 +241,8 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
     {
         if (string.IsNullOrEmpty(databaseName))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "DatabaseName is required");
+
+        databaseName = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, executor.Options.MaxIdentifierLength, out _);
 
         DatabaseDescriptor database = await executor.OpenDatabase(databaseName).ConfigureAwait(false);
         return database.Transactions.BeginReadOnly(causalToken, declaredReadOnly);

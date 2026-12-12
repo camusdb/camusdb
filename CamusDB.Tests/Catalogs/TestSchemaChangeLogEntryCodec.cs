@@ -254,6 +254,24 @@ public sealed class TestSchemaChangeLogEntryCodec
         yield return (SchemaOp.SetExtensionPublicExecute, PublicExecutePayload("geo"));
         yield return (SchemaOp.SetFunctionPublicExecute, PublicExecutePayload("slugify"));
         yield return (SchemaOp.SetProcedurePublicExecute, PublicExecutePayload("transfer"));
+        yield return (SchemaOp.BeginEdition, new SchemaBeginEditionPayload
+        {
+            Number = 2,
+            Name = "v2",
+            ParentNumber = 1,
+            CreatedAt = new HLCTimestamp(1, 2, 3),
+            Deadline = new HLCTimestamp(4, 5, 6),
+        });
+        yield return (SchemaOp.SetEditionState, new SchemaEditionStatePayload
+        {
+            Number = 2,
+            ExpectedState = CamusDB.Core.Catalogs.Editions.EditionState.Active,
+            State = CamusDB.Core.Catalogs.Editions.EditionState.Completing,
+            ParentState = CamusDB.Core.Catalogs.Editions.EditionState.Retired,
+            At = new HLCTimestamp(7, 8, 9),
+            Error = "step failed",
+        });
+        yield return (SchemaOp.SetEditionDeadline, new SchemaEditionDeadlinePayload { Number = 2, Deadline = new HLCTimestamp(4, 5, 6) });
         yield return (SchemaOp.PendingChangeSet, new SchemaChangeSetPayload
         {
             ChangeSetId = "c1",

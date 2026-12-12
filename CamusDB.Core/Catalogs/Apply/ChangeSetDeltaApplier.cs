@@ -370,6 +370,9 @@ internal static class ChangeSetDeltaApplier
             // The pending entry and the publish work on copies of their own, and the abort changes no table.
             SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet or SchemaOp.AbortChangeSet => NoTable,
 
+            // An edition record lives beside the tables; the migration data it holds names tables by id only.
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => NoTable,
+
             _ => null
         };
     }

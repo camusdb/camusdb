@@ -1414,4 +1414,35 @@ public enum NodeType
     /// Appended at the end for the reason <see cref="ShowTransactions"/> gives.
     /// </summary>
     ShowClusterIndexUsage,
+
+    /// <summary>
+    /// <c>BEGIN EDITION 'name' [WITH (DEADLINE = '…')]</c>: the first statement of an explicit
+    /// transaction, which makes the transaction a migration block. The DDL statements after it create
+    /// the edition, and the commit of the transaction publishes it. <c>leftAst</c> = the edition name
+    /// (a String node); <c>rightAst</c> = the option list (<see cref="UpdateList"/> or one
+    /// <see cref="UpdateItem"/>), or null. <c>EDITION</c> is a plain identifier, checked in the action.
+    /// </summary>
+    BeginEdition,
+
+    /// <summary>
+    /// <c>ALTER DATABASE d COMPLETE EDITION 'name'</c>: the contract of a migration, which removes what
+    /// only the previous edition used. <c>leftAst</c> = the database identifier; <c>rightAst</c> = the
+    /// edition name (a String node).
+    /// </summary>
+    CompleteEdition,
+
+    /// <summary>
+    /// <c>ALTER DATABASE d ROLLBACK EDITION 'name'</c>: undoes the expand of a migration.
+    /// <c>leftAst</c> = the database identifier; <c>rightAst</c> = the edition name (a String node).
+    /// </summary>
+    RollbackEdition,
+
+    /// <summary>
+    /// <c>ALTER DATABASE d ALTER EDITION 'name' SET (DEADLINE = '…')</c>. <c>leftAst</c> = the database
+    /// identifier; <c>rightAst</c> = the edition name (a String node); <c>extendedOne</c> = the option list.
+    /// </summary>
+    AlterEditionSet,
+
+    /// <summary><c>SHOW EDITIONS</c>: the editions of the context database.</summary>
+    ShowEditions,
 }

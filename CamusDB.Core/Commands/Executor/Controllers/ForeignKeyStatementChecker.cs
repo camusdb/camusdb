@@ -204,7 +204,7 @@ internal sealed class ForeignKeyStatementChecker
                 ? parent
                 : await OpenRelatedAsync(database, tableOpener, plan.ChildTableId, plan, tx).ConfigureAwait(false);
 
-            sides[next++] = new ParentSide(plan, parent, child, forUpdate: false);
+            sides[next++] = new ParentSide(plan, parent, child, NameInMessage(database, child), forUpdate: false);
         }
 
         return new ForeignKeyStatementChecker([], sides);
@@ -296,7 +296,7 @@ internal sealed class ForeignKeyStatementChecker
                 ? table
                 : await OpenRelatedAsync(database, tableOpener, plan.ChildTableId, plan, tx).ConfigureAwait(false);
 
-            (parentSides ??= []).Add(new ParentSide(plan, table, child, forUpdate: true));
+            (parentSides ??= []).Add(new ParentSide(plan, table, child, NameInMessage(database, child), forUpdate: true));
         }
 
         if (childSides is null && parentSides is null)
@@ -397,6 +397,19 @@ internal sealed class ForeignKeyStatementChecker
         foreach (ParentSide side in parentSides)
             await side.CheckAsync(tx, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The name of <paramref name="table"/> in an error message. The view of a previous schema edition holds
+    /// a table that a newer edition created under a hidden name
+    /// (<see cref="Catalogs.Editions.EditionNames.IntroducedName"/>); the message gives the name of the newer
+    /// edition.
+    /// </summary>
+    private static string NameInMessage(DatabaseDescriptor database, TableDescriptor table) =>
+        Catalogs.Editions.EditionNames.IsHidden(table.Name)
+        && table.Id is { } id
+        && database.SharedSchema.TryGetRelationNameById(id, out string? shared)
+            ? shared
+            : table.Name;
 
     private static Task<TableDescriptor> OpenParentAsync(
         DatabaseDescriptor database,
@@ -576,6 +589,9 @@ internal sealed class ForeignKeyStatementChecker
 
         private readonly TableDescriptor child;
 
+        /// <summary>The name of the child table in an error message.</summary>
+        private readonly string childName;
+
         private readonly string[] columnNames;
 
         private readonly string backingIndexId;
@@ -595,12 +611,13 @@ internal sealed class ForeignKeyStatementChecker
 
         private readonly List<ColumnValue[]> parentValues = [];
 
-        public ParentSide(ForeignKeyPlan plan, TableDescriptor parent, TableDescriptor child, bool forUpdate)
+        public ParentSide(ForeignKeyPlan plan, TableDescriptor parent, TableDescriptor child, string childName, bool forUpdate)
         {
             this.plan = plan;
             this.forUpdate = forUpdate;
             this.parent = parent;
             this.child = child;
+            this.childName = childName;
             columnNames = plan.ParentColumnNames;
             backingIndexId = plan.Constraint.BackingIndexId;
 
@@ -725,8 +742,8 @@ internal sealed class ForeignKeyStatementChecker
 
                 throw new CamusDBException(
                     forUpdate ? CamusDBErrorCodes.ForeignKeyRestrictUpdate : CamusDBErrorCodes.ForeignKeyRestrictDelete,
-                    $"{(forUpdate ? "Update" : "Delete")} on table '{parent.Name}' violates foreign key constraint '{plan.Constraint.Name}' on table '{child.Name}': " +
-                    $"key {ForeignKeyKeyText.Format(columnNames, parentValues[i])} is still referenced from table '{child.Name}'");
+                    $"{(forUpdate ? "Update" : "Delete")} on table '{parent.Name}' violates foreign key constraint '{plan.Constraint.Name}' on table '{childName}': " +
+                    $"key {ForeignKeyKeyText.Format(columnNames, parentValues[i])} is still referenced from table '{childName}'");
             }
         }
     }

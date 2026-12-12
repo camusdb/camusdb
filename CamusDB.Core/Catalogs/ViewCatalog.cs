@@ -116,10 +116,13 @@ internal sealed class ViewCatalog
         Dictionary<string, ViewDefinition>? dependentViews = null)
         => ProposeAsync(database, () =>
         {
-            if (!database.Schema.Views.ContainsKey(viewName))
+            if (!database.Schema.Views.TryGetValue(viewName, out ViewSchema? renamed))
                 throw new CamusDBException(CamusDBErrorCodes.ViewDoesntExist, $"View '{viewName}' does not exist");
 
-            database.Schema.RequireRelationNameAvailable(newName);
+            if (string.Equals(renamed.Name, newName, StringComparison.Ordinal))
+                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"New view name '{newName}' is the same as the current name");
+
+            database.Schema.RequireRelationNameAvailable(newName, renamed);
 
             return SchemaChangeEntryFactory.RenameViewEntry(database, viewName, newName, dependentViews);
         });

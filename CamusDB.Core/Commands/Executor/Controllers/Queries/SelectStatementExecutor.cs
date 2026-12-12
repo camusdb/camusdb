@@ -868,6 +868,7 @@ internal sealed class SelectStatementExecutor
             && ConsistentSelectCursor.AppliesTo(
                 database, ticket.TxnState, firstStatement: !ticket.TxnState.HasExecutedStatement, timeTravel: ast.extendedSeven is not null))
         {
+            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
             ticket.TxnState.MarkStatementExecuted();
 
             IAsyncEnumerable<QueryResultRow> consistent = await ConsistentSelectCursor.RunAsync(
@@ -891,7 +892,10 @@ internal sealed class SelectStatementExecutor
         // Mark the transaction as having executed a statement for every statement type except the
         // SET TRANSACTION family — those must be the first statement per standard SQL semantics.
         if (!DML.SetTransactionStatement.IsSetTransactionStatement(ast.nodeType))
+        {
+            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
             ticket.TxnState.MarkStatementExecuted();
+        }
 
         switch (ast.nodeType)
         {
@@ -1103,6 +1107,13 @@ internal sealed class SelectStatementExecutor
                         schemaOut.Schema = DerivedTableSchemaBuilder.ShowCreateMaterializedViewSchema;
 
                     return (database, schemaQuerier.ShowCreateMaterializedView(database.Schema, shownMatView));
+                }
+
+            case NodeType.ShowEditions:
+                {
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowEditionsSchema;
+                    return (database, SchemaQuerier.ShowEditions(database).ToAsyncEnumerable());
                 }
 
             case NodeType.ShowOrphanTables:
@@ -2400,8 +2411,7 @@ internal sealed class SelectStatementExecutor
             resource,
             table.Schema.Version,
             () => CatalogSchemaOf(database, table).Version,
-            () => database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current)
-                  && current.Id == table.Id
+            () => FindCatalogSchema(database, table) is not null
         );
 
         if (tx.TransactionMode != CamusTransactionMode.ReadWrite)
@@ -2454,12 +2464,26 @@ internal sealed class SelectStatementExecutor
         );
     }
 
-    /// <summary>The view of this name and id in the shared schema, or null when the name holds none or another one.</summary>
-    private static ViewSchema? SharedViewOf(DatabaseDescriptor database, string viewName, string viewId) =>
-        database.SharedSchema.Views.TryGetValue(viewName, out ViewSchema? current)
-        && string.Equals(current.Id, viewId, StringComparison.Ordinal)
-            ? current
-            : null;
+    /// <summary>
+    /// The view of this id in the shared schema, or null when it is gone. The name is tried first. A view
+    /// is found by id when the name holds none or another one: a statement bound to the previous schema
+    /// edition reads a view under the name that edition gives it, and the shared schema holds the view
+    /// under its new name. A rename outside an edition still refuses the pin, because the rename moves
+    /// <see cref="ViewSchema.Generation"/>.
+    /// </summary>
+    private static ViewSchema? SharedViewOf(DatabaseDescriptor database, string viewName, string viewId)
+    {
+        Schema shared = database.SharedSchema;
+
+        if (shared.Views.TryGetValue(viewName, out ViewSchema? current) && string.Equals(current.Id, viewId, StringComparison.Ordinal))
+            return current;
+
+        return shared.TryGetRelationNameById(viewId, out string? name)
+            && shared.Views.TryGetValue(name, out ViewSchema? byId)
+            && string.Equals(byId.Id, viewId, StringComparison.Ordinal)
+                ? byId
+                : null;
+    }
 
     /// <summary>
     /// The schema object the catalog holds now for the relation <paramref name="table"/> was opened on:
@@ -2479,9 +2503,26 @@ internal sealed class SelectStatementExecutor
     /// that case.</para>
     /// </summary>
     private static TableSchema CatalogSchemaOf(DatabaseDescriptor database, TableDescriptor table) =>
-        database.Schema.Tables.TryGetValue(table.Name, out TableSchema? current) && current.Id == table.Id
-            ? current
-            : table.Schema;
+        FindCatalogSchema(database, table) ?? table.Schema;
+
+    /// <summary>
+    /// The relation of <paramref name="table"/> in the catalog that the checking flow reads, found by its id.
+    /// A pin checks the relation by id and not by name: a rename changes no stored format (rows and index
+    /// entries are keyed by the storage id), and a statement bound to one schema edition can commit in a flow
+    /// that reads another edition, where the same relation has another name.
+    /// </summary>
+    private static TableSchema? FindCatalogSchema(DatabaseDescriptor database, TableDescriptor table)
+    {
+        Schema schema = database.Schema;
+
+        if (schema.Tables.TryGetValue(table.Name, out TableSchema? named) && named.Id == table.Id)
+            return named;
+
+        return table.Id is { } id && schema.TryGetRelationNameById(id, out string? name)
+            && schema.Tables.TryGetValue(name, out TableSchema? current) && current.Id == id
+                ? current
+                : null;
+    }
 
     /// <summary>
     /// Refuses a read pinned to a point in time before the table's current contents generation began.

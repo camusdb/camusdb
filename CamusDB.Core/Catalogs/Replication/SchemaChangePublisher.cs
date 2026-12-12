@@ -272,12 +272,16 @@ internal sealed class SchemaChangePublisher
     /// says that no node lets a user without a grant call the routine. A call that reads no table, such as
     /// <c>SELECT f(1)</c> or <c>CALL p()</c>, meets no table fence on a node that did not apply the entry, and
     /// that node checks the old record.</item>
+    /// <item><see cref="SchemaOp.SetEditionState"/>: a step of the edition lifecycle closes an edition to new
+    /// requests. The next step drops or renames what that edition used, so no live node may still admit a
+    /// request to it.</item>
     /// </list>
     /// Every other entry keeps the quorum backstop: the next proposal waits for every live node anyway.
     /// </summary>
     private static bool RequiresEveryLiveNode(SchemaOp op) =>
         op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet
-            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute;
+            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute
+            or SchemaOp.SetEditionState;
 
     /// <summary>
     /// What the post-commit gate of <paramref name="entry"/> asks of each node beside the applied version.

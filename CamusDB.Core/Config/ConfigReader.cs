@@ -111,6 +111,8 @@ public class ConfigReader
         "max_serializable_transaction_lifetime_ms",
         "transactional_ddl_enabled",
         "transactional_ddl_resolve_after_ms",
+        "edition_max_deadline_ms",
+        "edition_min_deadline_ms",
         "transaction_finalize_retry_budget_ms",
         "sequence_retry_budget_ms",
         "transaction_idle_timeout_ms",

@@ -86,6 +86,11 @@ internal sealed class BroadcastJoinPlanner
         if (!liveOptions.DistributedQueryExecutionEnabled || liveOptions.BroadcastJoinMaxBuildRows <= 0)
             return null;
 
+        // The node of a remote probe span reads its shared schema, where a column of an edition view can
+        // have another name or be another column.
+        if (Catalogs.Editions.EditionScope.ViewFor(plan.Database) is not null)
+            return Decline(plan, "the statement reads the view of a schema edition, which a remote node does not have");
+
         // A remote probe span returns matched rows only; it has no way to pad an unmatched
         // probe row, so an outer join always runs the local probe.
         if (joinNode.Kind != JoinKind.Inner)

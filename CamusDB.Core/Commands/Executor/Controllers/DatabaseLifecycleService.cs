@@ -297,6 +297,15 @@ internal sealed class DatabaseLifecycleService
                     CamusDBErrorCodes.InvalidInput,
                     $"Database '{ticket.BranchFrom}' has in-flight schema changes; wait for them to complete before branching");
 
+            // Schema stability: the job of a completing or rolling-back edition renames and drops relations
+            // step by step, so the schema between two steps is not a state a branch can start from. A
+            // branch of an active edition copies it with its migration data, and completes or rolls it
+            // back on its own.
+            if (sourceDescriptor.SharedSchema.Editions?.Migrating is { State: Catalogs.Editions.EditionState.Completing or Catalogs.Editions.EditionState.RollingBack } ending)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"Edition '{ending.Name}' of database '{ticket.BranchFrom}' is {ending.State}; wait for the edition job to end before branching");
+
             // Schema stability: every column and index must be in the Public (terminal) state.
             // Non-Public elements indicate an online schema change is mid-sequence and the
             // schema metadata is not yet a consistent snapshot.

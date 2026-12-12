@@ -605,6 +605,15 @@ public sealed class SchemaRenamePayload
     public string? ElementName { get; set; }
 
     public string NewName { get; set; } = "";
+
+    /// <summary>
+    /// For a table or materialized-view rename: check at apply that no view and no sequence holds the
+    /// new name. Tables, views and sequences share one namespace, and a view or a sequence can be
+    /// created on another node between the proposer's check and this apply. False in entries written
+    /// before the check existed, which apply unchecked so a replay reaches the answer the original
+    /// apply did.
+    /// </summary>
+    public bool ApplyPreconditions { get; set; }
 }
 
 /// <summary>
@@ -1039,4 +1048,64 @@ public sealed class SchemaChangeSetDecisionPayload
 
     /// <summary>See <see cref="CommitNode"/>.</summary>
     public uint CommitCounter { get; set; }
+}
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.BeginEdition"/>. Every value comes from the proposer, so the apply
+/// gives the same record on every node.
+/// </summary>
+public sealed class SchemaBeginEditionPayload
+{
+    /// <summary>The number of the new edition: the next number when the proposer built the entry.</summary>
+    public long Number { get; set; }
+
+    public string Name { get; set; } = "";
+
+    /// <summary>The number of the edition the new one starts from: the current edition.</summary>
+    public long ParentNumber { get; set; }
+
+    /// <summary>The time of the transaction that runs the block.</summary>
+    public Kommander.Time.HLCTimestamp CreatedAt { get; set; }
+
+    /// <summary>The absolute deadline, or zero for none.</summary>
+    public Kommander.Time.HLCTimestamp Deadline { get; set; }
+}
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.SetEditionState"/>. Moves the edition <see cref="Number"/> from
+/// <see cref="ExpectedState"/> to <see cref="State"/>, and its parent to <see cref="ParentState"/> when
+/// that is set. An edition in another state refuses the delta, so a stale or repeated proposal changes
+/// nothing; a re-delivered entry finds the edition in <see cref="State"/> already and does nothing.
+/// </summary>
+public sealed class SchemaEditionStatePayload
+{
+    public long Number { get; set; }
+
+    public Catalogs.Editions.EditionState ExpectedState { get; set; }
+
+    public Catalogs.Editions.EditionState State { get; set; }
+
+    /// <summary>The new state of the parent edition, or null to keep it.</summary>
+    public Catalogs.Editions.EditionState? ParentState { get; set; }
+
+    /// <summary>True for the delta that ends the block: the recording of the migration stops.</summary>
+    public bool EndsBlock { get; set; }
+
+    /// <summary>True when the migration data goes away with this step: the last step of a completion or a rollback.</summary>
+    public bool ClearsMigration { get; set; }
+
+    /// <summary>The time of the step, computed by the proposer.</summary>
+    public Kommander.Time.HLCTimestamp At { get; set; }
+
+    /// <summary>The error to record in the edition, or null to clear it.</summary>
+    public string? Error { get; set; }
+}
+
+/// <summary>Payload for <see cref="SchemaOp.SetEditionDeadline"/>.</summary>
+public sealed class SchemaEditionDeadlinePayload
+{
+    public long Number { get; set; }
+
+    /// <summary>The absolute deadline, computed by the proposer, or zero to clear it.</summary>
+    public Kommander.Time.HLCTimestamp Deadline { get; set; }
 }
