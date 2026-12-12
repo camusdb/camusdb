@@ -8,6 +8,7 @@
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Apply;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -110,7 +111,14 @@ internal sealed class RoutineGrantService
         ticket.Transaction?.RequireReadWriteMode(ticket.Revoke ? "REVOKE" : "GRANT");
 
         // Refused before it waits for a lock. The lock can take time, so the routine is read again with it.
-        await ResolveAsync(database, ticket).ConfigureAwait(false);
+        ExecutableRoutine named = await ResolveAsync(database, ticket).ConfigureAwait(false);
+
+        // A node of an older build stops at this change and applies no later schema change of the database. Asked
+        // here, before any lock; inside a transaction the commit asks again, as the change reaches the log there.
+        string statement = PublicStatementText(database, ticket, named);
+        await SchemaOpsPeerGate.RequirePeersKnowAsync(database.Kahuna, PublicExecuteProposals.OpFor(named.Kind), nodes =>
+            $"{statement} cannot run while these nodes run an older build that cannot apply it: {nodes}. Upgrade them, " +
+            "then run the statement again").ConfigureAwait(false);
 
         if (ticket.Transaction is { } tx && (tx.SchemaChanges is not null || database.Options.TransactionalDdlEnabled))
         {
@@ -148,6 +156,12 @@ internal sealed class RoutineGrantService
             changed ? null : $"REVOKE removed nothing: PUBLIC has no EXECUTE on {routine.ToScope(database).DisplayObject()}.",
             await AfterApplyAsync(() => Task.FromResult(StoredCallersWarning(database, routine))).ConfigureAwait(false));
     }
+
+    /// <summary>The statement as a refusal names it, such as <c>REVOKE EXECUTE ON FUNCTION db.f FROM PUBLIC</c>.</summary>
+    private static string PublicStatementText(DatabaseDescriptor database, GrantTicket ticket, ExecutableRoutine routine) =>
+        ticket.Revoke
+            ? $"REVOKE EXECUTE ON {routine.ToScope(database).DisplayObject()} FROM PUBLIC"
+            : $"GRANT EXECUTE ON {routine.ToScope(database).DisplayObject()} TO PUBLIC";
 
     /// <summary>
     /// Computes a warning of a statement whose change already applied. A failure to compute it is logged and

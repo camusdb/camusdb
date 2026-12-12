@@ -71,7 +71,8 @@ internal sealed class PublicExecuteProposals
         return true;
     }
 
-    private static SchemaOp OpFor(GrantScopeKind kind) => kind switch
+    /// <summary>The schema op that changes what <c>PUBLIC</c> may execute on a routine of <paramref name="kind"/>.</summary>
+    internal static SchemaOp OpFor(GrantScopeKind kind) => kind switch
     {
         GrantScopeKind.Extension => SchemaOp.SetExtensionPublicExecute,
         GrantScopeKind.Function => SchemaOp.SetFunctionPublicExecute,

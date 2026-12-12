@@ -30,7 +30,7 @@ namespace CamusDB.Core.CommandsExecutor;
 /// <c>Program.cs</c> with a resolver that substitutes the HTTP port; in tests,
 /// inject the fake server URI directly.
 /// </summary>
-public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe
+public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe, ISchemaOpsPeerProbe
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -548,6 +548,53 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
         {
             Log.LogLoadedExtensionsProbeFailed(logger, ex, endpoint);
             return null;
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Asks a peer's <c>/internal/schema-ddl/schema-ops</c> endpoint for the highest schema op its build knows. HTTP 404
+    /// is a build that predates the endpoint (<see cref="SchemaOpsProbeOutcome.OldBuild"/>). Any other refusal, a
+    /// transport failure, a timeout or a malformed answer is <see cref="SchemaOpsProbeOutcome.Unreachable"/>.
+    /// </summary>
+    async Task<SchemaOpsProbeAnswer> ISchemaOpsPeerProbe.ProbeSchemaOpsAsync(string nodeEndpoint, CancellationToken cancellationToken)
+    {
+        Uri endpoint = new(endpointResolver(nodeEndpoint), "/internal/schema-ddl/schema-ops");
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await PostJsonAsync(endpoint, new { }, cancellationToken).ConfigureAwait(false);
+
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return SchemaOpsProbeAnswer.OldBuild;
+
+            if (!response.IsSuccessStatusCode)
+            {
+                Log.LogSchemaOpsProbeRejected(logger, endpoint, (int)response.StatusCode);
+                return SchemaOpsProbeAnswer.Unreachable;
+            }
+
+            SchemaOpsProbeResponse? body = await response.Content
+                .ReadFromJsonAsync<SchemaOpsProbeResponse>(JsonOptions, cancellationToken).ConfigureAwait(false);
+
+            return body is not null && string.Equals(body.Status, "ok", StringComparison.Ordinal)
+                ? SchemaOpsProbeAnswer.Knows(body.HighestSchemaOp)
+                : SchemaOpsProbeAnswer.Unreachable;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException
+                                   || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            Log.LogSchemaOpsProbeFailed(logger, ex, endpoint);
+            return SchemaOpsProbeAnswer.Unreachable;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The gate's probe timeout ended the call: the peer did not answer in time.
+            return SchemaOpsProbeAnswer.Unreachable;
         }
         finally
         {

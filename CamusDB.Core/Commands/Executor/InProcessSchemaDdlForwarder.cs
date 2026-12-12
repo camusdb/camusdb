@@ -39,7 +39,7 @@ public delegate ValueTask<CommandExecutor> InProcessDdlLeaderResolver(
 /// crosses a wire, so it cannot be delivered twice. The leader executor's own schema-leader check
 /// is what stops a forward loop if leadership moves while the ticket is in flight.</para>
 /// </summary>
-public sealed class InProcessSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe
+public sealed class InProcessSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe, ISchemaOpsPeerProbe
 {
     private readonly InProcessClusterNodes nodes;
 
@@ -186,6 +186,15 @@ public sealed class InProcessSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAc
 
         return Task.FromResult<IReadOnlyList<LoadedExtensionProbeEntry>?>(target.Executor.DescribeLoadedExtensions());
     }
+
+    /// <summary>
+    /// Answers with the highest schema op of this build, which every member of the process shares, as the HTTP endpoint
+    /// does. A node that is no longer registered counts as unreachable.
+    /// </summary>
+    Task<SchemaOpsProbeAnswer> ISchemaOpsPeerProbe.ProbeSchemaOpsAsync(string nodeEndpoint, CancellationToken cancellationToken) =>
+        Task.FromResult(nodes.TryGet(nodeEndpoint, out _)
+            ? SchemaOpsProbeAnswer.Knows(Catalogs.Replication.SchemaOpsPeerGate.ThisBuild)
+            : SchemaOpsProbeAnswer.Unreachable);
 
     private ValueTask<CommandExecutor> LeaderAsync(string leaderEndpoint, string databaseName, CancellationToken cancellationToken)
         => resolveLeader(leaderEndpoint, databaseName, cancellationToken);

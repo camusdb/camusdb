@@ -227,6 +227,34 @@ cannot read a framed entry — it fails with a JSON error and Kommander raises a
 That is deliberate. The log type string is unchanged, so an old node fails loudly instead of
 filtering the entry out by type and silently falling behind. There is no dual-write mode.
 
+### 3.2 Schema ops that an older build does not know
+
+A node applies the schema log in order. An entry whose `SchemaOp` its build does not define fails with
+"Unknown schema operation", and the node applies no later entry of that database until it is upgraded.
+A change that only a newer build knows therefore stops every later schema change on each older node of
+a cluster in a rolling upgrade.
+
+`SchemaOpsPeerGate` refuses such a change before it is proposed. The node that runs the statement asks
+each roster peer for the highest `SchemaOp` its build knows (`ISchemaOpsPeerProbe`,
+`POST /internal/schema-ddl/schema-ops`), in parallel with a 2-second timeout:
+
+| Answer | Meaning | Effect |
+| --- | --- | --- |
+| `{"status":"ok","highestSchemaOp":N}` | the build knows ops up to `N` | refused when `N` is below the op |
+| HTTP 404 | a build before the endpoint | refused |
+| no answer, or another status | the peer is down, cut off or starting | skipped |
+
+The refusal is `NodeBuildTooOld` (`CADB0856`) and names the peers. A skipped peer that comes back on an
+older build stops at the entry. The guarded ops are in `SchemaChangePublisher.RequiresEveryLiveNode`,
+so the statement waits for that peer and fails with a timeout when the peer does not apply the entry. The
+entry is committed then, and the other nodes applied it.
+
+The gate guards the ops in `SchemaOpsPeerGate.IsGuarded`: the three changes of what `PUBLIC` may
+execute (`SetExtensionPublicExecute`, `SetFunctionPublicExecute`, `SetProcedurePublicExecute`). Each
+statement that proposes one calls the gate before it takes a lock. A transaction's change set reaches
+the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the guarded ops among its
+deltas before it stages anything (§9.2).
+
 `SetElementState` carries a `SchemaElementKind { Column, Index, ForeignKey }` discriminator
 (`SchemaElementStatePayload.ElementKind`, default `Column` so legacy entries deserialize
 correctly). The same delta type therefore advances any kind; the apply path branches on
@@ -677,6 +705,7 @@ first statement and extends while statements or open transactions use it.
 | Side | Rule |
 | --- | --- |
 | Node | A statement binds a table only under a valid lease (`TableOpener`). A node whose lease ran out takes the lock again first. When the lock had expired or another owner had held it, the node reloads the schema from the checkpoint before it runs anything. |
+| Node | With authentication on, a statement on a database with functions, procedures or extensions checks `EXECUTE` only under a valid lease (`RoutineAuthorization.RequireSchemaLeaseAsync`), taken in the same way. A call that reads no table, such as `SELECT f(1)` or `CALL p()`, binds no table, and without this rule a node that missed a `REVOKE … FROM PUBLIC` answered it from the old record. |
 | Node | A writing transaction records the lease epoch when it plans a write. Its COMMIT is refused with `CADB0502` when the lease is not valid then or the node had to take it as new since. A commit with no outcome is not sent again once the lease ran out. |
 | Leader | For every roster peer that is not live, and for every peer it holds no acknowledgement of and that answers no probe, the gate asks Kahuna for that peer's lease lock (`SchemaLeaseFencer`). Kahuna grants it only after the peer's own lease expired. A peer whose lock the gate holds is skipped. A peer whose lock it cannot take blocks the gate like a live node, until it answers or its lease ran out. The gate frees the locks when it ends. |
 

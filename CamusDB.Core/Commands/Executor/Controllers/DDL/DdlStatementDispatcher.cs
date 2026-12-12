@@ -483,6 +483,7 @@ internal sealed class DdlStatementDispatcher
 
         // A default, a CHECK constraint and a view body store the calls that the statement writes, and the
         // stored call runs with no check of its own.
+        await Auth.RoutineAuthorization.RequireSchemaLeaseAsync(database, catalogs).ConfigureAwait(false);
         Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
 
         // A schema statement outside a DDL transaction holds the same DDL lock for its length, so it waits

@@ -22,13 +22,21 @@ namespace CamusDB.Tests.Cluster;
 /// switch its late schema statements, deltas and acks would still reach the cluster, which those of a dead
 /// process never do. A call after the kill answers as a call that cannot leave the node.
 /// </summary>
-internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe
+internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckSender, IExtensionPeerProbe, ISchemaOpsPeerProbe
 {
     private readonly InProcessSchemaDdlForwarder inner;
 
+    // Shared by every transport of the cluster: the answer a node gives the schema-ops probe when a test made it
+    // answer as another build (InProcessSchemaCluster.ReportSchemaOps).
+    private readonly IReadOnlyDictionary<string, SchemaOpsProbeAnswer> reportedSchemaOps;
+
     private volatile bool killed;
 
-    internal KillableSchemaTransport(InProcessSchemaDdlForwarder inner) => this.inner = inner;
+    internal KillableSchemaTransport(InProcessSchemaDdlForwarder inner, IReadOnlyDictionary<string, SchemaOpsProbeAnswer> reportedSchemaOps)
+    {
+        this.inner = inner;
+        this.reportedSchemaOps = reportedSchemaOps;
+    }
 
     /// <summary>Set by <see cref="InProcessSchemaCluster.KillNodeAsync"/>; never cleared, because a restart builds a new transport.</summary>
     internal bool IsKilled
@@ -84,4 +92,17 @@ internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckS
         killed
             ? Task.FromResult<IReadOnlyList<LoadedExtensionProbeEntry>?>(null)
             : ((IExtensionPeerProbe)inner).ProbeLoadedExtensionsAsync(nodeEndpoint, cancellationToken);
+
+    async Task<SchemaOpsProbeAnswer> ISchemaOpsPeerProbe.ProbeSchemaOpsAsync(string nodeEndpoint, CancellationToken cancellationToken)
+    {
+        if (killed)
+            return SchemaOpsProbeAnswer.Unreachable;
+
+        SchemaOpsProbeAnswer answer = await ((ISchemaOpsPeerProbe)inner).ProbeSchemaOpsAsync(nodeEndpoint, cancellationToken);
+
+        // A node that is not reachable stays so; a reachable one answers as the build the test gave it.
+        return answer.Outcome != SchemaOpsProbeOutcome.Unreachable && reportedSchemaOps.TryGetValue(nodeEndpoint, out SchemaOpsProbeAnswer reported)
+            ? reported
+            : answer;
+    }
 }

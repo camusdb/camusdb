@@ -81,7 +81,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         ILogger<ICamusDB> Logger,
         CamusDBOptions Options,
         Action<EmbeddedKahunaOptions>? ConfigureNode,
-        Func<int, CamusDBOptions, CamusDBOptions>? ConfigureNodeOptions);
+        Func<int, CamusDBOptions, CamusDBOptions>? ConfigureNodeOptions,
+        ConcurrentDictionary<string, SchemaOpsProbeAnswer> ReportedSchemaOps);
 
     /// <summary>Wraps a started embedded node in an executor and registers it with the shared in-process transports.</summary>
     private static Node BuildNode(int index, EmbeddedKahuna kahuna, BuildContext context, int starts = 1)
@@ -94,7 +95,7 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
 
         // Each start of a node sends through a transport of its own, so a kill stops what that start still
         // sends without touching the node that replaces it.
-        KillableSchemaTransport transport = new(context.SchemaTransport);
+        KillableSchemaTransport transport = new(context.SchemaTransport, context.ReportedSchemaOps);
         kahuna.SetSchemaAckForwarder(transport);
 
         CommandExecutor executor = new(
@@ -308,7 +309,7 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
             BuildContext context = new(
                 interNode, registry, schemaTransport, forwarder, fragmentTransport,
                 portBase, clusterId, partitions, loggerFactory, logger, effective,
-                configureNode, configureNodeOptions);
+                configureNode, configureNodeOptions, new ConcurrentDictionary<string, SchemaOpsProbeAnswer>(StringComparer.Ordinal));
 
             Node[] nodes = kahunaNodes
                 .Select((kahuna, index) => BuildNode(index, kahuna, context))
@@ -787,6 +788,24 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
                 buildContext.InterNode.UnblockLink(other.SenderName, endpoint);
             }
         }
+    }
+
+    /// <summary>
+    /// Makes the schema-ops probe of every node answer <paramref name="answer"/> for the node at
+    /// <paramref name="nodeIndex"/>, as a node of another build would: <see cref="SchemaOpsProbeAnswer.OldBuild"/> for a
+    /// build that predates the probe, or a lower op for a build that knows fewer schema changes. Null restores the
+    /// answer of this build. Test-only: the members of one process share one build, so nothing else can make one
+    /// of them answer as an older one.
+    /// </summary>
+    internal void ReportSchemaOps(int nodeIndex, SchemaOpsProbeAnswer? answer)
+    {
+        ValidateNodeIndex(nodeIndex);
+        string endpoint = Nodes[nodeIndex].Kahuna.Raft.GetLocalEndpoint();
+
+        if (answer is { } reported)
+            buildContext.ReportedSchemaOps[endpoint] = reported;
+        else
+            buildContext.ReportedSchemaOps.TryRemove(endpoint, out _);
     }
 
     /// <summary>

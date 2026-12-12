@@ -184,6 +184,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.FunctionHasDependents    => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.InlineFunctionsDisabled  => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.ExtensionClusterMismatch => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.NodeBuildTooOld          => StatusCode.FailedPrecondition,
 
         // The statement is valid, but the transaction it ran in is read-only.
         CamusDBErrorCodes.ReadOnlyTransaction      => StatusCode.FailedPrecondition,

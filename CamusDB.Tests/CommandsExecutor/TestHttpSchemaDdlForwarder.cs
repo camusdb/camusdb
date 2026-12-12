@@ -512,6 +512,64 @@ public sealed class TestHttpSchemaDdlForwarder
         Assert.IsNull(result, "HTTP-client timeout must be converted to null (retry signal)");
     }
 
+    // ── Schema-ops probe ──────────────────────────────────────────────────────
+
+    /// <summary>The probe posts to the schema-ops endpoint with the node secret and reads the highest op of the peer.</summary>
+    [Test]
+    public async Task SchemaOpsProbe_PostsToTheEndpoint_AndReadsTheHighestOp()
+    {
+        const string secret = "node-secret-padded-to-meet-the-32-byte-floor";
+        FakeMessageHandler handler = new(new StringContent("{\"status\":\"ok\",\"highestSchemaOp\":48}", Encoding.UTF8, "application/json"));
+
+        SchemaOpsProbeAnswer answer = await ((ISchemaOpsPeerProbe)BuildForwarder(handler, nodeSecret: secret))
+            .ProbeSchemaOpsAsync("node2:7070", CancellationToken.None);
+
+        Assert.AreEqual(SchemaOpsProbeAnswer.Knows(48), answer);
+        Assert.AreEqual("http://fake-leader:5095/internal/schema-ddl/schema-ops", handler.LastRequest!.RequestUri!.ToString());
+        Assert.AreEqual(HttpMethod.Post, handler.LastRequest.Method);
+        Assert.AreEqual(secret, SecretOf(handler.LastRequest));
+    }
+
+    /// <summary>
+    /// A build before the endpoint answers 404 for the route, and the gate must count it as a build that cannot
+    /// apply the guarded ops. Any other refusal says nothing about the build, so the peer counts as unreachable.
+    /// </summary>
+    [TestCase(HttpStatusCode.NotFound, true)]
+    [TestCase(HttpStatusCode.ServiceUnavailable, false)]
+    [TestCase(HttpStatusCode.InternalServerError, false)]
+    [TestCase(HttpStatusCode.Forbidden, false)]
+    public async Task SchemaOpsProbe_ReadsARefusalByItsStatus(HttpStatusCode status, bool olderBuild)
+    {
+        FakeMessageHandler handler = new(new StringContent("", Encoding.UTF8, "text/plain"), status);
+
+        SchemaOpsProbeAnswer answer = await ((ISchemaOpsPeerProbe)BuildForwarder(handler)).ProbeSchemaOpsAsync("node2:7070", CancellationToken.None);
+
+        Assert.AreEqual(olderBuild ? SchemaOpsProbeOutcome.OldBuild : SchemaOpsProbeOutcome.Unreachable, answer.Outcome);
+    }
+
+    /// <summary>A malformed answer, a transport failure and a probe that runs past the gate's timeout all count as unreachable, and none throws.</summary>
+    [Test]
+    public async Task SchemaOpsProbe_AMalformedAnswerATransportFailureOrTheTimeout_IsUnreachable()
+    {
+        FakeMessageHandler malformed = new(new StringContent("not json", Encoding.UTF8, "application/json"));
+        Assert.AreEqual(SchemaOpsProbeOutcome.Unreachable,
+            (await ((ISchemaOpsPeerProbe)BuildForwarder(malformed)).ProbeSchemaOpsAsync("node2:7070", CancellationToken.None)).Outcome);
+
+        FakeMessageHandler failed = new(new StringContent("{\"status\":\"failed\"}", Encoding.UTF8, "application/json"));
+        Assert.AreEqual(SchemaOpsProbeOutcome.Unreachable,
+            (await ((ISchemaOpsPeerProbe)BuildForwarder(failed)).ProbeSchemaOpsAsync("node2:7070", CancellationToken.None)).Outcome);
+
+        ErrorMessageHandler refused = new(new HttpRequestException("connection refused"));
+        Assert.AreEqual(SchemaOpsProbeOutcome.Unreachable,
+            (await ((ISchemaOpsPeerProbe)BuildForwarder(refused)).ProbeSchemaOpsAsync("node2:7070", CancellationToken.None)).Outcome);
+
+        using CancellationTokenSource timeout = new();
+        timeout.Cancel();
+        ErrorMessageHandler cancelled = new(new TaskCanceledException("the gate's probe timeout"));
+        Assert.AreEqual(SchemaOpsProbeOutcome.Unreachable,
+            (await ((ISchemaOpsPeerProbe)BuildForwarder(cancelled)).ProbeSchemaOpsAsync("node2:7070", timeout.Token)).Outcome);
+    }
+
     // ── FakeMessageHandler ─────────────────────────────────────────────────────
 
     private sealed class FakeMessageHandler : HttpMessageHandler

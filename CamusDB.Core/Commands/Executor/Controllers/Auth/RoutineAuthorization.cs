@@ -6,6 +6,7 @@
  */
 
 using System.Runtime.CompilerServices;
+using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -54,6 +55,39 @@ internal static class RoutineAuthorization
     /// the same text, so a repeated statement is walked once.
     /// </summary>
     private static readonly ConditionalWeakTable<NodeAst, string[]> callsByTree = new();
+
+    /// <summary>
+    /// Makes sure that this node holds its schema lease before a statement checks <c>EXECUTE</c> against the
+    /// records of the routines (<see cref="Storage.Kv.NodeSchemaLease"/>). A node whose lease ran out takes it again
+    /// and reloads the schema first, as <c>TableOpener</c> does before it binds a table. Call it at the start of a
+    /// statement, before the first check and before a view body is checked.
+    ///
+    /// <para><b>Why.</b> A <c>REVOKE … FROM PUBLIC</c> returns when every live node applied it. The schema leader goes
+    /// on without a node it cannot reach only once that node's lease ran out, and the node stops running statements
+    /// before that. A call that reads no table, such as <c>SELECT f(1)</c> or <c>CALL p()</c>, never binds a table, so
+    /// without this a node that was cut off kept answering it from the record before the <c>REVOKE</c> for as long as
+    /// it stayed cut off.</para>
+    ///
+    /// <para>Free when the lease is valid, and when there is none: standalone, the strict lease setting, a database
+    /// without routines, and authentication off, where nothing is checked.</para>
+    /// </summary>
+    internal static ValueTask RequireSchemaLeaseAsync(DatabaseDescriptor database, CatalogsManager catalogs)
+    {
+        if (!database.Options.AuthenticationEnabled)
+            return ValueTask.CompletedTask;
+
+        Schema schema = database.Schema;
+
+        // A node whose schema has no routine refuses each call as unknown, which needs no current record.
+        if (schema.Extensions.Count == 0 && schema.Functions.Count == 0 && schema.Procedures.Count == 0)
+            return ValueTask.CompletedTask;
+
+        if (database.SchemaLease.TryUse())
+            return ValueTask.CompletedTask;
+
+        return new ValueTask(database.SchemaLease.AcquireAsync(
+            ct => catalogs.ReconcileSchemaAfterLeaseLapseAsync(database, ct), CancellationToken.None));
+    }
 
     /// <summary>
     /// Throws unless the principal in scope may call each function that <paramref name="ast"/> calls. Does

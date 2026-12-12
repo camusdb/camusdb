@@ -382,3 +382,14 @@ public sealed class LoadedExtensionsProbeResponse
     public string Status { get; set; } = "";
     public List<LoadedExtensionProbeEntry> Extensions { get; set; } = [];
 }
+
+/// <summary>
+/// Answer of a node's <c>/internal/schema-ddl/schema-ops</c> endpoint: the highest schema op its build knows, as
+/// an integer (<c>SchemaOpsPeerGate.ThisBuild</c>). <see cref="Status"/> is <c>"ok"</c> when the node answered for
+/// itself. A node of a build before the endpoint answers HTTP 404, which the asking node reads as an older build.
+/// </summary>
+public sealed class SchemaOpsProbeResponse
+{
+    public string Status { get; set; } = "";
+    public int HighestSchemaOp { get; set; }
+}

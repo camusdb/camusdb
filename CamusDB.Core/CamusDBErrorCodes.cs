@@ -1369,6 +1369,16 @@ public static class CamusDBErrorCodes
     public const string ProcedureOwnerMissing = "CADB0852";
 
     /// <summary>
+    /// In cluster mode, a schema change is refused before it is proposed, because a node that answers runs an
+    /// older build that cannot apply it. Such a node stops at a change it does not know and applies no later
+    /// schema change of the database until it is upgraded. Today this guards <c>GRANT</c> and
+    /// <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>, as a statement and at the <c>COMMIT</c> of a transaction that holds
+    /// one. The message names the nodes. Upgrade them, then run the statement again. Maps to HTTP 409 and gRPC
+    /// <c>FAILED_PRECONDITION</c>.
+    /// </summary>
+    public const string NodeBuildTooOld = "CADB0856";
+
+    /// <summary>
     /// Returns the HTTP status that a REST endpoint sends for <paramref name="code"/>. A caller mistake
     /// maps to a 4xx status, a retryable conflict maps to 409, and a fault of the server maps to a 5xx
     /// status. A code with no entry maps to 500, so a new code is a server fault until it gets an
@@ -1552,6 +1562,7 @@ public static class CamusDBErrorCodes
         SnapshotPrecedesBranchFork => 400,
         ProcedureAlreadyExists => 409,
         ProcedureOwnerMissing => 403,
+        NodeBuildTooOld => 409,
         _ => 500
 
     };

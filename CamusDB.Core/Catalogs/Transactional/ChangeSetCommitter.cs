@@ -65,6 +65,11 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// schema already. Its prepare writes the decision key and the record deletes and proposes no pending
 /// entry, and the decide step has nothing to publish.</para>
 ///
+/// <para><b>Older builds.</b> Before the prepare stages anything, a change set that holds a delta that an older
+/// build cannot apply asks every roster peer which ops it knows (<see cref="SchemaOpsPeerGate"/>), and the commit is
+/// refused when a peer that answers cannot apply it. Such a peer would stop at the entry and apply no later schema
+/// change of the database.</para>
+///
 /// <para><b>Lock order.</b> The DDL lock (held since the transaction's first DDL statement), then the
 /// node's DDL gate semaphore, then the schema lock. See <see cref="TransactionalDdlLock"/>.</para>
 ///
@@ -144,6 +149,14 @@ internal sealed class ChangeSetCommitter
             if (!overlay.HoldsOwnedJobs)
                 return;
         }
+
+        // The change set reaches the schema log here, so a node of an older build that cannot apply one of its
+        // deltas is asked about now, before anything is staged or announced. The statement asked too, but the
+        // roster and the builds of its nodes can change while the transaction is open.
+        if (overlay.HasChanges && SchemaOpsPeerGate.HighestGuarded(overlay.Deltas) is { } guarded)
+            await SchemaOpsPeerGate.RequirePeersKnowAsync(database.Kahuna, guarded, nodes =>
+                $"Transaction {tx.UniqueId} holds a schema change ({guarded}) that these nodes run an older build " +
+                $"that cannot apply: {nodes}; nothing was committed. Upgrade them, then run the transaction again").ConfigureAwait(false);
 
         overlay.MarkPreparing();
 

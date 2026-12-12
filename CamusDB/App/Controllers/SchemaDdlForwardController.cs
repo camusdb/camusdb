@@ -10,6 +10,7 @@ using System.Net;
 using System.Text.Json;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -355,6 +356,16 @@ public sealed class SchemaDdlForwardController : CommandsController
     [Route("/internal/schema-ddl/loaded-extensions")]
     public JsonResult ProbeLoadedExtensions() =>
         new(new LoadedExtensionsProbeResponse { Status = "ok", Extensions = executor.DescribeLoadedExtensions() });
+
+    /// <summary>
+    /// Answers the schema-ops peer probe with the highest schema op this build knows. The proposer of a change that
+    /// an older build cannot apply refuses while a peer answers with a lower op, or with 404 because its build
+    /// predates this endpoint. No leader check: the question is about this node alone.
+    /// </summary>
+    [HttpPost]
+    [Route("/internal/schema-ddl/schema-ops")]
+    public JsonResult ProbeSchemaOps() =>
+        new(new SchemaOpsProbeResponse { Status = "ok", HighestSchemaOp = SchemaOpsPeerGate.ThisBuild });
 
     [HttpPost]
     [Route("/internal/schema-ddl/rename-table")]

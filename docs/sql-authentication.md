@@ -464,8 +464,24 @@ The rules below complete the description.
   calls only functions that `PUBLIC` may execute: a `CALL` of a procedure whose body calls another function
   fails with `ProcedureOwnerMissing` before the body runs. `ALTER PROCEDURE … OWNER TO` fixes both.
 - With authentication off, the statements work and nothing is checked.
-- In a cluster, upgrade all nodes before the first `GRANT` or `REVOKE` for `PUBLIC`. A node on an older version
-  cannot apply that schema change. An older node ignores the grants to users.
+- In a cluster, `GRANT` and `REVOKE EXECUTE` for `PUBLIC` are refused with `NodeBuildTooOld` (`CADB0856`) while a
+  node runs an older build that cannot apply the change. Such a node would stop at the change and apply no later
+  schema change of the database until it is upgraded. The node that runs the statement asks the other nodes
+  first, and the message names the nodes to upgrade. In an explicit transaction the statement is checked, and the
+  `COMMIT` is checked again, because the change reaches the other nodes at the commit. A node that does not answer
+  within 2 seconds is not counted. If it comes back on an older build, it stops at the change, and the statement
+  waits for it and fails with a timeout, although the other nodes applied the change.
+- A grant to a user is not checked against older builds, and needs no check: it is a record of the
+  authentication catalog, which an older node ignores.
+- A node of an older build checks no `EXECUTE` on functions. Until it is upgraded, every user can call each
+  function on it, also one that a `REVOKE … FROM PUBLIC` closed on the other nodes. A grant does not open a
+  procedure there: a `CALL` needs a superuser, or the owner of an inline procedure. Upgrade every node before you
+  rely on a `REVOKE`.
+- A node that misses a `REVOKE … FROM PUBLIC` because it is cut off from the other nodes does not answer a call
+  from its old state. The schema leader goes on without a node only after the node's schema lease ran out, and a
+  node checks `EXECUTE` only under a valid lease. A node whose lease ran out takes it again and reloads the schema
+  before the call. While it cannot, the statement is refused with the retryable `SchemaCatchingUp` (`CADB0503`).
+  A statement that passed its check before the `REVOKE` runs to its end.
 
 ## 5. What the engine enforces
 

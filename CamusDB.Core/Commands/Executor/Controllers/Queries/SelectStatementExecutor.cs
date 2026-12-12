@@ -840,7 +840,8 @@ internal sealed class SelectStatementExecutor
 
         // Before the result cache and the bound-query cache are read, so neither answers a user who lost
         // EXECUTE, and before the views are expanded: the calls of a view body are its owner's, and the
-        // binder checks them.
+        // binder checks them. Both checks read the routine records under this node's schema lease.
+        await Auth.RoutineAuthorization.RequireSchemaLeaseAsync(database, catalogs).ConfigureAwait(false);
         Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
 
         // SELECT … FOR UPDATE runs the SELECT path with its locking clause carried beside the query, so

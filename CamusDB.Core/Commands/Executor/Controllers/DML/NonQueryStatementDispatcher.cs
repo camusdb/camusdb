@@ -375,7 +375,9 @@ internal sealed class NonQueryStatementDispatcher
         if (ddlTransaction is not null)
             Catalogs.Transactional.TransactionSchemaScope.Enter(ddlTransaction);
 
-        // On the statement as the caller wrote it, before a write to a view takes in the calls of the view.
+        // On the statement as the caller wrote it, before a write to a view takes in the calls of the view. The
+        // lease covers the checks of the whole statement, the record of a procedure that CALL runs included.
+        await Auth.RoutineAuthorization.RequireSchemaLeaseAsync(database, catalogs).ConfigureAwait(false);
         Auth.RoutineAuthorization.RequireCalls(database, ast, ticket.Principal);
 
         // A schema statement this dispatcher runs itself holds the DDL lock for its length, as at the DDL

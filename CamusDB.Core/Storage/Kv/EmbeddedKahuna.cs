@@ -1647,7 +1647,16 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     internal CamusDB.Core.CommandsExecutor.IExtensionPeerProbe? ExtensionPeerProbe =>
         isClusterMode ? schemaAckSender as CamusDB.Core.CommandsExecutor.IExtensionPeerProbe : null;
 
-    /// <summary>Every configured peer except the local node: the nodes the extension cluster check asks.</summary>
+    /// <summary>
+    /// Asks a peer for the highest schema op its build knows, through the same channel as
+    /// <see cref="ExtensionPeerProbe"/> and for the same reasons read late (see
+    /// <see cref="CamusDB.Core.Catalogs.Replication.SchemaOpsPeerGate"/>). Null in standalone mode and before the
+    /// transport is wired.
+    /// </summary>
+    internal CamusDB.Core.CommandsExecutor.ISchemaOpsPeerProbe? SchemaOpsPeerProbe =>
+        isClusterMode ? schemaAckSender as CamusDB.Core.CommandsExecutor.ISchemaOpsPeerProbe : null;
+
+    /// <summary>Every configured peer except the local node: the nodes the extension and schema-ops checks ask.</summary>
     internal IReadOnlyList<string> GetRosterPeerEndpoints() => GetRosterPeers();
 
     /// <summary>Every configured peer except the local node; the universe a gate may discover members in.</summary>
