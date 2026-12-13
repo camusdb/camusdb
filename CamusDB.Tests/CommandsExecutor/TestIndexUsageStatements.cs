@@ -229,9 +229,11 @@ internal sealed class TestIndexUsageStatements : BaseTest
     public async Task ASemiJoinCountsOnTheInnerIndex()
     {
         (string db, _, CommandExecutor executor) = await SetupAsync();
-        const string select = "SELECT * FROM owners WHERE robot_year IN (SELECT year FROM robots)";
+        // The hint keeps the index lookup, whose probes are what this test counts, whatever the cost
+        // model would choose on tables this small.
+        const string select = "SELECT * FROM owners WHERE robot_year IN (SELECT year FROM robots@{FORCE_INDEX=year_idx})";
 
-        CollectionAssert.Contains(await PlanNodesAsync(executor, db, select), "semi-join");
+        CollectionAssert.Contains(await PlanNodesAsync(executor, db, select), "index-semi-join");
 
         Usage before = (await ReadUsageAsync(executor, db))[("robots", "year_idx")];
         Assert.AreEqual(2, (await QueryAsync(executor, db, select)).Count);

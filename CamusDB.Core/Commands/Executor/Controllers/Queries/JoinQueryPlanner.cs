@@ -91,6 +91,41 @@ internal sealed class JoinQueryPlanner
     /// (<see cref="PlanTimeLeafLookup"/>), or null: the search then prices a probe through those
     /// keys at their own shares instead of the average key.
     /// </param>
+    /// <summary>
+    /// Puts a semi or anti join node above <paramref name="root"/> for each lifted IN / NOT IN / EXISTS /
+    /// NOT EXISTS of the ticket. The nodes sit above the whole join tree, outside the order search: the
+    /// JoinSource tree the search reads does not hold them. The rows of a join plan key each cell as
+    /// <c>alias.column</c>, so each outer column must name a base table of the query; a spec that does not
+    /// is an internal error, because its conjunct has left the WHERE and dropping it would change the rows.
+    /// </summary>
+    private static PhysicalPlanNode WrapSemiJoins(PhysicalPlanNode root, BoundSelectQuery bound, QueryTicket ticket)
+    {
+        if (ticket.SemiJoinSpecs is not { Count: > 0 } specs)
+            return root;
+
+        foreach (SemiJoinSpec spec in specs)
+        {
+            foreach (SemiJoinOuterColumn column in spec.OuterColumns)
+            {
+                bool known = false;
+
+                foreach (BoundTableSource source in bound.Sources)
+                    known |= column.Alias is not null && source.Alias.Equals(column.Alias, StringComparison.OrdinalIgnoreCase);
+
+                if (!known)
+                {
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.InvalidInternalOperation,
+                        $"A semi or anti join reads the outer column '{column.Column}' of '{column.Alias}', which is no table of the join");
+                }
+            }
+
+            root = new SemiJoinNode(root, spec, qualifiedOuterRows: true);
+        }
+
+        return root;
+    }
+
     public QueryPlan GetPlan(DatabaseDescriptor database, BoundSelectQuery bound, QueryTicket ticket, IReadOnlyDictionary<string, PlanTimeLeafKeys>? leafKeys = null)
     {
         if (!bound.IsMultiSource)
@@ -123,12 +158,27 @@ internal sealed class JoinQueryPlanner
         bool planCacheEnabled = !hasLateral && _cache is not null && _options.PlanCacheEnabled;
 
         string shapeId = QueryShapeComputer.Compute(bound.Query);
-        IReadOnlyList<(string, int)> schemaDeps = CollectSchemaDeps(bound);
+        List<(string TableId, int SchemaVersion)> schemaDeps = CollectSchemaDeps(bound);
 
         // Plan-cache-only: nothing outside the cache reads these descriptors, so a deployment with the
         // cache off walks the bound query once instead of twice. The shape id and schema deps stay
         // unconditional — EXPLAIN renders both on every plan.
-        IReadOnlyList<PlanCacheDep>? cacheDeps = planCacheEnabled ? CollectCacheDeps(database, bound) : null;
+        List<PlanCacheDep>? cacheDeps = planCacheEnabled ? CollectCacheDeps(database, bound) : null;
+
+        // The inner table of a lifted IN / NOT IN / EXISTS / NOT EXISTS is no source of the bound query,
+        // and its conjunct left the WHERE, so it is added here, as the single-table planner adds it.
+        if (ticket.SemiJoinSpecs is { Count: > 0 } semiJoinSpecs)
+        {
+            foreach (SemiJoinSpec spec in semiJoinSpecs)
+            {
+                schemaDeps.Add((spec.InnerTable.Id, spec.InnerTable.Schema.Version));
+                cacheDeps?.Add(new PlanCacheDep(
+                    spec.InnerTable.Id,
+                    spec.InnerTable.Schema.Version,
+                    spec.InnerTable.IndexSetGeneration,
+                    _stats?.GetAnalyzeGeneration(database, spec.InnerTable) ?? 0));
+            }
+        }
 
         // The leaf analysis below resolves the statement's parameters, as the single-table planner does:
         // a placeholder in a pushed leaf filter (j.k = @k) becomes an index bound and the leaf an index
@@ -188,7 +238,10 @@ internal sealed class JoinQueryPlanner
         // The filter that goes with the tree: a conjunct-mode tree already evaluates the WHERE
         // conjuncts it moved into its joins.
         plan.ExecutionFilter = choice.PostJoinFilter;
-        plan.Root = BuildJoinTree(orderedSource, bound, pushdown, database, _stats, choice.StepEstimates, leafParameters, keepBoundedLeaves);
+        plan.Root = WrapSemiJoins(
+            BuildJoinTree(orderedSource, bound, pushdown, database, _stats, choice.StepEstimates, leafParameters, keepBoundedLeaves),
+            bound,
+            ticket);
 
         plan.JoinOrderSearch = new JoinOrderSearchSummary(
             fromCache ? "cached" : choice.Mode != JoinBuildMode.CostBased ? "heuristic" : choice.Greedy ? "greedy" : "cost-based",
@@ -202,6 +255,9 @@ internal sealed class JoinQueryPlanner
 
         // Annotate the join plan tree with cardinality and cost estimates.
         CostEstimator.AnnotatePlan(plan.Root, database, table: null, _stats, _options, _traceEstimates);
+
+        // The method of each semi or anti join reads the estimate of the join tree under it.
+        SemiJoinMethodChooser.Choose(plan.Root, database, _stats);
 
         // Record the plan's query-shape ID and schema-version dependencies.
         plan.QueryShapeId = shapeId;

@@ -29,9 +29,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// the source of each bare column name into the <c>ON</c> and <c>WHERE</c> predicates
 /// (<see cref="JoinPredicateQualifier"/>), so its query is the one the last stage and the planner
 /// read.</item>
-/// <item><see cref="ExistsSubqueryPreparer"/> prepares the EXISTS subqueries of the WHERE and every
-/// correlated subquery of the WHERE and the select list. It runs last because a correlated subquery binds
-/// against the outer sources the previous stage produced.</item>
+/// <item><see cref="ExistsSubqueryPreparer"/> lifts each correlated <c>EXISTS</c> / <c>NOT EXISTS</c>
+/// conjunct of the WHERE that has an equality key into a semi/anti-join spec, then prepares the other
+/// EXISTS subqueries of the WHERE and every correlated subquery of the WHERE and the select list. It runs
+/// last because a correlated subquery binds against the outer sources the previous stage produced.</item>
 /// </list>
 ///
 /// <para>
@@ -117,7 +118,7 @@ internal sealed class SelectBindPipeline
         // The binder qualifies the bare column names of a join's predicates, so the query it bound is
         // the one the last stage prepares. A stage that started from the query before the bind would
         // drop those names again.
-        (selectQuery, ExistsSubqueryRegistry? existsRegistry) = await existsSubqueryPreparer
+        (selectQuery, ExistsSubqueryRegistry? existsRegistry, List<SemiJoinSpec>? liftedExists) = await existsSubqueryPreparer
             .PrepareAsync(
                 database,
                 boundQuery.Query,
@@ -126,6 +127,9 @@ internal sealed class SelectBindPipeline
                 ticket,
                 nested)
             .ConfigureAwait(false);
+
+        if (liftedExists is not null)
+            semiJoinSpecs.AddRange(liftedExists);
 
         if (!ReferenceEquals(selectQuery, boundQuery.Query))
         {

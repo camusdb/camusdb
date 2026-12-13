@@ -5,7 +5,9 @@
  * file that was distributed with this source code.
  */
 
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.Statistics.Models;
@@ -135,6 +137,78 @@ public sealed class TestJoinKeyDistribution
         Assert.AreEqual(0.0, distribution.ResidualFraction, 1e-12);
         Assert.AreEqual(1.0, distribution.ResidualDistinct, 1e-12);
     }
+
+    [Test]
+    public void SemiJoinMatchShare_AnOuterCommonValueTheInnerHolds_MatchesByItsShare()
+    {
+        // 900 of 1,000 outer rows hold 1; the inner column holds only 1.
+        JoinKeyDistribution outer = WithTopValues(1000, 101, (1, 900));
+        JoinKeyDistribution inner = WithTopValues(5, 1, (1, 5));
+
+        double share = JoinKeyDistribution.SemiJoinMatchShare(outer, 101, inner, innerDistinctKept: 1, innerRows: 5, innerKeep: 1.0)!.Value;
+
+        // The distinct-count rule gives 1 / 101.
+        Assert.AreEqual(0.9, share, 1e-12);
+    }
+
+    [Test]
+    public void SemiJoinMatchShare_AnOuterCommonValueACompleteInnerListLacks_HasNoPartner()
+    {
+        // The inner list holds every inner value, 2 to 101, and not the outer common value 1.
+        JoinKeyDistribution outer = WithTopValues(1000, 101, (1, 900));
+        JoinKeyDistribution inner = WithTopValues(100, 100, Enumerable.Range(2, 100).Select(v => ((long)v, 1L)).ToArray());
+
+        double share = JoinKeyDistribution.SemiJoinMatchShare(outer, 101, inner, innerDistinctKept: 100, innerRows: 100, innerKeep: 1.0)!.Value;
+
+        // The 100 other outer rows spread over 100 values, and the inner side holds 100 values. The
+        // distinct-count rule gives 100 / 101.
+        Assert.AreEqual(0.1, share, 1e-12);
+    }
+
+    [Test]
+    public void SemiJoinMatchShare_AnIncompleteInnerList_LeavesTheOtherValuesToTheDistinctCounts()
+    {
+        // The inner list names 1 (10 of 20 rows); 10 other values hold the rest and are not listed.
+        JoinKeyDistribution outer = WithTopValues(1000, 101, (1, 900), (2, 50));
+        JoinKeyDistribution inner = WithTopValues(20, 11, (1, 10));
+
+        double share = JoinKeyDistribution.SemiJoinMatchShare(outer, 101, inner, innerDistinctKept: 11, innerRows: 20, innerKeep: 1.0)!.Value;
+
+        // 1 is matched; 2 may be among the 10 unlisted inner values, so it stays with the other outer
+        // values: 100 outer values left against 10 inner values left.
+        Assert.AreEqual(0.9 + 0.1 * (10.0 / 100), share, 1e-12);
+    }
+
+    [Test]
+    public void SemiJoinMatchShare_UnderAnInnerFilter_KeepsAMatchByTheChanceThatOneRowPasses()
+    {
+        JoinKeyDistribution outer = WithTopValues(1000, 101, (1, 900));
+        JoinKeyDistribution inner = WithTopValues(20, 11, (1, 10));
+
+        double share = JoinKeyDistribution.SemiJoinMatchShare(outer, 101, inner, innerDistinctKept: 2, innerRows: 20, innerKeep: 0.1)!.Value;
+
+        // Value 1 has 10 inner rows; at least one passes with 1 - 0.9^10.
+        double keep = 1.0 - Math.Pow(0.9, 10);
+        Assert.AreEqual(0.9 * keep + 0.1 * ((2.0 - keep) / 100), share, 1e-12);
+    }
+
+    [Test]
+    public void SemiJoinMatchShare_WithoutCommonValuesOnBothSides_IsNull()
+    {
+        JoinKeyDistribution skewed = WithTopValues(1000, 101, (1, 900));
+
+        Assert.IsNull(JoinKeyDistribution.SemiJoinMatchShare(skewed, 101, JoinKeyDistribution.Uniform(50), 50, 50, 1.0));
+        Assert.IsNull(JoinKeyDistribution.SemiJoinMatchShare(JoinKeyDistribution.Uniform(50), 50, skewed, 101, 1000, 1.0));
+    }
+
+    /// <summary>A distribution from a histogram whose most common values are <paramref name="top"/>, in rows out of <paramref name="totalRows"/>.</summary>
+    private static JoinKeyDistribution WithTopValues(long totalRows, long distinct, params (long Value, long Rows)[] top) =>
+        JoinKeyDistribution.FromHistogram(new ColumnHistogram
+        {
+            TotalRows = totalRows,
+            Buckets = [new ColumnHistogramBucket { UpperBound = Int(1_000_000), CumulativeRows = totalRows, DistinctInBucket = distinct }],
+            TopValues = top.Select(t => new ColumnTopValue { Value = Int(t.Value), Rows = t.Rows }).ToList(),
+        }, distinct)!;
 
     private static ScalarBound Int(long value) => new() { Type = ColumnType.Integer64, LongValue = value };
 

@@ -55,9 +55,9 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// A cell that passes the time limit is cancelled and recorded as "did not end". A cell that did not
 /// end, or that took more than <see cref="AnalyzeRunLimit"/>, gets the plain <c>EXPLAIN</c>, because
 /// <c>EXPLAIN (ANALYZE)</c> runs the statement again. The statement probe counts the rows of the query
-/// scanners only: the reads of the semi-join and <c>EXISTS</c> executors go through the table store,
-/// and only their range scans show, in the KV scan counts. Point reads of a row by its id show in
-/// neither count.</para>
+/// scanners and the inner rows a semi or anti join reads. The per-row <c>EXISTS</c> executor reads
+/// through the table store, and only its range scans show, in the KV scan counts. Point reads of a row
+/// by its id show in neither count.</para>
 ///
 /// <para>The query result cache is off, so the second run of a statement does the work again.</para>
 ///
@@ -446,11 +446,16 @@ public sealed class BenchSubqueryForms : BaseTest
     }
 
     private static readonly string[] MembershipNodes =
-        ["semi-join", "anti-join", "null-aware-anti-join", "index-in-list", "filter"];
+    [
+        "hash-semi-join", "index-semi-join", "hash-anti-join", "index-anti-join",
+        "hash-null-aware-anti-join", "index-null-aware-anti-join",
+        "semi-join", "anti-join", "null-aware-anti-join", "index-in-list", "filter",
+    ];
 
     /// <summary>
-    /// The plan node that tests membership: the semi-join or anti-join node, the index lookup of a
-    /// materialized list, or the filter that holds the subquery.
+    /// The plan node that tests membership: the semi-join or anti-join node with its method (or with no
+    /// method, as builds before the method choice name it), the index lookup of a materialized list, or
+    /// the filter that holds the subquery.
     /// </summary>
     private static string TopOperator(CellResult r)
     {

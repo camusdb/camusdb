@@ -249,6 +249,15 @@ INSERT … SELECT, or the COALESCE of a NOT NULL column. `ProfileValidator` walk
 lists what the profile does not allow. `TestGenerator.EveryProfileExclusionHoldsOnTheWholeTree` uses
 it to test each single exclusion and some combinations.
 
+A subquery in the WHERE of a SELECT reads one table. It is an `EXISTS` / `NOT EXISTS` or an
+`IN` / `NOT IN`. Half of the correlated `EXISTS` bodies get a top-level conjunct
+`inner.c = outer.k` over two columns of one type. Half of the `IN` tests compare a bare outer
+column. The engine runs these shapes as semi and anti joins (see
+[Semi and anti joins](query-planner.md#4e-semi-and-anti-joins--semijoinnode)), and any other shape on the general path. Without the two
+rules, almost no generated statement reached the join path. A body without the key still runs once
+for each outer row, so both paths stay under every oracle. In NoREC and TLP the predicate under a
+CASE, or under NOT, keeps the general path, so these checks compare the two paths.
+
 About three UPDATE and DELETE statements in ten are joined forms. These are `UPDATE … FROM` and
 `DELETE … USING`, as well as a target alias that has no list (see
 [UPDATE … FROM and DELETE … USING](update-from-delete-using.md)). The list is one or two tables. All

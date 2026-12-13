@@ -1223,13 +1223,14 @@
       ],
       "rows": 1,
       "resultHash": "95251843b02c5f7e",
-      "work": 5908,
-      "statementRowsRead": 2954,
-      "qErrorMedian": 1.04,
+      "work": 13426,
+      "statementRowsRead": 5311,
+      "qErrorMedian": 1.03,
       "qErrorMax": 1.06,
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
+        "index-semi-join(outer=o.id, inner=shipments.order_id, inner-filter=sh.status = 'in transit', index=shipments_order_idx, ran=index)",
         "index-nested-loop-join(on=st.id = o.store_id, index=orders_store_idx, left=st.id, right=store_id, probe-batches=1)",
         "table-scan(table=stores)"
       ]
@@ -1244,16 +1245,16 @@
       ],
       "rows": 1,
       "resultHash": "ef46d7ce23d6c02d",
-      "work": 100,
-      "statementRowsRead": 0,
-      "qErrorMedian": 1.11,
-      "qErrorMax": 8.2,
+      "work": 32100,
+      "statementRowsRead": 16000,
+      "qErrorMedian": 1,
+      "qErrorMax": 9.11,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "filter(EXISTS (SELECT ...))",
+        "hash-semi-join(outer=c.id, inner=reviews.customer_id, inner-filter=r.stars = 1, ran=hash)",
         "index-range-scan(index=~pk, to<=100, index-only=true)"
       ]
     },
@@ -1266,16 +1267,16 @@
       ],
       "rows": 1,
       "resultHash": "ef2e5d7347cb80b3",
-      "work": 48000,
-      "statementRowsRead": 24000,
+      "work": 64000,
+      "statementRowsRead": 32000,
       "qErrorMedian": 1,
-      "qErrorMax": 1.61,
+      "qErrorMax": 3.84,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "semi-join(outer=customer_id, inner=customers.id, index=~pk)",
+        "hash-semi-join(outer=orders.customer_id, inner=customers.id, inner-filter=tier = 'gold', ran=hash)",
         "table-scan(table=orders)"
       ]
     },
@@ -1288,16 +1289,16 @@
       ],
       "rows": 1,
       "resultHash": "3f3d4fe7a1d1e8e7",
-      "work": 114546,
-      "statementRowsRead": 57273,
+      "work": 126546,
+      "statementRowsRead": 63273,
       "qErrorMedian": 1,
-      "qErrorMax": 3.95,
+      "qErrorMax": 1.13,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "semi-join(outer=product_id, inner=products.id, index=~pk)",
+        "hash-semi-join(outer=order_items.product_id, inner=products.id, inner-filter=brand_id IN (...), ran=hash)",
         "table-scan(table=order_items)"
       ]
     },
@@ -1311,16 +1312,16 @@
       ],
       "rows": 1,
       "resultHash": "d9f1d79099db70e0",
-      "work": 12000,
+      "work": 22557,
       "statementRowsRead": 6000,
-      "qErrorMedian": 1.7,
-      "qErrorMax": 4.16,
+      "qErrorMedian": 1,
+      "qErrorMax": 1,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "filter(NOT EXISTS (SELECT ...))",
+        "index-anti-join(outer=p.id, inner=order_items.product_id, index=order_items_product_idx, ran=index)",
         "table-scan(table=products)"
       ]
     },
@@ -1332,16 +1333,16 @@
       ],
       "rows": 1,
       "resultHash": "eec174b19d033f71",
-      "work": 300,
-      "statementRowsRead": 150,
+      "work": 48300,
+      "statementRowsRead": 24150,
       "qErrorMedian": 1,
-      "qErrorMax": 7.53,
+      "qErrorMax": 1.05,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "anti-join(outer=id, inner=orders.store_id, index=orders_store_idx)",
+        "hash-anti-join(outer=stores.id, inner=orders.store_id, inner-filter=total > 4990, ran=hash)",
         "table-scan(table=stores)"
       ]
     },
@@ -1354,16 +1355,16 @@
       ],
       "rows": 1,
       "resultHash": "2d15847e88030526",
-      "work": 0,
-      "statementRowsRead": 0,
-      "qErrorMedian": 400.5,
+      "work": 438,
+      "statementRowsRead": 219,
+      "qErrorMedian": 3040.5,
       "qErrorMax": 8000,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "null-aware-anti-join(outer=id, inner=orders.customer_id, index=orders_customer_idx)",
+        "hash-null-aware-anti-join(outer=customers.id, inner=orders.customer_id, inner-filter=store_id = 1, ran=hash)",
         "table-scan(table=customers)"
       ]
     },
@@ -1595,17 +1596,16 @@
       ],
       "rows": 1,
       "resultHash": "69999a163f8ba366",
-      "work": 16000,
-      "statementRowsRead": 8000,
-      "qErrorMedian": 1.03,
-      "qErrorMax": 27.4,
+      "work": 292,
+      "statementRowsRead": 0,
+      "qErrorMedian": 1,
+      "qErrorMax": 1.07,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "filter(signup_year >= 2024)",
-        "table-scan(table=customers)"
+        "index-range-scan(index=customers_signup_desc_idx, to<=2024, index-only=true)"
       ]
     },
     {
@@ -2107,17 +2107,16 @@
       ],
       "rows": 5,
       "resultHash": "20f0451c0f90c502",
-      "work": 10005,
+      "work": 5,
       "statementRowsRead": 0,
       "qErrorMedian": 9454.6,
-      "qErrorMax": 11454.6,
+      "qErrorMax": 9454.6,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "limit(5)",
         "project",
-        "filter(id > 10000)",
-        "index-range-scan(index=~pk, index-only=true)"
+        "index-range-scan(index=~pk, from>10000, index-only=true)"
       ]
     },
     {

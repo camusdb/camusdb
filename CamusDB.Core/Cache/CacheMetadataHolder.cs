@@ -89,6 +89,7 @@ public sealed class CacheMetadataHolder
         QueryCacheBypassReason.Join                  => "join",
         QueryCacheBypassReason.DerivedSource         => "derived-source",
         QueryCacheBypassReason.InnerHint             => "inner-hint",
+        QueryCacheBypassReason.CorrelatedSubquery    => "correlated-subquery",
         _                                            => null,
     };
 }

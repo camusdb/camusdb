@@ -9,6 +9,7 @@
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.DML;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.SQLParser;
@@ -16,22 +17,32 @@ using CamusDB.Core.SQLParser;
 namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 
 /// <summary>
-/// Semi/anti-join rewrite: detects eligible IN / NOT IN subquery predicates in a
-/// single-table SELECT WHERE clause and converts them to <see cref="SemiJoinSpec"/> descriptors
-/// before <see cref="SubqueryRewriter"/> materialises them.
+/// Semi/anti-join rewrite: detects eligible IN / NOT IN subquery predicates in the WHERE of a SELECT and
+/// converts them to <see cref="SemiJoinSpec"/> descriptors before <see cref="SubqueryRewriter"/>
+/// materialises them. The planner runs each spec as a <see cref="CamusDB.Core.CommandsExecutor.Models.Plans.SemiJoinNode"/>
+/// and chooses by cost between a hash join and an index lookup, so an index on the inner column is no
+/// longer a condition.
 ///
 /// Eligibility:
 /// <list type="bullet">
-///   <item>Outer query has a single bare <see cref="TableSource"/> (not a join or derived table).</item>
+///   <item>The predicate is a conjunct of the top-level AND-chain of the WHERE. One under OR or NOT keeps
+///     the materialized path.</item>
+///   <item>Outer query: one base table, or a join tree. In a join tree the outer column resolves to one
+///     table leaf: a qualified name by its alias, a bare name by the one leaf whose table has the column.
+///     A bare name that a derived-table leaf may also have is declined (see
+///     <see cref="MayNameColumnAsync"/>), because the conjunct leaves the WHERE and the bind would
+///     never see the name to report it as ambiguous.</item>
 ///   <item>LHS of IN / NOT IN is a bare <see cref="NodeType.Identifier"/>.</item>
 ///   <item>RHS subquery has exactly one non-star <see cref="NodeType.Identifier"/> projection.</item>
 ///   <item>RHS subquery has a single <see cref="TableSource"/> FROM clause.</item>
-///   <item>RHS subquery has no GROUP BY or HAVING. Inner <c>DISTINCT</c> is allowed: a semi/anti
-///     join is an existence test, so deduplicating the inner values cannot change membership
-///     (<c>x IN (SELECT DISTINCT c)</c> ≡ <c>x IN (SELECT c)</c>), and the join probes the inner
-///     index directly without re-running the inner query.</item>
+///   <item>RHS subquery has no GROUP BY, HAVING, LIMIT or OFFSET. Inner <c>DISTINCT</c> is allowed: a
+///     semi/anti join is an existence test, so deduplicating the inner values cannot change membership
+///     (<c>x IN (SELECT DISTINCT c)</c> ≡ <c>x IN (SELECT c)</c>).</item>
 ///   <item>RHS subquery is uncorrelated: each name of its output and its WHERE is a column of its one table.</item>
 ///   <item>RHS subquery WHERE (if any) contains no nested subqueries.</item>
+///   <item>The outer and inner columns have the same declared type: the join compares keys by the rule
+///     of a hash key, and IN compares an INT64 with a NUMERIC or a FLOAT64 by value, which only the
+///     materialized list does.</item>
 ///   <item>RHS subquery WHERE (if any) reads only names its own scope resolves: a bare column, or
 ///     one qualified with the inner alias (the table name when there is no alias). The spec carries
 ///     that scope as a <see cref="QueryRowNameResolver"/>, because the executor evaluates the filter
@@ -39,6 +50,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 ///     leaves the predicate to the general path, which binds the subquery and reports the error with
 ///     its own message, so both paths refuse the same statement the same way.</item>
 /// </list>
+///
+/// <para><c>IN</c> becomes <see cref="SemiJoinMode.Semi"/>. <c>NOT IN</c> becomes
+/// <see cref="SemiJoinMode.NullAwareAnti"/>, or <see cref="SemiJoinMode.Anti"/> when no key can be NULL
+/// on either side: a single-table outer query whose outer column is NOT NULL and an inner column that is
+/// NOT NULL. In a join an outer NOT NULL column can still be NULL in a row a left outer join padded.</para>
 /// </summary>
 internal sealed class SemiJoinAnalyzer
 {
@@ -62,7 +78,7 @@ internal sealed class SemiJoinAnalyzer
         // Only a top-level (AND-chain) IN / NOT IN subquery predicate can become a spec — the same
         // positions FlattenAnd exposes. Without one, the flatten/partition lists and the async walk
         // are pure per-statement garbage; return the query untouched, synchronously.
-        if (query.Source is not TableSource || query.Where is null || !HasTopLevelInSubquery(query.Where.Expression))
+        if (query.Source is not (TableSource or JoinSource) || query.Where is null || !HasTopLevelInSubquery(query.Where.Expression))
             return new ValueTask<(SelectQuery, List<SemiJoinSpec>)>((query, []));
 
         return AnalyzeCoreAsync(database, query, ticket);
@@ -101,7 +117,7 @@ internal sealed class SemiJoinAnalyzer
         {
             if (pred.nodeType is NodeType.ExprInSubquery or NodeType.ExprNotInSubquery)
             {
-                SemiJoinSpec? spec = await TryExtractSpecAsync(database, (TableSource)query.Source, pred, ticket).ConfigureAwait(false);
+                SemiJoinSpec? spec = await TryExtractSpecAsync(database, query.Source, pred, ticket).ConfigureAwait(false);
                 if (spec is not null)
                 {
                     specs.Add(spec);
@@ -121,7 +137,7 @@ internal sealed class SemiJoinAnalyzer
 
     private async Task<SemiJoinSpec?> TryExtractSpecAsync(
         DatabaseDescriptor database,
-        TableSource outerSource,
+        QuerySource outerSource,
         NodeAst pred,
         ExecuteSQLTicket ticket)
     {
@@ -170,6 +186,11 @@ internal sealed class SemiJoinAnalyzer
         if (innerQuery.Where is not null && ContainsSubquery(innerQuery.Where.Expression))
             return null;
 
+        // The subquery runs once, so a volatile function in its filter gives one answer per inner row.
+        // An index lookup would evaluate the filter again for each probe.
+        if (innerQuery.Where is not null && ScalarFunctionEvaluator.ContainsVolatileFunction(innerQuery.Where.Expression))
+            return null;
+
         string outerColumn = pred.leftAst.yytext ?? "";
         string innerColumn = projExpr.yytext ?? "";
 
@@ -190,24 +211,31 @@ internal sealed class SemiJoinAnalyzer
             return null;
         }
 
-        TableIndexSchema? innerIndex = FindSingleColumnIndex(innerTable, innerColumn);
-
-        // Without an index the semi-join probe would full-scan the inner table per outer row
-        // (O(n·m)), which is worse than materialising once (O(n+m)). Fall back to SubqueryRewriter.
-        if (innerIndex is null)
+        // The outer column: its table and alias, or null when it cannot be resolved before the bind.
+        OuterColumnBinding? outer = await ResolveOuterColumnAsync(database, outerSource, outerColumn).ConfigureAwait(false);
+        if (outer is null)
             return null;
 
-        // The probe looks the outer value up in the inner index, so it finds only a value of the
-        // index's own type. IN compares an INT64 with a NUMERIC or a FLOAT64 by value, so a mixed
-        // pair must not take the probe: the materialized IN list evaluates it with that rule.
-        if (!await ColumnTypesAgreeAsync(database, outerSource, outerColumn, innerTable, innerColumn).ConfigureAwait(false))
+        // The join compares the keys as hash keys, which equal only a value of the same type. IN compares
+        // an INT64 with a NUMERIC or a FLOAT64 by value, so a mixed pair must not take the join: the
+        // materialized IN list evaluates it with that rule.
+        ColumnType? outerType = ColumnTypeOf(outer.Value.Table, outer.Value.Column);
+        ColumnType? innerType = ColumnTypeOf(innerTable, innerColumn);
+        if (outerType is null || innerType is null || outerType != innerType)
             return null;
+
+        if (!TryInnerIndex(innerTable, innerColumn, innerTableSource.ForcedIndexName, out TableIndexSchema? innerIndex))
+            return null;
+
+        bool innerNotNull = IsColumnNotNull(innerTable, innerColumn);
 
         SemiJoinMode mode;
         if (negated)
         {
-            bool isNotNull = IsColumnNotNull(innerTable, innerColumn);
-            mode = isNotNull ? SemiJoinMode.Anti : SemiJoinMode.NullAwareAnti;
+            // NOT IN equals NOT EXISTS only when no key can be NULL on either side. A row a left outer
+            // join padded holds a NULL in a NOT NULL column, so only a single-table outer query counts.
+            bool outerNotNull = outerSource is TableSource && IsColumnNotNull(outer.Value.Table, outer.Value.Column);
+            mode = innerNotNull && outerNotNull ? SemiJoinMode.Anti : SemiJoinMode.NullAwareAnti;
         }
         else
         {
@@ -272,40 +300,234 @@ internal sealed class SemiJoinAnalyzer
 
         innerResolver.FreezeForSharedReuse();
 
-        return new SemiJoinSpec(outerColumn, innerTable, innerColumn, innerIndex, innerFilter, innerResolver, innerRequired, mode);
+        SemiJoinOuterColumn outerKey = new(outer.Value.Alias, outer.Value.Column);
+
+        return new SemiJoinSpec(
+            mode,
+            innerTable,
+            [new SemiJoinKey(outerKey, innerColumn, outer.Value.Table)],
+            innerIndex,
+            innerFilter,
+            innerResolver,
+            innerRequired,
+            InnerKeyNotNull: innerNotNull,
+            Residual: null,
+            OuterColumns: [outerKey])
+        {
+            InnerIndexForced = innerTableSource.ForcedIndexName is not null,
+        };
     }
 
     /// <summary>
-    /// False when the outer and inner columns both have a known declared type and the two differ.
-    /// An outer column that cannot be resolved here keeps the probe, as before.
+    /// The index a lookup of <paramref name="column"/> would probe. With no hint, any readable
+    /// single-column index on the column, or null. With <c>@{FORCE_INDEX=...}</c>, the named index,
+    /// which must be such an index; false when it is not, and the predicate keeps the general path,
+    /// whose scan honors the hint.
     /// </summary>
-    private async ValueTask<bool> ColumnTypesAgreeAsync(
-        DatabaseDescriptor database,
-        TableSource outerSource,
-        string outerColumn,
-        TableDescriptor innerTable,
-        string innerColumn)
+    internal static bool TryInnerIndex(TableDescriptor table, string column, string? forcedName, out TableIndexSchema? index)
     {
-        int dot = outerColumn.IndexOf('.');
-        string outerName = dot >= 0 ? outerColumn[(dot + 1)..] : outerColumn;
-
-        TableDescriptor outerTable;
-        try
+        if (forcedName is null)
         {
-            outerTable = await tableOpener.Open(database, outerSource.TableName).ConfigureAwait(false);
-        }
-        catch
-        {
+            index = FindSingleColumnIndex(table, column);
             return true;
         }
 
-        ColumnType? outerType = ColumnTypeOf(outerTable, outerName);
-        ColumnType? innerType = ColumnTypeOf(innerTable, innerColumn);
+        index = null;
 
-        return outerType is null || innerType is null || outerType == innerType;
+        if (!table.Indexes.TryGetValue(forcedName, out TableIndexSchema? forced)
+            || forced.Columns.Length != 1
+            || forced.HasExpressions
+            || !forced.Columns[0].Equals(column, StringComparison.OrdinalIgnoreCase)
+            || !SchemaElementStateRules.IsReadableIndex(table.Schema, forced))
+            return false;
+
+        index = forced;
+        return true;
     }
 
-    private static ColumnType? ColumnTypeOf(TableDescriptor table, string columnName)
+    /// <summary>The table, alias and bare name of the outer column of a predicate.</summary>
+    private readonly record struct OuterColumnBinding(TableDescriptor Table, string Alias, string Column);
+
+    /// <summary>
+    /// Resolves the outer column <paramref name="outerColumn"/> as written (<c>x</c> or <c>a.x</c>) against
+    /// the FROM tree before the bind. Null when it cannot be resolved here, and the predicate then keeps
+    /// the general path, whose bind reports any mistake: a leaf that is not a base table (a view opens as
+    /// no table), an alias no table leaf has, a column no leaf has, or a bare name that two leaves have or
+    /// that a derived-table leaf may have.
+    ///
+    /// <para>A bare name and its qualified form must give the same plan, as they do on every other path.
+    /// For this reason a derived-table leaf declines a bare name only when its names may include it.</para>
+    /// </summary>
+    private async ValueTask<OuterColumnBinding?> ResolveOuterColumnAsync(
+        DatabaseDescriptor database,
+        QuerySource outerSource,
+        string outerColumn)
+    {
+        int dot = outerColumn.IndexOf('.');
+        string? qualifier = dot >= 0 ? outerColumn[..dot] : null;
+        string column = dot >= 0 ? outerColumn[(dot + 1)..] : outerColumn;
+
+        List<TableSource> tables = [];
+        List<QuerySource> otherLeaves = [];
+        CollectLeaves(outerSource, tables, otherLeaves);
+
+        if (qualifier is null)
+        {
+            foreach (QuerySource leaf in otherLeaves)
+            {
+                if (await MayNameColumnAsync(database, leaf, column, depth: 0).ConfigureAwait(false))
+                    return null;
+            }
+        }
+
+        OuterColumnBinding? found = null;
+
+        foreach (TableSource leaf in tables)
+        {
+            string alias = leaf.Alias ?? leaf.TableName;
+
+            if (qualifier is not null && !alias.Equals(qualifier, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            TableDescriptor table;
+            try
+            {
+                table = await tableOpener.Open(database, leaf.TableName).ConfigureAwait(false);
+            }
+            catch (CamusDBException)
+            {
+                return null;
+            }
+
+            if (ColumnTypeOf(table, column) is null)
+            {
+                if (qualifier is not null)
+                    return null;
+
+                continue;
+            }
+
+            if (found is not null)
+                return null;
+
+            found = new OuterColumnBinding(table, alias, column);
+        }
+
+        return found;
+    }
+
+    private static void CollectLeaves(QuerySource source, List<TableSource> tables, List<QuerySource> otherLeaves)
+    {
+        switch (source)
+        {
+            case TableSource table:
+                tables.Add(table);
+                return;
+
+            case JoinSource join:
+                CollectLeaves(join.Left, tables, otherLeaves);
+                CollectLeaves(join.Right, tables, otherLeaves);
+                return;
+
+            default:
+                otherLeaves.Add(source);
+                return;
+        }
+    }
+
+    /// <summary>The nesting of derived tables past which <see cref="MayNameColumnAsync"/> stops reading and answers true.</summary>
+    private const int MaxDerivedNesting = 16;
+
+    /// <summary>
+    /// True when the columns of <paramref name="source"/> may include <paramref name="column"/>, read from
+    /// the statement before the bind: the column-alias list, each output name of the select list (of the
+    /// first operand of a set operation), the names of a function in FROM, and for a <c>*</c> every column
+    /// of the query's FROM. True as well when the names cannot be read: a work table, a table that does not
+    /// open, or a nesting past <see cref="MaxDerivedNesting"/>.
+    ///
+    /// <para>The names are a superset of the names the bind gives, as in
+    /// <c>QueryBinder.DeclaredNamesAsync</c>: a shorter alias list keeps the names of the later columns,
+    /// and a <c>t.*</c> adds the columns of every source. A name too many keeps the predicate on the
+    /// general path. A name too few would bind a bare name to a base table when the bind would refuse it
+    /// as ambiguous. An expression with no alias has no name a statement can write.</para>
+    /// </summary>
+    private async ValueTask<bool> MayNameColumnAsync(DatabaseDescriptor database, QuerySource source, string column, int depth)
+    {
+        if (depth > MaxDerivedNesting)
+            return true;
+
+        switch (source)
+        {
+            case TableSource table:
+            {
+                TableDescriptor descriptor;
+                try
+                {
+                    descriptor = await tableOpener.Open(database, table.TableName).ConfigureAwait(false);
+                }
+                catch (CamusDBException)
+                {
+                    return true;
+                }
+
+                return ColumnTypeOf(descriptor, column) is not null;
+            }
+
+            case JoinSource join:
+                return await MayNameColumnAsync(database, join.Left, column, depth + 1).ConfigureAwait(false)
+                    || await MayNameColumnAsync(database, join.Right, column, depth + 1).ConfigureAwait(false);
+
+            case DerivedTableSource derived:
+            {
+                if (derived.WorkTable is not null)
+                    return true;
+
+                if (derived.ColumnAliases is { } aliases && ContainsName(aliases, column))
+                    return true;
+
+                if (derived.Function is { } call)
+                    return ContainsName(call.ColumnNames, column);
+
+                SelectQuery query = derived.Query;
+                while (query.Source is SetOperationSource setOperation)
+                    query = setOperation.Left;
+
+                foreach (ProjectionItem item in query.Projections)
+                {
+                    if (QueryExpressionClassifier.UnwrapAlias(item.Expression).nodeType == NodeType.ExprAllFields)
+                    {
+                        if (query.Source is null
+                            || await MayNameColumnAsync(database, query.Source, column, depth + 1).ConfigureAwait(false))
+                            return true;
+
+                        continue;
+                    }
+
+                    if (item.OutputName is { } name
+                        && name.AsSpan(name.LastIndexOf('.') + 1).Equals(column, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                return false;
+            }
+
+            default:
+                return true;
+        }
+    }
+
+    private static bool ContainsName(IReadOnlyList<string> names, string column)
+    {
+        for (int i = 0; i < names.Count; i++)
+        {
+            if (names[i].Equals(column, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static ColumnType? ColumnTypeOf(TableDescriptor table, string columnName)
     {
         foreach (TableColumnSchema col in table.Schema.Columns ?? [])
         {
@@ -328,11 +550,12 @@ internal sealed class SemiJoinAnalyzer
         return false;
     }
 
-    private static TableIndexSchema? FindSingleColumnIndex(TableDescriptor table, string columnName)
+    internal static TableIndexSchema? FindSingleColumnIndex(TableDescriptor table, string columnName)
     {
         foreach ((string _, TableIndexSchema index) in table.Indexes)
         {
             if (index.Columns.Length == 1
+                && !index.HasExpressions
                 && index.Columns[0].Equals(columnName, StringComparison.OrdinalIgnoreCase)
                 && SchemaElementStateRules.IsReadableIndex(table.Schema, index))
                 return index;
@@ -340,7 +563,7 @@ internal sealed class SemiJoinAnalyzer
         return null;
     }
 
-    private static bool IsColumnNotNull(TableDescriptor table, string columnName)
+    internal static bool IsColumnNotNull(TableDescriptor table, string columnName)
     {
         if (table.Schema.Columns is null)
             return false;

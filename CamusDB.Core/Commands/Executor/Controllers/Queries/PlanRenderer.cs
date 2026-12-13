@@ -647,8 +647,15 @@ public static class PlanRenderer
         return string.Concat(union.AsSpan(0, union.Length - 1), $", alias={alias})");
     }
 
+    /// <summary>
+    /// The label of a semi or anti join: the method the planner chose (<c>hash</c> or <c>index</c>), the
+    /// kind, the key pairs, the filter of the inner rows, the residual condition tested for each pair of
+    /// rows whose keys match, and the index a lookup probes. A hash join that spills shows
+    /// <c>grace-hash</c> as the method it ran as in EXPLAIN ANALYZE.
+    /// </summary>
     private static string RenderSemiJoin(SemiJoinNode node)
     {
+        string method = node.Method == SemiJoinMethod.IndexLookup ? "index" : "hash";
         string kind = node.Mode switch
         {
             SemiJoinMode.Semi => "semi-join",
@@ -656,10 +663,32 @@ public static class PlanRenderer
             SemiJoinMode.NullAwareAnti => "null-aware-anti-join",
             _ => "semi-join",
         };
-        string detail = $"outer={node.OuterColumn}, inner={node.InnerTable.Name}.{node.InnerColumn}";
-        if (node.InnerIndex is not null)
-            detail += $", index={node.InnerIndex.Name}";
-        return $"{kind}({detail})";
+
+        StringBuilder detail = new();
+        IReadOnlyList<SemiJoinKey> keys = node.Spec.Keys;
+
+        for (int i = 0; i < keys.Count; i++)
+        {
+            if (i > 0)
+                detail.Append(", ");
+
+            SemiJoinOuterColumn outer = keys[i].Outer;
+            detail.Append("outer=")
+                .Append(outer.Alias is null ? outer.Column : $"{outer.Alias}.{outer.Column}")
+                .Append(", inner=")
+                .Append(node.InnerTable.Name).Append('.').Append(keys[i].InnerColumn);
+        }
+
+        if (node.Spec.InnerFilter is not null)
+            detail.Append(", inner-filter=").Append(RenderExpr(node.Spec.InnerFilter));
+
+        if (node.Spec.Residual is not null)
+            detail.Append(", residual=").Append(RenderExpr(node.Spec.Residual.Condition));
+
+        if (node.Method == SemiJoinMethod.IndexLookup && node.InnerIndex is not null)
+            detail.Append(", index=").Append(node.InnerIndex.Name);
+
+        return $"{method}-{kind}({detail})";
     }
 
     // ── expression renderer ────────────────────────────────────────────────

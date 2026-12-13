@@ -813,15 +813,12 @@ public sealed class QueryPlanner
         if (plan.ExecutionFilter is not null)
             root = new FilterNode(plan.ExecutionFilter, root);
 
-        // Wrap the scan with SemiJoinNode(s) for each IN / NOT IN rewrite spec.
+        // Wrap the scan with a semi or anti join node for each lifted IN / NOT IN / EXISTS / NOT EXISTS.
+        // The rows of a single-table plan use bare names.
         if (ticket.SemiJoinSpecs is { Count: > 0 })
         {
             foreach (SemiJoinSpec spec in ticket.SemiJoinSpecs)
-            {
-                root = new SemiJoinNode(root, spec.Mode, spec.InnerTable,
-                    spec.OuterColumn, spec.InnerColumn, spec.InnerIndex, spec.InnerFilter,
-                    spec.InnerResolver, spec.InnerRequiredColumns);
-            }
+                root = new SemiJoinNode(root, spec, qualifiedOuterRows: false);
         }
 
         if (hasGroupBy)
@@ -982,6 +979,9 @@ public sealed class QueryPlanner
 
         // Annotate every node with EstimatedCardinality and PlanCost.
         CostEstimator.AnnotatePlan(plan.Root, database, table, _stats, _options, _traceEstimates);
+
+        // The method of each semi or anti join reads the estimate of its outer input.
+        SemiJoinMethodChooser.Choose(plan.Root, database, _stats);
 
         // On a cache miss, store the access-path decision so the next identical-shape query
         // can skip the expensive cost enumeration.  In-list scans are excluded: they have no

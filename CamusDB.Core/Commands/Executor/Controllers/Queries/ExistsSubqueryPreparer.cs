@@ -72,7 +72,7 @@ internal sealed class ExistsSubqueryPreparer
     /// <paramref name="outerTableSources"/> and <paramref name="outerDerivedSources"/>. Returns the same
     /// query instance and no registry when neither clause holds a subquery to prepare.
     /// </summary>
-    public async ValueTask<(SelectQuery Query, ExistsSubqueryRegistry? Registry)> PrepareAsync(
+    public async ValueTask<(SelectQuery Query, ExistsSubqueryRegistry? Registry, List<SemiJoinSpec>? Lifted)> PrepareAsync(
         DatabaseDescriptor database,
         SelectQuery query,
         IReadOnlyList<BoundTableSource> outerTableSources,
@@ -80,6 +80,19 @@ internal sealed class ExistsSubqueryPreparer
         ExecuteSQLTicket ticket,
         NestedSelectBinder nested)
     {
+        // A correlated EXISTS or NOT EXISTS conjunct with an equality key leaves the WHERE as a semi or
+        // anti join spec before the walk below, so it never reaches the registry.
+        List<SemiJoinSpec>? lifted = null;
+
+        if (query.Where is not null && CanLiftExists(query, outerTableSources, outerDerivedSources))
+        {
+            (NodeAst? remaining, lifted) = await LiftExistsConjunctsAsync(
+                database, query.Where.Expression, outerTableSources, outerDerivedSources, ticket, nested).ConfigureAwait(false);
+
+            if (lifted is not null)
+                query = query with { Where = remaining is null ? null : new BoundPredicate(remaining) };
+        }
+
         // No subquery to prepare: the rewrite walk would traverse every node — allocating a Task and a
         // state-machine box per node per statement execution — only to return the same references. The
         // scan mirrors the walk's own traversal of every child slot, so an expression it clears is one the
@@ -91,7 +104,7 @@ internal sealed class ExistsSubqueryPreparer
             projections |= ContainsSubqueryToPrepare(item.Expression);
 
         if (!where && !projections)
-            return (query, null);
+            return (query, null, lifted);
 
         CorrelatedPreparation preparation = new(nested, outerTableSources, outerDerivedSources);
         BoundPredicate? preparedWhere = query.Where;
@@ -121,9 +134,133 @@ internal sealed class ExistsSubqueryPreparer
         }
 
         if (ReferenceEquals(preparedWhere, query.Where) && ReferenceEquals(preparedProjections, query.Projections) && preparation.Registry is null)
-            return (query, null);
+            return (query, null, lifted);
 
-        return (query with { Where = preparedWhere, Projections = preparedProjections }, preparation.Registry);
+        return (query with { Where = preparedWhere, Projections = preparedProjections }, preparation.Registry, lifted);
+    }
+
+    /// <summary>
+    /// True when the rows of <paramref name="query"/> have a shape a semi or anti join node can read its
+    /// outer columns from: one base table, whose rows use bare names (the single-table plan), or a join,
+    /// whose rows use <c>alias.column</c> (the join plan). A query over one derived table keeps the per-row
+    /// path.
+    /// </summary>
+    private static bool CanLiftExists(
+        SelectQuery query,
+        IReadOnlyList<BoundTableSource> outerTableSources,
+        IReadOnlyList<BoundDerivedTableSource> outerDerivedSources)
+    {
+        if (!SubqueryNodeScan.Contains(query.Where!.Expression, SubqueryNodeKinds.Exists))
+            return false;
+
+        return query.Source switch
+        {
+            TableSource => outerTableSources.Count == 1 && outerDerivedSources.Count == 0,
+            JoinSource => true,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Lifts each top-level conjunct of <paramref name="where"/> that is a correlated <c>EXISTS</c> or
+    /// <c>NOT EXISTS</c> with an equality key (see <see cref="ExistsSemiJoinLift"/>). Returns the WHERE
+    /// without the lifted conjuncts (null when none is left) and the specs, or the same WHERE and null
+    /// when nothing was lifted. A conjunct under OR or NOT, an uncorrelated one and one the lift declines
+    /// stay in the WHERE for the per-row path.
+    /// </summary>
+    private async ValueTask<(NodeAst? Remaining, List<SemiJoinSpec>? Lifted)> LiftExistsConjunctsAsync(
+        DatabaseDescriptor database,
+        NodeAst where,
+        IReadOnlyList<BoundTableSource> outerTableSources,
+        IReadOnlyList<BoundDerivedTableSource> outerDerivedSources,
+        ExecuteSQLTicket ticket,
+        NestedSelectBinder nested)
+    {
+        List<NodeAst> conjuncts = [];
+        ExpressionChains.Flatten(where, NodeType.ExprAnd, conjuncts);
+
+        List<SemiJoinSpec>? lifted = null;
+        List<NodeAst> remaining = new(conjuncts.Count);
+        OuterNameScope outerScope = OuterNameScope.Of(outerTableSources, outerDerivedSources);
+
+        foreach (NodeAst conjunct in conjuncts)
+        {
+            SemiJoinSpec? spec = await TryLiftExistsAsync(
+                database, conjunct, outerScope, outerTableSources, outerDerivedSources, ticket, nested).ConfigureAwait(false);
+
+            if (spec is null)
+            {
+                remaining.Add(conjunct);
+                continue;
+            }
+
+            (lifted ??= []).Add(spec);
+        }
+
+        if (lifted is null)
+            return (where, null);
+
+        return (ExpressionChains.Combine(NodeType.ExprAnd, remaining), lifted);
+    }
+
+    private async ValueTask<SemiJoinSpec?> TryLiftExistsAsync(
+        DatabaseDescriptor database,
+        NodeAst conjunct,
+        OuterNameScope outerScope,
+        IReadOnlyList<BoundTableSource> outerTableSources,
+        IReadOnlyList<BoundDerivedTableSource> outerDerivedSources,
+        ExecuteSQLTicket ticket,
+        NestedSelectBinder nested)
+    {
+        bool negated;
+        NodeAst exists;
+
+        if (conjunct.nodeType == NodeType.ExprExistsSubquery)
+        {
+            negated = false;
+            exists = conjunct;
+        }
+        else if (conjunct is { nodeType: NodeType.ExprNot, leftAst.nodeType: NodeType.ExprExistsSubquery })
+        {
+            negated = true;
+            exists = conjunct.leftAst;
+        }
+        else
+        {
+            return null;
+        }
+
+        if (exists.leftAst is not { nodeType: NodeType.Select } select)
+            return null;
+
+        IReadOnlyList<NodeAst> outerReferenceNodes = await scopeAnalyzer
+            .FindOuterReferencesAsync(database, select, outerScope)
+            .ConfigureAwait(false);
+
+        // An uncorrelated EXISTS folds to a literal on the path below.
+        if (outerReferenceNodes.Count == 0)
+            return null;
+
+        SelectQuery innerQuery = selectQueryCreator.CreateSelectQuery(select);
+        ExistsBodyForm form = ExistsBody.Classify(innerQuery, ticket.Parameters);
+
+        if (form != ExistsBodyForm.OutputDiscarded)
+            return null;
+
+        HashSet<string> outerReferences = new(StringComparer.OrdinalIgnoreCase);
+        foreach (NodeAst node in outerReferenceNodes)
+            outerReferences.Add(node.yytext!);
+
+        CorrelatedExistsScan? scan = await TryPrepareScanAsync(
+            database,
+            innerQuery,
+            form,
+            outerReferences,
+            outerTableSources,
+            outerDerivedSources,
+            nested).ConfigureAwait(false);
+
+        return scan is null ? null : ExistsSemiJoinLift.TryBuild(scan, negated, outerReferences);
     }
 
     /// <summary>

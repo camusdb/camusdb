@@ -3,9 +3,9 @@
 
 -- query: sq-exists-correlated
 -- tags: subquery, exists, correlated, semi-join
--- reviews.customer_id has no index, so the subquery scans reviews once for each outer row. Its reads
--- are on no plan node; only the statement rows read sees them. The outer side is kept at 100 rows,
--- because at 2,000 rows this one query took most of the tier's time.
+-- reviews.customer_id has no index. The EXISTS runs as a hash semi join that reads reviews once; the
+-- per-row form it replaced scanned reviews once for each outer row. The outer side is kept at 100 rows,
+-- because at 2,000 rows the per-row form took most of the tier's time.
 SELECT COUNT(*) AS n FROM customers c WHERE c.id <= 100 AND EXISTS (SELECT 1 FROM reviews r WHERE r.customer_id = c.id AND r.stars = 1);
 
 -- query: sq-not-exists

@@ -184,6 +184,19 @@ internal sealed class QueryExecutor
                 return ExecuteQueryPlanInternal(plan);
             }
 
+            // A correlated subquery that runs for each row reads a table the entry does not fence:
+            // a write to it would leave the stored rows in place.
+            if (ticket.ExistsSubqueries is not null)
+            {
+                if (metaOut is not null)
+                {
+                    metaOut.Status = QueryCacheStatus.Bypass;
+                    metaOut.BypassReason = QueryCacheBypassReason.CorrelatedSubquery;
+                    metaOut.CacheName = hint.CacheName;
+                }
+                return ExecuteQueryPlanInternal(plan);
+            }
+
             if (database.Cache is { } cache)
                 return QueryWithCache(database, plan, hint, cache, metaOut);
 
@@ -681,7 +694,7 @@ internal sealed class QueryExecutor
 
             case SemiJoinNode semiJoinNode:
                 Trace(QueryPlanStepType.SemiJoinProbe);
-                cursor = semiJoinExecutor.ExecuteAsync(RequireInput(input), semiJoinNode, plan.Ticket);
+                cursor = semiJoinExecutor.ExecuteAsync(RequireInput(input), semiJoinNode, plan);
                 break;
 
             default:

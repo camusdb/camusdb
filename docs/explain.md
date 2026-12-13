@@ -321,9 +321,9 @@ An index with expression key parts ([expression-indexes.md](expression-indexes.m
 | `limit`                  | `LIMIT` / `OFFSET` | `<n>` or `<n> offset <m>` |
 | `project`                | Column projection after other pipeline stages | _(no detail)_ |
 | `distinct`               | `SELECT DISTINCT` | `streaming: true` (index-ordered, O(1) memory) or `hash` |
-| `semi-join`              | `IN (subquery)` rewritten to a semi-join over an indexed inner column | `outer=<col>, inner=<table>.<col>, index=<name>` |
-| `anti-join`              | `NOT IN (subquery)` over a **NOT NULL** indexed inner column | `outer=<col>, inner=<table>.<col>, index=<name>` |
-| `null-aware-anti-join`   | `NOT IN (subquery)` over a **nullable** indexed inner column (SQL three-valued semantics) | `outer=<col>, inner=<table>.<col>, index=<name>` |
+| `<method>-semi-join`     | `IN (subquery)` or `EXISTS (subquery)` run as a semi join; `<method>` is `hash` or `index` | `outer=<col>, inner=<table>.<col>` for each key, then `inner-filter=<expr>`, `residual=<expr>` and `index=<name>` when present |
+| `<method>-anti-join`     | `NOT EXISTS (subquery)`, or `NOT IN (subquery)` when neither key column can be NULL | as for the semi join |
+| `<method>-null-aware-anti-join` | `NOT IN (subquery)` with SQL three-valued semantics | as for the semi join |
 | `nested-loop-join`       | Join where no index on the right side can be used | `on=<expr>, right=<alias>` |
 | `index-nested-loop-join` | Join where the right side's join key is indexed | `on=<expr>, index=<name>, left=<col>, right=<col>` |
 | `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` (a pushed-down filter on the right table is appended as `build-filter=` when the right table is the build, or `probe-filter=` when the left side is the build) |
@@ -342,9 +342,14 @@ Several of these nodes follow rules that the tables do not show.
 - A set operation renders each operand's plan under an `operand` row; see
   [`docs/set-operations.md`](./set-operations.md#explain). A FROM-less operand reads a one-row
   `function-scan(*single_row*(), …)`.
-- Uncorrelated `IN`/`NOT IN` over an **indexed** inner column become a `semi-join` /
-  `anti-join` / `null-aware-anti-join`. When the inner column is **not** indexed, the subquery
-  is materialized instead and no join node appears.
+- A top-level `AND` conjunct that is an uncorrelated `IN`/`NOT IN`, or a correlated `EXISTS`/`NOT EXISTS`
+  with an equality key, becomes a semi or anti join that reads the inner table once. `hash` reads the
+  inner table into a hash table; `index` probes an index on the inner key for each outer row. The planner
+  chooses by cost, and `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
+  detail adds `ran=<method>`, the method the node used: `hash`, `grace-hash` (the hash table spilled),
+  `nested-loop-fallback` or `index`. A conjunct under `OR`, `NOT` or `CASE`, and a subquery that does not
+  qualify, keeps the general path: no join node appears, and the subquery is materialized or evaluated
+  for each row in a `filter`. See [query-planner.md §4e](./query-planner.md#4e-semi-and-anti-joins--semijoinnode).
 - A `distinct` row shows `streaming: true` when the input arrives in index order covering
   all (NOT NULL) DISTINCT columns; otherwise `hash`.
 - `hash-join` `build=<alias>` names the side materialised into the in-memory hash table; the
@@ -662,15 +667,32 @@ EXPLAIN SELECT * FROM robots WHERE owner_id IN (SELECT id FROM owners);
 ```
 
 ```
-stage     node        detail
-physical  semi-join   outer=owner_id, inner=owners.id, index=~pk
-physical  table-scan  table=robots
+stage     node              detail
+physical  index-semi-join   outer=owner_id, inner=owners.id, index=~pk
+physical  table-scan        table=robots
 ```
 
-Because the inner column `owners.id` is indexed, the `IN` is executed as an index-probing
-semi-join, and the subquery is not materialized. `NOT IN` produces `anti-join`
-(NOT NULL inner column) or `null-aware-anti-join` (nullable inner column). When the inner
-column is not indexed, no join node appears — the subquery is materialized.
+The `IN` runs as a semi join, and the subquery is not materialized. Here the planner probes the
+primary key of `owners` for each robot; with more robots than owners it reads `owners` once into a hash
+table and shows `hash-semi-join`. `NOT IN` produces `anti-join` when `owner_id` and `owners.id` are both
+NOT NULL, and `null-aware-anti-join` otherwise.
+
+### NOT EXISTS rewritten to an anti join
+
+```sql
+EXPLAIN SELECT email FROM app_users u
+WHERE NOT EXISTS (SELECT * FROM posts p WHERE p.user_id = u.id AND p.published = false);
+```
+
+```
+stage     node            detail
+physical  hash-anti-join  outer=u.id, inner=posts.user_id, inner-filter=p.published = false
+physical  table-scan      table=app_users
+```
+
+The key `p.user_id = u.id` makes the `NOT EXISTS` an anti join, which reads `posts` once. A conjunct of
+the body that reads only `posts` is the `inner-filter`; one that reads both tables would be the
+`residual`, tested for each pair of rows whose keys match.
 
 ---
 

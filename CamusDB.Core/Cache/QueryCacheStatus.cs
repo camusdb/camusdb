@@ -122,4 +122,13 @@ public enum QueryCacheBypassReason
     /// the outer response carries this bypass reason so the hint is visible rather than silent.
     /// </summary>
     InnerHint,
+
+    /// <summary>
+    /// The query has a correlated subquery that runs for each outer row: one under <c>OR</c>,
+    /// <c>NOT</c> or <c>CASE</c>, one in the select list, or an <c>EXISTS</c> with no equality key.
+    /// It reads a table whose row keyspace the entry does not fence, so a committed write to that
+    /// table would not evict the entry. A subquery that runs as a semi or anti join records its
+    /// table as a dependency of the entry and does not bypass.
+    /// </summary>
+    CorrelatedSubquery,
 }

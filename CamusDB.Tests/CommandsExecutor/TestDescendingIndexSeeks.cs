@@ -232,8 +232,8 @@ internal sealed class TestDescendingIndexSeeks : SharedNodeBaseTest
     }
 
     [Test, NonParallelizable]
-    [TestCase("IN", "semi-join", 4)]
-    [TestCase("NOT IN", "anti-join", 4)]
+    [TestCase("IN", "index-semi-join", 4)]
+    [TestCase("NOT IN", "index-anti-join", 4)]
     public async Task InSubquery_ProbeIntoDescendingIndex_SameRowsThroughTheIndex(string op, string node, int expected)
     {
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupJoin();

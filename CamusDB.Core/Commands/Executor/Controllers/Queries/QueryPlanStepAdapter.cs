@@ -93,7 +93,7 @@ internal static class QueryPlanStepAdapter
                     break;
 
                 case SemiJoinNode semi:
-                    shape.Append(semi.InnerIndex?.KvId);
+                    shape.Append(semi.Mode).Append(',').Append(semi.Method).Append(',').Append(semi.InnerTable.Id).Append(',').Append(semi.InnerIndex?.KvId);
                     break;
 
                 case IndexNestedLoopJoinNode indexJoin:
@@ -162,6 +162,7 @@ internal static class QueryPlanStepAdapter
                 NestedLoopJoinNode nestedLoop => nestedLoop.RangeSeek is null && nestedLoop.RightPhysicalNode is null && nestedLoop.RightSource.Table is not null,
                 HashJoinNode hash => hash.RightPhysicalNode is null && hash.BuildSource.Table is not null,
                 MergeJoinNode merge => merge.RightPhysicalNode is null && merge.RightSource.Table is not null,
+                SemiJoinNode semi => semi.Method == SemiJoinMethod.Hash,
                 _ => false,
             };
 

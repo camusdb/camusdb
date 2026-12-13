@@ -61,15 +61,14 @@ internal static class RequiredColumnAnalyzer
             }
         }
 
-        // Semi-join outer columns are stripped from WHERE by SemiJoinAnalyzer before binding,
-        // so they won't appear in ticket.Where. Add them explicitly so the scan fetches them.
+        // A lifted IN / NOT IN / EXISTS / NOT EXISTS left the WHERE, so its outer columns are not in
+        // ticket.Where. Add them so the scan decodes them; single-table rows use bare names.
         if (ticket.SemiJoinSpecs is { Count: > 0 })
         {
             foreach (SemiJoinSpec spec in ticket.SemiJoinSpecs)
             {
-                string col = spec.OuterColumn;
-                int dot = col.IndexOf('.');
-                required.Add(dot >= 0 ? col[(dot + 1)..] : col);
+                foreach (SemiJoinOuterColumn column in spec.OuterColumns)
+                    required.Add(column.Column);
             }
         }
 
@@ -148,6 +147,7 @@ internal static class RequiredColumnAnalyzer
 
         CollectJoinSources(bound.Query.Source, bound, ticket, postJoinFilter, scanFiltersByAlias, requiredByAlias);
         CollectLateralOuterColumns(bound, requiredByAlias);
+        CollectSemiJoinOuterColumns(ticket, requiredByAlias);
 
         Dictionary<string, IReadOnlySet<string>?> output = new(StringComparer.OrdinalIgnoreCase);
 
@@ -155,6 +155,25 @@ internal static class RequiredColumnAnalyzer
             output[entry.Key] = entry.Value;
 
         return output;
+    }
+
+    /// <summary>
+    /// Adds the outer columns of each lifted IN / NOT IN / EXISTS / NOT EXISTS. The conjunct left the WHERE,
+    /// so no other collector sees its names, and the semi or anti join above the join tree reads them.
+    /// </summary>
+    private static void CollectSemiJoinOuterColumns(QueryTicket ticket, Dictionary<string, HashSet<string>> requiredByAlias)
+    {
+        if (ticket.SemiJoinSpecs is not { Count: > 0 } specs)
+            return;
+
+        foreach (SemiJoinSpec spec in specs)
+        {
+            foreach (SemiJoinOuterColumn column in spec.OuterColumns)
+            {
+                if (column.Alias is not null && requiredByAlias.TryGetValue(column.Alias, out HashSet<string>? required))
+                    required.Add(column.Column);
+            }
+        }
     }
 
     /// <summary>

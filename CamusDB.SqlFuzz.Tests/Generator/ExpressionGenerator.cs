@@ -288,7 +288,7 @@ internal sealed class ExpressionGenerator
     {
         if (!profile.Allows(ExprFeature.Exists) || !scope.AllowSubqueries || scope.SubqueryDepth >= 1 || scope.Tables.Count == 0)
             return null;
-        (SelectStmt sub, _) = Subquery(scope, items: s => [new SelectItem(new LiteralExpr(FuzzValue.Of(1L)))]);
+        (SelectStmt sub, _) = Subquery(scope, items: s => [new SelectItem(new LiteralExpr(FuzzValue.Of(1L)))], equalityKey: true);
         return new ExistsExpr(sub, random.Chance(0.3));
     }
 
@@ -309,15 +309,24 @@ internal sealed class ExpressionGenerator
         });
         if (!ok)
             return null;
-        return new InSubqueryExpr(Generate(type, scope, depth + 1), sub, random.Chance(0.3));
+
+        // Half of the tested values are a bare column. The engine runs an uncorrelated IN over a bare
+        // column whose type equals the subquery's column as a semi or anti join; any other value keeps
+        // the materialized list.
+        List<ScopeColumn> outerColumns = scope.OfType(type).ToList();
+        Expr value = outerColumns.Count > 0 && random.NextBool()
+            ? Column(random.Pick(outerColumns))
+            : Generate(type, scope, depth + 1);
+        return new InSubqueryExpr(value, sub, random.Chance(0.3));
     }
 
     /// <summary>
     /// A one-table subquery with a WHERE. Its alias is unique in the statement. It may read the outer
     /// columns when the position allows correlation (<see cref="ExprScope.AllowCorrelation"/>) and
-    /// the profile allows it.
+    /// the profile allows it. With <paramref name="equalityKey"/>, half of the correlated bodies also
+    /// get an <see cref="EqualityKey"/> conjunct.
     /// </summary>
-    private (SelectStmt Query, bool Ok) Subquery(ExprScope scope, Func<ExprScope, IReadOnlyList<SelectItem>?> items)
+    private (SelectStmt Query, bool Ok) Subquery(ExprScope scope, Func<ExprScope, IReadOnlyList<SelectItem>?> items, bool equalityKey = false)
     {
         TableDef table = random.Pick(scope.Tables);
         string alias = "s" + subqueryAliasCounter++;
@@ -332,8 +341,40 @@ internal sealed class ExpressionGenerator
             return (null!, false);
 
         Expr? where = random.Chance(0.85) ? Generate(FuzzType.Bool, inner, 1) : null;
+        if (equalityKey && inner.Outer is not null && (where is null || profile.Allows(BinaryOp.And)) && random.NextBool()
+            && EqualityKey(inner, inner.Outer) is { } key)
+            where = where is null ? key : new BinaryExpr(BinaryOp.And, key, where, FuzzType.Bool);
+
         return (new SelectStmt(list, new TableRef(table.Name, alias), where), true);
     }
+
+    /// <summary>
+    /// <c>inner.c = outer.k</c> over a column of the subquery and an outer column of the same type, in
+    /// either order, or null when the two scopes share no orderable type. The engine runs a correlated
+    /// EXISTS whose WHERE has such a conjunct at its top level as a semi or anti join, with the rest of
+    /// the WHERE as an inner filter and a residual. A body without one runs once for each outer row, so
+    /// this conjunct keeps the join path under every oracle.
+    /// </summary>
+    private Expr? EqualityKey(ExprScope inner, ExprScope outer)
+    {
+        if (!profile.Allows(BinaryOp.Eq))
+            return null;
+
+        List<FuzzType> shared = inner.TypesPresent
+            .Where(t => FuzzTypes.IsOrderable(t) && profile.Allows(t) && outer.OfType(t).Any())
+            .ToList();
+        if (shared.Count == 0)
+            return null;
+
+        FuzzType type = random.Pick(shared);
+        Expr innerColumn = Column(random.Pick(inner.OfType(type).ToList()));
+        Expr outerColumn = Column(random.Pick(outer.OfType(type).ToList()));
+        return random.NextBool()
+            ? new BinaryExpr(BinaryOp.Eq, innerColumn, outerColumn, FuzzType.Bool)
+            : new BinaryExpr(BinaryOp.Eq, outerColumn, innerColumn, FuzzType.Bool);
+    }
+
+    private static ColumnExpr Column(ScopeColumn column) => new(column.Source, column.Column, column.Type);
 
     private Expr NumberExpr(FuzzType type, ExprScope scope, int depth)
     {

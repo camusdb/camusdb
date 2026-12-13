@@ -128,6 +128,9 @@ A query goes through the cache path only if it meets **all** of the following co
   client-supplied transaction id. An explicit `BEGIN … READ ONLY` carries a separate pinned
   snapshot. It is deliberately excluded and always reads live storage.
 - It is a **single-table** query. Joins are served by a separate executor and bypass the cache.
+- It has no correlated subquery that runs for each row (`correlated-subquery`). Such a subquery reads
+  a table the entry does not fence. A subquery that runs as a semi or anti join records its table as
+  a dependency of the entry, and can be cached.
 - The cache feature is enabled.
 
 All other queries read live storage. A join with a hint, or a hint in a `WHERE`-clause subquery, is
@@ -172,6 +175,8 @@ message means the statement carried no hint, exactly as an absent `cacheStatus` 
 - `oversized-result`: the result exceeded the per-entry row/byte cap, or the cache is full.
 - `dependency-limit`: there were too many dependencies to record completely, or a strict entry's
   per-row dependencies were truncated.
+- `correlated-subquery`: the query has a correlated subquery that runs for each row, under `OR`,
+  `NOT` or `CASE`, in the select list, or an `EXISTS` with no equality key.
 
 Other reason strings exist in the envelope schema but are not produced by the current code.
 

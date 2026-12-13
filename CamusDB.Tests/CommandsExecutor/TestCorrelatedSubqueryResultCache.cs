@@ -107,12 +107,29 @@ internal sealed class TestCorrelatedSubqueryResultCache : BaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
 
+        // Under OR the body stays on the per-row path. As a conjunct of its own it runs as an anti join,
+        // which the next test covers.
         (string rows, int runs, int hits) = await Counted(database, executor, dbname,
-            $"SELECT a0.id, COUNT(*) {Joined} WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a0.k) GROUP BY a0.id");
+            $"SELECT a0.id, COUNT(*) {Joined} WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a0.k) OR a2.id < 0 GROUP BY a0.id");
 
         Assert.That(rows, Is.EqualTo("3|6 ; 4|6 ; 6|6"));
         Assert.That(runs, Is.EqualTo(4), "one run for each of the values 1, 2, 3 and NULL");
         Assert.That(hits, Is.EqualTo(32), "the other 32 joined rows reuse a kept answer");
+    }
+
+    [Test]
+    public async Task NotExists_WithAnEqualityKey_UnderAJoin_RunsAsAnAntiJoin()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
+
+        // A conjunct with the key b.k = a0.k leaves the WHERE as an anti join above the join, which reads
+        // b once, so no body runs for any row.
+        (string rows, int runs, int hits) = await Counted(database, executor, dbname,
+            $"SELECT a0.id, COUNT(*) {Joined} WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a0.k) GROUP BY a0.id");
+
+        Assert.That(rows, Is.EqualTo("3|6 ; 4|6 ; 6|6"));
+        Assert.That(runs, Is.EqualTo(0));
+        Assert.That(hits, Is.EqualTo(0));
     }
 
     [Test]
@@ -198,9 +215,10 @@ internal sealed class TestCorrelatedSubqueryResultCache : BaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
 
-        // b.id is the key, so each run is one seek, and the fast form keeps no answer.
+        // b.id is the key, so each run is one seek, and the fast form keeps no answer. Under OR the body
+        // stays on the per-row path; as a conjunct of its own it would run as a semi join.
         (string rows, int runs, int hits) = await Counted(database, executor, dbname,
-            $"SELECT a0.id, COUNT(*) {Joined} WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a0.k) GROUP BY a0.id");
+            $"SELECT a0.id, COUNT(*) {Joined} WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a0.k) OR a2.id < 0 GROUP BY a0.id");
 
         Assert.That(rows, Is.EqualTo("1|6 ; 2|6 ; 3|6 ; 4|6"));
         Assert.That(runs, Is.EqualTo(36));

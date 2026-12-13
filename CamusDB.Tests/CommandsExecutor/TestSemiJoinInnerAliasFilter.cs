@@ -88,9 +88,14 @@ internal sealed class TestSemiJoinInnerAliasFilter : BaseTest
         // Inner rows 2, 3 and 4 pass the filter, with the values NULL, 30 and 30. Only the outer row
         // with c3 = 30 matches.
         const string sql = "SELECT a0.c0 FROM t0 AS a0 WHERE a0.c3 IN (SELECT s.c1 FROM t1 AS s WHERE s.c0 <> 1)";
+        const string forced = "SELECT a0.c0 FROM t0 AS a0 WHERE a0.c3 IN (SELECT s.c1 FROM t1 AS s@{FORCE_INDEX=t1_c1} WHERE s.c0 <> 1)";
 
-        Assert.That(await Plan(f.Db, sql), Does.Contain("semi-join").And.Contain("t1_c1"));
+        Assert.That(await Plan(f.Db, sql), Does.Contain("semi-join"));
         Assert.That(await f.Db.Rows(sql), Is.EqualTo(Keys(3)));
+
+        // The hint forces the probe of the non-unique index, whatever the cost model chose above.
+        Assert.That(await Plan(f.Db, forced), Does.Contain("index-semi-join").And.Contain("t1_c1"));
+        Assert.That(await f.Db.Rows(forced), Is.EqualTo(Keys(3)));
     }
 
     [Test]

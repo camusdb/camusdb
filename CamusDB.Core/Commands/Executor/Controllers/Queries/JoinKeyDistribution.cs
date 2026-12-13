@@ -205,4 +205,99 @@ internal sealed class JoinKeyDistribution
 
         return Math.Clamp(sum + residual, 0.0, 1.0);
     }
+
+    /// <summary>The residual share at or below which a list of heavy values holds every value of its column.</summary>
+    private const double CompleteListResidual = 1e-9;
+
+    /// <summary>
+    /// The share of the rows of the <paramref name="outer"/> column whose value the <paramref name="inner"/>
+    /// column holds: the selectivity of a semi join, from the heavy values of both sides, in the style of
+    /// the PostgreSQL semi-join estimate over most-common-value lists.
+    ///
+    /// <para>An outer heavy value that the inner list holds has a partner. Under an inner filter that keeps
+    /// a share <paramref name="innerKeep"/> of the inner rows, it keeps one when at least one of its inner
+    /// rows passes: <c>1 − (1 − keep)^rows</c>. When the inner list holds every inner value (no residual),
+    /// an outer heavy value missing from it has no partner. The other outer rows match in the ratio of the
+    /// inner distinct values left to the outer distinct values left, at most 1: the containment rule of
+    /// the plain distinct-count estimate.</para>
+    ///
+    /// <para>The fractions describe whole columns, as in <see cref="JoinSelectivity"/>. Returns null when a
+    /// side has no heavy value, or when the heavy values of the two sides have different types; the caller
+    /// then keeps the plain distinct-count rule.</para>
+    /// </summary>
+    /// <param name="outer">The distribution of the outer key column.</param>
+    /// <param name="outerDistinct">The distinct count of the outer key column.</param>
+    /// <param name="inner">The distribution of the inner key column, before the inner filter.</param>
+    /// <param name="innerDistinctKept">The distinct inner keys the rows that pass the inner filter hold.</param>
+    /// <param name="innerRows">The rows of the inner table.</param>
+    /// <param name="innerKeep">The share of the inner rows that pass the inner filter; 1 without one.</param>
+    public static double? SemiJoinMatchShare(
+        JoinKeyDistribution outer,
+        double outerDistinct,
+        JoinKeyDistribution inner,
+        double innerDistinctKept,
+        double innerRows,
+        double innerKeep)
+    {
+        IReadOnlyList<HeavyValue> heavyOuter = outer.HeavyValues;
+        IReadOnlyList<HeavyValue> heavyInner = inner.HeavyValues;
+
+        if (heavyOuter.Count == 0 || heavyInner.Count == 0 || heavyOuter[0].Value.Type != heavyInner[0].Value.Type)
+            return null;
+
+        bool innerComplete = inner.ResidualFraction <= CompleteListResidual;
+
+        // The outer share with a partner, the outer share and values the lists decide (a partner or
+        // none), and the inner values that partner a decided outer value.
+        double matched = 0.0;
+        double decidedShare = 0.0;
+        double decidedValues = 0.0;
+        double innerValuesUsed = 0.0;
+
+        int i = 0;
+        int j = 0;
+
+        while (i < heavyOuter.Count)
+        {
+            int order = j == heavyInner.Count ? -1 : heavyOuter[i].Value.CompareTo(heavyInner[j].Value);
+
+            if (order > 0)
+            {
+                j++;
+                continue;
+            }
+
+            if (order == 0)
+            {
+                double keep = KeepChance(heavyInner[j].Fraction * innerRows, innerKeep);
+                matched += heavyOuter[i].Fraction * keep;
+                decidedShare += heavyOuter[i].Fraction;
+                decidedValues++;
+                innerValuesUsed += keep;
+                i++;
+                j++;
+                continue;
+            }
+
+            if (innerComplete)
+            {
+                decidedShare += heavyOuter[i].Fraction;
+                decidedValues++;
+            }
+
+            i++;
+        }
+
+        double restShare = Math.Max(0.0, 1.0 - decidedShare);
+        double restOuterDistinct = Math.Max(1.0, outerDistinct - decidedValues);
+        double restInnerDistinct = Math.Max(0.0, innerDistinctKept - innerValuesUsed);
+
+        return Math.Clamp(matched + restShare * Math.Min(1.0, restInnerDistinct / restOuterDistinct), 0.0, 1.0);
+    }
+
+    /// <summary>The chance that at least one of <paramref name="rows"/> rows passes a filter that keeps a share <paramref name="keep"/>.</summary>
+    private static double KeepChance(double rows, double keep) =>
+        keep >= 1.0 ? 1.0
+        : keep <= 0.0 ? 0.0
+        : 1.0 - Math.Pow(1.0 - keep, Math.Max(1.0, rows));
 }

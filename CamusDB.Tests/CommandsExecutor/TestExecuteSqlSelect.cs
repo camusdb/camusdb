@@ -3112,6 +3112,28 @@ public class TestExecuteSqlSelect : SharedNodeBaseTest
 
         Assert.IsTrue(rows.Count > 0, "EXPLAIN must return at least one row");
 
+        // The key p.user_id = u.id makes the NOT EXISTS an anti join; its label shows the key and the
+        // filter of the inner rows.
+        bool rendersAntiJoin = rows
+            .Select(r => string.Join(" ", r.Row.Values.Where(v => v.Type == ColumnType.String).Select(v => v.StrValue)))
+            .Any(line => line.Contains("anti-join")
+                && line.Contains("outer=u.id, inner=posts.user_id")
+                && line.Contains("inner-filter=p.published = false"));
+
+        Assert.IsTrue(rendersAntiJoin, "EXPLAIN must render the correlated NOT EXISTS as an anti join with its key and filter");
+    }
+
+    [Test]
+    public async Task TestExplainNotExistsWithoutAnEqualityKey()
+    {
+        AppUsersPostsFixture fixture = await SetupAppUsersAndPosts();
+
+        // With no equality key the body runs for each row, and the filter shows the predicate.
+        List<QueryResultRow> rows = await ExecuteJoinSelect(
+            fixture,
+            "EXPLAIN SELECT email FROM app_users u "
+            + "WHERE NOT EXISTS (SELECT * FROM posts p WHERE p.user_id > u.id AND p.published = false)");
+
         bool rendersNegatedExists = rows.Any(r => r.Row.Values.Any(v =>
             v.Type == ColumnType.String && v.StrValue is not null && v.StrValue.Contains("NOT EXISTS (SELECT ...)")));
 

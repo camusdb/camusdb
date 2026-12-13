@@ -78,7 +78,7 @@ statistics. Several optimizations reduce the rows a plan reads and the work it d
 - Predicate, projection, and limit pushdown.
 - Index-based sort elision.
 - Join-order heuristics.
-- Semi-join and anti-join rewrites of indexed `IN` / `NOT IN` subqueries.
+- Semi-join and anti-join rewrites of `IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` subqueries, by hash or index lookup.
 
 `EXPLAIN` exposes the resulting plan. Full reference: [query-planner.md](query-planner.md)
 and [explain.md](explain.md).

@@ -42,8 +42,9 @@ internal sealed class TestAntiJoinNullOuterValue : BaseTest
 
     /// <summary>
     /// Outer rows 1 and 3 have a NULL <c>v</c>. <c>i.n</c> is NOT NULL and has an index, and <c>i.id</c> is
-    /// the primary key, so a NOT IN over either column is a plain anti-join, one through a non-unique
-    /// probe and one through a unique probe. <c>i.flag</c> is outside the select list, so a filter on
+    /// the primary key, so a NOT IN over either column is a null-aware anti-join that knows the inner
+    /// column holds no NULL. Forced to its index, one runs through a non-unique probe and one through a
+    /// unique probe. <c>i.flag</c> is outside the select list, so a filter on
     /// it needs a column that the emptiness check must decode. The rows go in one at a time, so the
     /// scan reads the row with <c>id = 1</c> first.
     /// </summary>
@@ -74,23 +75,46 @@ internal sealed class TestAntiJoinNullOuterValue : BaseTest
     private static List<string> Keys(params long[] keys) =>
         SqlFuzzValues.Multiset(keys.Select(k => (IReadOnlyList<ColumnValue>)new[] { new ColumnValue(ColumnType.Integer64, k) }));
 
-    private static async Task AssertIsAPlainAntiJoin(SqlFuzzReplay db, string sql)
+    /// <summary>
+    /// The plan runs <paramref name="sql"/> as a null-aware anti-join, the kind NOT IN takes over a
+    /// nullable outer column; <paramref name="method"/> names the method when the case fixes it.
+    /// </summary>
+    private static async Task AssertIsANullAwareAntiJoin(SqlFuzzReplay db, string sql, string? method = null)
     {
         SqlFuzzRows rows = await db.Query("EXPLAIN " + sql);
         string plan = string.Join("\n", rows.Rows.Select(r => string.Join(" ", r.Select(v => v.StrValue ?? ""))));
 
-        Assert.That(plan, Does.Contain("anti-join").And.Not.Contain("null-aware"), sql);
+        Assert.That(plan, Does.Contain(method is null ? "null-aware-anti-join" : $"{method}-null-aware-anti-join"), sql);
     }
 
-    /// <summary>The statement, on the anti-join path, with the expected rows and the general path as the reference.</summary>
+    /// <summary>
+    /// The statement with the expected rows and the general path as the reference, once by the method the
+    /// planner chooses and once through the index probe that <c>@{FORCE_INDEX=...}</c> forces. The
+    /// probe answers a NULL outer value with its own read of the inner side, so both methods need the case.
+    /// </summary>
     private static async Task AssertNotIn(SqlFuzzReplay db, string predicate, long[] expected)
+    {
+        await AssertNotInOnce(db, predicate, expected, method: null);
+        await AssertNotInOnce(db, ForceIndex(predicate), expected, method: "index");
+    }
+
+    private static async Task AssertNotInOnce(SqlFuzzReplay db, string predicate, long[] expected, string? method)
     {
         string optimized = $"SELECT o.id AS k FROM o WHERE ({predicate})";
         string reference = $"SELECT o.id AS k, (CASE WHEN ({predicate}) THEN 1 ELSE 0 END) AS norec_flag FROM o";
 
-        await AssertIsAPlainAntiJoin(db, optimized);
+        await AssertIsANullAwareAntiJoin(db, optimized, method);
         Assert.That(await db.Rows(optimized), Is.EqualTo(Keys(expected)), optimized);
         await db.AssertNoRecRows(optimized, reference);
+    }
+
+    /// <summary>The predicate with a hint that forces the index of the selected inner column.</summary>
+    private static string ForceIndex(string predicate)
+    {
+        string index = predicate.Contains("FROM none ") ? "none_n" : predicate.Contains("SELECT s.id ") ? "pk" : "i_n";
+        string table = predicate.Contains("FROM none ") ? "none" : "i";
+
+        return predicate.Replace($"FROM {table} AS s", $"FROM {table} AS s@{{FORCE_INDEX={index}}}");
     }
 
     // ── The filter decides, not the table ────────────────────────────────────────────────────────
@@ -154,7 +178,7 @@ internal sealed class TestAntiJoinNullOuterValue : BaseTest
         Fixture f = await SetupAsync();
         const string sql = "SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM i AS s WHERE s.flag = 7)";
 
-        await AssertIsAPlainAntiJoin(f.Db, sql);
+        await AssertIsANullAwareAntiJoin(f.Db, sql);
         Assert.That(await f.Db.Rows(sql), Is.EqualTo(Keys(1, 2, 3, 4)), "the filter removes every committed row");
 
         KvTransaction tx = await f.Database.Transactions.BeginAsync();
@@ -176,7 +200,7 @@ internal sealed class TestAntiJoinNullOuterValue : BaseTest
         Fixture f = await SetupAsync();
         const string sql = "SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM i AS s WHERE 1 / s.flag = 1)";
 
-        await AssertIsAPlainAntiJoin(f.Db, sql);
+        await AssertIsANullAwareAntiJoin(f.Db, sql);
 
         // The scan reads flag = 0 first, so the filter divides by zero.
         CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(() => f.Db.Rows(sql))!;
@@ -194,16 +218,25 @@ internal sealed class TestAntiJoinNullOuterValue : BaseTest
         await f.Db.Write("INSERT INTO nu (id, n) VALUES (1, 10)");
         await f.Db.Write("INSERT INTO nu (id, n) VALUES (2, NULL)");
 
-        const string keepsTheNull = "SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s)";
-        const string removesTheNull = "SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s WHERE s.id = 1)";
-        const string removesEveryRow = "SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s WHERE FALSE)";
+        // Each statement runs by the planner's method and forced to the index, where the probe must look for
+        // the NULL inner value itself.
+        foreach (string hint in new[] { "", "@{FORCE_INDEX=nu_n}" })
+        {
+            string keepsTheNull = $"SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s{hint})";
+            string removesTheNull = $"SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s{hint} WHERE s.id = 1)";
+            string removesEveryRow = $"SELECT o.id AS k FROM o WHERE o.v NOT IN (SELECT s.n FROM nu AS s{hint} WHERE FALSE)";
 
-        SqlFuzzRows plan = await f.Db.Query("EXPLAIN " + removesEveryRow);
-        Assert.That(string.Join("\n", plan.Rows.Select(r => string.Join(" ", r.Select(v => v.StrValue ?? "")))), Does.Contain("null-aware-anti-join"));
+            foreach (string sql in new[] { keepsTheNull, removesTheNull, removesEveryRow })
+            {
+                SqlFuzzRows plan = await f.Db.Query("EXPLAIN " + sql);
+                string text = string.Join("\n", plan.Rows.Select(r => string.Join(" ", r.Select(v => v.StrValue ?? ""))));
+                Assert.That(text, Does.Contain(hint.Length > 0 ? "index-null-aware-anti-join" : "null-aware-anti-join"), sql);
+            }
 
-        Assert.That(await f.Db.Rows(keepsTheNull), Is.Empty);
-        Assert.That(await f.Db.Rows(removesTheNull), Is.EqualTo(Keys(4)));
-        Assert.That(await f.Db.Rows(removesEveryRow), Is.EqualTo(Keys(1, 2, 3, 4)));
+            Assert.That(await f.Db.Rows(keepsTheNull), Is.Empty, keepsTheNull);
+            Assert.That(await f.Db.Rows(removesTheNull), Is.EqualTo(Keys(4)), removesTheNull);
+            Assert.That(await f.Db.Rows(removesEveryRow), Is.EqualTo(Keys(1, 2, 3, 4)), removesEveryRow);
+        }
     }
 
     // ── The two statements the fuzzer found ──────────────────────────────────────────────────────

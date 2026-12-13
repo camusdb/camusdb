@@ -276,7 +276,9 @@ Binding has six steps, in this order.
    in `GROUP BY`.
 6. **Validate JOIN `ON` predicates** — column references must resolve to the joined sources.
 
-**Stage 3b — Correlated subquery preparation (`ExistsSubqueryPreparer`).** Walks the `WHERE` and the
+**Stage 3b — Correlated subquery preparation (`ExistsSubqueryPreparer`).** First lifts each top-level
+`WHERE` conjunct that is a correlated `EXISTS` or `NOT EXISTS` with an equality key into a semi or
+anti join spec (§4e). Then walks the `WHERE` and the
 select list for `EXISTS(...)` nodes and correlated scalar, `IN`, `NOT IN` and quantified subqueries,
 at any depth. It registers each correlated subquery in an `ExistsSubqueryRegistry` threaded into `QueryTicket`.
 Each one becomes a new node with a hidden name. This means that the parsed tree is not changed.
@@ -372,7 +374,7 @@ All extend `PhysicalPlanNode` (`Models/Plans/PhysicalPlanNode.cs`): a single `In
 | `SortNode` | `SortBy` | In-memory N-key sort |
 | `ProjectNode` | `ReduceToProjections` | Column projection / aliasing |
 | `DistinctNode` | `Distinct` | Duplicate elimination over projection tuples (hash, or `IsStreaming` adjacent-row dedup) |
-| `SemiJoinNode` | `SemiJoinProbe` | Index-probing semi / anti / null-aware-anti join from an `IN`/`NOT IN` rewrite |
+| `SemiJoinNode` | `SemiJoinProbe` | Semi / anti / null-aware-anti join of a lifted `IN`, `NOT IN`, `EXISTS` or `NOT EXISTS`, by hash or index lookup (§4e) |
 | `IndexInListScanNode` | `InListScanFromIndex` | One index seek per value for `x IN (v1, v2, …)`, unioned and row-id-deduped |
 | `GinIndexScanNode` | `GinScanFromIndex` | Entry scans of a GIN index for a jsonb predicate; candidate rows checked by the filter (§4c′) |
 | `LimitNode` | `Limit` | LIMIT / OFFSET |
@@ -662,8 +664,8 @@ true, and it works in the steps below.
      index key all treat two types as unequal, but the evaluator compares `int64` with `numeric`
      exactly and with `float64` by value. `JoinEquiJoinAnalyzer` therefore does not take a mixed pair
      (`a.n = b.p` with `int64` and `numeric`) as a key. The conjunct remains in `ON`, and the nested
-     loop evaluates it. The semi-join rewrite of `x IN (SELECT …)` applies the same rule to its index
-     probe.
+     loop evaluates it. The semi and anti join rewrites of `IN` and `EXISTS` apply the same rule to their
+     keys (§4e).
    - The rule trusts declared types. This means that each cell of a key column must have the declared
      type of its column. Storage enforces this for a base-table column. A derived-table column might not
      have it: `COALESCE(p, 0)` is declared `numeric` but gives an `int64` zero for a NULL `p`. For this
@@ -674,6 +676,114 @@ true, and it works in the steps below.
      join with the operands swapped. A `CROSS JOIN` becomes the comma form (or an inner join on the
      literal `TRUE` when mixed with `ON` joins). See [`docs/joins.md`](./joins.md).
 4. Same Phase-C passes as the single-table planner.
+
+### 4e. Semi and anti joins — `SemiJoinNode`
+
+**Files:** `SemiJoinAnalyzer.cs`, `ExistsSemiJoinLift.cs`, `SemiJoinSpec.cs`, `SemiJoinMode.cs`,
+`SemiJoinMethodChooser.cs`, `SemiJoinExecutor.cs`, `Models/Plans/SemiJoinNode.cs`.
+
+A top-level `AND` conjunct of a `SELECT`'s `WHERE` of the form `x IN (SELECT …)`, `x NOT IN (SELECT …)`,
+`EXISTS (SELECT …)` or `NOT EXISTS (SELECT …)` can leave the `WHERE` as a `SemiJoinSpec` and run as a
+`SemiJoinNode` above the outer plan. The node reads the inner table once. The general path materializes
+an uncorrelated subquery into a value list, and reads the inner table of a correlated `EXISTS` once for
+each outer row. A conjunct under `OR`, `NOT` or `CASE` keeps the general path.
+
+**Kinds and NULL rules (`SemiJoinMode`).** The inner rows are the rows that pass the inner filter.
+
+| Kind | Comes from | Keeps an outer row with a non-NULL key when | Outer row with a NULL key | Inner row with a NULL key |
+|------|------------|---------------------------------------------|---------------------------|---------------------------|
+| `Semi` | `IN`, `EXISTS` | an inner row has the same key and the residual is TRUE | dropped | matches nothing |
+| `Anti` | `NOT EXISTS`; `NOT IN` when no key can be NULL | no inner row has the same key with a TRUE residual | kept | matches nothing |
+| `NullAwareAnti` | `NOT IN` | no inner row has the same key | kept only when there is no inner row | the result is empty |
+
+`NOT IN` is `Anti` only for a single-table outer query whose outer column and inner column are both
+NOT NULL. In a join a NOT NULL column can hold the NULL of a row that a `LEFT JOIN` padded, so a join
+outer gets `NullAwareAnti`. `InnerKeyNotNull` lets `NullAwareAnti` skip the search for a NULL inner key.
+
+**`IN` and `NOT IN` (`SemiJoinAnalyzer`, before `SubqueryRewriter`).** The left side is a bare column.
+The subquery has one table, one bare column in its select list, no `GROUP BY`, `HAVING`, `LIMIT` or
+`OFFSET`, no subquery in its `WHERE`, no volatile function in its `WHERE`, and names only its own
+columns. The outer and inner columns have the same declared type: keys compare as hash keys, and `IN`
+compares an `int64` with a `float64` by value, which only the materialized list does. The outer query is
+one base table or a join tree; the outer column resolves before the bind, by its alias, or as a bare
+name by the one table leaf that has it. A bare name is declined when a derived-table leaf may have it.
+The names of a derived table are read from the statement as a superset of the names the bind gives:
+its column-alias list, the output names of its select list, and for a `*` every column of its `FROM`.
+The bind never sees the extracted predicate, so it cannot report a name that two sources have. A
+qualified name and its bare form get the same plan. A view is a derived table at this point, because
+`ViewExpander` runs on the parsed tree first.
+
+**`EXISTS` and `NOT EXISTS` (`ExistsSemiJoinLift`, called by `ExistsSubqueryPreparer.PrepareAsync`
+before its walk).** The body is correlated, its form is `OutputDiscarded` (its select list is not
+evaluated), and it prepares in the fast form `CorrelatedExistsScan`: one table, only `FROM` and `WHERE`
+matter, no subquery in the `WHERE`. Its `WHERE` splits into three parts:
+
+- **keys:** `inner.c = outer.k`, both sides bare columns of the same declared type;
+- **inner filter:** the conjuncts that read only the inner table and parameters;
+- **residual:** the conjuncts that read the outer row, tested for each pair whose keys match. A key
+  candidate whose types differ stays here, where it compares by the rule of `=`.
+
+The lift is declined when there is no key, when an outer name reaches a derived table of the outer
+query, and when the `WHERE` holds a volatile function: the per-row form evaluates it again for each pair
+of rows. The outer query is one base table or a join. `UPDATE` and `DELETE` do not use the bind
+pipeline and keep their own subquery paths.
+
+**Placement.** In a single-table plan the nodes sit above the scan and its `FilterNode`, below grouping,
+sorting and the limit; the outer rows are keyed by bare names. In a join plan, `JoinQueryPlanner`
+puts them above the join tree, outside the join-order search; the outer rows are keyed `alias.column`.
+`QueryJoinExecutor.ExecuteJoinPlan` runs the post-join filter below them, so a row the filter drops is
+never probed. A plan with a semi or anti join pushes no `LIMIT` into its scan. The specs are rebuilt
+from the ticket on each execution, so the plan caches keep only the scan decision and the join order.
+The inner table is a schema dependency of the plan.
+
+**Method (`SemiJoinMethodChooser`, after `CostEstimator.AnnotatePlan`).** With no single-column index on
+the inner key, the node is a hash join. With one, it compares two costs: a hash join reads the inner
+table once and holds its keys in memory; an index lookup probes the index once for each estimated outer
+row. A probe that must read rows (a filter or a residual needs them, or the key type is not one the
+index can answer from its entry) reads the rows of its key until one passes the filter: with `r` rows
+for each key and a share `p` of rows that pass, `(1 − (1 − p)^r) / p` rows, from one row with no filter
+to `r` rows under a filter that passes almost nothing. Without a row count for the inner table, a node
+with an index keeps the index lookup. `@{FORCE_INDEX=…}` on the inner table of the subquery forces the
+index lookup; a hint that names another index keeps the general path.
+
+The row estimate uses the containment rule when both key columns have a distinct count: `Semi` keeps
+`min(1, ndv(inner) / ndv(outer))` of the outer rows, and `Anti` keeps the rest. `ndv(inner)` counts the
+keys of the rows the inner filter keeps (`CostEstimator.ExpectedDistinctKeys`), so a selective filter
+leaves few keys. When both key columns also have most common values (`ColumnHistogram.TopValues`), the
+share comes from the two lists (`JoinKeyDistribution.SemiJoinMatchShare`), as PostgreSQL estimates a semi
+join. An outer common value that the inner list holds has a partner. Under an inner filter it keeps one
+when at least one of its inner rows passes. When the inner list holds every inner value, an outer common
+value missing from it has no partner. The other outer rows use the containment rule over the distinct
+values left on each side. A skewed outer key then counts by its own share: an outer value that holds 90 %
+of the rows is matched or not as a whole. Without distinct counts `Semi` uses the fixed filter
+selectivity. Above a join that the join-order search costed, the outer row count is the search's
+estimate of that join.
+
+**Execution (`SemiJoinExecutor`).** Every method keeps the order of the outer rows.
+
+- **Hash:** one scan of the inner table, with its row-range lock, builds a `JoinHashTable` of the
+  distinct keys (of the full rows when there is a residual), then the outer rows stream through it.
+  `NullAwareAnti` stops at the first NULL inner key and emits nothing.
+- **Over the memory limit** (`SpillEffectiveThreshold` rows or `SpillThresholdBytes`, checked before
+  each add): with spilling on, the grace form partitions both sides into spill files, keeps a one-byte
+  route per outer row so rows come out in their order, repartitions a partition that is still too big
+  (two levels), and then runs a nested loop over that partition. With spilling off, past
+  `HashJoinMaxBuildRows` or `HashJoinMaxBuildBytes`, it uses the index lookup when an index exists, and
+  a nested loop over the inner table otherwise.
+- **Index lookup:** a unique index through a point lookup, a non-unique index through an equality scan
+  with its equality lock. A NULL outer key is not probed; its answer follows the table above. Without a
+  filter or a residual, a probe answers from the index alone, as a covering read does: the lookup for a
+  unique index, the decoded key of the first entry for a non-unique one. A non-unique probe does this
+  only for a key type whose index key decodes to an equal value under `=`
+  (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key encoding today). Otherwise
+  it reads the rows of the key, resolving only the out-of-line cells of the columns it decodes.
+
+`EXPLAIN` names the method and the kind, such as `hash-anti-join`, `index-semi-join` or
+`hash-null-aware-anti-join`, with `outer=`, `inner=`, `inner-filter=`, `residual=` and `index=`.
+`EXPLAIN (ANALYZE)` adds `ran=` with the method the node used (`hash`, `grace-hash`,
+`nested-loop-fallback`, `index`), and counts inner entries and scanned rows as `kv_scan_entries`, probes
+as `kv_lookups`, and inner rows read from storage as `rows_read`. Those rows also count in the statement's
+`rows_read` in `SHOW SLOW QUERIES`.
 
 ## Stage 5 — Execution
 
@@ -705,8 +815,9 @@ true, and it works in the steps below.
 
 ### 5b. Join — `QueryJoinExecutor`
 
-**File:** `Controllers/Queries/QueryJoinExecutor.cs`. `ExecuteJoinQuery` drives `ExecuteJoinTree(Root)`,
-applies the `PostJoinFilter`, then hands the cursor to `QueryPostScanPipeline.Apply`.
+**File:** `Controllers/Queries/QueryJoinExecutor.cs`. `ExecuteJoinQuery` drives `ExecuteJoinTree` over the join tree,
+applies the `PostJoinFilter`, runs the semi and anti join nodes above the tree (§4e), then hands the
+cursor to `QueryPostScanPipeline.Apply`.
 `ExecuteJoinTree` dispatches on the node type.
 
 - `TableScanNode` → full scan with per-alias inline filter.
@@ -782,7 +893,8 @@ a stable vocabulary that is reused across the codebase.
 
 ```
 table-scan, index-lookup, index-range-scan, index-in-list, filter, having-filter, aggregate, sort,
-limit, project, distinct, semi-join, anti-join, null-aware-anti-join, nested-loop-join,
+limit, project, distinct, hash-semi-join, hash-anti-join, hash-null-aware-anti-join,
+index-semi-join, index-anti-join, index-null-aware-anti-join, nested-loop-join,
 index-nested-loop-join, hash-join, merge-join, derived-table-scan, function-scan
 ```
 
@@ -971,7 +1083,7 @@ is used for that choice. This means that the optimizer is strictly additive.
 | **Cost-based scan veto** | `CostEstimator.ShouldPreferFullScan` | Always-on: replace a predicate-driven index range scan with a full table scan when it would touch too much of the table. Selectivity is histogram → min/max → fixed-constant. |
 | **Cost-based access-path selection** | `IndexScanSelector.EnumerateViableSteps` + `QueryPlanner.PickCheapestIndexOrFullScan` | Flag `cost_based_access_path_enabled`: enumerate *all* viable indexes for the predicate plus the full-scan baseline, cost each, pick the cheapest — subsuming the rule-scored "first viable index" pick and the veto above. |
 | **Cost-based join-order enumeration** | `JoinEnumerator` (System-R DP) over `JoinGraph` | Flag `cost_based_join_order_enabled`: bottom-up dynamic program over table subsets that memoizes the cheapest left-deep sub-plan, replacing the scan-selectivity heuristic. Tables connect through `ON` and `WHERE` conjuncts, a step pays for its intermediate input, and each table set has one row estimate. The search visits only the table sets an order can reach, stops at a step budget and then takes a greedy order. Above 30 tables the heuristic (with its cross-product repair) is used, and a tree with an outer join is planned in its declared order under both. |
-| **Semi-/anti-join rewrite** | `SemiJoinAnalyzer` + `SemiJoinExecutor` | Rewrite eligible uncorrelated `IN`/`NOT IN` into an index-probing semi/anti/null-aware-anti join if the inner column is indexed. Otherwise the subquery is materialized. The inner `WHERE` is evaluated per probe in the name scope of the subquery. This means that it can qualify a column with the inner alias. If that scope cannot resolve a name, the predicate goes to the materialization path, which returns the error. |
+| **Semi-/anti-join rewrite** | `SemiJoinAnalyzer` + `ExistsSemiJoinLift` + `SemiJoinExecutor` | Lift eligible uncorrelated `IN`/`NOT IN` and correlated `EXISTS`/`NOT EXISTS` conjuncts into semi / anti / null-aware-anti joins that read the inner table once, by hash, spilled hash or index lookup chosen by cost (§4e). The inner `WHERE` is evaluated in the name scope of the subquery, so it can qualify a column with the inner alias. A name that scope cannot resolve keeps the general path, which returns the error. |
 | **DISTINCT streaming** | `QueryDistincter` + `IndexScanSelector` | When the `DISTINCT` columns form an index set-prefix and are all NOT NULL, and the index contains all rows (any non-unique index, or a unique index whose key columns are *all* NOT NULL), scan in index order and dedup by comparing adjacent rows (O(1) memory). A hash set is not needed. The same condition gates streaming `GROUP BY`. |
 | **Value-list `IN` → index seeks** | `PredicateAnalyzer` + `QueryPlanner` + `IndexInListScanNode` | Turn `x IN (v1, v2, …)` on an indexed column into one index seek per value (point lookup for a unique index, equality range for a non-unique one), unioned and row-id-deduped. This replaces a full scan + residual membership filter. Cost-gated, and cost-compared against a competing range scan. A selective unique `IN` therefore wins. When the column is unindexed or the list is too large, a residual filter is used. |
 | **UPDATE/DELETE locate partial decode** | `RowUpdater` / `RowDeleter` + `RequiredColumnAnalyzer.ComputeForLocate` | The row-locating scan for `UPDATE`/`DELETE` decodes only the columns the `WHERE` (and SET expressions) reference. The write phase does one full decode per matched row to re-encode it and maintain indexes. |
@@ -1722,7 +1834,7 @@ These are the meaningful missing pieces and where new work fits.
 | **Cost-based join-order enumeration** | **Done** | `cost_based_join_order_enabled`: System-R DP over the reachable table subsets (`JoinEnumerator`) of the conjunct graph (`JoinGraph`), up to 30 tables and a budget of 2,000,000 costed steps with a greedy order past it, inner-joins-only, falls back to the heuristic with its cross-product repair. On by default; off → heuristic. |
 | **Plan cache** | **Done (opt-in)** | `plan_cache_enabled`: per-process LRU cache of the access-path and join-order decision, keyed by `QueryShapeId`. Off by default. |
 | **Interesting orders in the join DP** | **Missing** | The DP costs by scan/join cost only; it does not keep a costlier sub-plan that supplies an ordering/distribution a parent needs (would avoid a later sort/exchange). |
-| **Semi-/anti-join rewrite** | **Done** | Eligible uncorrelated `IN`/`NOT IN` over an **indexed** inner column rewrite to semi / anti / null-aware-anti join (`SemiJoinAnalyzer`/`SemiJoinExecutor`); non-indexed falls back to materialization. Three-valued `NOT IN` semantics preserved. |
+| **Semi-/anti-join rewrite** | **Done** | Eligible uncorrelated `IN`/`NOT IN` and correlated `EXISTS`/`NOT EXISTS` with an equality key run as semi / anti / null-aware-anti joins, with or without an index, in single-table and join queries, by hash, spilled hash or index lookup (§4e). Three-valued `NOT IN` semantics preserved. |
 | **DISTINCT streaming** | **Done** | `SELECT DISTINCT` over a NOT-NULL index set-prefix streams (adjacent-row dedup, O(1) memory); otherwise hash dedup. |
 | **EXPLAIN ANALYZE for joins** | **Done** | Every join operator records `PlanNodeStats`; a join row counts the reads of its right side, shows `ran=` when a hash join changed strategy at run time, and shows the join-order search estimate next to the plan annotation's ([`explain.md`](./explain.md#join-plans)). |
 | **Logical EXPLAIN** | **Cosmetic** | `(LOGICAL)` renders the physical tree relabeled; there is no distinct logical-plan rendering. |
@@ -1765,7 +1877,7 @@ broadcast probes for inner hash joins; see Part IV for their eligibility.
 | Index scan selection / bound absorption | `IndexScanSelector.cs`, `IndexScanBoundAnalysis.cs` |
 | Expression index predicates (WHERE and ORDER BY) | `ExpressionIndexPredicates.cs`, `IndexScanSelector.OrderKeyMatches`, `Controllers/DDL/IndexExpressionBinder.cs` |
 | Join predicate pushdown / equi-join analysis | `JoinPredicatePushdown.cs`, `JoinEquiJoinAnalyzer.cs` |
-| Semi-/anti-join rewrite (`IN`/`NOT IN`) | `SemiJoinAnalyzer.cs`, `SemiJoinExecutor.cs`, `SemiJoinSpec.cs`, `SemiJoinMode.cs`, `Models/Plans/SemiJoinNode.cs` |
+| Semi-/anti-join rewrite (`IN`/`NOT IN`/`EXISTS`/`NOT EXISTS`) | `SemiJoinAnalyzer.cs`, `ExistsSemiJoinLift.cs`, `SemiJoinMethodChooser.cs`, `SemiJoinExecutor.cs`, `SemiJoinSpec.cs`, `SemiJoinMode.cs`, `Models/Plans/SemiJoinNode.cs` |
 | Value-list `IN` → index seeks | `Models/Predicates/AnalyzedInList.cs`, `Models/Plans/IndexInListScanNode.cs`, `PredicateAnalyzer.cs`, `QueryPlanner.cs` (`TryBuildInListScanNode` / `TryBuildCompetingInListScanNode`), `QueryExecutor.QueryUsingInListIndex` |
 | UPDATE/DELETE locate partial decode | `Controllers/RowUpdater.cs`, `Controllers/RowDeleter.cs`, `RequiredColumnAnalyzer.ComputeForLocate`, `QueryTicket.LocateColumns` |
 | UPDATE/DELETE by primary key without a locate read | `Controllers/RememberedRowLocate.cs`, `RowUpdater.LocateTuplesToUpdate`, `RowDeleter.LocateTupleToDelete`, `Storage/Kv/UniqueRowIdCache.cs` |

@@ -14,6 +14,7 @@ using NUnit.Framework;
 
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Storage.Kv;
 
@@ -1286,6 +1287,99 @@ public class TestKeyEncoder
                 Assert.That((int)ch, Is.LessThan((int)Sentinel),
                     $"KeyEncoder emitted U+{(int)ch:X4} which is >= IndexKeySentinel U+FFFF " +
                     $"(encoded output: '{encoded}', input: {cv})");
+        }
+    }
+
+    /// <summary>
+    /// A non-unique index probe of a semi or anti join with no filter answers from the decoded index key
+    /// when the key type is in <see cref="SemiJoinExecutor.IndexOnlyProbeTypes"/>, so for those types the
+    /// decoded key must equal the encoded value under the join's <c>=</c> rule. Each type is checked with
+    /// edge values, ascending and, where the type has a descending encoding, descending. A float32 key holds
+    /// the value at single precision, which is the precision <c>=</c> compares float32 values at.
+    /// </summary>
+    [Test]
+    public void SemiJoinIndexOnlyTypes_DecodeToAnEqualValue()
+    {
+        Dictionary<ColumnType, ColumnValue[]> samples = new()
+        {
+            [ColumnType.Integer64] =
+            [
+                new ColumnValue(ColumnType.Integer64, long.MinValue), new ColumnValue(ColumnType.Integer64, -1),
+                new ColumnValue(ColumnType.Integer64, 0), new ColumnValue(ColumnType.Integer64, long.MaxValue),
+            ],
+            [ColumnType.String] =
+            [
+                new ColumnValue(ColumnType.String, ""), new ColumnValue(ColumnType.String, "a"),
+                new ColumnValue(ColumnType.String, "a/b|c:d~e"), new ColumnValue(ColumnType.String, "\0\u0001"),
+                new ColumnValue(ColumnType.String, "é 日本 \ud83d\ude00"), new ColumnValue(ColumnType.String, "\ud800"),
+                new ColumnValue(ColumnType.String, new string('x', 600)),
+            ],
+            [ColumnType.Bool] = [new ColumnValue(ColumnType.Bool, true), new ColumnValue(ColumnType.Bool, false)],
+            [ColumnType.Float64] =
+            [
+                new ColumnValue(ColumnType.Float64, 0.0), new ColumnValue(ColumnType.Float64, -0.0),
+                new ColumnValue(ColumnType.Float64, double.NaN), new ColumnValue(ColumnType.Float64, double.PositiveInfinity),
+                new ColumnValue(ColumnType.Float64, double.NegativeInfinity), new ColumnValue(ColumnType.Float64, double.Epsilon),
+                new ColumnValue(ColumnType.Float64, double.MaxValue), new ColumnValue(ColumnType.Float64, -1.5),
+                new ColumnValue(ColumnType.Float64, 0.1),
+            ],
+            [ColumnType.Float32] =
+            [
+                new ColumnValue(ColumnType.Float32, 0.0), new ColumnValue(ColumnType.Float32, -0.0),
+                new ColumnValue(ColumnType.Float32, double.NaN), new ColumnValue(ColumnType.Float32, float.MaxValue),
+                new ColumnValue(ColumnType.Float32, float.Epsilon), new ColumnValue(ColumnType.Float32, -1.5),
+                new ColumnValue(ColumnType.Float32, (float)0.1), new ColumnValue(ColumnType.Float32, 0.1),
+            ],
+            [ColumnType.Bytes] = [new ColumnValue(Array.Empty<byte>()), new ColumnValue(new byte[] { 0 }), new ColumnValue(new byte[] { 0xFF, 0x00, 0x2F })],
+            [ColumnType.Date] =
+            [
+                new ColumnValue(ColumnType.Date, DateTime.MinValue.Ticks),
+                new ColumnValue(ColumnType.Date, new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks),
+                new ColumnValue(ColumnType.Date, DateTime.MaxValue.Date.Ticks),
+            ],
+            [ColumnType.DateTime] =
+            [
+                new ColumnValue(ColumnType.DateTime, DateTime.MinValue.Ticks),
+                new ColumnValue(ColumnType.DateTime, new DateTime(2026, 12, 12, 13, 14, 15, 678, DateTimeKind.Utc).Ticks + 9),
+                new ColumnValue(ColumnType.DateTime, DateTime.MaxValue.Ticks),
+            ],
+            [ColumnType.Uuid] =
+            [
+                ColumnValue.FromUuid(Guid.Empty), ColumnValue.FromUuid(Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff")),
+                ColumnValue.FromUuid(Guid.Parse("550e8400-e29b-41d4-a716-446655440000")),
+            ],
+            [ColumnType.Numeric] =
+            [
+                ColumnValue.FromNumericString("0"), ColumnValue.FromNumericString("1.50"),
+                ColumnValue.FromNumericString("-0.000001"), ColumnValue.FromNumericString("123456789.123456"),
+                ColumnValue.FromNumeric(NumericMath.MinUnscaled), ColumnValue.FromNumeric(NumericMath.MaxUnscaled),
+            ],
+            [ColumnType.Id] =
+            [
+                new ColumnValue(ColumnType.Id, "000000000000000000000000"), new ColumnValue(ColumnType.Id, "7fffffffffffffffffffffff"),
+                new ColumnValue(ColumnType.Id, "ffffffffffffffffffffffff"), new ColumnValue(ColumnType.Id, "6849f3a1c2e7d50b4f8a91d3"),
+            ],
+        };
+
+        Assert.That(samples.Keys, Is.EquivalentTo(SemiJoinExecutor.IndexOnlyProbeTypes), "every type of the set has samples here");
+
+        foreach ((ColumnType type, ColumnValue[] values) in samples)
+        {
+            // String and Bytes have no descending encoding, and DDL refuses a descending index on them.
+            OrderType[] directions = type is ColumnType.String or ColumnType.Bytes
+                ? [OrderType.Ascending]
+                : [OrderType.Ascending, OrderType.Descending];
+
+            foreach (OrderType direction in directions)
+            {
+                OrderType[] order = [direction];
+
+                foreach (ColumnValue value in values)
+                {
+                    CompositeColumnValue decoded = KeyEncoder.Decode(KeyEncoder.Encode(Single(value), order), [type], order);
+                    Assert.That(SemiJoinExecutor.ColumnValuesEqual(decoded.Values[0], value), Is.True, $"{type} {direction} {value}");
+                }
+            }
         }
     }
 }

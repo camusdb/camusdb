@@ -690,20 +690,168 @@ internal static class CostEstimator
                 TraceFixed(trace, DerivedTableRowEstimator.RuleOf(derivedScan.BoundSource), inputCardinality, inputCardinality);
                 return (inputCardinality, new PlanCost { EstimatedRows = inputCardinality });
 
-            case SemiJoinNode:
+            case SemiJoinNode semiJoin:
             {
-                // Semi-join passes at most inputCardinality rows (semi) or fewer (anti); with no
-                // membership statistics, price it like a generic filter (FilterSelectivity).
-                double sel = TracedConstant(trace, EstimateRule.SemiJoin, FilterSelectivity);
-                long rows = Math.Max(1, (long)(inputCardinality * sel));
-                trace?.Complete(EstimateFormula.Product, inputCardinality, rows);
-                return (rows, new PlanCost { EstimatedRows = rows });
+                // The share of outer rows with a match. With distinct counts on both sides of a single
+                // key, the containment rule: the side with fewer distinct values has all of them on
+                // the other side, so a share min(1, ndv(inner) / ndv(outer)) of the outer rows match.
+                // Without them, a semi join prices like a generic filter and an anti join keeps the
+                // rest.
+                long outerRows = SemiJoinOuterRows(semiJoin, inputCardinality);
+                double matchShare = SemiJoinMatchShare(semiJoin, database, stats) ?? FilterSelectivity;
+                double sel = semiJoin.Mode == SemiJoinMode.Semi ? matchShare : 1.0 - matchShare;
+                sel = TracedConstant(trace, EstimateRule.SemiJoin, sel);
+                long rows = Math.Max(1, (long)(outerRows * sel));
+                trace?.Complete(EstimateFormula.Product, outerRows, rows);
+                return (rows, SemiJoinCost(semiJoin, outerRows, rows, database, stats));
             }
 
             default:
                 TraceFixed(trace, EstimateRule.PassThrough, inputCardinality, inputCardinality);
                 return (inputCardinality, new PlanCost { EstimatedRows = inputCardinality });
         }
+    }
+
+    /// <summary>
+    /// The inner rows one index probe of a semi or anti join reads, averaged over its outer rows. A probe
+    /// reads the rows of its key in index order until one passes the inner filter, and all of them when
+    /// none does: with <c>r</c> rows for the key and a share <c>p</c> of rows that pass, that is
+    /// <c>(1 − (1 − p)^r) / p</c>, from one row with no filter to <c>r</c> under a filter that passes
+    /// nothing. A key the inner side does not hold reads no row. The residual condition is not priced.
+    /// Without a distinct count for the inner key, one row.
+    ///
+    /// <para>Counting one row for each probe priced <c>NOT IN (SELECT store_id FROM orders WHERE total
+    /// &gt; 4990)</c> at 150 reads for 150 stores, where each probe read the 40 orders of its store.</para>
+    /// </summary>
+    private static double SemiJoinRowsPerProbe(
+        SemiJoinNode node,
+        bool unique,
+        long innerRows,
+        DatabaseDescriptor database,
+        StatisticsManager? stats)
+    {
+        if (stats is null || node.Spec.Keys.Count != 1)
+            return 1.0;
+
+        SemiJoinKey key = node.Spec.Keys[0];
+        long? innerNdv = stats.GetColumnNdv(database, node.InnerTable, key.InnerColumn);
+        if (innerNdv is not > 0)
+            return 1.0;
+
+        long? outerNdv = stats.GetColumnNdv(database, key.OuterTable, key.Outer.Column);
+        double keyShare = outerNdv is > 0 ? Math.Min(1.0, (double)innerNdv.Value / outerNdv.Value) : 1.0;
+
+        double rowsPerKey = unique ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
+        double pass = node.Spec.InnerFilter is { } filter
+            ? CardinalityEstimator.EstimateFilterSelectivity(filter, database, node.InnerTable, stats)
+            : 1.0;
+
+        double read = pass >= 1.0 ? 1.0
+            : pass <= 0.0 ? rowsPerKey
+            : Math.Min(rowsPerKey, (1.0 - Math.Pow(1.0 - pass, rowsPerKey)) / pass);
+
+        return keyShare * read;
+    }
+
+    /// <summary>
+    /// The outer rows of a semi or anti join: the join-order search's estimate of its input when the
+    /// input is a join the search costed, else the input's annotated count. The annotation of an index
+    /// nested-loop join counts one row for each of its outer rows, which is the number of its probes and
+    /// can be far below its output; the search estimates the output itself.
+    /// </summary>
+    internal static long SemiJoinOuterRows(SemiJoinNode node, long inputCardinality) =>
+        node.Input?.JoinOrderEstimatedRows is { } searchRows && searchRows >= 1
+            ? (long)Math.Round(searchRows)
+            : inputCardinality;
+
+    /// <summary>
+    /// The share of outer rows a semi join keeps, from the statistics of its single key, or null when the
+    /// join has more than one key or a side has no distinct count.
+    ///
+    /// <para>The inner side is the subquery, so its filter counts: the inner distinct count is the count
+    /// of keys the filtered rows hold (<see cref="ExpectedDistinctKeys"/> of the rows the filter keeps).
+    /// Without it, <c>NOT IN (SELECT store_id FROM orders WHERE total &gt; 4990)</c> takes every store as
+    /// matched, because the whole table holds every store, and estimates one row where most stores stay.</para>
+    ///
+    /// <para>When both key columns have most common values, the share comes from the two lists
+    /// (<see cref="JoinKeyDistribution.SemiJoinMatchShare"/>): an outer value that holds most of the outer
+    /// rows counts by its own share, matched or not, where the distinct-count ratio gives every value the
+    /// same weight. Otherwise it is the containment rule <c>min(1, ndv(inner) / ndv(outer))</c>.</para>
+    /// </summary>
+    private static double? SemiJoinMatchShare(SemiJoinNode node, DatabaseDescriptor database, StatisticsManager? stats)
+    {
+        if (stats is null || node.Spec.Keys.Count != 1)
+            return null;
+
+        SemiJoinKey key = node.Spec.Keys[0];
+        long? innerNdv = stats.GetColumnNdv(database, node.InnerTable, key.InnerColumn);
+        long? outerNdv = stats.GetColumnNdv(database, key.OuterTable, key.Outer.Column);
+
+        if (innerNdv is not > 0 || outerNdv is not > 0)
+            return null;
+
+        double innerDistinct = innerNdv.Value;
+        double innerKeep = 1.0;
+        long innerRows = stats.GetRowCountEstimate(database, node.InnerTable) ?? 0;
+
+        if (node.Spec.InnerFilter is { } filter && innerRows > 0)
+        {
+            innerKeep = CardinalityEstimator.EstimateFilterSelectivity(filter, database, node.InnerTable, stats);
+            innerDistinct = ExpectedDistinctKeys(innerRows * innerKeep, innerNdv.Value, innerRows);
+        }
+
+        if (innerRows > 0
+            && CardinalityEstimator.EstimateJoinKeyDistribution(key.OuterTable, key.Outer.Column,
+                stats.GetRowCountEstimate(database, key.OuterTable) ?? 0, database, stats) is { } outerDistribution
+            && CardinalityEstimator.EstimateJoinKeyDistribution(node.InnerTable, key.InnerColumn, innerRows, database, stats) is { } innerDistribution
+            && JoinKeyDistribution.SemiJoinMatchShare(outerDistribution, outerNdv.Value, innerDistribution, innerDistinct, innerRows, innerKeep) is { } share)
+            return share;
+
+        return Math.Min(1.0, innerDistinct / outerNdv.Value);
+    }
+
+    /// <summary>
+    /// The cost of a semi or anti join node by the method it runs: a hash join reads the inner table once
+    /// and holds its keys in memory; an index lookup probes the inner index once for each outer row, and
+    /// reads inner rows (<see cref="SemiJoinRowsPerProbe"/>) when the index cannot answer alone
+    /// (<see cref="SemiJoinExecutor.ProbeReadsRow"/>). A non-unique probe reads an index entry and then the
+    /// row for each row it reads.
+    /// </summary>
+    internal static PlanCost SemiJoinCost(
+        SemiJoinNode node,
+        long outerRows,
+        long outputRows,
+        DatabaseDescriptor database,
+        StatisticsManager? stats)
+    {
+        long innerRows = stats?.GetRowCountEstimate(database, node.InnerTable) ?? DefaultTableRowCount;
+
+        if (node.Method == SemiJoinMethod.IndexLookup && node.InnerIndex is { } index)
+        {
+            bool unique = index.Type == IndexType.Unique;
+            bool readsRow = SemiJoinExecutor.ProbeReadsRow(node);
+            long rowsRead = readsRow
+                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, unique, innerRows, database, stats))
+                : 0;
+
+            // NOT IN over a nullable inner column first reads the inner side for a NULL key.
+            bool searchesNull = node.Mode == SemiJoinMode.NullAwareAnti && !node.Spec.InnerKeyNotNull;
+
+            return new PlanCost
+            {
+                EstimatedRows        = outputRows,
+                KvPointLookups       = outerRows,
+                RowFetchesAfterIndex = rowsRead,
+                KvRangeScanEntries   = (unique ? 0 : rowsRead) + (searchesNull ? innerRows : 0),
+            };
+        }
+
+        return new PlanCost
+        {
+            EstimatedRows      = outputRows,
+            KvRangeScanEntries = innerRows,
+            InMemoryRows       = innerRows + outerRows,
+        };
     }
 
     /// <summary>

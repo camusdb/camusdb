@@ -216,17 +216,17 @@ public sealed class TestSemiJoinRewriter : BaseTest
     }
 
     [Test]
-    public async Task R11_NotInOverNullableColumnFallsBackToMaterialisation()
+    public async Task NotInOverNullableColumnWithoutIndex_RunsAsAHashNullAwareAntiJoin()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTablesAsync();
 
-        // "blocklist.name" is nullable and has no usable index — R11 falls back to SubqueryRewriter
-        // (O(n+m) materialisation), which is safer and correct; the plan must not contain semi/anti-join.
+        // "blocklist.name" is nullable and has no index, so the anti join builds a hash table of the
+        // inner side and follows the NULL rules of NOT IN.
         string plan = await GetExplainAsync(database, executor, dbname,
             "SELECT name FROM robots WHERE name NOT IN (SELECT name FROM blocklist)");
 
-        Assert.That(plan, Does.Not.Contain("anti-join"),
-            "NOT IN over a nullable column without an index must fall back to materialisation");
+        Assert.That(plan, Does.Contain("hash-null-aware-anti-join"),
+            "NOT IN over a nullable column without an index runs as a hash null-aware anti join");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -387,13 +387,9 @@ public sealed class TestSemiJoinRewriter : BaseTest
     [Test]
     public async Task R11_NullInFilteredOutInnerRowDoesNotPoisonNotIn()
     {
-        // Bug #6: the null-scan pre-pass must apply node.InnerFilter so that a NULL sitting in
-        // a row excluded by the inner WHERE clause does not poison the NOT IN result.
-        //
-        // CamusDB's IndexMulti rejects NULL inserts, so the NullAwareAnti semi-join path
-        // (indexed nullable column) is currently unreachable via normal DML.  This test drives
-        // the same SQL semantics through SubqueryRewriter materialisation, which supports the
-        // full nullable+filter combination and must produce the correct result.
+        // A NULL in a row that the inner WHERE removes must not count: the NOT IN runs as a
+        // null-aware anti join, and its search for a NULL inner key reads only the rows that
+        // pass the inner filter.
         //
         // Setup: active_blocklist has two rows —
         //   (id=X, name=NULL,    active=false)  ← excluded by inner WHERE; its NULL must NOT count
@@ -409,7 +405,7 @@ public sealed class TestSemiJoinRewriter : BaseTest
             columns: new ColumnInfo[]
             {
                 new("id",     ColumnType.Id),
-                new("name",   ColumnType.String),             // nullable — no index (IndexMulti rejects NULLs)
+                new("name",   ColumnType.String),             // nullable, no index
                 new("active", ColumnType.Bool, notNull: true),
             },
             constraints: new ConstraintInfo[]
@@ -579,8 +575,8 @@ public sealed class TestSemiJoinRewriter : BaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTablesAsync();
 
-        // Inner filter references a query parameter — verifies that ProbeViaIndexAsync threads
-        // outerTicket.Parameters through to EvalFilter (bug: previously called with null).
+        // The inner filter reads a query parameter, so the semi join must evaluate it with the
+        // statement's parameters (an earlier version evaluated it with none).
         KvTransaction txn = await database.Transactions.BeginAsync();
         ExecuteSQLTicket ticket = new(
             txnState: txn,

@@ -439,4 +439,52 @@ public sealed class TestJoinSerializableLocks : SharedNodeBaseTest
         Assert.That((await Run(fixture, ExistsRead, txA)).Count, Is.EqualTo(Rows), "the second read in the same transaction must see the same rows");
         await fixture.Database.Transactions.CommitAsync(txA);
     }
+
+    /// <summary>
+    /// The anti-join readers: no reference row has <c>k &gt;= 100</c>, so each reads every register row.
+    /// A new reference row (105, target = 3) would remove register row 3 from the answer.
+    /// </summary>
+    private const string NotExistsRead = "SELECT v FROM elle_rw_i64 r WHERE NOT EXISTS (SELECT 1 FROM elle_rw_i64_ref j{0} WHERE j.target = r.k AND j.k >= 100)";
+
+    private const string NotInRead = "SELECT v FROM elle_rw_i64 WHERE k NOT IN (SELECT target FROM elle_rw_i64_ref{0} WHERE k >= 100)";
+
+    private const string TargetIndex = "elle_rw_i64_ref_target";
+
+    /// <summary>
+    /// Runs <paramref name="reader"/> twice in one Serializable read-write transaction around a write that
+    /// would change its answer. With <paramref name="throughIndex"/> the anti join probes an index on
+    /// <c>target</c> for each register row, and the equality lock of each probe fences the write; without
+    /// it, the anti join scans the reference table once, and the row-range lock fences it.
+    /// </summary>
+    private async Task AssertAntiJoinFencesInsert(string reader, bool throughIndex)
+    {
+        Fixture fixture = await Setup();
+
+        string hint = "";
+        if (throughIndex)
+        {
+            await NonQuery(fixture, $"CREATE INDEX {TargetIndex} ON elle_rw_i64_ref (target)");
+            hint = $"@{{FORCE_INDEX={TargetIndex}}}";
+        }
+
+        string sql = string.Format(reader, hint);
+
+        KvTransaction txA = await BeginSerializableReadWrite(fixture);
+        Assert.That((await Run(fixture, sql, txA)).Count, Is.EqualTo(Rows));
+
+        await AssertWriteIsFenced(fixture, writer => fixture.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(writer, fixture.DbName,
+            "UPSERT INTO elle_rw_i64_ref (k, target) VALUES (105, 3)", null)),
+            "a reference row that would remove a row from the anti join of a Serializable read-write transaction must be held back");
+
+        Assert.That((await Run(fixture, sql, txA)).Count, Is.EqualTo(Rows), "the second read in the same transaction must see the same rows");
+        await fixture.Database.Transactions.CommitAsync(txA);
+    }
+
+    [TestCase(false, TestName = "NotExistsRead_Scan_ConcurrentInsertIsFenced")]
+    [TestCase(true, TestName = "NotExistsRead_IndexLookup_ConcurrentInsertIsFenced")]
+    public Task NotExistsRead_ConcurrentInsertIsFenced(bool throughIndex) => AssertAntiJoinFencesInsert(NotExistsRead, throughIndex);
+
+    [TestCase(false, TestName = "NotInRead_Scan_ConcurrentInsertIsFenced")]
+    [TestCase(true, TestName = "NotInRead_IndexLookup_ConcurrentInsertIsFenced")]
+    public Task NotInRead_ConcurrentInsertIsFenced(bool throughIndex) => AssertAntiJoinFencesInsert(NotInRead, throughIndex);
 }

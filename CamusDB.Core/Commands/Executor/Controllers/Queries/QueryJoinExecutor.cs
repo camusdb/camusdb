@@ -59,6 +59,8 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
 
     private readonly JoinFragmentProbeExecutor fragmentProbe;
 
+    private readonly SemiJoinExecutor semiJoin = new();
+
     private readonly QueryAggregator queryAggregator = new();
 
     private readonly QueryLimiter queryLimiter = new();
@@ -200,10 +202,18 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
     /// </summary>
     internal IAsyncEnumerable<QueryResultRow> ExecuteJoinPlan(QueryPlan plan)
     {
-        IAsyncEnumerable<QueryResultRow> cursor = ExecuteJoinTree(plan.Root, plan);
+        // The semi and anti join nodes sit above the join tree. The filter after the last join runs
+        // below them, so a row it drops is never probed.
+        PhysicalPlanNode joinRoot = plan.Root;
+        while (joinRoot is SemiJoinNode { Input: { } below })
+            joinRoot = below;
+
+        IAsyncEnumerable<QueryResultRow> cursor = ExecuteJoinTree(joinRoot, plan);
 
         if (plan.ExecutionFilter is not null)
             cursor = ApplyWhere(cursor, plan.ExecutionFilter, plan);
+
+        cursor = ApplySemiJoins(plan.Root, joinRoot, cursor, plan);
 
         cursor = QueryPostScanPipeline.Apply(
             plan.Database,
@@ -249,6 +259,28 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
     /// time its requests (<see cref="PlanNodeCursor.CountAndTime"/>); otherwise the node's stats are
     /// null and the cursor is returned as is.
     /// </summary>
+    /// <summary>
+    /// Runs the semi and anti join nodes from <paramref name="node"/> down to <paramref name="joinRoot"/>
+    /// over <paramref name="cursor"/>, the lowest first, each counted on its own stats as
+    /// <see cref="ExecuteJoinTree"/> counts a node.
+    /// </summary>
+    private IAsyncEnumerable<QueryResultRow> ApplySemiJoins(
+        PhysicalPlanNode? node,
+        PhysicalPlanNode joinRoot,
+        IAsyncEnumerable<QueryResultRow> cursor,
+        QueryPlan plan)
+    {
+        if (node is not SemiJoinNode semiJoinNode || ReferenceEquals(node, joinRoot))
+            return cursor;
+
+        cursor = ApplySemiJoins(semiJoinNode.Input, joinRoot, cursor, plan);
+        IAsyncEnumerable<QueryResultRow> result = semiJoin.ExecuteAsync(cursor, semiJoinNode, plan);
+
+        return plan.CollectRuntimeStats && semiJoinNode.Stats is { } stats
+            ? PlanNodeCursor.CountAndTime(result, stats)
+            : result;
+    }
+
     private IAsyncEnumerable<QueryResultRow> ExecuteJoinTree(
         PhysicalPlanNode node,
         QueryPlan plan)
@@ -293,6 +325,14 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
             case NestedLoopJoinNode joinNode:
             {
                 await foreach (QueryResultRow row in nestedLoopJoin.ExecuteNestedLoopJoin(joinNode, plan).ConfigureAwait(false))
+                    yield return row;
+
+                yield break;
+            }
+
+            case SemiJoinNode semiJoinNode:
+            {
+                await foreach (QueryResultRow row in semiJoin.ExecuteAsync(ExecuteJoinTree(semiJoinNode.Input!, plan), semiJoinNode, plan).ConfigureAwait(false))
                     yield return row;
 
                 yield break;
