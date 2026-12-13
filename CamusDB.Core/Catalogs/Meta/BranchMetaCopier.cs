@@ -64,8 +64,9 @@ internal static class BranchMetaCopier
     /// Dropping only the job while keeping the staging relation would strand a relation no statement
     /// can name and nothing owns, which is exactly the leak the record exists to prevent.</para>
     ///
-    /// <para><b>The records of transactional DDL stay behind too:</b> the decision of a change set, and the
-    /// data that a published change set made unreachable. They name transactions and data of the source. A
+    /// <para><b>The records of transactional DDL stay behind too:</b> the decision of a change set, the
+    /// outcome keys of the <c>USING</c> expressions of an edition block, and the data that a published change set
+    /// made unreachable. They name transactions and data of the source. A
     /// change set that is pending at <paramref name="forkT"/> refuses the copy instead
     /// (<see cref="RequireNoPendingChangeSet"/>).</para>
     ///
@@ -99,6 +100,7 @@ internal static class BranchMetaCopier
         string sourceChangeSetPrefix = MetaKeys.ChangeSetKeyPrefix(source.Id);
         string sourceDecisionPrefix = MetaKeys.ChangeSetDecisionKeyPrefix(source.Id);
         string sourcePurgePrefix = MetaKeys.PurgeKeyPrefix(source.Id);
+        string sourceUsingOutcomePrefix = MetaKeys.UsingOutcomeKeyPrefix(source.Id);
 
         // The sequence records the branch inherits, so their counters can be created afterwards.
         // Collected here rather than re-scanned later because the copy already walks every key and
@@ -144,7 +146,8 @@ internal static class BranchMetaCopier
             if (key.StartsWith(sourceCoordinatorPrefix, StringComparison.Ordinal) ||
                 key.StartsWith(sourceKeyspacePrefix, StringComparison.Ordinal) ||
                 key.StartsWith(sourceDecisionPrefix, StringComparison.Ordinal) ||
-                key.StartsWith(sourcePurgePrefix, StringComparison.Ordinal))
+                key.StartsWith(sourcePurgePrefix, StringComparison.Ordinal) ||
+                key.StartsWith(sourceUsingOutcomePrefix, StringComparison.Ordinal))
                 continue;
 
             if (!key.StartsWith(sourcePrefix, StringComparison.Ordinal))

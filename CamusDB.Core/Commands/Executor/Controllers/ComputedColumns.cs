@@ -6,6 +6,7 @@
  */
 
 using System.Runtime.CompilerServices;
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
@@ -44,15 +45,20 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// new list. A table with no such column costs one lookup for each statement.</para>
 ///
 /// <para>A value that the expression cannot give, or a value that breaks a rule of the column, fails the write with
-/// <see cref="CamusDBErrorCodes.ComputedColumnValueInvalid"/>.</para>
+/// <see cref="CamusDBErrorCodes.ComputedColumnValueInvalid"/>. A column of an edition block that did not commit yet
+/// (<see cref="PendingUsingOutcome.IsPending"/>) is the exception: a caller that passes a failure list gets NULL for
+/// the column and the failure in the list, and records it for the commit of the block
+/// (<see cref="PendingUsingOutcome.RecordFailuresAsync"/>). The fill passes no list, so its failure fails the block
+/// statement.</para>
 /// </summary>
 internal sealed class ComputedColumns
 {
     /// <summary>
     /// One computed column: the column, its expression bound to the names of the writer's schema, the names it reads,
-    /// and the column of each name, in the same order.
+    /// the column of each name, in the same order, and whether the column belongs to an edition block that did not
+    /// commit yet (<see cref="PendingUsingOutcome.IsPending"/>).
     /// </summary>
-    internal sealed record Entry(TableColumnSchema Column, NodeAst Expression, string[] ReadColumns, TableColumnSchema?[] ReadSchemas);
+    internal sealed record Entry(TableColumnSchema Column, NodeAst Expression, string[] ReadColumns, TableColumnSchema?[] ReadSchemas, bool Pending);
 
     /// <summary>
     /// The plan of each column list, or a null plan for a list with nothing to compute. Keyed by the list instance:
@@ -68,11 +74,20 @@ internal sealed class ComputedColumns
 
     internal IReadOnlyList<Entry> Entries { get; }
 
+    /// <summary>
+    /// True when a column of the plan belongs to an edition block that did not commit yet. A write then passes a
+    /// failure list to <see cref="ComputeForInsert"/> and <see cref="ComputeForUpdate"/>.
+    /// </summary>
+    internal bool HasPending { get; }
+
     private ComputedColumns(string tableName, Entry[] entries, bool refusesValues)
     {
         this.tableName = tableName;
         this.refusesValues = refusesValues;
         Entries = entries;
+
+        foreach (Entry entry in entries)
+            HasPending |= entry.Pending;
     }
 
     /// <summary>The columns that a writer of <paramref name="schema"/> computes, or null when there is none.</summary>
@@ -120,7 +135,7 @@ internal sealed class ComputedColumns
             for (int i = 0; i < reads.Length; i++)
                 readSchemas[i] = columns.Find(c => string.Equals(c.Name, reads[i], StringComparison.OrdinalIgnoreCase));
 
-            (entries ??= []).Add(new Entry(column, bound, reads, readSchemas));
+            (entries ??= []).Add(new Entry(column, bound, reads, readSchemas, PendingUsingOutcome.IsPending(column)));
         }
 
         return entries is null ? null : new ComputedColumns(tableName, [.. entries], writesAsPreviousEdition);
@@ -185,9 +200,11 @@ internal sealed class ComputedColumns
     /// <summary>
     /// Copies of <paramref name="rows"/> with each computed column set. The rows of a request are copied, never
     /// changed: a transport keeps them for a retry, and a retry after a schema change must not carry a column that
-    /// the new schema does not have.
+    /// the new schema does not have. A pending column that the expression cannot compute is NULL, and its failure goes
+    /// to <paramref name="pendingFailures"/> when the caller passes a list.
     /// </summary>
-    internal List<Dictionary<string, ColumnValue>> ComputeForInsert(List<Dictionary<string, ColumnValue>> rows)
+    internal List<Dictionary<string, ColumnValue>> ComputeForInsert(
+        List<Dictionary<string, ColumnValue>> rows, List<PendingUsingFailure>? pendingFailures)
     {
         List<Dictionary<string, ColumnValue>> computed = new(rows.Count);
 
@@ -200,7 +217,7 @@ internal sealed class ComputedColumns
                 if (refusesValues && copy.ContainsKey(entry.Column.Name))
                     throw ValueRefused(entry.Column);
 
-                copy[entry.Column.Name] = Compute(entry, copy);
+                copy[entry.Column.Name] = ComputeOrRecord(entry, copy, pendingFailures);
             }
 
             computed.Add(copy);
@@ -212,12 +229,15 @@ internal sealed class ComputedColumns
     /// <summary>
     /// Computes again, in <paramref name="newRow"/>, each column whose expression reads a column of
     /// <paramref name="assigned"/> or of <paramref name="changedByTrigger"/>. Returns the columns computed, or
-    /// null when none was. Every other computed column keeps the value of the stored row.
+    /// null when none was. Every other computed column keeps the value of the stored row. A pending column that the
+    /// expression cannot compute is NULL, and its failure goes to <paramref name="pendingFailures"/> when the caller
+    /// passes a list.
     /// </summary>
     internal List<TableColumnSchema>? ComputeForUpdate(
         Dictionary<string, ColumnValue> newRow,
         IReadOnlySet<string> assigned,
-        IReadOnlyList<TableColumnSchema>? changedByTrigger)
+        IReadOnlyList<TableColumnSchema>? changedByTrigger,
+        List<PendingUsingFailure>? pendingFailures)
     {
         List<TableColumnSchema>? computed = null;
 
@@ -226,7 +246,7 @@ internal sealed class ComputedColumns
             if (!ReadsAny(entry, assigned) && !ReadsAnyOf(entry, changedByTrigger))
                 continue;
 
-            newRow[entry.Column.Name] = Compute(entry, newRow);
+            newRow[entry.Column.Name] = ComputeOrRecord(entry, newRow, pendingFailures);
             (computed ??= []).Add(entry.Column);
         }
 
@@ -348,6 +368,27 @@ internal sealed class ComputedColumns
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// <see cref="Compute"/>, except for a pending column when <paramref name="pendingFailures"/> is not null: a failure
+    /// goes to the list and the column is NULL. The block that added the column did not commit, and its commit
+    /// refuses the block for this failure, so the write of another transaction does not fail for it.
+    /// </summary>
+    private ColumnValue ComputeOrRecord(Entry entry, IReadOnlyDictionary<string, ColumnValue> row, List<PendingUsingFailure>? pendingFailures)
+    {
+        if (!entry.Pending || pendingFailures is null)
+            return Compute(entry, row);
+
+        try
+        {
+            return Compute(entry, row);
+        }
+        catch (CamusDBException e) when (e.Code == CamusDBErrorCodes.ComputedColumnValueInvalid)
+        {
+            pendingFailures.Add(new PendingUsingFailure(entry.Column, e.Message));
+            return ColumnValue.Null;
+        }
     }
 
     /// <summary><paramref name="value"/> converted to the type of <paramref name="column"/>, or the same instance when it needs no conversion.</summary>

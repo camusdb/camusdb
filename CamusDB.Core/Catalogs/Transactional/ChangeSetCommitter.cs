@@ -7,6 +7,7 @@
  */
 
 using CamusDB.Core.Catalogs.Apply;
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Replication;
@@ -64,6 +65,10 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// changes are staged CHECK or NOT NULL constraints has no delta: those constraints are in the shared
 /// schema already. Its prepare writes the decision key and the record deletes and proposes no pending
 /// entry, and the decide step has nothing to publish.</para>
+///
+/// <para><b>Pending USING expressions.</b> The prepare also reads, under its lock, the outcome key of each column with
+/// an <c>UP</c> expression that the transaction staged, and refuses the commit when a write of another transaction
+/// recorded a failure there; otherwise it writes <c>sealed</c> to the key. See <see cref="PendingUsingOutcome"/>.</para>
 ///
 /// <para><b>Older builds.</b> Before the prepare stages anything, a change set that holds a delta that an older
 /// build cannot apply asks every roster peer which ops it knows (<see cref="SchemaOpsPeerGate"/>), and the commit is
@@ -181,6 +186,10 @@ internal sealed class ChangeSetCommitter
                     "committed, retry the transaction from BEGIN");
 
             await MetaKeyWriter.WriteMetaKey(kahuna, tx, decisionKey, CommittedDecision, leaseMs).ConfigureAwait(false);
+
+            // Refuses an edition block when a write of another transaction could not compute one of its USING
+            // expressions, and seals the outcome keys of the others, before the job records go.
+            await PendingUsingOutcome.SealAsync(database, overlay, tx, leaseMs).ConfigureAwait(false);
 
             foreach ((string tableId, string elementName) in overlay.OwnedJobs)
                 await DeleteOwnedJobRecordAsync(database, overlay, tx, tableId, elementName, leaseMs).ConfigureAwait(false);

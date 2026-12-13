@@ -8,6 +8,7 @@
 
 using System.Diagnostics;
 using System.Linq;
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.StateMachines;
@@ -1078,6 +1079,7 @@ public sealed class RowUpdater
         // The columns that this edition writes but cannot read, from the same column list as the layout.
         ComputedColumns? computed = ComputedColumns.For(table.Schema, schemaColumns);
         computed?.RequireNotAssigned(update.AssignedColumns);
+        List<PendingUsingFailure>? pendingFailures = computed is { HasPending: true } ? [] : null;
 
         // With triggers, the evaluated columns are null, so a carried row still decodes every column. A
         // row whose BEFORE trigger changes a carried column stops carrying below.
@@ -1149,7 +1151,7 @@ public sealed class RowUpdater
             // changed a column that its expression reads. After the coercion, so the expression reads the values
             // that the row stores. Without triggers the carry plan never carries such a column; with triggers every
             // column is decoded, so carrying can stop for this row only.
-            if (computed?.ComputeForUpdate(newRow, carry.AssignedColumns, changedByTrigger) is { } recomputed
+            if (computed?.ComputeForUpdate(newRow, carry.AssignedColumns, changedByTrigger, pendingFailures) is { } recomputed
                 && carryRow && carry.CarriesAny(schemaColumns, recomputed))
                 carryRow = false;
             CheckForNotNulls(table, newRow, carry.AssignedColumns);
@@ -1184,6 +1186,10 @@ public sealed class RowUpdater
 
         if (update.Triggers is { HasBefore: true })
             Extensions.TriggerReentrancyGuard.Release(reentrancy);
+
+        // A failure for a column of an edition block that did not commit is recorded for that block, before the rows.
+        if (pendingFailures is { Count: > 0 })
+            await PendingUsingOutcome.RecordFailuresAsync(update.Database, table, tx, pendingFailures).ConfigureAwait(false);
 
         await table.Store.UpdateRowsBatch(tx, batch, default, update.RetryableAborts).ConfigureAwait(false);
         if (update.RetryableAborts is { HasAbort: true })

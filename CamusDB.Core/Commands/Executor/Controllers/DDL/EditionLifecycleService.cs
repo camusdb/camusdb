@@ -861,6 +861,9 @@ internal sealed class EditionLifecycleService
         await RunRecordingErrorAsync(database, record.Number, EditionState.Completing, async () =>
         {
             await AtStepAsync("complete:contract").ConfigureAwait(false);
+
+            // Before the expressions go: the seals are found by the UP expressions.
+            await PendingUsingOutcome.DeleteSealsAsync(database).ConfigureAwait(false);
             await DropRetiredRelationsAsync(database).ConfigureAwait(false);
 
             // The previous edition takes no more requests, so no write computes a column that the new edition
@@ -940,6 +943,9 @@ internal sealed class EditionLifecycleService
                     $"Edition '{record.Name}' is rolling back and holds no migration data");
 
             await AtStepAsync("rollback:move").ConfigureAwait(false);
+
+            // Before the added columns go: the seals are found by the UP expressions.
+            await PendingUsingOutcome.DeleteSealsAsync(database).ConfigureAwait(false);
             await RenameTouchedAsync(database, migration, toMovingNames: true).ConfigureAwait(false);
 
             await AtStepAsync("rollback:drop").ConfigureAwait(false);

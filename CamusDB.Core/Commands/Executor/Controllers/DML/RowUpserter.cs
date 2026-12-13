@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -155,7 +156,13 @@ internal sealed class RowUpserter
         // A column that this edition writes but cannot read takes the value of its USING expression, as in
         // an INSERT (ComputedColumns). The DO UPDATE computes it again through the update path.
         if (ComputedColumns.For(table.Schema) is { } computed)
-            proposed = computed.ComputeForInsert(proposed);
+        {
+            List<PendingUsingFailure>? pendingFailures = computed.HasPending ? [] : null;
+            proposed = computed.ComputeForInsert(proposed, pendingFailures);
+
+            if (pendingFailures is { Count: > 0 })
+                await PendingUsingOutcome.RecordFailuresAsync(database, table, tx, pendingFailures).ConfigureAwait(false);
+        }
 
         // The proposed row is judged as an INSERT would judge it, before the conflict check, as in
         // PostgreSQL: a row that breaks NOT NULL or CHECK fails even when its key is taken.

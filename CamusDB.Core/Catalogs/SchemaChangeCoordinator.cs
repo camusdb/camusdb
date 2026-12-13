@@ -1328,9 +1328,19 @@ public sealed class SchemaChangeCoordinator
     /// next leader finish the removal. Safe to run again at every step. The caller holds the DDL gate:
     /// every step here proposes a delta. The job delete carries <paramref name="term"/>, the remover's
     /// schema-leader term, and is refused when a newer term owns the record.
+    ///
+    /// <para>A column with an <c>UP</c> expression of an edition block also has an outcome key, where the writes of
+    /// other transactions recorded the failures of the expression (<see cref="Editions.PendingUsingOutcome"/>). The key
+    /// is named by the column id, so the id is read before the column leaves the schema, and the key is deleted after.
+    /// A write with an older plan can record a failure after the delete; that key names a column id that is never used
+    /// again.</para>
     /// </summary>
     private async Task RemoveColumnAsync(DatabaseDescriptor database, SchemaChangeJob job, string? defaultSequenceId, long term)
     {
+        string? usingColumnId = FindTableById(database.Schema, job.TableId)?.Columns?.Find(
+            column => string.Equals(column.Name, job.ElementName, StringComparison.OrdinalIgnoreCase))
+            is { UsingExpression.Direction: ColumnUsingDirection.Up } usingColumn ? usingColumn.Id : null;
+
         // A published column is never taken down by a removal job. The failed add never published it,
         // so a Public column of that name belongs to a later statement, and the job is stale.
         if (GetCurrentElementState(database.Schema, job.TableName, job.ElementName, SchemaElementKind.Column) == SchemaElementState.Public)
@@ -1377,6 +1387,9 @@ public sealed class SchemaChangeCoordinator
                 job.ElementName, job.TableName);
             return;
         }
+
+        if (usingColumnId is not null)
+            await Editions.PendingUsingOutcome.DeleteAfterRemovalAsync(database, job.TableId, usingColumnId, logger).ConfigureAwait(false);
 
         if (defaultSequenceId is not null && ReleaseOwnedSequenceAsync is not null)
         {

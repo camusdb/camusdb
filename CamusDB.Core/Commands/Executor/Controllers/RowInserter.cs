@@ -8,6 +8,7 @@
 
 using CamusDB.Core.Flux;
 using CamusDB.Core.Flux.Models;
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -107,7 +108,9 @@ internal sealed class RowInserter
             {
                 bool present = values.TryGetValue(col.Name, out ColumnValue? val);
 
-                if (col.NotNull)
+                // A pending column holds the value of its expression, which passed NOT NULL, or the NULL of a failure
+                // that the commit of its block refuses (PendingUsingOutcome).
+                if (col.NotNull && !PendingUsingOutcome.IsPending(col))
                 {
                     if (!present || val!.Type == ColumnType.Null)
                         throw new CamusDBException(
@@ -274,9 +277,16 @@ internal sealed class RowInserter
         }
 
         // After the BEFORE triggers and before the checks: a column that this edition writes but cannot read
-        // takes the value of its USING expression, and that value goes through the checks of the row.
+        // takes the value of its USING expression, and that value goes through the checks of the row. A failure for
+        // a column of an edition block that did not commit is recorded for that block (PendingUsingOutcome).
         if (ComputedColumns.For(table.Schema) is { } computed)
-            ticket = new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, computed.ComputeForInsert(ticket.Values));
+        {
+            List<PendingUsingFailure>? pendingFailures = computed.HasPending ? [] : null;
+            ticket = new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, computed.ComputeForInsert(ticket.Values, pendingFailures));
+
+            if (pendingFailures is { Count: > 0 })
+                await PendingUsingOutcome.RecordFailuresAsync(database, table, ticket.TxnState, pendingFailures).ConfigureAwait(false);
+        }
 
         Validate(table, ticket);
 

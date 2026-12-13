@@ -1011,6 +1011,11 @@ To scale to databases with many tables, metadata is stored per object, not as on
                                           change set that is not published or aborted yet (§9.2)
 {db}/meta/ddlcommit:{id}                → the decision key of a change set: "committed" or
                                           "aborted" (§9.2)
+{db}/meta/usingoutcome:{tableId}~{columnId}
+                                        → the outcome of the USING expression of a column that
+                                          an edition block added: "failed:{message}" from a
+                                          write of another transaction, or "sealed" from the
+                                          commit of the block (§9.2)
 {db}/meta/purge:{changeSetId}~{n}       → DeferredPurgeRecord — data a published change set made
                                           unreachable, removed after the publish (§9.2)
 {db}/meta/purge:index~{storageId}~{indexId}
@@ -2055,6 +2060,22 @@ needs `ALTER` on the child and `SELECT` on the parent, and the `SELECT` was chec
 6. After a commit, propose `PublishChangeSet` and wait for every live node to acknowledge it, also with no
    quorum backstop. After a definite abort, propose `AbortChangeSet`. After an unknown outcome, do nothing:
    a resumed commit or the resolver decides.
+
+**The USING expressions of an edition block.** `ADD COLUMN … USING` and `ALTER COLUMN … TYPE` in an
+edition block put the new column on the shared table at `WriteOnly`, with an `UP` expression, before the
+block commits. From that step every write of the table computes the expression. While the block is open, a
+write of another transaction that cannot compute it (a division by zero, a failed cast, a NULL for a NOT
+NULL column) does not fail. It stores NULL in the column, and it writes the message of the failure to the
+outcome key `{db}/meta/usingoutcome:{tableId}~{columnId}` under the exclusive lock of that key, in its own
+KV commit. A key that holds a failure already stays as it is. In step 2, the commit of the block takes the
+same lock, with the lease of the step, for each column of this kind. When the key holds a failure, the
+commit is refused with `CADB0857` and the block rolls back. Otherwise the commit writes `sealed` to the
+key. A write that finds `sealed` fails with `CADB0857`, as a write after the publish does. The schema
+checks of the commit of such a write refuse it on every live node in any case (step 4); the seal is a
+second check in KV that gives the write the error of its expression. The removal of the column after a
+rollback deletes its key. `COMPLETE EDITION` and `ROLLBACK EDITION` wait until every live node applied the
+current schema version, with no fence on those tables, and then delete the keys. A branch does not copy
+them. `PendingUsingOutcome` holds the protocol.
 
 **Every exit frees the DDL lock.** A commit or a rollback that is cut off (a cancelled request, a transport
 fault, a failed close of the working set) leaves the transaction without an outcome, and the client may

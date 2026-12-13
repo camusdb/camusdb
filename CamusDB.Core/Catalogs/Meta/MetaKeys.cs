@@ -210,6 +210,21 @@ internal static class MetaKeys
     internal static string PurgeKey(string dbId, string purgeId) => $"{PurgeKeyPrefix(dbId)}{purgeId}";
 
     /// <summary>
+    /// The prefix of the outcome keys of pending <c>USING</c> expressions; see <see cref="UsingOutcomeKey"/>.
+    /// </summary>
+    internal static string UsingOutcomeKeyPrefix(string dbId) => $"{dbId}/meta/usingoutcome:";
+
+    /// <summary>
+    /// The outcome key of the <c>USING</c> expression of one column that an edition block added and did not commit
+    /// yet. A write of another transaction that cannot compute the expression records the failure here, and the
+    /// commit of the block refuses the block when it finds one, or seals the key. See
+    /// <see cref="Editions.PendingUsingOutcome"/>. Column ids are never used again, so a key of a column that is
+    /// gone names nothing.
+    /// </summary>
+    internal static string UsingOutcomeKey(string dbId, string tableId, string columnId) =>
+        $"{UsingOutcomeKeyPrefix(dbId)}{tableId}~{columnId}";
+
+    /// <summary>
     /// Returns the exclusive ordinal upper bound for every key beginning with <paramref name="prefix"/>.
     /// Incrementing the last available UTF-16 code unit keeps a prefix scan inside its logical subrange
     /// even though several key families share the one routing bucket. Returns <c>null</c> when no

@@ -1411,7 +1411,10 @@ public static class CamusDBErrorCodes
     /// integer width). The message names the clause, the edition, the table and the column, and for a failed
     /// expression the inner error. Also a request with no edition that gives a value to such a column through the
     /// new name of a renamed table: it writes as the previous edition, which computes the column. The write changes
-    /// nothing. Maps to HTTP 400 and gRPC <c>INVALID_ARGUMENT</c>: the values of the row are the cause.
+    /// nothing. While the edition block that added the column is not committed, such a write stores NULL and
+    /// succeeds; then the <c>COMMIT</c> of the block fails with this code and rolls the block back, and its message
+    /// gives the failure of the write. Maps to HTTP 400 and gRPC <c>INVALID_ARGUMENT</c>: the values of the row are
+    /// the cause.
     /// </summary>
     public const string ComputedColumnValueInvalid = "CADB0857";
 

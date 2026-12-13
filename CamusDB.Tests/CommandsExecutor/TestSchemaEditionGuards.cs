@@ -8,11 +8,18 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Kahuna;
+using Kahuna.Server.KeyValues;
+using Kahuna.Shared.KeyValue;
+using Kommander.Time;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Editions;
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -555,5 +562,192 @@ internal abstract partial class SchemaEditionScenarios
 
         Assert.That(totals, Is.EqualTo(new long[] { 10 }));
         Assert.AreEqual(99, (await QueryAs(executor, reopened, db + "@v1", "SELECT total FROM orders")).Single()["total"].LongValue);
+    }
+
+    /// <summary>
+    /// The value of the outcome key of the <c>USING</c> expression of column <paramref name="columnId"/> of table
+    /// <paramref name="tableId"/>, or null when the key is absent.
+    /// </summary>
+    private static async Task<string?> UsingOutcomeAsync(DatabaseDescriptor database, string tableId, string columnId)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await database.Kahuna.Kahuna.LocateAndTryGetValue(
+            HLCTimestamp.Zero, MetaKeys.UsingOutcomeKey(database.Id, tableId, columnId), -1, HLCTimestamp.Zero,
+            KeyValueDurability.Persistent, CancellationToken.None);
+
+        return type == KeyValueResponseType.Get && entry?.Value is { } value ? System.Text.Encoding.UTF8.GetString(value) : null;
+    }
+
+    /// <summary>
+    /// While an edition block is open, a write of another client that the <c>USING</c> expression of the block cannot
+    /// compute succeeds: the column holds NULL, also a NOT NULL column, and the failure goes to the outcome key of the
+    /// column. The commit of the block finds it and refuses the block, which takes the column and the key back. After
+    /// the rows are fixed, the same block commits.
+    /// </summary>
+    [Test]
+    public async Task OpenBlock_AWriteThatItsExpressionCannotCompute_Succeeds_AndTheBlockIsRefused()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
+        string tableId = database.SharedSchema.Tables["orders"].Id!;
+
+        KvTransaction block = await database.Transactions.BeginAsync();
+        block.MarkSessionOwned();
+        string ratioId;
+        try
+        {
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "BEGIN EDITION 'v1'", null));
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "ALTER TABLE orders ADD COLUMN ratio int64 NOT NULL USING (100 / total)", null));
+            ratioId = database.SharedSchema.Tables["orders"].Columns!.Single(c => c.Name == "ratio").Id;
+
+            // An insert, an update and an upsert of other clients that divide by zero, and an insert that computes.
+            await Write(executor, database, "INSERT INTO orders (id, total) VALUES (2, 0)");
+            await Write(executor, database, "UPDATE orders SET total = 0 WHERE id = 1");
+            await Write(executor, database, "INSERT INTO orders (id, total) VALUES (3, 0) ON CONFLICT (id) DO UPDATE SET total = 0");
+            await Write(executor, database, "INSERT INTO orders (id, total) VALUES (4, 5)");
+
+            Assert.That(await UsingOutcomeAsync(database, tableId, ratioId), Does.StartWith("failed:").And.Contain("Division by zero"));
+
+            CamusDBException refused = await Refused(() => database.Transactions.CommitAsync(block));
+            Assert.AreEqual(CamusDBErrorCodes.ComputedColumnValueInvalid, refused.Code);
+            Assert.That(refused.Message, Does.Contain("did not commit").And.Contain("'ratio'").And.Contain("Division by zero"));
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(block);
+        }
+
+        Assert.That(database.SharedSchema.Tables["orders"].Columns!.Select(c => c.Name), Is.EquivalentTo(new[] { "id", "total" }));
+        Assert.IsNull(database.SharedSchema.Editions?.Find("v1"));
+        Assert.IsNull(await UsingOutcomeAsync(database, tableId, ratioId));
+
+        Dictionary<long, long> totals = (await Query(executor, database, "SELECT id, total FROM orders")).ToDictionary(r => r["id"].LongValue, r => r["total"].LongValue);
+        Assert.That(totals, Is.EquivalentTo(new Dictionary<long, long> { [1] = 0, [2] = 0, [3] = 0, [4] = 5 }));
+
+        await Write(executor, database, "UPDATE orders SET total = 4 WHERE total = 0");
+        await Block(executor, database, "v2", "ALTER TABLE orders ADD COLUMN ratio int64 NOT NULL USING (100 / total)");
+
+        Dictionary<long, long> ratios = (await QueryAs(executor, database, db + "@v2", "SELECT id, ratio FROM orders")).ToDictionary(r => r["id"].LongValue, r => r["ratio"].LongValue);
+        Assert.That(ratios, Is.EquivalentTo(new Dictionary<long, long> { [1] = 25, [2] = 25, [3] = 25, [4] = 20 }));
+    }
+
+    /// <summary>
+    /// A type change stages its new column under a hidden name. A write of another client that gives NULL to the new
+    /// NOT NULL column succeeds while the block is open, and the commit of the block finds the failure under that name
+    /// and refuses the block.
+    /// </summary>
+    [Test]
+    public async Task OpenBlock_TypeChange_AWriteThatItsExpressionCannotCompute_RefusesTheBlock()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
+
+        KvTransaction block = await database.Transactions.BeginAsync();
+        block.MarkSessionOwned();
+        try
+        {
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "BEGIN EDITION 'v1'", null));
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "ALTER TABLE orders ALTER COLUMN total SET NOT NULL USING (total)", null));
+
+            await Write(executor, database, "INSERT INTO orders (id, total) VALUES (2, NULL)");
+
+            CamusDBException refused = await Refused(() => database.Transactions.CommitAsync(block));
+            Assert.AreEqual(CamusDBErrorCodes.ComputedColumnValueInvalid, refused.Code);
+            Assert.That(refused.Message, Does.Contain("did not commit").And.Contain("NOT NULL"));
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(block);
+        }
+
+        TableSchema orders = database.SharedSchema.Tables["orders"];
+        Assert.That(orders.Columns!.Select(c => c.Name), Is.EqualTo(new[] { "id", "total" }));
+        Assert.IsFalse(orders.Columns!.Single(c => c.Name == "total").NotNull);
+        Assert.IsNull(database.SharedSchema.Editions?.Find("v1"));
+        Assert.That((await Query(executor, database, "SELECT id FROM orders")).Select(r => r["id"].LongValue).Order(), Is.EqualTo(new long[] { 1, 2 }));
+    }
+
+    /// <summary>
+    /// The commit of a block seals the outcome key of each column with a <c>USING</c> expression. A write that computed
+    /// with the plan of the open block and records its failure after the commit finds the seal and fails with the error
+    /// of the expression, as a write after the publish does. The completion and the rollback of the edition delete the
+    /// key.
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task CommittedBlock_SealsTheOutcomeKey_UntilTheEditionEnds(bool complete)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
+        string tableId = database.SharedSchema.Tables["orders"].Id!;
+
+        await Block(executor, database, "v1", "ALTER TABLE orders ADD COLUMN ratio int64 NULL USING (100 / total)");
+        TableColumnSchema ratio = database.SharedSchema.Tables["orders"].Columns!.Single(c => c.Name == "ratio");
+
+        Assert.AreEqual("sealed", await UsingOutcomeAsync(database, tableId, ratio.Id));
+
+        // The new edition reads the shared schema, so this query loads the shared descriptor of the table.
+        await QueryAs(executor, database, db + "@v1", "SELECT id FROM orders");
+        TableDescriptor orders = await database.TableDescriptors["orders"].Task;
+
+        KvTransaction late = await database.Transactions.BeginAsync();
+        try
+        {
+            CamusDBException failed = await Refused(() => PendingUsingOutcome.RecordFailuresAsync(
+                database, orders, late, [new PendingUsingFailure(ratio, "the write of an older plan failed")]));
+            Assert.AreEqual(CamusDBErrorCodes.ComputedColumnValueInvalid, failed.Code);
+            Assert.AreEqual("the write of an older plan failed", failed.Message);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(late);
+        }
+
+        Assert.AreEqual("sealed", await UsingOutcomeAsync(database, tableId, ratio.Id));
+
+        await Lifecycle(executor, database, $"ALTER DATABASE {db} {(complete ? "COMPLETE" : "ROLLBACK")} EDITION 'v1'");
+        Assert.IsNull(await UsingOutcomeAsync(database, tableId, ratio.Id));
+    }
+
+    /// <summary>
+    /// A write that cannot compute the expression while the block commits waits for the lock that the commit holds on
+    /// the outcome key from its prepare to its KV commit. It then finds the seal, and fails with the error of the
+    /// expression. The block commits. With no seal, the schema checks of the commit of the write refuse it with a
+    /// retryable conflict; the seal gives the write the error of its expression.
+    /// </summary>
+    [Test]
+    public async Task WriteDuringTheCommitOfTheBlock_WaitsForIt_AndFailsWithTheErrorOfTheExpression()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
+
+        KvTransaction block = await database.Transactions.BeginAsync();
+        block.MarkSessionOwned();
+        Task? write = null;
+        try
+        {
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "BEGIN EDITION 'v1'", null));
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(block, db, "ALTER TABLE orders ADD COLUMN ratio int64 NULL USING (100 / total)", null));
+
+            ((TransactionSchemaOverlay)block.SchemaChanges!).Committer.TestAtStep = async step =>
+            {
+                // After the seal and before the announcement: the write is planned with the pending column.
+                if (step != ChangeSetStep.Staged)
+                    return;
+
+                write = Task.Run(() => Write(executor, database, "INSERT INTO orders (id, total) VALUES (2, 0)"));
+                await Task.Delay(500);
+                Assert.IsFalse(write.IsCompleted, "the write waits for the lock of the outcome key");
+            };
+
+            await database.Transactions.CommitAsync(block).WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(block);
+        }
+
+        Assert.IsNotNull(write);
+        CamusDBException failed = await Refused(() => write!.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.AreEqual(CamusDBErrorCodes.ComputedColumnValueInvalid, failed.Code);
+        Assert.That(failed.Message, Does.Contain("Division by zero").And.Not.Contain("did not commit"));
+
+        Assert.AreEqual(EditionState.Active, database.SharedSchema.Editions!.Find("v1")!.State);
+        Assert.That((await Query(executor, database, "SELECT id FROM orders")).Select(r => r["id"].LongValue), Is.EqualTo(new long[] { 1 }));
     }
 }
