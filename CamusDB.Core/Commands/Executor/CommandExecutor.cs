@@ -488,19 +488,34 @@ public sealed class CommandExecutor : IAsyncDisposable
     }
 
     /// <summary>
-    /// The same as <see cref="EnterExtensionScope(string?)"/> for a SQL statement. A statement whose function calls
-    /// are checked for <c>EXECUTE</c> gets a frame of its own, which stops the statement when the routines change
-    /// after the check (see <see cref="CamusDB.Core.Extensions.ExtensionScopeFrame"/>). Engine work, a superuser,
-    /// and an engine with authentication off use the shared frame.
+    /// True when a request must resolve its schema edition before it runs: its database name names an edition, a
+    /// database of the process had a live migration, or the request can be the one that loads its database.
+    ///
+    /// <para><b>The load.</b> The process notes a migration when a schema installs its edition records
+    /// (<see cref="CamusDB.Core.Catalogs.Editions.EditionScope.NoteMigration"/>), and a database that is not open
+    /// yet has not installed them. A request that opens such a database on demand decides here, before the
+    /// open, so it enters a selection, and the open resolves it against the records that it loads. Without the
+    /// selection, the first request after a restart reads the shared schema of a live migration in place of the
+    /// previous edition.</para>
+    ///
+    /// <para><b>Cost.</b> Before the first migration of the process, a request on an open database costs two
+    /// dictionary reads here and resolves nothing.</para>
     /// </summary>
-    /// <summary>
-    /// True when a SQL statement must resolve its schema edition before it runs: its database name names an
-    /// edition, or a database of the process had a live migration. False on every request of a process that
-    /// never saw an edition, which then pays nothing.
-    /// </summary>
-    private static bool NeedsEdition(ExecuteSQLTicket ticket) =>
+    private bool NeedsEdition(string? databaseName) =>
         CamusDB.Core.Catalogs.Editions.EditionScope.AnyMigration
-        || (ticket.DatabaseName is { } name && name.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator));
+        || (databaseName is { } name && (name.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator) || !IsLoaded(name)));
+
+    /// <summary>
+    /// True when this engine holds the loaded descriptor of the database <paramref name="name"/>, so its edition
+    /// records are installed. A name that the registry cache does not hold, or a load that has not ended, gives
+    /// false.
+    /// </summary>
+    private bool IsLoaded(string name) =>
+        registryTask.IsCompletedSuccessfully
+        && registryTask.Result.TryResolveId(name, out string id)
+        && databaseDescriptors.Descriptors.TryGetValue(id, out Nito.AsyncEx.AsyncLazy<DatabaseDescriptor>? lazy)
+        && lazy.IsStarted
+        && lazy.Task.IsCompletedSuccessfully;
 
     /// <summary>
     /// Enters the schema edition of a SQL statement in the calling flow: takes the edition off a
@@ -514,14 +529,30 @@ public sealed class CommandExecutor : IAsyncDisposable
         if (string.IsNullOrEmpty(ticket.DatabaseName))
             return ticket;
 
-        string name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(ticket.DatabaseName, options.MaxIdentifierLength, out string? edition);
-        if (edition is not null)
-            ticket = ticket.WithDatabaseName(name);
-
-        CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, ticket.TxnState);
-        return ticket;
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        return ReferenceEquals(name, ticket.DatabaseName) ? ticket : ticket.WithDatabaseName(name);
     }
 
+    /// <summary>
+    /// Enters the schema edition of a request on <paramref name="databaseName"/> in the calling flow, and returns the
+    /// database name without the edition (the same instance when it names none). The SQL statements and the typed
+    /// row requests use the same selection, so a transaction that one of them bound to an edition reads the same
+    /// catalog in the other, and a request for another edition is refused before it resolves a name.
+    /// </summary>
+    private string EnterEdition(string databaseName, KvTransaction? tx)
+    {
+        string name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, options.MaxIdentifierLength, out string? edition);
+
+        CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, tx);
+        return edition is null ? databaseName : name;
+    }
+
+    /// <summary>
+    /// The same as <see cref="EnterExtensionScope(string?)"/> for a SQL statement. A statement whose function calls
+    /// are checked for <c>EXECUTE</c> gets a frame of its own, which stops the statement when the routines change
+    /// after the check (see <see cref="CamusDB.Core.Extensions.ExtensionScopeFrame"/>). Engine work, a superuser,
+    /// and an engine with authentication off use the shared frame.
+    /// </summary>
     private CamusDB.Core.Extensions.ExtensionScopeFrame EnterStatementExtensionScope(ExecuteSQLTicket ticket)
     {
         if (!options.AuthenticationEnabled || ticket.Principal is not { IsSuperuser: false })
@@ -1353,7 +1384,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     public async Task<ExecuteNonSQLResult> ExecuteNonSQLQuery(ExecuteSQLTicket ticket)
     {
         // A write reads the catalog of the edition its request names, in this frame and below.
-        if (NeedsEdition(ticket))
+        if (NeedsEdition(ticket.DatabaseName))
             ticket = EnterEdition(ticket);
 
         EnterStatementExtensionScope(ticket);
@@ -2076,6 +2107,27 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Inserts a row from a typed ticket.</summary>
     public Task<InsertResult> Insert(InsertTicket ticket)
     {
+        if (NeedsEdition(ticket.DatabaseName))
+            return InsertInEditionAsync(ticket);
+
+        return InsertCore(ticket);
+    }
+
+    /// <summary>
+    /// <see cref="Insert"/> for a request that resolves its schema edition, as a SQL statement does: the selection
+    /// is entered in this async frame, so it reaches the open of the database and not the caller's flow.
+    /// </summary>
+    private async Task<InsertResult> InsertInEditionAsync(InsertTicket ticket)
+    {
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        if (!ReferenceEquals(name, ticket.DatabaseName))
+            ticket = new InsertTicket(ticket.TxnState, name, ticket.TableName, ticket.Values);
+
+        return await InsertCore(ticket).ConfigureAwait(false);
+    }
+
+    private Task<InsertResult> InsertCore(InsertTicket ticket)
+    {
         EnterExtensionScope(ticket.DatabaseName);
 
         if (NeedsTransactionSchema(ticket.TxnState))
@@ -2086,6 +2138,26 @@ public sealed class CommandExecutor : IAsyncDisposable
 
     /// <summary>Updates rows specifying filters and sorts.</summary>
     public Task<UpdateResult> Update(UpdateTicket ticket)
+    {
+        if (NeedsEdition(ticket.DatabaseName))
+            return UpdateInEditionAsync(ticket);
+
+        return UpdateCore(ticket);
+    }
+
+    /// <summary><see cref="Update"/> for a request that resolves its schema edition (see <see cref="InsertInEditionAsync"/>).</summary>
+    private async Task<UpdateResult> UpdateInEditionAsync(UpdateTicket ticket)
+    {
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        if (!ReferenceEquals(name, ticket.DatabaseName))
+            ticket = new UpdateTicket(
+                ticket.TxnState, name, ticket.TableName, ticket.PlainValues, ticket.ExprValues, ticket.Where, ticket.Filters,
+                ticket.Parameters, ticket.Limit, ticket.Probe, ticket.ExistsSubqueries);
+
+        return await UpdateCore(ticket).ConfigureAwait(false);
+    }
+
+    private Task<UpdateResult> UpdateCore(UpdateTicket ticket)
     {
         EnterExtensionScope(ticket.DatabaseName);
 
@@ -2098,6 +2170,26 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Deletes rows specifying a filter criteria.</summary>
     public Task<DeleteResult> Delete(DeleteTicket ticket)
     {
+        if (NeedsEdition(ticket.DatabaseName))
+            return DeleteInEditionAsync(ticket);
+
+        return DeleteCore(ticket);
+    }
+
+    /// <summary><see cref="Delete"/> for a request that resolves its schema edition (see <see cref="InsertInEditionAsync"/>).</summary>
+    private async Task<DeleteResult> DeleteInEditionAsync(DeleteTicket ticket)
+    {
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        if (!ReferenceEquals(name, ticket.DatabaseName))
+            ticket = new DeleteTicket(
+                ticket.TxnState, name, ticket.TableName, ticket.Where, ticket.Filters, ticket.Parameters, ticket.Limit,
+                ticket.Probe, ticket.ExistsSubqueries);
+
+        return await DeleteCore(ticket).ConfigureAwait(false);
+    }
+
+    private Task<DeleteResult> DeleteCore(DeleteTicket ticket)
+    {
         EnterExtensionScope(ticket.DatabaseName);
 
         if (NeedsTransactionSchema(ticket.TxnState))
@@ -2108,6 +2200,28 @@ public sealed class CommandExecutor : IAsyncDisposable
 
     /// <summary>Queries table data specifying filters and sorts.</summary>
     public Task<(DatabaseDescriptor, IAsyncEnumerable<QueryResultRow>)> Query(QueryTicket ticket)
+    {
+        if (NeedsEdition(ticket.DatabaseName))
+            return QueryInEditionAsync(ticket);
+
+        return QueryCore(ticket);
+    }
+
+    /// <summary>
+    /// <see cref="Query"/> for a request that resolves its schema edition (see <see cref="InsertInEditionAsync"/>). The
+    /// cursor is bound to the selection, so each row is read with the catalog that the plan used.
+    /// </summary>
+    private async Task<(DatabaseDescriptor, IAsyncEnumerable<QueryResultRow>)> QueryInEditionAsync(QueryTicket ticket)
+    {
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        if (!ReferenceEquals(name, ticket.DatabaseName))
+            ticket = ticket.WithDatabaseName(name);
+
+        (DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor) = await QueryCore(ticket).ConfigureAwait(false);
+        return (database, CamusDB.Core.Catalogs.Editions.EditionScopedCursor.Bind(cursor, CamusDB.Core.Catalogs.Editions.EditionScope.Current));
+    }
+
+    private Task<(DatabaseDescriptor, IAsyncEnumerable<QueryResultRow>)> QueryCore(QueryTicket ticket)
     {
         CamusDB.Core.Extensions.ExtensionScopeFrame frame = EnterExtensionScope(ticket.DatabaseName);
 
@@ -2138,6 +2252,25 @@ public sealed class CommandExecutor : IAsyncDisposable
 
     /// <summary>Queries a table by the row's id.</summary>
     public Task<IAsyncEnumerable<Dictionary<string, ColumnValue>>> QueryById(QueryByIdTicket ticket)
+    {
+        if (NeedsEdition(ticket.DatabaseName))
+            return QueryByIdInEditionAsync(ticket);
+
+        return QueryByIdCore(ticket);
+    }
+
+    /// <summary><see cref="QueryById"/> for a request that resolves its schema edition (see <see cref="QueryInEditionAsync"/>).</summary>
+    private async Task<IAsyncEnumerable<Dictionary<string, ColumnValue>>> QueryByIdInEditionAsync(QueryByIdTicket ticket)
+    {
+        string name = EnterEdition(ticket.DatabaseName, ticket.TxnState);
+        if (!ReferenceEquals(name, ticket.DatabaseName))
+            ticket = new QueryByIdTicket(ticket.TxnState, name, ticket.TableName, ticket.Id);
+
+        IAsyncEnumerable<Dictionary<string, ColumnValue>> rows = await QueryByIdCore(ticket).ConfigureAwait(false);
+        return CamusDB.Core.Catalogs.Editions.EditionScopedCursor.Bind(rows, CamusDB.Core.Catalogs.Editions.EditionScope.Current);
+    }
+
+    private Task<IAsyncEnumerable<Dictionary<string, ColumnValue>>> QueryByIdCore(QueryByIdTicket ticket)
     {
         CamusDB.Core.Extensions.ExtensionScopeFrame frame = EnterExtensionScope(ticket.DatabaseName);
 
@@ -2218,7 +2351,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     public Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQuery(
         ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut = null, QuerySchemaHolder? schemaOut = null)
     {
-        if (NeedsEdition(ticket))
+        if (NeedsEdition(ticket.DatabaseName))
             return ExecuteSQLQueryInEditionAsync(ticket, metaOut, schemaOut);
 
         return ExecuteSQLQueryCore(ticket, metaOut, schemaOut);

@@ -81,6 +81,7 @@ namespace CamusDB.Core.Catalogs;
 [JsonSerializable(typeof(ForeignKeyMatch))]
 [JsonSerializable(typeof(SchemaSetColumnNotNullPayload))]
 [JsonSerializable(typeof(SchemaSetColumnStoragePayload))]
+[JsonSerializable(typeof(SchemaColumnUsingPayload))]
 [JsonSerializable(typeof(ColumnStorageStrategy))]
 [JsonSerializable(typeof(SchemaSetTableSettingsPayload))]
 [JsonSerializable(typeof(CommentTarget))]

@@ -90,14 +90,17 @@ public enum EditionRelationKind
 /// <list type="bullet">
 /// <item>a relation in <see cref="IntroducedIds"/> does not exist in the previous edition;</item>
 /// <item>a relation in <see cref="RenamedRelations"/> has its previous name there;</item>
-/// <item>a column in <see cref="RenamedColumns"/> has its previous name there.</item>
+/// <item>a column in <see cref="RenamedColumns"/> has its previous name there;</item>
+/// <item>a column in <see cref="IntroducedColumns"/> is hidden there.</item>
 /// </list>
 ///
 /// <para>A relation that the migration dropped is renamed to a hidden name
 /// (<see cref="EditionNames.RetiredName"/>) that no SQL identifier can spell, and its previous name is in
 /// <see cref="RenamedRelations"/>. So it stays in the catalog maps, with its storage, its meta key and its
 /// checkpoints, and the new edition cannot reach it. The completion drops it with an ordinary drop delta;
-/// the rollback renames it back.</para>
+/// the rollback renames it back. A column that the migration dropped is renamed in the same way
+/// (<see cref="EditionNames.RetiredColumnName"/>): its name is hidden, so the new edition cannot read it, and
+/// every writer still keeps it with its default (see <c>SchemaElementStateRules.IsReadable</c>).</para>
 ///
 /// <para>The lists are replaced, never changed in place, for the reason <see cref="EditionRecord"/> gives.</para>
 /// </summary>
@@ -116,10 +119,18 @@ public sealed class EditionMigration
     /// <summary>The relations that the migration renamed or dropped, with their names in the previous edition.</summary>
     public List<EditionRenamedRelation> RenamedRelations { get; set; } = [];
 
-    /// <summary>The columns that the migration renamed, with their names in the previous edition.</summary>
+    /// <summary>The columns that the migration renamed or dropped, with their names in the previous edition.</summary>
     public List<EditionRenamedColumn> RenamedColumns { get; set; } = [];
 
-    internal bool IsEmpty => IntroducedIds.Count == 0 && RenamedRelations.Count == 0 && RenamedColumns.Count == 0;
+    /// <summary>
+    /// The columns that the migration added to a table that the previous edition also uses. The previous
+    /// edition holds each one under a hidden name, so its requests cannot read or name it, and its writes give
+    /// it its default. A column of a table that the migration created is not listed: the whole table is new.
+    /// </summary>
+    public List<EditionIntroducedColumn> IntroducedColumns { get; set; } = [];
+
+    internal bool IsEmpty =>
+        IntroducedIds.Count == 0 && RenamedRelations.Count == 0 && RenamedColumns.Count == 0 && IntroducedColumns.Count == 0;
 }
 
 /// <summary>A relation that a migration renamed or dropped, and its name in the previous edition.</summary>
@@ -140,4 +151,12 @@ public sealed class EditionRenamedColumn
     public string ColumnId { get; set; } = "";
 
     public string PreviousName { get; set; } = "";
+}
+
+/// <summary>A column that a migration added to a table that the previous edition also uses.</summary>
+public sealed class EditionIntroducedColumn
+{
+    public string TableId { get; set; } = "";
+
+    public string ColumnId { get; set; } = "";
 }

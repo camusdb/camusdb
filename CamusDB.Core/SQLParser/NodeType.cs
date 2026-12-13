@@ -1445,4 +1445,20 @@ public enum NodeType
 
     /// <summary><c>SHOW EDITIONS</c>: the editions of the context database.</summary>
     ShowEditions,
+
+    /// <summary>
+    /// <c>ALTER TABLE t ALTER COLUMN c TYPE type USING (up) DOWN USING (down)</c>, accepted in an edition
+    /// block only. <c>leftAst</c> = the table; <c>rightAst</c> = the column; <c>extendedOne</c> = the type node;
+    /// <c>extendedTwo</c> = the expression that computes the new column from a row of the previous edition;
+    /// <c>extendedThree</c> = the expression that computes the old column from a row of the new edition.
+    /// <c>TYPE</c> and <c>DOWN</c> are plain identifiers, checked in the action.
+    /// </summary>
+    AlterTableAlterColumnType,
+
+    /// <summary>
+    /// <c>USING (expr)</c> in the column definition of <c>ALTER TABLE … ADD COLUMN</c>: the value that a write
+    /// of the previous edition gives the new column, computed from the row. <c>leftAst</c> = the expression.
+    /// Accepted in an edition block only.
+    /// </summary>
+    ConstraintUsing,
 }

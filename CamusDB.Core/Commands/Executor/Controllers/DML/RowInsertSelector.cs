@@ -129,9 +129,10 @@ internal sealed class RowInsertSelector
         IReadOnlyList<ExpressionType?>? sourceTypes = null,
         IReadOnlyList<SQLParser.NodeAst>? sourceProjections = null)
     {
-        // Target columns: the explicit list, or every column in schema order. The implicit list
-        // deliberately mirrors INSERT … VALUES (which also takes every column) so the two forms
-        // cannot disagree about what "no column list" means.
+        // Target columns: the explicit list, or every readable column in schema order. The implicit list
+        // deliberately mirrors INSERT … VALUES (which also takes every readable column) so the two forms
+        // cannot disagree about what "no column list" means. A column that is not readable (staged by
+        // ADD COLUMN, or hidden by a schema edition) gets its default.
         List<string> targetColumns;
 
         if (ticket.TargetColumns is not null)
@@ -142,7 +143,10 @@ internal sealed class RowInsertSelector
         {
             targetColumns = new(table.Schema.Columns!.Count);
             foreach (TableColumnSchema column in table.Schema.Columns!)
-                targetColumns.Add(column.Name);
+            {
+                if (SchemaElementStateRules.IsReadable(column))
+                    targetColumns.Add(column.Name);
+            }
         }
 
         if (sourceColumns.Count != targetColumns.Count)

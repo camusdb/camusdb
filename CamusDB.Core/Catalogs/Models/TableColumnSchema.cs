@@ -133,6 +133,22 @@ public sealed class TableColumnSchema
     /// </summary>
     public ColumnStorageStrategy? Storage { get; }
 
+    /// <summary>
+    /// The value that a write gives this column while the writer cannot read it, computed from the other
+    /// columns of the row, or null. Set by a schema edition only: <c>ADD COLUMN … USING (expr)</c> on the new
+    /// column, which the previous edition does not see, and <c>DROP COLUMN … DOWN USING (expr)</c> on the old
+    /// column, which the new edition does not see. <c>ALTER COLUMN … TYPE</c> sets one on each column of the
+    /// pair. Stored as SQL text with column-id tokens, so a rename does not change it.
+    ///
+    /// <para>A write computes it only while the column is writable and not readable to the writer
+    /// (<see cref="SchemaElementStateRules.IsReadable(TableColumnSchema)"/>): an insert always, and an update
+    /// when the statement or a BEFORE trigger changed a column that the expression reads. A row older than the
+    /// column decodes it as NULL, so the fill computes it (see <c>TableColumnAdder</c>). The completion and the
+    /// rollback of the edition clear it. Like <see cref="Comment"/>, every rebuild-copy of a column must pass it
+    /// through.</para>
+    /// </summary>
+    public ColumnUsingExpression? UsingExpression { get; }
+
     /// <summary>The effective strategy: <see cref="Storage"/>, or <see cref="ColumnStorageStrategy.Extended"/> when unset.</summary>
     public ColumnStorageStrategy EffectiveStorage => Storage ?? ColumnStorageStrategy.Extended;
 
@@ -155,7 +171,8 @@ public sealed class TableColumnSchema
         ColumnStorageStrategy? storage = null,
         string? defaultSequenceId = null,
         bool identityAlways = false,
-        int? integerBits = null
+        int? integerBits = null,
+        ColumnUsingExpression? usingExpression = null
     )
     {
         Id = id;
@@ -173,6 +190,7 @@ public sealed class TableColumnSchema
         DefaultSequenceId = defaultSequenceId;
         IdentityAlways = identityAlways;
         IntegerBits = integerBits;
+        UsingExpression = usingExpression;
     }
 
     /// <summary>The same column under another name: every other property, the id included, is kept.</summary>
@@ -187,5 +205,10 @@ public sealed class TableColumnSchema
 
     internal TableColumnSchema WithName(string name) => new(
         Id, name, Type, NotNull, DefaultValue, State, MaxLength, ArrayElementType, DefaultFunction,
-        NotNullConstraintName, Comment, Storage, DefaultSequenceId, IdentityAlways, IntegerBits);
+        NotNullConstraintName, Comment, Storage, DefaultSequenceId, IdentityAlways, IntegerBits, UsingExpression);
+
+    /// <summary>The same column with <paramref name="expression"/> as its <see cref="UsingExpression"/>.</summary>
+    internal TableColumnSchema WithUsingExpression(ColumnUsingExpression? expression) => new(
+        Id, Name, Type, NotNull, DefaultValue, State, MaxLength, ArrayElementType, DefaultFunction,
+        NotNullConstraintName, Comment, Storage, DefaultSequenceId, IdentityAlways, IntegerBits, expression);
 }

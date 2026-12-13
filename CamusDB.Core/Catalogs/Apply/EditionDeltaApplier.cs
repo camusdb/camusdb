@@ -124,6 +124,7 @@ internal static class EditionDeltaApplier
                 IntroducedIds = migration.IntroducedIds,
                 RenamedRelations = migration.RenamedRelations,
                 RenamedColumns = migration.RenamedColumns,
+                IntroducedColumns = migration.IntroducedColumns,
             };
 
         EditionRecord changed = record.With(
@@ -227,7 +228,11 @@ internal static class EditionDeltaApplier
     /// name in the previous edition. A second rename keeps the first record. A rename back to that name
     /// removes the record.</item>
     /// <item>A drop in a block is a rename to a hidden name (<see cref="EditionNames.RetiredName"/>), so it is
-    /// recorded as a rename.</item>
+    /// recorded as a rename. A drop of a column is the same (<see cref="EditionNames.RetiredColumnName"/>).</item>
+    /// <item>A column that becomes readable on a table that the migration did not create is an added column.
+    /// On a table of both editions ADD COLUMN stages the column on the shared table during the statement, and
+    /// the change set holds only the step that makes it readable; on a table with no row it can also be one
+    /// add delta. A rename of such a column records nothing: the previous edition has no name for it.</item>
     /// </list>
     /// </summary>
     internal static void RecordBlockDelta(Schema schema, SchemaChangeLogEntry entry)
@@ -290,8 +295,22 @@ internal static class EditionDeltaApplier
                 SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
                 if (schema.Tables.TryGetValue(payload.TableName, out TableSchema? table) && table.Id is { } tableId
                     && !editions.IsIntroduced(tableId)
-                    && table.Columns?.Find(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)) is { } column)
+                    && table.Columns?.Find(c => string.Equals(c.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)) is { } column
+                    && !IsIntroducedColumn(migration, tableId, column.Id))
                     next = WithRenamedColumn(migration, tableId, column.Id, payload.ElementName ?? "", payload.NewName);
+                break;
+            }
+            case SchemaOp.AddColumn:
+            {
+                SchemaAlterColumnPayload payload = entry.GetPayload<SchemaAlterColumnPayload>();
+                next = AddedColumn(schema, editions, migration, payload.TableName, payload.Column.Name);
+                break;
+            }
+            case SchemaOp.SetElementState:
+            {
+                SchemaElementStatePayload payload = entry.GetPayload<SchemaElementStatePayload>();
+                if (payload is { ElementKind: SchemaElementKind.Column, State: SchemaElementState.Public })
+                    next = AddedColumn(schema, editions, migration, payload.TableName, payload.ElementName);
                 break;
             }
         }
@@ -299,6 +318,37 @@ internal static class EditionDeltaApplier
         if (next is not null)
             schema.Editions = editions.With(record.With(migration: next));
     }
+
+    /// <summary>
+    /// The migration with the public column <paramref name="columnName"/> of <paramref name="tableName"/> added
+    /// to <see cref="EditionMigration.IntroducedColumns"/>, or null when there is nothing to record: the table
+    /// is new in the migration, the column is not public yet, or the column is listed already. A hidden name
+    /// counts: <c>ALTER COLUMN … TYPE</c> adds its new column under a hidden name and renames it later in the
+    /// block.
+    /// </summary>
+    private static EditionMigration? AddedColumn(Schema schema, SchemaEditions editions, EditionMigration migration, string tableName, string columnName)
+    {
+        if (!schema.Tables.TryGetValue(tableName, out TableSchema? table) || table.Id is not { } tableId || editions.IsIntroduced(tableId))
+            return null;
+
+        if (table.Columns?.Find(c => string.Equals(c.Name, columnName, StringComparison.OrdinalIgnoreCase)) is not { } column
+            || column.State != SchemaElementState.Public
+            || IsIntroducedColumn(migration, tableId, column.Id))
+            return null;
+
+        return new EditionMigration
+        {
+            Recording = migration.Recording,
+            IntroducedIds = migration.IntroducedIds,
+            RenamedRelations = migration.RenamedRelations,
+            RenamedColumns = migration.RenamedColumns,
+            IntroducedColumns = [.. migration.IntroducedColumns, new EditionIntroducedColumn { TableId = tableId, ColumnId = column.Id }],
+        };
+    }
+
+    private static bool IsIntroducedColumn(EditionMigration migration, string tableId, string columnId) =>
+        migration.IntroducedColumns.Exists(c =>
+            string.Equals(c.TableId, tableId, StringComparison.Ordinal) && string.Equals(c.ColumnId, columnId, StringComparison.Ordinal));
 
     private static EditionMigration WithIntroduced(EditionMigration migration, string id)
     {
@@ -311,6 +361,7 @@ internal static class EditionDeltaApplier
             IntroducedIds = [.. migration.IntroducedIds, id],
             RenamedRelations = migration.RenamedRelations,
             RenamedColumns = migration.RenamedColumns,
+            IntroducedColumns = migration.IntroducedColumns,
         };
     }
 
@@ -362,6 +413,7 @@ internal static class EditionDeltaApplier
         IntroducedIds = migration.IntroducedIds,
         RenamedRelations = renamedRelations ?? migration.RenamedRelations,
         RenamedColumns = renamedColumns ?? migration.RenamedColumns,
+        IntroducedColumns = migration.IntroducedColumns,
     };
 
     /// <summary>
@@ -397,14 +449,158 @@ internal static class EditionDeltaApplier
             || IsEditionOp(entry.Op) || ChangeSetDeltaApplier.IsChangeSetOp(entry.Op))
             return;
 
+        string? target = TargetRelationId(schema, entry);
+
+        // A definition that a relation of the migration does not own must survive both outcomes of the migration.
+        if (target is null || !editions.IsIntroduced(target))
+            RequireNoReferenceToIntroduced(schema, editions, migrating, entry);
+
         // A relation that the migration created is visible in the new edition only, so a change of it
         // cannot change what a client of the previous edition reads.
-        if (TargetRelationId(schema, entry) is not { } id || editions.IsIntroduced(id) || !editions.Touches(id))
+        if (target is not { } id || editions.IsIntroduced(id) || !editions.Touches(id))
             return;
 
         throw new SchemaDeltaRefusedException(
             CamusDBErrorCodes.EditionMigrationActive,
             $"The relation is part of the migration of edition '{migrating.Name}'; complete or roll back the edition before you change it again");
+    }
+
+    /// <summary>
+    /// Refuses an ordinary delta that makes a definition read a relation or a column that the active migration
+    /// created: a view or a materialized view that reads it, a foreign key that references it, or a column default
+    /// that draws from its sequence. The rollback of the migration drops what it created, and the definition would
+    /// then read an object that no longer exists: a view fails at its next read, a default at the next insert, and
+    /// a foreign key stops the rollback itself. A delta on a relation that the migration created is not checked:
+    /// the rollback drops that relation too. Runs in log order on every node, as the rest of this guard.
+    /// </summary>
+    private static void RequireNoReferenceToIntroduced(Schema schema, SchemaEditions editions, EditionRecord migrating, SchemaChangeLogEntry entry)
+    {
+        switch (entry.Op)
+        {
+            case SchemaOp.CreateTable:
+            case SchemaOp.CreatePopulatedMaterializedView:
+            {
+                SchemaCreateTablePayload payload = entry.GetPayload<SchemaCreateTablePayload>();
+
+                foreach (ForeignKeySchema foreignKey in payload.ForeignKeys ?? [])
+                    RequireNotIntroduced(schema, editions, migrating, foreignKey.ReferencedTableId, foreignKey.ReferencedColumnIds, $"foreign key '{foreignKey.Name}'");
+
+                foreach (SchemaColumnPayload column in payload.Columns)
+                    RequireSequenceNotIntroduced(schema, editions, migrating, column.DefaultSequenceId, $"default of column '{column.Name}'");
+
+                RequireViewNotReadingIntroduced(schema, editions, migrating, payload.ViewDefinition, $"materialized view '{payload.TableName}'");
+                return;
+            }
+
+            case SchemaOp.CreateView:
+            case SchemaOp.ReplaceView:
+            {
+                SchemaViewPayload payload = entry.GetPayload<SchemaViewPayload>();
+                RequireViewNotReadingIntroduced(schema, editions, migrating, payload.Definition, $"view '{payload.ViewName}'");
+                return;
+            }
+
+            case SchemaOp.AddForeignKey:
+            {
+                if (entry.GetPayload<SchemaAddForeignKeyPayload>().ForeignKey is { } foreignKey)
+                    RequireNotIntroduced(schema, editions, migrating, foreignKey.ReferencedTableId, foreignKey.ReferencedColumnIds, $"foreign key '{foreignKey.Name}'");
+                return;
+            }
+
+            case SchemaOp.AddColumn:
+            {
+                SchemaColumnPayload? column = entry.GetPayload<SchemaAlterColumnPayload>().Column;
+                RequireSequenceNotIntroduced(schema, editions, migrating, column?.DefaultSequenceId, $"default of column '{column?.Name}'");
+                return;
+            }
+        }
+    }
+
+    private static void RequireViewNotReadingIntroduced(Schema schema, SchemaEditions editions, EditionRecord migrating, ViewDefinition? definition, string what)
+    {
+        if (definition is null)
+            return;
+
+        foreach (string id in definition.DependsOnTableIds ?? [])
+            RequireNotIntroduced(schema, editions, migrating, id, columnIds: null, what);
+
+        foreach (string id in definition.DependsOnViewIds ?? [])
+            RequireNotIntroduced(schema, editions, migrating, id, columnIds: null, what);
+
+        if (definition.DependsOnColumnIds is { Count: > 0 } columns)
+        {
+            foreach (string tableId in definition.DependsOnTableIds ?? [])
+                RequireNotIntroduced(schema, editions, migrating, tableId, columns, what);
+        }
+    }
+
+    private static void RequireSequenceNotIntroduced(Schema schema, SchemaEditions editions, EditionRecord migrating, string? sequenceId, string what)
+    {
+        if (sequenceId is not null && editions.IsIntroduced(sequenceId))
+            throw ReferenceRefused(migrating, what, $"sequence '{NameOf(schema, sequenceId)}'");
+    }
+
+    /// <summary>
+    /// Refuses a reference to the relation <paramref name="relationId"/> when the migration created it, and to each of
+    /// <paramref name="columnIds"/> that the migration added to it. A column id of another table is ignored.
+    /// </summary>
+    private static void RequireNotIntroduced(
+        Schema schema, SchemaEditions editions, EditionRecord migrating, string? relationId, IEnumerable<string>? columnIds, string what)
+    {
+        if (relationId is null)
+            return;
+
+        if (editions.IsIntroduced(relationId))
+            throw ReferenceRefused(migrating, what, $"relation '{NameOf(schema, relationId)}'");
+
+        if (columnIds is null || editions.IntroducedColumns(relationId) is not { } added)
+            return;
+
+        foreach (string columnId in columnIds)
+        {
+            if (!added.Contains(columnId))
+                continue;
+
+            string? columnName = FindTableById(schema, relationId)?.Columns?.Find(c => string.Equals(c.Id, columnId, StringComparison.Ordinal))?.Name;
+            throw ReferenceRefused(migrating, what, $"column '{NameOf(schema, relationId)}.{columnName ?? columnId}'");
+        }
+    }
+
+    private static SchemaDeltaRefusedException ReferenceRefused(EditionRecord migrating, string what, string target) => new(
+        CamusDBErrorCodes.EditionMigrationActive,
+        $"The {what} would read {target}, which edition '{migrating.Name}' created and its rollback drops; " +
+        $"complete the edition first, or make the change inside the edition block");
+
+    private static TableSchema? FindTableById(Schema schema, string id)
+    {
+        foreach (TableSchema table in schema.Tables.Values)
+        {
+            if (string.Equals(table.Id, id, StringComparison.Ordinal))
+                return table;
+        }
+
+        return null;
+    }
+
+    /// <summary>The name of the relation <paramref name="id"/> in <paramref name="schema"/>, or the id.</summary>
+    private static string NameOf(Schema schema, string id)
+    {
+        if (FindTableById(schema, id)?.Name is { } table)
+            return table;
+
+        foreach (ViewSchema view in schema.Views.Values)
+        {
+            if (string.Equals(view.Id, id, StringComparison.Ordinal))
+                return view.Name ?? id;
+        }
+
+        foreach (SequenceSchema sequence in schema.Sequences.Values)
+        {
+            if (string.Equals(sequence.Id, id, StringComparison.Ordinal))
+                return sequence.Name ?? id;
+        }
+
+        return id;
     }
 
     /// <summary>The relation name that a create or a rename takes, or null for another delta.</summary>

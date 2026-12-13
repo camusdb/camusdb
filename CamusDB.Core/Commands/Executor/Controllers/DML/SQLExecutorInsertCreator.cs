@@ -55,10 +55,15 @@ internal sealed class SQLExecutorInsertCreator : SQLExecutorBaseCreator
 
         List<string> fields = new();
 
+        // With no column list the statement names every readable column, in table order. A column that is
+        // not readable (staged by ADD COLUMN, or hidden by a schema edition) gets its default.
         if (ast.rightAst is null)
         {
             foreach (TableColumnSchema column in table.Schema.Columns!)
-                fields.Add(column.Name);
+            {
+                if (SchemaElementStateRules.IsReadable(column))
+                    fields.Add(column.Name);
+            }
         }
         else
         {

@@ -1405,6 +1405,17 @@ public static class CamusDBErrorCodes
     public const string NodeBuildTooOld = "CADB0856";
 
     /// <summary>
+    /// During a schema edition migration, a write could not compute the <c>USING</c> or <c>DOWN USING</c>
+    /// expression of a column that the edition of the write does not see: the expression failed (a division by
+    /// zero, a failed cast), or its value breaks a rule of the column (its type, NOT NULL, a length bound or an
+    /// integer width). The message names the clause, the edition, the table and the column, and for a failed
+    /// expression the inner error. Also a request with no edition that gives a value to such a column through the
+    /// new name of a renamed table: it writes as the previous edition, which computes the column. The write changes
+    /// nothing. Maps to HTTP 400 and gRPC <c>INVALID_ARGUMENT</c>: the values of the row are the cause.
+    /// </summary>
+    public const string ComputedColumnValueInvalid = "CADB0857";
+
+    /// <summary>
     /// Returns the HTTP status that a REST endpoint sends for <paramref name="code"/>. A caller mistake
     /// maps to a 4xx status, a retryable conflict maps to 409, and a fault of the server maps to a 5xx
     /// status. A code with no entry maps to 500, so a new code is a server fault until it gets an
@@ -1592,6 +1603,7 @@ public static class CamusDBErrorCodes
         EditionAlreadyExists => 409,
         EditionMigrationActive => 409,
         NodeBuildTooOld => 409,
+        ComputedColumnValueInvalid => 400,
         _ => 500
 
     };

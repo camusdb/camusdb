@@ -154,6 +154,12 @@ internal sealed class SqlExecutor
         return sqlExecutorAlterTableCreator.CreateAlterTableTicket(ticket, ast);
     }
 
+    /// <summary>Creates the ticket of <c>ALTER TABLE … ALTER COLUMN … TYPE</c> from its statement tree.</summary>
+    internal AlterColumnTypeTicket CreateAlterColumnTypeTicket(ExecuteSQLTicket ticket, NodeAst ast) =>
+        ast.nodeType == NodeType.AlterTableSetNotNull
+            ? sqlExecutorAlterTableCreator.CreateSetNotNullUsingTicket(ticket, ast)
+            : sqlExecutorAlterTableCreator.CreateAlterColumnTypeTicket(ticket, ast);
+
     /// <summary>
     /// Creates a ticket to alter an index from the AST representation of a SQL statement.
     /// </summary>

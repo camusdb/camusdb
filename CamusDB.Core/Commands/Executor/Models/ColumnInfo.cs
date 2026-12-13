@@ -96,6 +96,19 @@ public sealed class ColumnInfo
     public string? PreservedId { get; init; }
 
     /// <summary>
+    /// The <c>USING (expr)</c> of <c>ADD COLUMN</c>, or the <c>DOWN USING (expr)</c> of <c>DROP COLUMN</c>, as SQL text with
+    /// column names, or null. Allowed in an edition block only. The block turns it into <see cref="UsingExpression"/>.
+    /// </summary>
+    public string? UsingSql { get; init; }
+
+    /// <summary>
+    /// The stored form of <see cref="UsingSql"/> (<see cref="Catalogs.Models.TableColumnSchema.UsingExpression"/>), or
+    /// null. Set by the edition block on the ticket of the statement, after it checked the expression against the
+    /// table; the add of the column then carries it into its schema delta.
+    /// </summary>
+    public Catalogs.Models.ColumnUsingExpression? UsingExpression { get; internal set; }
+
+    /// <summary>
     /// Storage strategy declared inline with <c>STORAGE PLAIN | MAIN | EXTERNAL | EXTENDED</c>.
     /// Null when the column was declared without one, which means the default
     /// (<see cref="ColumnStorageStrategy.Extended"/>).

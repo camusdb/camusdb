@@ -420,6 +420,12 @@ public sealed class SchemaColumnPayload
     /// </summary>
     public ColumnStorageStrategy? Storage { get; set; }
 
+    /// <summary>
+    /// The <see cref="TableColumnSchema.UsingExpression"/> of the column, or null. Absent in entries written
+    /// before schema editions had column expressions, which decode to null.
+    /// </summary>
+    public ColumnUsingExpression? UsingExpression { get; set; }
+
     public static SchemaColumnPayload FromColumnInfo(ColumnInfo column)
     {
         return new()
@@ -437,8 +443,25 @@ public sealed class SchemaColumnPayload
             NotNullConstraintName = column.NotNullConstraintName,
             Comment = column.Comment,
             Storage = column.Storage,
+            UsingExpression = column.UsingExpression,
         };
     }
+}
+
+/// <summary>
+/// Sets or clears the <see cref="TableColumnSchema.UsingExpression"/> of one column. A schema edition sets it on
+/// a column that its block drops (<c>DROP COLUMN … DOWN USING</c>, and the old column of <c>ALTER COLUMN … TYPE</c>),
+/// and its completion and rollback clear it on every column of the migration.
+/// </summary>
+public sealed class SchemaColumnUsingPayload
+{
+    public string TableName { get; set; } = "";
+
+    /// <summary>The immutable id of the column.</summary>
+    public string ColumnId { get; set; } = "";
+
+    /// <summary>The expression, or null to clear it.</summary>
+    public ColumnUsingExpression? Expression { get; set; }
 }
 
 public sealed class SchemaDropTablePayload

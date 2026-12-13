@@ -302,6 +302,14 @@ internal sealed class SQLExecutorCreateTableCreator : SQLExecutorBaseCreator
                     defaultValue = CoerceDefaultToColumnType(defaultValue, colType, elemType);
 
                 string columnName = fieldList.leftAst.yytext! ?? "";
+
+                // A USING expression gives a value to a column that one edition of a migration does not see. A
+                // new table has no previous edition.
+                if (constraintTypes.Exists(static x => x.type == ColumnConstraintType.Using))
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.InvalidInput,
+                        $"Column '{columnName}' cannot have a USING expression in CREATE TABLE. USING is allowed in " +
+                        "ALTER TABLE ... ADD COLUMN inside a BEGIN EDITION block, on a table that the previous edition sees");
                 string? defaultFunction = GetDefaultFunctionFromConstraints(constraintTypes);
                 if (defaultFunction is not null)
                     ValidateDefaultFunctionType(defaultFunction, colType, columnName);

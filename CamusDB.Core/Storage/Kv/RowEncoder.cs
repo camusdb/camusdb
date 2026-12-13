@@ -692,7 +692,7 @@ public static class RowEncoder
                 if (!decodeAll && !requiredColumns!.Contains(current.Name))
                     continue;
 
-                (injected ??= new()).Add((current.Name, current.DefaultValue ?? ColumnValue.Null));
+                (injected ??= new()).Add((current.Name, MissingColumnValue(current)));
             }
 
             if (injected is not null)
@@ -881,7 +881,7 @@ public static class RowEncoder
                 if (!visible) continue;
                 if (!decodeAll && !requiredColumns!.Contains(current.Name)) continue;
 
-                list.Add((ord, current.DefaultValue ?? ColumnValue.Null));
+                list.Add((ord, MissingColumnValue(current)));
             }
             injected = list.ToArray();
         }
@@ -1094,7 +1094,7 @@ public static class RowEncoder
                 if (!decodeAll && !requiredColumns!.Contains(current.Name))
                     continue;
 
-                result[current.Name] = current.DefaultValue ?? ColumnValue.Null;
+                result[current.Name] = MissingColumnValue(current);
             }
         }
 
@@ -1118,6 +1118,15 @@ public static class RowEncoder
             _ => false
         };
     }
+
+    /// <summary>
+    /// The value of a column that a stored row does not hold, because the row was written before the column was
+    /// added: the default of the column, or NULL. A column that the fill of a schema edition computes from its
+    /// <c>USING</c> expression reads NULL until the fill writes it. The fill computes the expression for a NULL, and a
+    /// write that kept the default would leave that row with the default in place of the computed value.
+    /// </summary>
+    private static ColumnValue MissingColumnValue(TableColumnSchema column) =>
+        column.UsingExpression is { Direction: ColumnUsingDirection.Up } ? ColumnValue.Null : column.DefaultValue ?? ColumnValue.Null;
 
     private static TableColumnSchema? FindCurrentColumn(TableColumnSchema historyColumn, List<TableColumnSchema>? currentColumns)
     {

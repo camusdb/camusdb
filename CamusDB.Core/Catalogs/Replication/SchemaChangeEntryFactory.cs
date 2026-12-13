@@ -234,6 +234,7 @@ internal static class SchemaChangeEntryFactory
             NotNullConstraintName = c.NotNullConstraintName,
             Comment = c.Comment,
             Storage = c.Storage,
+            UsingExpression = c.UsingExpression,
         })];
 
         return new()
@@ -1065,6 +1066,24 @@ internal static class SchemaChangeEntryFactory
                 TableName = tableName,
                 ColumnName = columnName,
                 Storage = storage
+            })
+        };
+    }
+
+    internal static SchemaChangeLogEntry SetColumnUsingEntry(
+        DatabaseDescriptor database, string tableName, string columnId, ColumnUsingExpression? expression)
+    {
+        return new()
+        {
+            Database = database.Id,
+            FromVersion = database.Schema.SchemaVersion,
+            ToVersion = database.Schema.SchemaVersion + 1,
+            Op = SchemaOp.SetColumnUsing,
+            Payload = SchemaChangeLogEntryCodec.EncodePayload(new SchemaColumnUsingPayload
+            {
+                TableName = tableName,
+                ColumnId = columnId,
+                Expression = expression
             })
         };
     }

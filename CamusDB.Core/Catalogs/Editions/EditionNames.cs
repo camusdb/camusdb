@@ -42,6 +42,12 @@ internal static class EditionNames
 
     private const string IntroducedPrefix = "#new_t";
 
+    private const string RetiredColumnPrefix = "#retired_c";
+
+    private const string IntroducedColumnPrefix = "#new_c";
+
+    private const string ReplacementColumnPrefix = "#type_c";
+
     /// <summary>
     /// The catalog name of a relation that a migration dropped, or that a rollback is about to drop. The
     /// relation keeps its storage under this name until the completion or the rollback drops it. Unique,
@@ -61,6 +67,35 @@ internal static class EditionNames
     /// <see cref="EditionView"/>. The name exists in the view only, never in the shared schema.
     /// </summary>
     internal static string IntroducedName(string id) => IntroducedPrefix + id;
+
+    /// <summary>
+    /// The catalog name of a column that a migration dropped from a table that the previous edition also uses.
+    /// The column keeps its values under this name until the completion drops it or the rollback renames it
+    /// back. Unique in the table, because it holds the immutable column id.
+    /// </summary>
+    internal static string RetiredColumnName(string columnId) => RetiredColumnPrefix + columnId;
+
+    /// <summary>True for a column name that <see cref="RetiredColumnName"/> made.</summary>
+    internal static bool IsRetiredColumnName(string? name) => name is not null && name.StartsWith(RetiredColumnPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The name under which the view of a previous edition holds a column that the migration added to a table
+    /// of both editions. The name exists in the view only, never in the shared schema.
+    /// </summary>
+    internal static string IntroducedColumnName(string columnId) => IntroducedColumnPrefix + columnId;
+
+    /// <summary>
+    /// The name of the column that <c>ALTER COLUMN … TYPE</c> adds in an edition block, from the add until the
+    /// block renames it to the name of the column it replaces. Unique in the table, because it holds the
+    /// immutable id of the replaced column, and a column has one type change in a block.
+    /// </summary>
+    internal static string ReplacementColumnName(string replacedColumnId) => ReplacementColumnPrefix + replacedColumnId;
+
+    /// <summary>
+    /// A column id that no column has, for a check that binds an expression to a column before the column exists.
+    /// The hidden mark keeps it apart from every allocated id.
+    /// </summary>
+    internal const string HiddenPlaceholderId = "#pending";
 
     /// <summary>True for a name that <see cref="RetiredName"/> made.</summary>
     internal static bool IsRetiredName(string? name) => name is not null && name.StartsWith(RetiredPrefix, StringComparison.Ordinal);

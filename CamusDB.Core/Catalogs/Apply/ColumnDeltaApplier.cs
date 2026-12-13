@@ -177,7 +177,14 @@ internal static class ColumnDeltaApplier
             layout.TakeName(columnId, name);
     }
 
-    /// <summary>Returns a copy of <paramref name="current"/> with <paramref name="newColumn"/> appended.</summary>
+    /// <summary>
+    /// Returns a copy of <paramref name="current"/> with <paramref name="newColumn"/> appended. The new column of a
+    /// type change (<see cref="ColumnUsingExpression.ReplacesColumnId"/>) goes directly after the column that it
+    /// replaces instead: the new edition reads the table with the column at the position of the old one, so an
+    /// INSERT with no column list and <c>SELECT *</c> keep their column order, and after the completion drops
+    /// the old column the table has its first order again. Each layout version keeps its own column list, and
+    /// the decoder matches the columns of a stored row by id, so a column in the middle of the list is safe.
+    /// </summary>
     private static List<TableColumnSchema> WithColumnAdded(List<TableColumnSchema> current, SchemaColumnPayload newColumn)
     {
         bool hasColumn = false;
@@ -195,7 +202,16 @@ internal static class ColumnDeltaApplier
         if (hasColumn)
             throw new CamusDBException(CamusDBErrorCodes.DuplicateColumn, $"Duplicate column '{newColumn.Name}'");
 
-        tableColumns.Add(
+        int position = tableColumns.Count;
+        if (newColumn.UsingExpression?.ReplacesColumnId is { } replacedId)
+        {
+            int replaced = tableColumns.FindIndex(c => string.Equals(c.Id, replacedId, StringComparison.Ordinal));
+            if (replaced >= 0)
+                position = replaced + 1;
+        }
+
+        tableColumns.Insert(
+            position,
             new TableColumnSchema(
                 id: string.IsNullOrWhiteSpace(newColumn.Id) ? ObjectIdGenerator.Generate().ToString() : newColumn.Id,
                 name: newColumn.Name,
@@ -205,6 +221,7 @@ internal static class ColumnDeltaApplier
                 state: newColumn.State,
                 maxLength: newColumn.MaxLength,
                 integerBits: newColumn.IntegerBits,
+                usingExpression: newColumn.UsingExpression,
                 arrayElementType: newColumn.ArrayElementType,
                 defaultFunction: newColumn.DefaultFunction,
                 notNullConstraintName: newColumn.NotNullConstraintName,
@@ -237,5 +254,29 @@ internal static class ColumnDeltaApplier
             throw new CamusDBException(CamusDBErrorCodes.UnknownColumn, $"Unknown column '{columnName}'");
 
         return tableColumns;
+    }
+    /// <summary>
+    /// Applies a <see cref="SchemaOp.SetColumnUsing"/> delta: replaces the column with a copy that carries the
+    /// new <see cref="TableColumnSchema.UsingExpression"/>, or none. Idempotent. Does not move
+    /// <see cref="TableSchema.Version"/>: the expression changes no stored format, only what a later write
+    /// computes. The decode plans of the table do not depend on it here: the expression of a column that a
+    /// decoder can inject (a column newer than a stored row) comes with its add delta, which moves the version.
+    /// </summary>
+    internal static TableSchema ApplySetColumnUsing(Schema schema, SchemaColumnUsingPayload payload)
+    {
+        if (!schema.Tables.TryGetValue(payload.TableName, out TableSchema? tableSchema))
+            throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{payload.TableName}' does not exist");
+
+        if (tableSchema.Columns is null)
+            throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Table '{payload.TableName}' has no columns");
+
+        int index = tableSchema.Columns.FindIndex(c => string.Equals(c.Id, payload.ColumnId, StringComparison.Ordinal));
+        if (index < 0)
+            throw new CamusDBException(CamusDBErrorCodes.UnknownColumn, $"Column id '{payload.ColumnId}' does not exist on table '{payload.TableName}'");
+
+        List<TableColumnSchema> columns = new(tableSchema.Columns);
+        columns[index] = columns[index].WithUsingExpression(payload.Expression);
+        tableSchema.Columns = columns;
+        return tableSchema;
     }
 }

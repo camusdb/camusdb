@@ -20,6 +20,9 @@ public readonly struct AlterColumnTicket
 
     public string? NewName { get; }
 
+    /// <summary>For a column drop: change the schema only. See <see cref="AlterTableTicket.KeepsStoredRows"/>.</summary>
+    internal bool KeepsStoredRows { get; init; }
+
     public AlterColumnTicket(string databaseName, string tableName, ColumnInfo column, AlterTableOperation operation, string? newName = null)
     {
         DatabaseName = databaseName;

@@ -99,10 +99,13 @@ internal sealed class RowCommandService
     private async Task<InsertResult> InsertCore(InsertTicket ticket)
     {
         DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "INSERT");
-        ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();
+
+        // Before the mark, as a SQL statement does: the first statement binds the transaction to its edition.
+        Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+        ticket.TxnState.MarkStatementExecuted();
 
         // Captured before the table is opened; see WriteShapeClock for why the order matters.
         long writeShapeEpoch = database.WriteShape.Current;
@@ -255,10 +258,13 @@ internal sealed class RowCommandService
     private async Task<UpdateResult> UpdateCore(UpdateTicket ticket)
     {
         DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "UPDATE");
-        ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();
+
+        // Before the mark, as a SQL statement does: the first statement binds the transaction to its edition.
+        Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+        ticket.TxnState.MarkStatementExecuted();
 
         // Captured before the table is opened; see WriteShapeClock for why the order matters.
         long writeShapeEpoch = database.WriteShape.Current;
@@ -301,10 +307,13 @@ internal sealed class RowCommandService
     private async Task<DeleteResult> DeleteCore(DeleteTicket ticket)
     {
         DDL.EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, "DELETE");
-        ticket.TxnState.MarkStatementExecuted();
 
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();
+
+        // Before the mark, as a SQL statement does: the first statement binds the transaction to its edition.
+        Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+        ticket.TxnState.MarkStatementExecuted();
 
         // Captured before the table is opened; see WriteShapeClock for why the order matters.
         long writeShapeEpoch = database.WriteShape.Current;
@@ -335,9 +344,11 @@ internal sealed class RowCommandService
         try
         {
             context.Validator.Validate(ticket);
-            ticket.TxnState.MarkStatementExecuted();
 
             DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
+
+            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+            ticket.TxnState.MarkStatementExecuted();
 
             TableDescriptor table = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
             MaterializedViewAccessGuard.RequireReadable(table);
@@ -405,6 +416,7 @@ internal sealed class RowCommandService
             context.Validator.Validate(ticket);
 
             DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
+            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
 
             TableDescriptor table = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
             MaterializedViewAccessGuard.RequireReadable(table);

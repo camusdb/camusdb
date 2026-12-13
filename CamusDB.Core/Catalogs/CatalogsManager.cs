@@ -661,6 +661,14 @@ public sealed class CatalogsManager
         ColumnStorageStrategy storage)
         => await elements.ReplicateSetColumnStorageAsync(database, tableName, columnName, storage).ConfigureAwait(false);
 
+    /// <summary>Sets or clears the <c>USING</c> expression of one column; see <see cref="Models.SchemaOp.SetColumnUsing"/>.</summary>
+    internal async Task ReplicateSetColumnUsingAsync(
+        DatabaseDescriptor database,
+        string tableName,
+        string columnId,
+        ColumnUsingExpression? expression)
+        => await elements.ReplicateSetColumnUsingAsync(database, tableName, columnId, expression).ConfigureAwait(false);
+
     public async Task ReplicateSetColumnNotNullAsync(
         DatabaseDescriptor database,
         string tableName,

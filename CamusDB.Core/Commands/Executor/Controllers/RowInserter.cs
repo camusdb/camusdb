@@ -273,6 +273,11 @@ internal sealed class RowInserter
             ticket = new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, rows);
         }
 
+        // After the BEFORE triggers and before the checks: a column that this edition writes but cannot read
+        // takes the value of its USING expression, and that value goes through the checks of the row.
+        if (ComputedColumns.For(table.Schema) is { } computed)
+            ticket = new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, computed.ComputeForInsert(ticket.Values));
+
         Validate(table, ticket);
 
         InsertFluxState state = new(

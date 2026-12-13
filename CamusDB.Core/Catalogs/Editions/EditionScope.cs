@@ -52,20 +52,27 @@ internal sealed record EditionBinding(string? Requested, long Number);
 /// <see cref="BindAtFirstStatement"/>, so a transaction that started before the first migration of the
 /// process is bound too.</para>
 ///
-/// <para><b>Cost.</b> Until the process sees its first migration (<see cref="NoteMigration"/>) or a request
-/// names an edition, no entry point resolves anything and no lookup reads the async-local value. The first
-/// statement of a transaction writes one shared binding object. After the first migration each SQL statement
-/// enters a selection, because only the open can tell whether its database has a live migration or its
-/// transaction is bound to an edition that a completion retired. A query cursor is wrapped only when its
-/// statement reads a view (<see cref="EditionScopedCursor"/>).</para>
+/// <para><b>Cost.</b> Until the process sees its first migration (<see cref="NoteMigration"/>), a request enters a
+/// selection only when it names an edition or can be the request that loads its database: the load installs
+/// the edition records, so only the open can resolve them. No catalog lookup reads the async-local value until a
+/// selection resolves to a view (<see cref="NoteView"/>). The first statement of a transaction writes one shared
+/// binding object. After the first migration each request enters a selection, because only the open can tell
+/// whether its database has a live migration or its transaction is bound to an edition that a completion
+/// retired. A query cursor is wrapped only when its statement reads a view (<see cref="EditionScopedCursor"/>).</para>
 /// </summary>
 internal static class EditionScope
 {
     private static readonly AsyncLocal<EditionSelection?> current = new();
 
-    // Becomes 1 the first time a statement enters a view, and stays 1. While it is 0, no lookup reads the
-    // async-local value.
+    // Becomes 1 the first time a request enters a selection, and stays 1. While it is 0, no open and no cursor
+    // reads the async-local value.
     private static int entered;
+
+    // Becomes 1 the first time a selection resolves to a view, and stays 1. While it is 0, no catalog lookup
+    // reads the async-local value. A request that loads its database enters a selection in every process,
+    // and the selection resolves to the shared schema when the database has no live migration, so this flag
+    // keeps the lookups free until a statement reads the view of an edition.
+    private static int viewed;
 
     // Becomes 1 the first time any schema in the process holds a live migration, and stays 1.
     private static int anyMigration;
@@ -144,10 +151,17 @@ internal static class EditionScope
         return previous;
     }
 
+    /// <summary>Called when a selection resolves to a view, before the view is visible to the lookups.</summary>
+    internal static void NoteView()
+    {
+        if (Volatile.Read(ref viewed) == 0)
+            Interlocked.Exchange(ref viewed, 1);
+    }
+
     /// <summary>The view the current statement reads for <paramref name="database"/>, or null for the shared schema.</summary>
     internal static EditionView? ViewFor(DatabaseDescriptor database)
     {
-        if (Volatile.Read(ref entered) == 0)
+        if (Volatile.Read(ref viewed) == 0)
             return null;
 
         return current.Value is { View: { } view } selection && string.Equals(selection.DatabaseId, database.Id, StringComparison.Ordinal)
@@ -346,6 +360,7 @@ internal sealed class EditionSelection
 
             if (selected is not null)
             {
+                EditionScope.NoteView();
                 Volatile.Write(ref view, selected);
                 Volatile.Write(ref databaseId, database.Id);
                 return;

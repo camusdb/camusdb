@@ -75,6 +75,7 @@ internal static class ElementStateApplier
                 payload.State,
                 maxLength: current.MaxLength,
                 integerBits: current.IntegerBits,
+                usingExpression: current.UsingExpression,
                 arrayElementType: current.ArrayElementType,
                 defaultFunction: current.DefaultFunction,
                 notNullConstraintName: current.NotNullConstraintName,

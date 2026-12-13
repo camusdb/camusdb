@@ -1315,6 +1315,12 @@ internal abstract class SQLExecutorBaseCreator
             return;
         }
 
+        if (constraintsList.nodeType == NodeType.ConstraintUsing)
+        {
+            constraintTypes.Add((ColumnConstraintType.Using, null));
+            return;
+        }
+
         if (constraintsList.nodeType == NodeType.ConstraintComment)
         {
             constraintTypes.Add((ColumnConstraintType.Comment,

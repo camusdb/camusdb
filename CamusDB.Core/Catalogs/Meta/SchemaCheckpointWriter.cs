@@ -815,6 +815,7 @@ internal sealed class SchemaCheckpointWriter
         SchemaOp.SetComment => SchemaDeltaApplier.DecodePayload<SchemaSetCommentPayload>(entry).TableName,
         SchemaOp.SetColumnNotNull => SchemaDeltaApplier.DecodePayload<SchemaSetColumnNotNullPayload>(entry).TableName,
         SchemaOp.SetColumnStorage => SchemaDeltaApplier.DecodePayload<SchemaSetColumnStoragePayload>(entry).TableName,
+        SchemaOp.SetColumnUsing => SchemaDeltaApplier.DecodePayload<SchemaColumnUsingPayload>(entry).TableName,
         SchemaOp.TruncateTable => SchemaDeltaApplier.DecodePayload<SchemaTruncateTablePayload>(entry).TableName,
         SchemaOp.AddForeignKey => SchemaDeltaApplier.DecodePayload<SchemaAddForeignKeyPayload>(entry).TableName,
         SchemaOp.CreateTrigger => SchemaDeltaApplier.DecodePayload<SchemaCreateTriggerPayload>(entry).TableName,

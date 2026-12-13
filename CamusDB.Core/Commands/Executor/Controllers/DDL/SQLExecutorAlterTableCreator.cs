@@ -41,12 +41,96 @@ internal sealed class SQLExecutorAlterTableCreator : SQLExecutorBaseCreator
             );
         }
 
+        string droppedName = ast.rightAst!.yytext!;
+
+        // DROP COLUMN ... DOWN USING (expr): the value that a write of the new edition gives the dropped column,
+        // which the previous edition still reads.
         return new(
             ticket.DatabaseName,
             tableName,
             AlterTableOperation.DropColumn,
-            new ColumnInfo(ast.rightAst!.yytext!, ColumnType.Null)
+            new ColumnInfo(droppedName, ColumnType.Null)
+            {
+                UsingSql = ast.extendedOne is { } down ? IndexExpressionBinder.RenderUsingForTicket(down, droppedName) : null
+            }
         );
+    }
+
+    /// <summary>
+    /// The SQL text of the <c>USING (expr)</c> clause in the column constraints of <c>ADD COLUMN</c>, or null. A
+    /// second clause is refused.
+    /// </summary>
+    private static string? RenderUsingConstraint(NodeAst constraints, string columnName)
+    {
+        string? rendered = null;
+        Stack<NodeAst> pending = new();
+        pending.Push(constraints);
+
+        while (pending.TryPop(out NodeAst? node))
+        {
+            if (node.nodeType == NodeType.ConstraintUsing)
+            {
+                if (rendered is not null)
+                    throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Column '{columnName}' has more than one USING expression");
+
+                rendered = IndexExpressionBinder.RenderUsingForTicket(node.leftAst!, columnName);
+                continue;
+            }
+
+            if (node.nodeType != NodeType.CreateTableFieldConstraintList)
+                continue;
+
+            if (node.rightAst is not null)
+                pending.Push(node.rightAst);
+
+            if (node.leftAst is not null)
+                pending.Push(node.leftAst);
+        }
+
+        return rendered;
+    }
+
+    /// <summary>
+    /// Builds the ticket for <c>ALTER TABLE … ALTER COLUMN … TYPE … USING (…) DOWN USING (…)</c>. The two expressions
+    /// are checked for their shape here and against the table in the edition block.
+    /// </summary>
+    internal AlterColumnTypeTicket CreateAlterColumnTypeTicket(ExecuteSQLTicket ticket, NodeAst ast)
+    {
+        string tableName = ast.leftAst!.yytext!;
+        string columnName = ast.rightAst!.yytext!;
+        (ColumnType type, int? maxLength, ColumnType? elementType, int? integerBits) = GetColumnMeta(ast.extendedOne!);
+
+        return new AlterColumnTypeTicket(
+            ticket.DatabaseName,
+            tableName,
+            columnName,
+            type,
+            maxLength,
+            elementType,
+            integerBits,
+            IndexExpressionBinder.RenderUsingForTicket(ast.extendedTwo!, columnName),
+            IndexExpressionBinder.RenderUsingForTicket(ast.extendedThree!, columnName));
+    }
+
+    /// <summary>
+    /// Builds the ticket for <c>ALTER TABLE … ALTER COLUMN … SET NOT NULL USING (…) [DOWN USING (…)]</c>. The type
+    /// fields are not used: the block takes them from the column.
+    /// </summary>
+    internal AlterColumnTypeTicket CreateSetNotNullUsingTicket(ExecuteSQLTicket ticket, NodeAst ast)
+    {
+        string columnName = ast.rightAst!.yytext!;
+
+        return new AlterColumnTypeTicket(
+            ticket.DatabaseName,
+            ast.leftAst!.yytext!,
+            columnName,
+            ColumnType.Null,
+            null,
+            null,
+            null,
+            IndexExpressionBinder.RenderUsingForTicket(ast.extendedOne!, columnName),
+            ast.extendedTwo is { } down ? IndexExpressionBinder.RenderUsingForTicket(down, columnName) : null,
+            SetNotNull: true);
     }
 
     /// <summary>
@@ -57,7 +141,7 @@ internal sealed class SQLExecutorAlterTableCreator : SQLExecutorBaseCreator
     /// <remarks>
     /// <para><b>Carried:</b> a constant default, a function default, <c>DEFAULT nextval('…')</c>,
     /// <c>GENERATED … AS IDENTITY</c>, <c>NOT NULL</c> (with its constraint name),
-    /// <c>COMMENT</c> and <c>STORAGE</c>. The DDL path fills each existing row from the column's
+    /// <c>COMMENT</c>, <c>STORAGE</c>, and the <c>USING (…)</c> of a schema edition block. The DDL path fills each existing row from the column's
     /// default, as <c>CREATE TABLE</c> fills each inserted row.</para>
     ///
     /// <para><b>Refused:</b> <c>PRIMARY KEY</c>, <c>UNIQUE</c>, <c>CHECK</c> and <c>REFERENCES</c>.
@@ -96,6 +180,8 @@ internal sealed class SQLExecutorAlterTableCreator : SQLExecutorBaseCreator
         if (identity is not null || defaultSequenceName is not null)
             RequireIdentityColumnIsInteger(colType, columnName);
 
+        string? usingSql = RenderUsingConstraint(ast.extendedTwo, columnName);
+
         return new(
             ticket.DatabaseName,
             tableName,
@@ -116,7 +202,10 @@ internal sealed class SQLExecutorAlterTableCreator : SQLExecutorBaseCreator
                 identityAlways: identity == ColumnIdentityKind.Always,
                 identity: identity,
                 defaultSequenceName: defaultSequenceName,
-                integerBits: integerBits));
+                integerBits: integerBits)
+            {
+                UsingSql = usingSql
+            });
     }
 
     /// <summary>

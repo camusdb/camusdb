@@ -256,7 +256,7 @@ the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the gua
 deltas before it stages anything (§9.2).
 
 `BEGIN EDITION` uses the strict form, `SchemaOpsPeerGate.RequireEveryPeerKnowsAsync`, for the edition
-ops (up to `SetEditionDeadline`). It also refuses with `CADB0856` while a peer does not answer, because
+ops (up to `SetColumnUsing`, which sets and clears the `USING` expression of a column in a block). It also refuses with `CADB0856` while a peer does not answer, because
 that peer can run any build. A migration stays live for a long time, and an older node that comes back
 during it stops at the first edition entry. The check runs at the statement and again at the `COMMIT`
 of the edition block. A node that is down therefore blocks `BEGIN EDITION` until it comes back or
@@ -1879,7 +1879,8 @@ with the private schema out of the flow. The coordinator job carries the change 
    its copy of the table is replaced by a copy of the shared one, the sequences the table owns come with
    it (an identity column creates its sequence with the column), and its base moves to the shared
    version. The shared schema must have moved by the job's own steps only; otherwise the statement fails
-   with `CADB0502`.
+   with `CADB0502`. The shared copy holds the elements of earlier staged statements of the transaction on
+   the table at `WriteOnly`, so their steps to `Public` are applied to the new copy again.
 3. The step to `Public` joins the change set, so the transaction reads the element at once and the
    publish makes it readable to everyone.
 4. The transaction's own KV commit deletes the job records it owns, next to the decision key
@@ -1988,7 +1989,10 @@ base-version check and its own records decide.
 
 The online build is refused with `CADB0538` when the transaction wrote rows to the table or holds locks
 on its rows (the build locks each row, and would wait for the transaction), and when the change set
-already changed the table (the build runs on the shared table, which does not have that change). A CHECK,
+already changed the table (the build runs on the shared table, which does not have that change). A change
+that is the step to `Public` of an element that the transaction staged does not count, because the shared
+table has that element (`TransactionSchemaOverlay.ChangedOnlyByStagedElements`): two staged statements on
+one table run one after another. A CHECK,
 NOT NULL or foreign key check takes no lock, so the transaction's locks do not refuse it; its writes to
 the table do, because the check cannot see them. A foreign key that must build its backing index locks
 each child row, so the transaction's locks on them refuse it before anything is staged. A foreign key is also refused when the transaction

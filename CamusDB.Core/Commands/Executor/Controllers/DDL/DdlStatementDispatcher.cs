@@ -520,9 +520,12 @@ internal sealed class DdlStatementDispatcher
         }
 
         // While a completion or a rollback runs, its job renames and drops relations step by step. A schema
-        // statement between two steps could take a name the job gives back, or change a relation it drops.
+        // statement between two steps could take a name the job gives back, or change a relation it drops. A
+        // drop of a relation that the migration did not touch, or of a constraint of such a table, is allowed:
+        // it takes no name and changes nothing that the job drops, and it removes a dependent that stops the job.
         if (DdlStatementClasses.ClassOf(ast.nodeType) is not null
-            && database.SharedSchema.Editions?.Migrating is { State: Catalogs.Editions.EditionState.Completing or Catalogs.Editions.EditionState.RollingBack } ending)
+            && database.SharedSchema.Editions?.Migrating is { State: Catalogs.Editions.EditionState.Completing or Catalogs.Editions.EditionState.RollingBack } ending
+            && !IsDropOfUntouchedRelation(database.SharedSchema, ast))
             throw new CamusDBException(
                 CamusDBErrorCodes.EditionMigrationActive,
                 $"Edition '{ending.Name}' is {ending.State}; run the schema change after the edition job ends");
@@ -724,12 +727,42 @@ internal sealed class DdlStatementDispatcher
                     return new ExecuteDDLSQLResult(database, relinked, 0, relinked ? DroppedForeignKeysWarning(database, relinkRecord, relinkTicket.NewTableName) : null);
                 }
 
+            case NodeType.AlterTableAlterColumnType:
+            case NodeType.AlterTableSetNotNull when ast.extendedOne is not null:
+                {
+                    AlterColumnTypeTicket typeTicket = sqlExecutor.CreateAlterColumnTypeTicket(ticket, ast);
+
+                    // Each edition reads its own column, so the change applies to the new edition only. Outside a
+                    // block there is one edition, and this release has no such change for it.
+                    if (ddlTransaction?.SchemaChanges is not TransactionSchemaOverlay { IsEditionBlock: true })
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.InvalidInput,
+                            $"{typeTicket.Statement} is allowed only inside a BEGIN EDITION block, where the previous edition keeps the old column");
+
+                    bool changed = await editionLifecycle.AlterColumnTypeInBlockAsync(database, typeTicket).ConfigureAwait(false);
+                    return new ExecuteDDLSQLResult(database, changed);
+                }
+
             case NodeType.AlterTableAddColumn:
             case NodeType.AlterTableDropColumn:
                 {
                     AlterTableTicket alterTableTicket = sqlExecutor.CreateAlterTableTicket(ticket, ast);
                     context.Validator.Validate(alterTableTicket);
                     SchemaDdlService.RequireNoViewDependsOnAlteredColumn(database, alterTableTicket);
+
+                    bool inEditionBlock = ddlTransaction?.SchemaChanges is TransactionSchemaOverlay { IsEditionBlock: true };
+
+                    // A USING expression gives a value to a column that one edition of a migration does not see.
+                    if (alterTableTicket.Column.UsingSql is not null && !inEditionBlock)
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.InvalidInput,
+                            (alterTableTicket.Operation == AlterTableOperation.DropColumn ? "DROP COLUMN ... DOWN USING" : "ADD COLUMN ... USING") +
+                            " is allowed only inside a BEGIN EDITION block, where one edition does not see the column");
+
+                    // In an edition block a column of a table of both editions is hidden in one edition.
+                    if (inEditionBlock
+                        && await editionLifecycle.AlterColumnInBlockAsync(database, alterTableTicket).ConfigureAwait(false) is { } inBlock)
+                        return new ExecuteDDLSQLResult(database, inBlock);
 
                     bool? forwarded = await ddlForwarding.TryForwardAlterTableAsync(database, alterTableTicket).ConfigureAwait(false);
                     if (forwarded is not null)
@@ -1137,5 +1170,28 @@ internal sealed class DdlStatementDispatcher
         return renamed.Count == 0
             ? warning
             : warning + $" The indexes created for them are kept as ordinary indexes: {string.Join(", ", renamed)}.";
+    }
+
+    /// <summary>
+    /// True when <paramref name="ast"/> drops one table, view or materialized view of <paramref name="shared"/>, or a
+    /// constraint of one table, that the live migration did not create, rename, drop or change a column of.
+    /// </summary>
+    private static bool IsDropOfUntouchedRelation(Schema shared, NodeAst ast)
+    {
+        if (ast.nodeType is not (NodeType.DropTable or NodeType.DropTableIfExists or NodeType.DropView or NodeType.DropViewIfExists
+            or NodeType.DropMaterializedView or NodeType.DropMaterializedViewIfExists or NodeType.AlterTableDropConstraint))
+            return false;
+
+        if (ast.leftAst?.nodeType is NodeType.IdentifierList || ast.leftAst?.yytext is not { } name)
+            return false;
+
+        if (ast.nodeType != NodeType.AlterTableDropConstraint && string.Equals(ast.yytext, "cascade", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string? id = shared.Tables.TryGetValue(name, out TableSchema? table) ? table.Id
+            : shared.Views.TryGetValue(name, out ViewSchema? view) ? view.Id
+            : null;
+
+        return id is not null && shared.Editions?.Touches(id) == false;
     }
 }

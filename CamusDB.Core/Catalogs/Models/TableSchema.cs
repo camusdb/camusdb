@@ -96,6 +96,16 @@ public sealed class TableSchema : IWriteShapeSource
     /// </summary>
     public string? StorageId { get; set; }
 
+    /// <summary>
+    /// True on the object that the implicit edition view keeps under the new name of a table that a live migration
+    /// renamed (<see cref="Editions.EditionView"/>). That object has the names of the new edition, and a request with
+    /// no edition writes through it as the previous edition: the write computes each column with an <c>UP</c>
+    /// expression and refuses a value for it (<c>ComputedColumns</c>). False on every other object. Never persisted,
+    /// and a clone does not copy it.
+    /// </summary>
+    [JsonIgnore]
+    internal bool WritesAsPreviousEdition { get; set; }
+
     /// <summary>The key-space to read and write this relation's rows and index entries under.</summary>
     [JsonIgnore]
     public string EffectiveStorageId => string.IsNullOrEmpty(StorageId) ? Id ?? "" : StorageId;

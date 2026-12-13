@@ -1075,9 +1075,13 @@ public sealed class RowUpdater
         // so filter once per chunk instead of re-evaluating per index per row.
         List<TableIndexSchema> writableIndexes = SchemaElementStateRules.CollectWritableIndexes(table.Schema, table.AllIndexes);
 
+        // The columns that this edition writes but cannot read, from the same column list as the layout.
+        ComputedColumns? computed = ComputedColumns.For(table.Schema, schemaColumns);
+        computed?.RequireNotAssigned(update.AssignedColumns);
+
         // With triggers, the evaluated columns are null, so a carried row still decodes every column. A
         // row whose BEFORE trigger changes a carried column stops carrying below.
-        UpdateCarryPlan carry = UpdateCarryPlan.Build(table, schemaColumns, update.AssignedColumns, writableIndexes, update.EvaluatedColumns, update.ForeignKeys);
+        UpdateCarryPlan carry = UpdateCarryPlan.Build(table, schemaColumns, update.AssignedColumns, writableIndexes, update.EvaluatedColumns, update.ForeignKeys, computed);
 
         (ReadOnlyMemory<byte>?[] oldRows, ReadOnlyMemory<byte>?[] storedRows, List<int>?[] oldOutOfLine, bool[] carried) =
             await ResolveRowsForUpdateAsync(table, schemaVersion, tx, rowIds, rawRows, carry).ConfigureAwait(false);
@@ -1129,13 +1133,25 @@ public sealed class RowUpdater
             // no longer holds the value to write, so the row is encoded from NEW in full. Every other row
             // keeps copying its untouched large values.
             bool carryRow = carried[i];
+            IReadOnlyList<TableColumnSchema>? changedByTrigger = null;
 
-            if (update.Triggers is { HasBefore: true } beforeTriggers &&
-                await beforeTriggers.FireBeforeAsync(oldRow, newRow).ConfigureAwait(false) is { } changedByTrigger &&
-                carryRow && carry.CarriesAny(schemaColumns, changedByTrigger))
-                carryRow = false;
+            if (update.Triggers is { HasBefore: true } beforeTriggers)
+            {
+                changedByTrigger = await beforeTriggers.FireBeforeAsync(oldRow, newRow).ConfigureAwait(false);
+
+                if (changedByTrigger is not null && carryRow && carry.CarriesAny(schemaColumns, changedByTrigger))
+                    carryRow = false;
+            }
 
             CoerceRowValues(table, newRow);
+
+            // A column that this edition writes but cannot read is computed again when the statement or a trigger
+            // changed a column that its expression reads. After the coercion, so the expression reads the values
+            // that the row stores. Without triggers the carry plan never carries such a column; with triggers every
+            // column is decoded, so carrying can stop for this row only.
+            if (computed?.ComputeForUpdate(newRow, carry.AssignedColumns, changedByTrigger) is { } recomputed
+                && carryRow && carry.CarriesAny(schemaColumns, recomputed))
+                carryRow = false;
             CheckForNotNulls(table, newRow, carry.AssignedColumns);
             CheckEnforcer.EnforceOnRow(table, newRow);
             update.ForeignKeys.AddUpdatedRow(oldRow, newRow);
@@ -1262,9 +1278,16 @@ public sealed class RowUpdater
         /// are decoded even when carried.
         /// </param>
         /// <param name="assigned">The columns the statement assigns, compared case-insensitively.</param>
-        public static UpdateCarryPlan Build(TableDescriptor table, List<TableColumnSchema> columns, IReadOnlySet<string> assigned, List<TableIndexSchema> writableIndexes, IReadOnlySet<string>? evaluatedColumns, ForeignKeyStatementChecker foreignKeys)
+        /// <param name="computed">
+        /// The columns that the writer computes (<see cref="ComputedColumns"/>), or null. The columns that the
+        /// expressions of the assigned columns read are decoded, and a computed column that the statement computes
+        /// again in each row is not carried.
+        /// </param>
+        public static UpdateCarryPlan Build(TableDescriptor table, List<TableColumnSchema> columns, IReadOnlySet<string> assigned, List<TableIndexSchema> writableIndexes, IReadOnlySet<string>? evaluatedColumns, ForeignKeyStatementChecker foreignKeys, ComputedColumns? computed)
         {
             HashSet<string> validated = new(StringComparer.OrdinalIgnoreCase);
+
+            computed?.AddReadColumns(validated, assigned);
 
             foreach (TableIndexSchema index in writableIndexes)
             {
@@ -1303,7 +1326,8 @@ public sealed class RowUpdater
                 TableColumnSchema column = columns[i];
                 bool variable = TableColumnSchema.SupportsStorageStrategy(column.Type);
 
-                if (variable && SchemaElementStateRules.IsWritable(column) && !assigned.Contains(column.Name))
+                if (variable && SchemaElementStateRules.IsWritable(column) && !assigned.Contains(column.Name)
+                    && computed?.RecomputesForAssigned(column.Name, assigned) != true)
                 {
                     mask[i] = true;
                     carriedOrdinals.Add(variableOrdinal);

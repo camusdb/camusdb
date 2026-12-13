@@ -83,6 +83,7 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.ColumnStorageNotApplicable => StatusCode.InvalidArgument,
         CamusDBErrorCodes.NotNullViolation => StatusCode.InvalidArgument,
         CamusDBErrorCodes.CheckConstraintViolation => StatusCode.InvalidArgument,
+        CamusDBErrorCodes.ComputedColumnValueInvalid => StatusCode.InvalidArgument,
         CamusDBErrorCodes.InvalidForeignKeyDefinition => StatusCode.InvalidArgument,
         CamusDBErrorCodes.ForeignKeyCycle => StatusCode.InvalidArgument,
         CamusDBErrorCodes.ExtensionFunctionFailed => StatusCode.InvalidArgument,

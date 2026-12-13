@@ -78,7 +78,7 @@ internal static class DdlStatementClasses
         NodeType.CreateTableAsSelect or NodeType.CreateTableAsSelectIfNotExists
             => DdlStatementClass.MetadataOnly,
 
-        NodeType.AlterTableAddColumn or
+        NodeType.AlterTableAddColumn or NodeType.AlterTableAlterColumnType or
         NodeType.AlterTableAddIndex or NodeType.AlterTableAddIndexIfNotExists or
         NodeType.AlterTableAddUniqueIndex or NodeType.AlterTableAddUniqueIndexIfNotExists or
         NodeType.AlterTableAddPrimaryKey or

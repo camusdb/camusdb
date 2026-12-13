@@ -1120,6 +1120,24 @@ alter_table_stmt : TALTER TTABLE any_identifier TWADD any_identifier field_type 
                  | TALTER TTABLE any_identifier TWADD TCOLUMN any_identifier TIDENTIFIER create_table_field_constraint_list { $$.n = new(NodeType.AlterTableAddColumn, $3.n, $6.n, TypeFromWord($7.s), $8.n, null, null, null, null); }
 				 | TALTER TTABLE any_identifier TDROP any_identifier { $$.n = new(NodeType.AlterTableDropColumn, $3.n, $5.n, null, null, null, null, null, null); }
                  | TALTER TTABLE any_identifier TDROP TCOLUMN any_identifier { $$.n = new(NodeType.AlterTableDropColumn, $3.n, $6.n, null, null, null, null, null, null); }
+                 | TALTER TTABLE any_identifier TDROP any_identifier TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($6.s, "down", "Expected: ALTER TABLE <table> DROP COLUMN <column> DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableDropColumn, $3.n, $5.n, $9.n, null, null, null, null, null);
+                   }
+                 | TALTER TTABLE any_identifier TDROP TCOLUMN any_identifier TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($7.s, "down", "Expected: ALTER TABLE <table> DROP COLUMN <column> DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableDropColumn, $3.n, $6.n, $10.n, null, null, null, null, null);
+                   }
+                 | TALTER TTABLE any_identifier TALTER TCOLUMN any_identifier TIDENTIFIER field_type TUSING LPAREN condition RPAREN TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($7.s, "type", "Expected: ALTER TABLE <table> ALTER COLUMN <column> TYPE <type> USING (<expression>) DOWN USING (<expression>)");
+                     RequireWord($13.s, "down", "Expected: ALTER TABLE <table> ALTER COLUMN <column> TYPE <type> USING (<expression>) DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableAlterColumnType, $3.n, $6.n, $8.n, $11.n, $16.n, null, null, null);
+                   }
+                 | TALTER TTABLE any_identifier TALTER TCOLUMN any_identifier TIDENTIFIER TIDENTIFIER TUSING LPAREN condition RPAREN TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($7.s, "type", "Expected: ALTER TABLE <table> ALTER COLUMN <column> TYPE <type> USING (<expression>) DOWN USING (<expression>)");
+                     RequireWord($13.s, "down", "Expected: ALTER TABLE <table> ALTER COLUMN <column> TYPE <type> USING (<expression>) DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableAlterColumnType, $3.n, $6.n, TypeFromWord($8.s), $11.n, $16.n, null, null, null);
+                   }
                  | TALTER TTABLE any_identifier TWADD TINDEX any_identifier LPAREN index_element_list RPAREN index_include_clause { $$.n = new(NodeType.AlterTableAddIndex, $3.n, $6.n, $8.n, $10.n, null, null, null, null); }
                  | TALTER TTABLE any_identifier TWADD TINDEX any_identifier TON LPAREN index_element_list RPAREN index_include_clause { $$.n = new(NodeType.AlterTableAddIndex, $3.n, $6.n, $9.n, $11.n, null, null, null, null); }
                  | TALTER TTABLE any_identifier TWADD TUNIQUE any_identifier LPAREN index_element_list RPAREN index_include_clause { $$.n = new(NodeType.AlterTableAddUniqueIndex, $3.n, $6.n, $8.n, $10.n, null, null, null, null); }
@@ -1139,6 +1157,16 @@ alter_table_stmt : TALTER TTABLE any_identifier TWADD any_identifier field_type 
                  | TALTER TTABLE any_identifier TDROP TCONSTRAINT any_identifier { $$.n = new(NodeType.AlterTableDropConstraint, $3.n, null, null, null, null, null, null, $6.n.yytext); }
                  | TALTER TTABLE any_identifier TALTER any_identifier TSET TNOT TNULL { $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $5.n, null, null, null, null, null, null); }
                  | TALTER TTABLE any_identifier TALTER TCOLUMN any_identifier TSET TNOT TNULL { $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $6.n, null, null, null, null, null, null); }
+                 | TALTER TTABLE any_identifier TALTER any_identifier TSET TNOT TNULL TUSING LPAREN condition RPAREN { $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $5.n, $11.n, null, null, null, null, null); }
+                 | TALTER TTABLE any_identifier TALTER TCOLUMN any_identifier TSET TNOT TNULL TUSING LPAREN condition RPAREN { $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $6.n, $12.n, null, null, null, null, null); }
+                 | TALTER TTABLE any_identifier TALTER any_identifier TSET TNOT TNULL TUSING LPAREN condition RPAREN TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($13.s, "down", "Expected: ALTER TABLE <table> ALTER COLUMN <column> SET NOT NULL USING (<expression>) DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $5.n, $11.n, $16.n, null, null, null, null);
+                   }
+                 | TALTER TTABLE any_identifier TALTER TCOLUMN any_identifier TSET TNOT TNULL TUSING LPAREN condition RPAREN TIDENTIFIER TUSING LPAREN condition RPAREN {
+                     RequireWord($14.s, "down", "Expected: ALTER TABLE <table> ALTER COLUMN <column> SET NOT NULL USING (<expression>) DOWN USING (<expression>)");
+                     $$.n = new(NodeType.AlterTableSetNotNull, $3.n, $6.n, $12.n, $17.n, null, null, null, null);
+                   }
                  | TALTER TTABLE any_identifier TALTER any_identifier TDROP TNOT TNULL { $$.n = new(NodeType.AlterTableDropNotNull, $3.n, $5.n, null, null, null, null, null, null); }
                  | TALTER TTABLE any_identifier TALTER any_identifier TSET TIDENTIFIER TIDENTIFIER
                    {
@@ -2072,6 +2100,7 @@ create_table_field_constraint : TNULL { $$.n = NodeAst.ConstraintNull; }
                            GetColumnConstraintList decides what a default may hold: no column, subquery,
                            window function or parameter, and a volatile call only on its own. */
                         | TDEFAULT LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintDefault, $3.n, null, null, null, null, null, null, null); }
+                        | TUSING LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintUsing, $3.n, null, null, null, null, null, null, null); }
                         | TCHECK LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintCheck, $3.n, null, null, null, null, null, null, null); }
                         | TCOMMENT string { $$.n = new(NodeType.ConstraintComment, $2.n, null, null, null, null, null, null, null); }
                         /* REFERENCES and each of its clauses are separate column constraints. A clause

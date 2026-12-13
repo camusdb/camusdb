@@ -27,7 +27,9 @@ namespace CamusDB.Core.Catalogs.Editions;
 /// constraints of a copy read the previous column names. A relation that the migration created has no name
 /// in the strict view. The implicit view, for a request that names no edition, also holds each name of the
 /// new edition that the previous edition does not use for a relation of any kind: a lookup finds the
-/// previous edition first and the new edition on a miss.</para>
+/// previous edition first and the new edition on a miss. The new name of a renamed table finds the table of
+/// the new edition, with the new column names; a request with no edition still writes through it as the
+/// previous edition (<see cref="TableSchema.WritesAsPreviousEdition"/>).</para>
 ///
 /// <para>A table that the migration created and that has no name in the view is still in the view, under a
 /// hidden name (<see cref="EditionNames.IntroducedName"/>). No statement can name it. The foreign key graph
@@ -38,6 +40,13 @@ namespace CamusDB.Core.Catalogs.Editions;
 /// descriptor or binding built for one edition answers a statement of the other. The view is immutable once
 /// built and is valid for one shared schema version: <see cref="DatabaseDescriptor"/> builds a new one after
 /// each applied delta, and the caches start empty with it.</para>
+///
+/// <para>A column that the migration added to a table of both editions is in the copy under a hidden name
+/// (<see cref="EditionNames.IntroducedColumnName"/>). A hidden column is not readable
+/// (<c>SchemaElementStateRules.IsReadable</c>), so a request of the previous edition cannot name it and
+/// <c>SELECT *</c> leaves it out, but it is writable: a write through the previous edition gives it its default
+/// and an update keeps its value. A column that the migration dropped has a hidden name in the shared schema
+/// and its previous name in the copy, as for a rename.</para>
 ///
 /// <para>A column of a copied table answers to its previous name only. A new column name on a miss inside a
 /// relation that kept its name is not supported: the copy has one name for each column.</para>
@@ -95,12 +104,20 @@ internal sealed class EditionView
             list.Add(column);
         }
 
+        Dictionary<string, HashSet<string>> hiddenColumns = new(StringComparer.Ordinal);
+        foreach (EditionIntroducedColumn column in migration.IntroducedColumns)
+        {
+            if (!hiddenColumns.TryGetValue(column.TableId, out HashSet<string>? ids))
+                hiddenColumns[column.TableId] = ids = new(StringComparer.Ordinal);
+            ids.Add(column.ColumnId);
+        }
+
         HashSet<string> introduced = new(migration.IntroducedIds, StringComparer.Ordinal);
 
         Schema view = SchemaReplicator.CloneSchema(shared, (_, table) =>
-            table.Id is { } id && (previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id)));
+            table.Id is { } id && (previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id) || hiddenColumns.ContainsKey(id)));
 
-        List<KeyValuePair<string, TableSchema>> tableFallback = RebuildTables(view, previousRelationNames, previousColumns, introduced, isImplicit);
+        List<KeyValuePair<string, TableSchema>> tableFallback = RebuildTables(view, previousRelationNames, previousColumns, hiddenColumns, introduced, isImplicit);
         List<KeyValuePair<string, ViewSchema>> viewFallback = Rebuild(
             view.Views, view => view.Id, (view, name) => view.Name = name, SchemaReplicator.CloneView, previousRelationNames, introduced);
         List<KeyValuePair<string, SequenceSchema>> sequenceFallback = Rebuild(
@@ -137,6 +154,7 @@ internal sealed class EditionView
         Schema view,
         Dictionary<string, string> previousNames,
         Dictionary<string, List<EditionRenamedColumn>> previousColumns,
+        Dictionary<string, HashSet<string>> hiddenColumns,
         HashSet<string> introduced,
         bool isImplicit)
     {
@@ -157,12 +175,15 @@ internal sealed class EditionView
 
             bool renamed = previousNames.TryGetValue(id, out string? previous);
 
-            // Taken before the copy gets the previous names.
+            // Taken before the copy gets the previous column names.
             if (renamed && isImplicit && !EditionNames.IsHidden(name))
                 fallback.Add(new(name, SharedTableOf(table, name)));
 
-            if (previousColumns.TryGetValue(id, out List<EditionRenamedColumn>? columns))
-                GivePreviousColumnNames(table, columns);
+            previousColumns.TryGetValue(id, out List<EditionRenamedColumn>? columns);
+            hiddenColumns.TryGetValue(id, out HashSet<string>? hidden);
+
+            if (columns is not null || hidden is not null)
+                GivePreviousColumnNames(table, columns ?? [], hidden);
 
             if (renamed)
             {
@@ -220,15 +241,26 @@ internal sealed class EditionView
     /// The object that the implicit view keeps under the new name of a renamed table. The copy in the view
     /// carries the previous name, so the new name needs an object that carries the new name and the new
     /// column names. The copy is taken before the view changes it.
+    ///
+    /// <para>A request with no edition writes as the previous edition, through this name too, so the object is
+    /// marked <see cref="TableSchema.WritesAsPreviousEdition"/>: a write computes each column that only the new
+    /// edition has from its <c>USING</c> expression, and refuses a value for it (<c>ComputedColumns</c>).</para>
     /// </summary>
     private static TableSchema SharedTableOf(TableSchema copy, string newName)
     {
         TableSchema shared = SchemaReplicator.CloneTable(copy);
         shared.Name = newName;
+        shared.WritesAsPreviousEdition = true;
         return shared;
     }
 
-    private static void GivePreviousColumnNames(TableSchema table, List<EditionRenamedColumn> renamed)
+    /// <summary>
+    /// Gives the copied <paramref name="table"/> the column names of the previous edition: each renamed or
+    /// dropped column its previous name, and each column in <paramref name="hidden"/> (added by the migration)
+    /// a hidden name. The CHECK constraints follow the renames only. A CHECK cannot name an added column: a block
+    /// adds a column to a table of both editions only with no CHECK, and ADD CHECK on such a table is refused.
+    /// </summary>
+    private static void GivePreviousColumnNames(TableSchema table, List<EditionRenamedColumn> renamed, HashSet<string>? hidden)
     {
         if (table.Columns is null)
             return;
@@ -241,6 +273,9 @@ internal sealed class EditionView
                 if (string.Equals(columns[i].Id, column.ColumnId, StringComparison.Ordinal))
                     columns[i] = columns[i].WithName(column.PreviousName);
             }
+
+            if (hidden is not null && hidden.Contains(columns[i].Id))
+                columns[i] = columns[i].WithName(EditionNames.IntroducedColumnName(columns[i].Id));
         }
 
         // A CHECK reads its columns by name, and the evaluator reads a name the row does not have as NULL,

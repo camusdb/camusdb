@@ -67,7 +67,7 @@ internal sealed record ResolvedIndexKey(
 /// <para>Every walk here is iterative: the grammar is left-recursive, so a long operator chain is a
 /// deep tree.</para>
 /// </summary>
-internal static class IndexExpressionBinder
+internal static partial class IndexExpressionBinder
 {
     /// <summary>
     /// The prefix of a hidden key name. <c>#</c> cannot start or appear in an SQL identifier, so no
@@ -86,7 +86,7 @@ internal static class IndexExpressionBinder
     /// </summary>
     internal static string RenderForTicket(NodeAst expression)
     {
-        RequireIndexableShape(expression, column: null);
+        RequireIndexableShape(expression, column: null, ExpressionUse.Index);
 
         // Each name is quoted, so a column whose name is a keyword parses again on the leader.
         Dictionary<NodeAst, NodeAst> quoted = new(ReferenceEqualityComparer.Instance);
@@ -157,7 +157,7 @@ internal static class IndexExpressionBinder
         Dictionary<NodeAst, NodeAst> toTokens = new(ReferenceEqualityComparer.Instance);
         List<string> columnIds = [];
 
-        RequireIndexableShape(expression, identifier =>
+        RequireIndexableShape(expression, use: ExpressionUse.Index, column: identifier =>
         {
             string bare = StripTableQualifier(identifier.yytext!, tableName)
                 ?? throw Refused(indexName, $"column '{identifier.yytext}' is not a column of table '{tableName}'");
@@ -378,10 +378,12 @@ internal static class IndexExpressionBinder
     }
 
     /// <summary>
-    /// Refuses a node an index expression cannot hold. <paramref name="column"/> receives each column
+    /// Refuses a node that a stored expression cannot hold. <paramref name="column"/> receives each column
     /// reference; null when the caller only checks the shape (the ticket builder, which has no table).
+    /// <paramref name="use"/> gives the words and the code of the error: an index expression, or the
+    /// <c>USING</c> expression of a column.
     /// </summary>
-    private static void RequireIndexableShape(NodeAst expression, Action<NodeAst>? column)
+    private static void RequireIndexableShape(NodeAst expression, Action<NodeAst>? column, ExpressionUse use)
     {
         Stack<NodeAst> pending = new();
         pending.Push(expression);
@@ -395,7 +397,7 @@ internal static class IndexExpressionBinder
                     continue;
 
                 case NodeType.ExprFuncCall:
-                    RequireImmutableCall(node);
+                    RequireImmutableCall(node, use);
                     if (node.rightAst is not null)
                         pending.Push(node.rightAst);
                     continue;
@@ -412,48 +414,48 @@ internal static class IndexExpressionBinder
                 case NodeType.ExprExistsCorrelated:
                 case NodeType.ExprQuantifiedComparison:
                 case NodeType.Select:
-                    throw Refused(null, "a subquery cannot be part of an index expression");
+                    throw use.Refuse($"a subquery cannot be part of {use.Noun}");
 
                 case NodeType.ExprWindowCall:
-                    throw Refused(null, "a window function cannot be part of an index expression");
+                    throw use.Refuse($"a window function cannot be part of {use.Noun}");
 
                 case NodeType.Placeholder:
-                    throw Refused(null, $"a parameter ({node.yytext}) cannot be part of an index expression");
+                    throw use.Refuse($"a parameter ({node.yytext}) cannot be part of {use.Noun}");
 
                 case NodeType.ExprDefault:
-                    throw Refused(null, "DEFAULT cannot be part of an index expression");
+                    throw use.Refuse($"DEFAULT cannot be part of {use.Noun}");
 
                 case NodeType.ExprAllFields:
-                    throw Refused(null, "* cannot be part of an index expression");
+                    throw use.Refuse($"* cannot be part of {use.Noun}");
             }
 
             if (!AllowedNodes.Contains(node.nodeType))
-                throw Refused(null, $"the construct {node.nodeType} cannot be part of an index expression");
+                throw use.Refuse($"the construct {node.nodeType} cannot be part of {use.Noun}");
 
             PushChildren(pending, node);
         }
     }
 
-    private static void RequireImmutableCall(NodeAst call)
+    private static void RequireImmutableCall(NodeAst call, ExpressionUse use)
     {
         string name = call.leftAst?.yytext ?? "";
 
         if (call.rightAst?.nodeType == NodeType.ExprAllFields || AggregateFunctionCatalog.IsAggregate(name))
-            throw Refused(null, $"the aggregate function '{name}' cannot be part of an index expression");
+            throw use.Refuse($"the aggregate function '{name}' cannot be part of {use.Noun}");
 
         // A dotted name calls a function of an installed extension.
         if (name.Contains('.'))
-            throw Refused(null, $"the extension function '{name}' cannot be part of an index expression: only immutable built-in functions can");
+            throw use.Refuse($"the extension function '{name}' cannot be part of {use.Noun}: only immutable built-in functions can");
 
         if (!ScalarFunctionEvaluator.TryResolveBuiltIn(name, out ScalarFunctionDescriptor descriptor))
-            throw Refused(null, $"the function '{name}' cannot be part of an index expression: only immutable built-in functions can");
+            throw use.Refuse($"the function '{name}' cannot be part of {use.Noun}: only immutable built-in functions can");
 
         if (!ScalarFunctionRegistry.IsImmutable(descriptor))
-            throw Refused(null, $"the function '{name}' cannot be part of an index expression: its result can change for the same arguments");
+            throw use.Refuse($"the function '{name}' cannot be part of {use.Noun}: its result can change for the same arguments");
 
         // The zone rules come with the build, so a later build can compute another key for the same row.
         if (ScalarFunctionEvaluator.IsTimeZoneDependentCall(call))
-            throw Refused(null, $"the function '{name}' with a time zone argument cannot be part of an index expression: its result depends on the time zone rules of the build");
+            throw use.Refuse($"the function '{name}' with a time zone argument cannot be part of {use.Noun}: its result depends on the time zone rules of the build");
     }
 
     /// <summary>

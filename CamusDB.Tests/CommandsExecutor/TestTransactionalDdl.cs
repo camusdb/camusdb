@@ -346,6 +346,56 @@ internal sealed class TestTransactionalDdl : BaseTest
         Assert.IsFalse(database.Schema.Tables["r"].Columns!.Exists(c => c.Name == "w"));
     }
 
+    /// <summary>
+    /// Statements that stage an element on one shared table run in one transaction one after another: each later one
+    /// runs on the shared table, which holds the earlier elements at their staged state, and the transaction keeps
+    /// reading the earlier elements. The commit publishes them all, and a rollback removes them all.
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    [NonParallelizable]
+    public async Task SharedTable_SeveralStagedChanges_InOneTransaction(bool commit)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecuteOutsideAsync(executor, database, dbname, "CREATE TABLE r (id int64 PRIMARY KEY, v int64)", ddl: true);
+        await ExecuteOutsideAsync(executor, database, dbname, "INSERT INTO r (id, v) VALUES (1, 10)", ddl: false);
+
+        KvTransaction tx = await BeginSessionAsync(database);
+        try
+        {
+            await Ddl(executor, tx, dbname, "ALTER TABLE r ADD COLUMN a int64 NOT NULL DEFAULT (1)");
+            await Ddl(executor, tx, dbname, "CREATE INDEX r_v ON r (v)");
+            await Ddl(executor, tx, dbname, "ALTER TABLE r ADD COLUMN b int64 NOT NULL DEFAULT (2)");
+
+            Dictionary<string, ColumnValue> row = (await QueryAsync(executor, tx, dbname, "SELECT a, b FROM r WHERE id = 1")).Single();
+            Assert.AreEqual((1L, 2L), (row["a"].LongValue, row["b"].LongValue));
+
+            if (commit)
+                await database.Transactions.CommitAsync(tx);
+            else
+                await database.Transactions.RollbackAsync(tx);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+
+        TableSchema table = database.Schema.Tables["r"];
+
+        if (commit)
+        {
+            Dictionary<string, ColumnValue> row = (await QueryOutsideAsync(executor, database, dbname, "SELECT a, b FROM r WHERE id = 1")).Single();
+            Assert.AreEqual((1L, 2L), (row["a"].LongValue, row["b"].LongValue));
+            Assert.IsTrue(table.Indexes!.Exists(i => i.Name == "r_v" && i.State == SchemaElementState.Public));
+            Assert.IsTrue(table.Columns!.TrueForAll(c => c.State == SchemaElementState.Public));
+        }
+        else
+        {
+            Assert.That(table.Columns!.Select(c => c.Name), Is.EquivalentTo(new[] { "id", "v" }));
+            Assert.IsFalse(table.Indexes!.Exists(i => i.Name == "r_v"));
+        }
+    }
+
     /// <summary>An INSERT of rows <c>(i, i * 10)</c> for i in 1..<paramref name="count"/> into <paramref name="table"/>.</summary>
     private static string InsertRowsSql(string table, int count) =>
         $"INSERT INTO {table} (id, v) VALUES " + string.Join(", ", Enumerable.Range(1, count).Select(i => $"({i}, {i * 10})"));

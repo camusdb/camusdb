@@ -172,6 +172,7 @@ internal static class TableCommentWriter
                         state: old.State,
                         maxLength: old.MaxLength,
                         integerBits: old.IntegerBits,
+                        usingExpression: old.UsingExpression,
                         arrayElementType: old.ArrayElementType,
                         defaultFunction: old.DefaultFunction,
                         notNullConstraintName: old.NotNullConstraintName,

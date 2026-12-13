@@ -39,7 +39,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// on a standalone engine and on a cluster-mode engine.
 /// </summary>
 [NonParallelizable]
-internal abstract class SchemaEditionScenarios : SharedNodeBaseTest
+internal abstract partial class SchemaEditionScenarios : SharedNodeBaseTest
 {
     protected abstract bool ClusterMode { get; }
 
@@ -565,7 +565,7 @@ internal abstract class SchemaEditionScenarios : SharedNodeBaseTest
     {
         (_, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
 
-        CamusDBException e = await Refused(() => Block(executor, database, "v1", "ALTER TABLE orders ADD COLUMN note string NULL"));
+        CamusDBException e = await Refused(() => Block(executor, database, "v1", "CREATE INDEX orders_total ON orders (total)"));
         Assert.AreEqual(CamusDBErrorCodes.StatementNotAllowedInTransaction, e.Code);
 
         await Block(executor, database, "v1",

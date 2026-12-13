@@ -137,6 +137,7 @@ internal sealed class InsertRowShaper
         List<TableColumnSchema> extraDefaults = new();
         List<string> defaultSequenceIds = [];
         bool defaultsReadStatementClock = false;
+        ComputedColumns? computed = ComputedColumns.For(schema);
 
         foreach (TableColumnSchema col in schemaColumns)
         {
@@ -152,6 +153,12 @@ internal sealed class InsertRowShaper
             // replaces. Defaulting it here failed every INSERT into the table during that step, and
             // drew a sequence value nothing could keep.
             if (!SchemaElementStateRules.IsWritable(col))
+                continue;
+
+            // A column that the write computes from its USING expression takes the value of the expression, so
+            // its default is not drawn. A value in the row is then a value that the statement gave, which a
+            // write that may not give it refuses (ComputedColumns).
+            if (computed?.Find(col.Id) is not null)
                 continue;
 
             extraDefaults.Add(col);

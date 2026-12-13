@@ -210,6 +210,13 @@ internal static class WriteShapeDeltaRules
             case SchemaOp.SetEditionDeadline:
                 return WriteShapeTargets.None;
 
+            // A column expression changes what a write of the table must compute: a writer planned before it
+            // would give the hidden column its default. A cleared expression takes a duty away.
+            case SchemaOp.SetColumnUsing:
+                return SchemaDeltaApplier.DecodePayload<SchemaColumnUsingPayload>(entry).Expression is null
+                    ? WriteShapeTargets.None
+                    : WriteShapeTargets.AppliedTable;
+
             default:
                 return WriteShapeTargets.AppliedTable;
         }

@@ -816,7 +816,7 @@ internal sealed class StatementAuthorizer
         NodeType.AlterTableAddIndex or NodeType.AlterTableAddIndexIfNotExists
             or NodeType.AlterTableAddUniqueIndex or NodeType.AlterTableAddUniqueIndexIfNotExists
             or NodeType.AlterTableDropIndex or NodeType.AlterTableDropIndexIfExists => Privilege.Index,
-        NodeType.AlterTableAddColumn or NodeType.AlterTableDropColumn or NodeType.AlterTableRenameTo
+        NodeType.AlterTableAddColumn or NodeType.AlterTableDropColumn or NodeType.AlterTableAlterColumnType or NodeType.AlterTableRenameTo
             or NodeType.AlterTableRenameColumn or NodeType.AlterTableRenameIndex
             or NodeType.AlterTableAddConstraintCheck or NodeType.AlterTableAddConstraintForeignKey or NodeType.AlterTableDropConstraint
             or NodeType.AlterTableSetNotNull or NodeType.AlterTableDropNotNull

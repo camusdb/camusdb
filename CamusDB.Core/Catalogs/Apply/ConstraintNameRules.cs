@@ -35,12 +35,47 @@ internal static class ConstraintNameRules
 
     /// <summary>
     /// True when a column of <paramref name="table"/>, other than the one with id
-    /// <paramref name="exceptColumnId"/>, has a NOT NULL constraint named <paramref name="name"/>.
+    /// <paramref name="exceptColumnId"/> and the other column of its pair, has a NOT NULL constraint named
+    /// <paramref name="name"/>.
+    ///
+    /// <para>The new column of a schema edition type change (<see cref="ColumnUsingExpression.ReplacesColumnId"/>)
+    /// and the column that it replaces hold the same constraint name while the edition is live. Each edition sees
+    /// one of the two, and the completion or the rollback drops the other, so they are one constraint.</para>
     /// </summary>
-    internal static bool IsNotNullName(TableSchema table, string name, string? exceptColumnId = null) =>
-        table.Columns?.Exists(c =>
-            string.Equals(c.NotNullConstraintName, name, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(c.Id, exceptColumnId, StringComparison.Ordinal)) == true;
+    internal static bool IsNotNullName(TableSchema table, string name, string? exceptColumnId = null)
+    {
+        if (table.Columns is null)
+            return false;
+
+        string? pairedId = exceptColumnId is null ? null : PairedColumnId(table, exceptColumnId);
+
+        foreach (TableColumnSchema column in table.Columns)
+        {
+            if (string.Equals(column.NotNullConstraintName, name, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(column.Id, exceptColumnId, StringComparison.Ordinal)
+                && !string.Equals(column.Id, pairedId, StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>The id of the other column of the type-change pair of <paramref name="columnId"/>, or null.</summary>
+    private static string? PairedColumnId(TableSchema table, string columnId)
+    {
+        foreach (TableColumnSchema column in table.Columns!)
+        {
+            if (string.Equals(column.Id, columnId, StringComparison.Ordinal))
+            {
+                if (column.UsingExpression?.ReplacesColumnId is { } replaced)
+                    return replaced;
+            }
+            else if (string.Equals(column.UsingExpression?.ReplacesColumnId, columnId, StringComparison.Ordinal))
+                return column.Id;
+        }
+
+        return null;
+    }
 
     /// <summary>Refuses <paramref name="name"/> when any named constraint of <paramref name="table"/> uses it.</summary>
     internal static void RequireUnused(TableSchema table, string name)

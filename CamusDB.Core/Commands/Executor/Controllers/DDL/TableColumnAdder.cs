@@ -31,12 +31,19 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// A NOT NULL column whose fill is NULL fails with <see cref="CamusDBErrorCodes.NotNullViolation"/>, so
 /// the column is never published over a NULL it forbids.</para>
 ///
+/// <para><b>A column with a <c>USING</c> expression</b>, which a schema edition block adds, gets the value of
+/// the expression computed from the row (<see cref="ComputedColumns"/>), as a write of the previous edition gives
+/// it, and not its default. A failure of the expression stops the fill with
+/// <see cref="CamusDBErrorCodes.ComputedColumnValueInvalid"/>. An older row reads NULL for such a column, not the
+/// default (<see cref="RowEncoder"/>), so a row that a writer rewrote before the fill reached it holds a NULL that
+/// the fill computes.</para>
+///
 /// <para><b>Which rows need a value.</b> The decision is made on the row's stored layout:</para>
 /// <list type="bullet">
 /// <item><description>The layout does not have the column: the row was written before the column existed.</description></item>
 /// <item><description>The layout has the column in <c>DeleteOnly</c>: the writer could not write it, and stored a NULL placeholder.</description></item>
 /// <item><description>The layout has the column writable, and it holds NULL where the column is NOT NULL or has a
-/// default of any kind. No statement can name the column before it is readable, so that NULL was not
+/// default of any kind or a <c>USING</c> expression. No statement can name the column before it is readable, so that NULL was not
 /// chosen by a user. It came from a writer: an UPDATE of an older row writes the decoder's injected
 /// default, which is NULL for a function or sequence default, and an UPDATE during <c>WriteOnly</c> of a
 /// row written while the column was <c>DeleteOnly</c> carries that row's NULL placeholder into the
@@ -104,7 +111,7 @@ public sealed class TableColumnAdder
         // A nullable column with no default reads NULL in every row already: a row without the column
         // decodes to NULL, and so does a DeleteOnly placeholder. Rewriting the table would change nothing.
         if (!column.NotNull && column.DefaultSequenceId is null && column.DefaultFunction is null
-            && column.DefaultValue is null or { Type: ColumnType.Null })
+            && column.DefaultValue is null or { Type: ColumnType.Null } && column.UsingExpression is null)
             return 0;
 
         ColumnFill fill = new(column);
@@ -219,11 +226,13 @@ public sealed class TableColumnAdder
     }
 
     /// <summary>
-    /// True when the column gives a row a value other than NULL: a non-NULL constant, a function or a
-    /// sequence. ADD COLUMN ... NOT NULL without one is refused on a table that has a row.
+    /// True when the column gives a row a value other than NULL: a non-NULL constant, a function, a
+    /// sequence, or the <c>USING</c> expression of a schema edition. ADD COLUMN ... NOT NULL without one is
+    /// refused on a table that has a row.
     /// </summary>
     internal static bool HasFillValue(ColumnInfo column) =>
-        column.DefaultSequenceId is not null
+        column.UsingExpression is not null
+        || column.DefaultSequenceId is not null
         || column.DefaultSequenceName is not null
         || column.Identity is not null
         || column.DefaultFunction is not null
@@ -321,6 +330,27 @@ public sealed class TableColumnAdder
     {
         Dictionary<string, ColumnValue>? sequenceRun = null;
 
+        // A column of a schema edition migration takes the value of its USING expression on each row, as a write
+        // of the previous edition gives it (ComputedColumns). The fill runs while the column is WriteOnly, so the
+        // shared table computes it.
+        if (column.UsingExpression is not null)
+        {
+            ComputedColumns computed = ComputedColumns.For(table.Schema)
+                ?? throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInternalOperation,
+                    $"Column '{column.Name}' of table '{table.Name}' has a USING expression and is not computed by its writers");
+
+            ComputedColumns.Entry entry = computed.Find(column.Id)
+                ?? throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInternalOperation,
+                    $"Column '{column.Name}' of table '{table.Name}' has a USING expression and is not computed by its writers");
+
+            foreach ((ObjectIdValue _, IReadOnlyDictionary<string, ColumnValue> values) in pending)
+                ((Dictionary<string, ColumnValue>)values)[column.Name] = computed.Compute(entry, values);
+
+            return;
+        }
+
         if (column.DefaultSequenceId is { } sequenceId)
         {
             SequenceSchema sequence = database.Schema.FindSequenceById(sequenceId)
@@ -374,6 +404,7 @@ public sealed class TableColumnAdder
         {
             Column = column;
             nullNeedsValue = column.NotNull
+                || column.UsingExpression is not null
                 || column.DefaultFunction is not null
                 || column.DefaultSequenceId is not null
                 || column.DefaultValue is { Type: not ColumnType.Null };

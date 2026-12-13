@@ -152,6 +152,11 @@ internal sealed class RowUpserter
             }
         }
 
+        // A column that this edition writes but cannot read takes the value of its USING expression, as in
+        // an INSERT (ComputedColumns). The DO UPDATE computes it again through the update path.
+        if (ComputedColumns.For(table.Schema) is { } computed)
+            proposed = computed.ComputeForInsert(proposed);
+
         // The proposed row is judged as an INSERT would judge it, before the conflict check, as in
         // PostgreSQL: a row that breaks NOT NULL or CHECK fails even when its key is taken.
         RowInserter.Validate(table, new InsertTicket(tx, ticket.DatabaseName, ticket.TableName, proposed));

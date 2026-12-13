@@ -230,4 +230,17 @@ public sealed class QueryTicket
         Probe = probe;
         RetryableAborts = retryableAborts;
     }
+
+    /// <summary>
+    /// A copy of this ticket for the database <paramref name="databaseName"/>. The typed query entry point takes the
+    /// edition off a <c>database@edition</c> name and runs the copy.
+    /// </summary>
+    internal QueryTicket WithDatabaseName(string databaseName) => new(
+        TxnState, databaseName, TableName, IndexName, Projection, Filters, Where, OrderBy, Limit, Offset, Parameters,
+        GroupBy, Having, RowNameResolver, AnalyzedWhere, ExistsSubqueries, IsDistinct, SelectQuery, SemiJoinSpecs,
+        LocateColumns, ExclusivePredicateLocks, PreparedInSets, CacheHint, RequiredColumnsMemo, CancellationToken, Probe,
+        RetryableAborts)
+    {
+        RowLocking = RowLocking,
+    };
 }

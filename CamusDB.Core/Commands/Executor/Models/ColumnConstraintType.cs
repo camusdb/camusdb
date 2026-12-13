@@ -45,6 +45,13 @@ public enum ColumnConstraintType
     /// the parser has no schema to resolve it against; the DDL path turns it into the sequence's
     /// immutable id, which is what the column stores.
     /// </summary>
-    DefaultSequence
+    DefaultSequence,
+
+    /// <summary>
+    /// <c>USING (&lt;expression&gt;)</c> on <c>ALTER TABLE … ADD COLUMN</c> in a schema edition block: the value that a
+    /// write of the previous edition gives the new column. It carries no value here; the creator renders the
+    /// expression from the statement tree, where it can name the column in its errors.
+    /// </summary>
+    Using
 
 }

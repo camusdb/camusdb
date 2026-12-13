@@ -89,7 +89,7 @@ public static class StatementScope
         NodeType.CreateTable or NodeType.CreateTableIfNotExists or NodeType.CreateTableRelink or
         NodeType.DropTable or NodeType.DropTableIfExists or
         NodeType.TruncateTable or
-        NodeType.AlterTableAddColumn or NodeType.AlterTableDropColumn or
+        NodeType.AlterTableAddColumn or NodeType.AlterTableDropColumn or NodeType.AlterTableAlterColumnType or
         NodeType.AlterTableAddIndex or NodeType.AlterTableAddIndexIfNotExists or
         NodeType.AlterTableAddUniqueIndex or NodeType.AlterTableAddUniqueIndexIfNotExists or
         NodeType.AlterTableDropIndex or NodeType.AlterTableDropIndexIfExists or

@@ -17,8 +17,17 @@ namespace CamusDB.Core.Catalogs.Models;
 /// </summary>
 public static class SchemaElementStateRules
 {
-    /// <summary>User-facing reads may surface this column (only when <see cref="SchemaElementState.Public"/>).</summary>
-    public static bool IsReadable(TableColumnSchema column) => column.State == SchemaElementState.Public;
+    /// <summary>
+    /// User-facing reads may surface this column: it is <see cref="SchemaElementState.Public"/> and its name is
+    /// not hidden. A schema edition hides a column by name (<see cref="Editions.EditionNames.IsHidden"/>): a
+    /// column that the new edition dropped, in the shared schema, and a column that the new edition added, in
+    /// the view of the previous edition. No SQL identifier can spell a hidden name. A hidden column is still
+    /// writable (<see cref="IsWritable(TableColumnSchema)"/>), as a <see cref="SchemaElementState.WriteOnly"/>
+    /// column is: a write gives it its default and an update keeps its value, so the other edition reads correct
+    /// rows.
+    /// </summary>
+    public static bool IsReadable(TableColumnSchema column) =>
+        column.State == SchemaElementState.Public && !Editions.EditionNames.IsHidden(column.Name);
 
     /// <summary>DML may write this column (<see cref="SchemaElementState.WriteOnly"/> or <see cref="SchemaElementState.Public"/>).</summary>
     public static bool IsWritable(TableColumnSchema column) =>

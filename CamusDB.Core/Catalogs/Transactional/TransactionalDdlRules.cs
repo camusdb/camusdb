@@ -62,7 +62,9 @@ internal static class TransactionalDdlRules
     /// reads with no lock and passes false. A foreign key that must build its backing index makes this check
     /// on its own, once it knows that it must (<see cref="RequireNoRowLocks"/>).</item>
     /// <item>The transaction's change set already changed the table. The staged steps run on the shared
-    /// table, which does not have those changes before the commit.</item>
+    /// table, which does not have those changes before the commit. A change that is the step to Public of an
+    /// element that the transaction staged does not count: the shared table has that element
+    /// (<see cref="TransactionSchemaOverlay.ChangedOnlyByStagedElements"/>).</item>
     /// </list>
     /// </summary>
     internal static void RequireStageableSharedTable(TransactionSchemaOverlay overlay, TableDescriptor table, string statement, bool locksRows = true)
@@ -81,7 +83,7 @@ internal static class TransactionalDdlRules
         if (locksRows)
             RequireNoRowLocks(overlay, table, statement);
 
-        if (overlay.TouchedTableIds.Contains(table.Id))
+        if (overlay.TouchedTableIds.Contains(table.Id) && !overlay.ChangedOnlyByStagedElements(table.Id))
             throw new CamusDBException(
                 CamusDBErrorCodes.StatementNotAllowedInTransaction,
                 $"{statement} on table '{table.Name}' cannot run in this transaction: the transaction already changed the " +

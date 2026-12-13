@@ -75,6 +75,14 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
 
     private readonly HashSet<string> touchedTableIds = new(StringComparer.Ordinal);
 
+    // The tables that a delta of the change set changed in a way other than the step to Public of an element that
+    // this transaction staged on the shared table. See ChangedOnlyByStagedElements.
+    private readonly HashSet<string> privatelyChangedTableIds = new(StringComparer.Ordinal);
+
+    // The steps to Public of the elements that this transaction staged, by table id, in change set order. The
+    // rebase applies them again to the new private copy of the table.
+    private readonly Dictionary<string, List<SchemaChangeLogEntry>> stagedPublicSteps = new(StringComparer.Ordinal);
+
     /// <summary>
     /// The tables of <see cref="Schema"/> that are the overlay's own: created by the change set, or copied
     /// before their first change. Every other table is the shared object.
@@ -201,6 +209,40 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
 
     /// <summary>Records the job record of an element the transaction staged; see <see cref="OwnedJobs"/>.</summary>
     internal void AddOwnedJob(string tableId, string elementName) => ownedJobs.Add((tableId, elementName));
+
+    /// <summary>
+    /// True when the change set changed the table <paramref name="tableId"/>, and each of its changes is the step
+    /// to Public of an element that this transaction staged on the shared table. The shared table then holds
+    /// every element of the private copy, so a further staged statement can run on it: the rebase after that
+    /// statement applies the earlier steps again (<see cref="RebaseOntoSharedTableAsync"/>). Two
+    /// <c>ADD COLUMN</c> statements that fill their rows, or two <c>CREATE INDEX</c> statements, on one table in
+    /// one transaction need it.
+    /// </summary>
+    internal bool ChangedOnlyByStagedElements(string tableId) =>
+        touchedTableIds.Contains(tableId) && !privatelyChangedTableIds.Contains(tableId);
+
+    /// <summary>
+    /// The table id of <paramref name="entry"/> when it is the step to Public of an element that this transaction
+    /// staged on that table, or null.
+    /// </summary>
+    private string? StagedPublicStepTable(SchemaChangeLogEntry entry, TableSchema? target)
+    {
+        if (entry.Op != SchemaOp.SetElementState || target?.Id is not { } tableId)
+            return null;
+
+        SchemaElementStatePayload payload = entry.GetPayload<SchemaElementStatePayload>();
+        if (payload.State != SchemaElementState.Public)
+            return null;
+
+        foreach ((string ownedTable, string element) in ownedJobs)
+        {
+            if (string.Equals(ownedTable, tableId, StringComparison.Ordinal)
+                && string.Equals(element, payload.ElementName, StringComparison.OrdinalIgnoreCase))
+                return tableId;
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// True once a statement recorded the removal of the elements the transaction staged on shared tables.
@@ -436,8 +478,22 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             if (entry.Op == SchemaOp.DropTable && target is not null)
                 droppedTables.Add(target);
 
+            string? stagedTable = StagedPublicStepTable(entry, target);
+            if (stagedTable is not null)
+            {
+                if (!stagedPublicSteps.TryGetValue(stagedTable, out List<SchemaChangeLogEntry>? steps))
+                    stagedPublicSteps[stagedTable] = steps = [];
+
+                steps.Add(entry);
+            }
+
             foreach (string tableId in touched)
+            {
                 touchedTableIds.Add(tableId);
+
+                if (!string.Equals(tableId, stagedTable, StringComparison.Ordinal))
+                    privatelyChangedTableIds.Add(tableId);
+            }
         }
         finally
         {
@@ -541,8 +597,10 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
     /// base, so the shared schema must have moved by exactly those steps; otherwise another change landed
     /// in between and the statement fails with <see cref="CamusDBErrorCodes.TransactionConflict"/>.
     ///
-    /// <para>The caller checked that the change set has not changed the table, so the shared copy holds
-    /// everything the private one held, plus the staged element. The owner's pins on the table are dropped:
+    /// <para>The caller checked that the change set has not changed the table, or changed it only by the steps
+    /// to Public of elements that the transaction staged (<see cref="ChangedOnlyByStagedElements"/>). The shared
+    /// copy then holds everything the private one held, plus the staged element, with the earlier elements at
+    /// their staged state: their steps to Public are applied again. The owner's pins on the table are dropped:
     /// they describe the table before the element, and a staged element changes no row.</para>
     ///
     /// <para>The sequences the table owns come with it. An identity column creates its sequence in the
@@ -595,6 +653,15 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             Schema.RebuildRelationNameIndex();
             Schema.RebuildSequenceIdIndex();
             Schema.RebuildForeignKeyGraph();
+
+            // The shared copy holds the elements of earlier staged statements on the table at their staged state.
+            // Their steps to Public are in the change set already: applied again here, so the owner keeps reading
+            // those elements. The steps add no delta and leave the private version as it is.
+            if (stagedPublicSteps.TryGetValue(tableId, out List<SchemaChangeLogEntry>? steps))
+            {
+                foreach (SchemaChangeLogEntry step in steps)
+                    SchemaDeltaApplier.ApplySchemaDelta(Schema, Database, step);
+            }
 
             // The private version stays the base plus one per delta of the change set, which is the
             // version the next statement of the owner builds its delta from.
@@ -953,6 +1020,10 @@ internal sealed class TransactionSchemaOverlay : ITransactionSchemaChanges
             SchemaOp.CreateTrigger or SchemaOp.DropTrigger or
             // Read no row and change none: a check that ends, and how later writes store a value.
             SchemaOp.DropCheckConstraint or SchemaOp.SetColumnStorage => true,
+
+            // The expression of a column that an edition block drops: it reads no row, and only the publish
+            // makes writers compute it.
+            SchemaOp.SetColumnUsing => true,
 
             // A constraint added inside the transaction: its statement checks the rows the transaction can
             // see before the change set is published.

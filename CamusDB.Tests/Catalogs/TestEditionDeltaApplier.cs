@@ -5,6 +5,8 @@
  * file that was distributed with this source code.
  */
 
+using System.Collections.Generic;
+
 using NUnit.Framework;
 
 using CamusDB.Core;
@@ -137,5 +139,40 @@ internal sealed class TestEditionDeltaApplier
         SchemaDeltaRefusedException e = Assert.Throws<SchemaDeltaRefusedException>(
             () => EditionDeltaApplier.ApplySetEditionState(schema, Step(1, EditionState.Active, EditionState.Completing)))!;
         Assert.AreEqual(CamusDBErrorCodes.ConcurrentSchemaChange, e.Code);
+    }
+
+    /// <summary>
+    /// The lookup of an edition by name and by number finds each record of a database that keeps many retired
+    /// records, matches a name with no regard to case, and gives null for a record that does not exist. The live
+    /// records are checked first, the others through a map by name and a binary search by number.
+    /// </summary>
+    [Test]
+    public void Find_ByNameAndByNumber_AmongManyRetiredRecords()
+    {
+        List<EditionRecord> records = [];
+        for (int i = 999; i >= 0; i--)
+            records.Add(new EditionRecord
+            {
+                Number = i,
+                Name = "e" + i,
+                State = i == 999 ? EditionState.Current : EditionState.Retired,
+                CreatedAt = At,
+                StateChangedAt = At,
+            });
+
+        SchemaEditions editions = new(records);
+
+        Assert.AreSame(editions.Current, editions.Find("E999"));
+        Assert.AreSame(editions.Current, editions.Find(999));
+
+        foreach (int number in new[] { 0, 1, 2, 499, 500, 998 })
+        {
+            Assert.AreEqual(number, editions.Find("e" + number)!.Number);
+            Assert.AreEqual("e" + number, editions.Find(number)!.Name);
+        }
+
+        Assert.IsNull(editions.Find("missing"));
+        Assert.IsNull(editions.Find(1000));
+        Assert.IsNull(editions.Find(-1));
     }
 }

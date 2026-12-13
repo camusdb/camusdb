@@ -12,6 +12,7 @@ using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.SQLParser;
 using CamusDB.Core.Transactions;
@@ -160,7 +161,13 @@ internal sealed class EditionLifecycleService
                 NodeType.DropTable or NodeType.DropTableIfExists or
                 NodeType.DropView or NodeType.DropViewIfExists or
                 NodeType.DropMaterializedView or NodeType.DropMaterializedViewIfExists or
-                NodeType.DropSequence or NodeType.DropSequenceIfExists:
+                NodeType.DropSequence or NodeType.DropSequenceIfExists or
+                NodeType.AlterTableAddColumn or NodeType.AlterTableDropColumn or NodeType.AlterTableAlterColumnType:
+                return;
+
+            // SET NOT NULL with USING replaces the column for the new edition. Without USING it would apply to
+            // both editions, and the previous edition could not write a NULL any more.
+            case NodeType.AlterTableSetNotNull when ast.extendedOne is not null:
                 return;
 
             case NodeType.CreateOrReplaceView:
@@ -186,8 +193,431 @@ internal sealed class EditionLifecycleService
         throw new CamusDBException(
             CamusDBErrorCodes.StatementNotAllowedInTransaction,
             $"{ast.nodeType} is not supported in an edition block on a relation that the previous edition uses; " +
-            "an edition block accepts CREATE, RENAME and DROP, and any statement on a relation that the block created");
+            "an edition block accepts CREATE, RENAME and DROP, ADD COLUMN, DROP COLUMN, ALTER COLUMN ... TYPE and SET NOT NULL ... USING, " +
+            "and any statement on a relation that the block created");
     }
+
+    /// <summary>
+    /// Runs <c>ALTER TABLE … ADD COLUMN</c> or <c>DROP COLUMN</c> in an edition block, on a table of both
+    /// editions. Returns null when the ordinary statement must run: for a table that the block created, and for
+    /// ADD COLUMN after its check.
+    ///
+    /// <list type="bullet">
+    /// <item><b>ADD COLUMN</b> runs as in any transaction: it stages the column on the shared table, fills it and
+    /// makes it readable at the publish. The recorder lists it as an added column
+    /// (<see cref="EditionMigration.IntroducedColumns"/>), and the view of the previous edition hides it. A write
+    /// through the previous edition gives the column its default, so a NOT NULL column needs one. With
+    /// <c>USING (expr)</c> such a write, and the fill, give it the value of the expression instead
+    /// (<see cref="ComputedColumns"/>), and a NOT NULL column needs no default.</item>
+    /// <item><b>DROP COLUMN</b> keeps the column and renames it to a hidden name
+    /// (<see cref="EditionNames.RetiredColumnName"/>). The previous edition still reads it under its name, and a
+    /// write through the new edition gives it its default, so a NOT NULL column needs one. With
+    /// <c>DOWN USING (expr)</c> such a write gives it the value of the expression instead. The refusals of an
+    /// ordinary drop apply now (<see cref="TableColumnDropper.Validate"/>), because the completion drops the
+    /// column with an ordinary drop.</item>
+    /// </list>
+    ///
+    /// <para>An expression reads only columns that the edition whose writes compute it can read: a <c>USING</c>
+    /// expression is computed by the previous edition, so it cannot read a column that the block added. A column with
+    /// <c>USING</c> can also have a DEFAULT, which a write of the new edition uses. A row written before the column
+    /// reads NULL for it, not the default, until the fill writes the computed value (see
+    /// <see cref="CamusDB.Core.Storage.Kv.RowEncoder"/>): an update of that row by the previous edition then keeps a NULL, which
+    /// the fill computes, and not the default. An identity or a sequence default is refused with <c>USING</c>.</para>
+    /// </summary>
+    internal async Task<bool?> AlterColumnInBlockAsync(DatabaseDescriptor database, AlterTableTicket ticket)
+    {
+        Schema schema = database.Schema;
+        ColumnInfo column = ticket.Column;
+
+        if (!schema.Tables.TryGetValue(ticket.TableName, out TableSchema? table))
+            return null;
+
+        if (IsIntroduced(schema, table.Id))
+        {
+            if (column.UsingSql is not null)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"Table '{table.Name}' was created in this edition block, and the previous edition does not see it; " +
+                    $"{UsingClause(ticket)} applies to a column of a table that both editions see");
+
+            return null;
+        }
+
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+        IReadOnlySet<string>? introducedColumns = editions.IntroducedColumns(table.Id);
+
+        if (ticket.Operation == AlterTableOperation.AddColumn)
+        {
+            if (column.UsingSql is { } upSql)
+            {
+                if (column.Identity is not null || column.DefaultSequenceName is not null)
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.InvalidInput,
+                        $"Column '{column.Name}' cannot take its value from a sequence and from a USING expression. A write of " +
+                        "the previous edition gives the column the value of USING; add the column without the sequence");
+
+                TableDescriptor target = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
+
+                column.UsingExpression = IndexExpressionBinder.PrepareColumnUsing(
+                    target.Name,
+                    new ColumnUsingTarget(null, column.Name, column.Type, column.ArrayElementType, column.NotNull),
+                    upSql,
+                    ReadableColumns(target.Schema),
+                    read => introducedColumns?.Contains(read.Id) == true
+                        ? $"column '{read.Name}' was added in this edition block, and the previous edition, whose writes compute the expression, does not see it"
+                        : null,
+                    ColumnUsingDirection.Up,
+                    (editions.Previous ?? editions.Current).Name);
+
+                return null;
+            }
+
+            if (column.NotNull && !HasDefault(column.Default, column.DefaultFunction, column.DefaultSequenceId ?? column.DefaultSequenceName) && column.Identity is null)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"Column '{column.Name}' is NOT NULL with no default. A write of the previous edition gives the new column its " +
+                    "default, so in an edition block a NOT NULL column needs a DEFAULT or a USING expression; add one, or add the column as nullable");
+
+            return null;
+        }
+
+        if (ticket.Operation != AlterTableOperation.DropColumn)
+            return null;
+
+        TableDescriptor descriptor = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
+
+        TableColumnSchema? dropped = descriptor.Schema.Columns?.Find(c =>
+            SchemaElementStateRules.IsReadable(c) && string.Equals(c.Name, column.Name, StringComparison.OrdinalIgnoreCase));
+
+        if (dropped is null)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                "Column " + column.Name + " does not exist in table " + table.Name);
+
+        if (introducedColumns?.Contains(dropped.Id) == true)
+        {
+            if (column.UsingSql is not null)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"Column '{dropped.Name}' was added in this edition block, and the previous edition does not see it; " +
+                    "DOWN USING applies to a column that the previous edition reads");
+
+            return null;
+        }
+
+        TableColumnDropper.Validate(database, descriptor, new AlterColumnTicket(
+            database.Name, table.Name!, new ColumnInfo(dropped.Name, dropped.Type), AlterTableOperation.DropColumn));
+
+        ColumnUsingExpression? down = null;
+
+        if (column.UsingSql is { } downSql)
+            down = IndexExpressionBinder.PrepareColumnUsing(
+                descriptor.Name,
+                new ColumnUsingTarget(dropped.Id, dropped.Name, dropped.Type, dropped.ArrayElementType, dropped.NotNull),
+                downSql,
+                ReadableColumns(descriptor.Schema),
+                static _ => null,
+                ColumnUsingDirection.Down,
+                (editions.Migrating ?? editions.Current).Name);
+        else if (dropped.NotNull && !HasDefault(dropped.DefaultValue, dropped.DefaultFunction, dropped.DefaultSequenceId))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"Column '{dropped.Name}' is NOT NULL with no default. The previous edition still reads the dropped column, and a " +
+                "write of the new edition gives it its default, so in an edition block only a column with a DEFAULT, a nullable " +
+                "column, or a column dropped with DOWN USING (expression) can be dropped");
+
+        AlterColumnTicket hide = new(
+            database.Name, table.Name!, new ColumnInfo(dropped.Name, dropped.Type), AlterTableOperation.RenameColumn,
+            EditionNames.RetiredColumnName(dropped.Id));
+
+        // The expression and the hidden name are two deltas of the change set of the block, which publishes them
+        // together.
+        await schemaDdl.ExecuteDdlInTransaction(database,
+            async tx =>
+            {
+                if (down is not null)
+                    await catalogs.ReplicateSetColumnUsingAsync(database, table.Name!, dropped.Id, down).ConfigureAwait(false);
+
+                return await catalogs.AlterTable(database, hide, tx).ConfigureAwait(false);
+            },
+            tableNames: [table.Name!]).ConfigureAwait(false);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Runs <c>ALTER TABLE t ALTER COLUMN c TYPE type USING (up) DOWN USING (down)</c> in an edition block, and
+    /// <c>ALTER COLUMN c SET NOT NULL USING (up) [DOWN USING (down)]</c> (<see cref="AlterColumnTypeTicket.SetNotNull"/>),
+    /// which keeps the type and makes the new column NOT NULL; its down expression is the column itself when it is not
+    /// given. The column does not change in place. The block adds a new column, and each edition reads its own column
+    /// under the name <c>c</c>:
+    /// <list type="number">
+    /// <item>The new column is added under a hidden name (<see cref="EditionNames.ReplacementColumnName"/>) with
+    /// <c>USING (up)</c>, through the staged add. The fill gives each row its value, and a write of the previous
+    /// edition computes it (<see cref="ComputedColumns"/>).</item>
+    /// <item>The old column gets <c>DOWN USING (down)</c>, which a write of the new edition computes, and its name
+    /// becomes <see cref="EditionNames.RetiredColumnName"/>. The previous edition still reads it as <c>c</c>.</item>
+    /// <item>The new column takes the name <c>c</c>.</item>
+    /// </list>
+    /// The completion drops the old column, and the rollback drops the new one, as for an ADD COLUMN and a DROP
+    /// COLUMN of the block.
+    ///
+    /// <para>The completion drops the old column with an ordinary drop, so the refusals of a drop apply now
+    /// (<see cref="TableColumnDropper.Validate"/>): a column of an index, of a foreign key, of a CHECK or of a view,
+    /// and a column that another <c>USING</c> expression reads. This release also refuses a primary key column, an
+    /// identity column, a column with a sequence or a function default, the row-level TTL column, a storage setting
+    /// that the new type cannot hold, a column that the block added, and a table that the block created. A constant
+    /// default is kept when it converts to the new type. The new column comes last in the column order of the new
+    /// edition.</para>
+    /// </summary>
+    internal async Task<bool> AlterColumnTypeInBlockAsync(DatabaseDescriptor database, AlterColumnTypeTicket ticket)
+    {
+        Schema schema = database.Schema;
+
+        if (!schema.Tables.TryGetValue(ticket.TableName, out TableSchema? table))
+            throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, $"Table '{ticket.TableName}' does not exist");
+
+        if (IsIntroduced(schema, table.Id))
+            throw TypeChangeRefused(ticket, $"table '{table.Name}' was created in this edition block, and the previous edition " +
+                (ticket.SetNotNull ? "does not see it; use SET NOT NULL without USING" : "does not see it; drop the column and add it again with the new type"));
+
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+        IReadOnlySet<string>? introducedColumns = editions.IntroducedColumns(table.Id);
+
+        TableDescriptor descriptor = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
+
+        TableColumnSchema old = descriptor.Schema.Columns?.Find(c =>
+                SchemaElementStateRules.IsReadable(c) && string.Equals(c.Name, ticket.ColumnName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                "Column " + ticket.ColumnName + " does not exist in table " + table.Name);
+
+        // SET NOT NULL keeps the type of the column.
+        if (ticket.SetNotNull)
+            ticket = ticket with
+            {
+                Type = old.Type,
+                MaxLength = old.MaxLength,
+                ArrayElementType = old.ArrayElementType,
+                IntegerBits = old.IntegerBits,
+                DownSql = ticket.DownSql ?? QuotedColumn(old.Name),
+            };
+
+        RequireTypeChangeAllowed(database, descriptor, old, ticket, introducedColumns);
+
+        ColumnValue? newDefault = ConvertDefault(ticket, old);
+        bool notNull = old.NotNull || ticket.SetNotNull;
+
+        string replacementName = EditionNames.ReplacementColumnName(old.Id);
+
+        // The new column takes the name of the NOT NULL constraint of the old one, and SET NOT NULL names its
+        // constraint as the ordinary statement does. The two columns are one constraint while the edition is
+        // live (ConstraintNameRules), and each edition sees one of them. The completion and the rollback each
+        // drop one column of the pair, so the name stays on the column that stays, with no step that moves it.
+        string? notNullName = old.NotNullConstraintName;
+        if (ticket.SetNotNull)
+        {
+            notNullName = TableConstraintAlterer.NotNullConstraintName(descriptor, old.Name);
+            ConstraintNameRules.RequireUnusedForNotNull(descriptor.Schema, notNullName, old.Id);
+        }
+
+        ColumnInfo replacement = new(
+            replacementName,
+            ticket.Type,
+            notNull,
+            newDefault,
+            ticket.MaxLength,
+            ticket.ArrayElementType,
+            notNullConstraintName: notNullName,
+            comment: old.Comment,
+            storage: old.Storage,
+            integerBits: ticket.IntegerBits);
+
+        // The checks of an added column, under the name that the new edition gives it.
+        context.Validator.Validate(new AlterTableTicket(database.Name, table.Name!, AlterTableOperation.AddColumn, new ColumnInfo(
+            old.Name, ticket.Type, notNull, newDefault, ticket.MaxLength, ticket.ArrayElementType,
+            comment: old.Comment, storage: old.Storage, integerBits: ticket.IntegerBits)));
+
+        ColumnUsingTarget upTarget = new(null, old.Name, ticket.Type, ticket.ArrayElementType, notNull);
+        ColumnUsingTarget downTarget = new(old.Id, old.Name, old.Type, old.ArrayElementType, old.NotNull);
+        string downSql = ticket.DownSql!;
+
+        replacement.UsingExpression = IndexExpressionBinder.PrepareColumnUsing(
+            descriptor.Name,
+            upTarget,
+            ticket.UpSql,
+            ReadableColumns(descriptor.Schema),
+            read => introducedColumns?.Contains(read.Id) == true
+                ? $"column '{read.Name}' was added in this edition block, and the previous edition, whose writes compute the expression, does not see it"
+                : null,
+            ColumnUsingDirection.Up,
+            (editions.Previous ?? editions.Current).Name).Replacing(old.Id);
+
+        string newEdition = (editions.Migrating ?? editions.Current).Name;
+
+        // The down expression is checked before the add and its fill: the new column has no id yet, so a
+        // placeholder stands for it. The expression is bound again to the real id after the add.
+        IndexExpressionBinder.PrepareColumnUsing(
+            descriptor.Name, downTarget, downSql,
+            NewEditionColumns(descriptor.Schema, old, new IndexExpressionColumn(EditionNames.HiddenPlaceholderId, old.Name, ticket.Type, ticket.ArrayElementType, true)),
+            static _ => null, ColumnUsingDirection.Down, newEdition);
+
+        await schemaDdl.AlterColumnWithSequencesAsync(
+            database, descriptor, new AlterTableTicket(database.Name, table.Name!, AlterTableOperation.AddColumn, replacement)).ConfigureAwait(false);
+
+        TableDescriptor afterAdd = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
+
+        TableColumnSchema added = afterAdd.Schema.Columns?.Find(c => string.Equals(c.Name, replacementName, StringComparison.Ordinal))
+            ?? throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInternalOperation,
+                $"The replacement column of '{table.Name}.{old.Name}' is missing after its add");
+
+        ColumnUsingExpression down = IndexExpressionBinder.PrepareColumnUsing(
+            afterAdd.Name, downTarget, downSql,
+            NewEditionColumns(afterAdd.Schema, old, IndexExpressionColumn.From(added) with { Name = old.Name }),
+            static _ => null, ColumnUsingDirection.Down, newEdition);
+
+        AlterColumnTicket hide = new(
+            database.Name, table.Name!, new ColumnInfo(old.Name, old.Type), AlterTableOperation.RenameColumn,
+            EditionNames.RetiredColumnName(old.Id));
+
+        AlterColumnTicket takeName = new(
+            database.Name, table.Name!, new ColumnInfo(replacementName, ticket.Type), AlterTableOperation.RenameColumn, old.Name);
+
+        // The down expression and the two renames are deltas of the change set of the block, which publishes them
+        // together with the new column.
+        await schemaDdl.ExecuteDdlInTransaction(database,
+            async tx =>
+            {
+                await catalogs.ReplicateSetColumnUsingAsync(database, table.Name!, old.Id, down).ConfigureAwait(false);
+                await catalogs.AlterTable(database, hide, tx).ConfigureAwait(false);
+                return await catalogs.AlterTable(database, takeName, tx).ConfigureAwait(false);
+            },
+            tableNames: [table.Name!]).ConfigureAwait(false);
+
+        return true;
+    }
+
+    /// <summary>
+    /// The refusals of <see cref="AlterColumnTypeInBlockAsync"/> that do not depend on the expressions. A refusal of
+    /// the drop check keeps its code and gets a prefix that says why a type change drops a column.
+    /// </summary>
+    private static void RequireTypeChangeAllowed(
+        DatabaseDescriptor database, TableDescriptor table, TableColumnSchema old, AlterColumnTypeTicket ticket, IReadOnlySet<string>? introducedColumns)
+    {
+        if (introducedColumns?.Contains(old.Id) == true)
+            throw TypeChangeRefused(ticket, "the column was added in this edition block, and the previous edition does not see it; " +
+                "drop it and add it again with the new type");
+
+        if (ticket.SetNotNull)
+        {
+            if (old.NotNull)
+                throw TypeChangeRefused(ticket, "the column is NOT NULL already");
+        }
+        else if (old.Type == ticket.Type && old.ArrayElementType == ticket.ArrayElementType
+            && old.MaxLength == ticket.MaxLength && old.IntegerBits == ticket.IntegerBits)
+            throw TypeChangeRefused(ticket, "the column already has this type");
+
+        if (table.AllIndexes.TryGetValue(CamusDBConstants.PrimaryKeyInternalName, out TableIndexSchema? primaryKey)
+            && primaryKey.Columns.Contains(old.Name, StringComparer.OrdinalIgnoreCase))
+            throw TypeChangeRefused(ticket, "the column is part of the primary key");
+
+        if (old.DefaultSequenceId is not null || old.IdentityAlways)
+            throw TypeChangeRefused(ticket, "the column is an identity column or takes its default from a sequence");
+
+        if (old.DefaultFunction is not null)
+            throw TypeChangeRefused(ticket, $"the column has the function default {old.DefaultFunction}, and this release keeps only a constant default");
+
+        if (table.Schema.Settings is { } settings
+            && settings.TryGetValue(TableSettings.TtlExpirationExpressionKey, out string? ttlColumn)
+            && string.Equals(ttlColumn, old.Name, StringComparison.OrdinalIgnoreCase))
+            throw TypeChangeRefused(ticket, "the column is the row-level TTL column of the table");
+
+        if (old.Storage is not null && !TableColumnSchema.SupportsStorageStrategy(ticket.Type))
+            throw TypeChangeRefused(ticket, $"the column has the storage setting {old.Storage}, and a column of type {ticket.Type} cannot hold it");
+
+        try
+        {
+            TableColumnDropper.Validate(database, table, new AlterColumnTicket(
+                database.Name, table.Name, new ColumnInfo(old.Name, old.Type), AlterTableOperation.DropColumn));
+
+            ViewDependencyMaintainer.RequireNoDependentViewsOnColumn(database.Schema, table.Name, old.Name, old.Id, renaming: false);
+        }
+        catch (CamusDBException e)
+        {
+            throw new CamusDBException(e.Code,
+                $"{ticket.Statement} on column '{old.Name}' adds a new column, and the completion of the edition drops the old one. {e.Message}");
+        }
+    }
+
+    /// <summary>
+    /// The default of the old column, converted to the new type, or null when it has none. A default that does not
+    /// convert is refused: the new edition would write a value that the column cannot hold.
+    /// </summary>
+    private static ColumnValue? ConvertDefault(AlterColumnTypeTicket ticket, TableColumnSchema old)
+    {
+        if (old.DefaultValue is not { } value || value.Type == ColumnType.Null)
+            return null;
+
+        ColumnValue converted;
+
+        try
+        {
+            converted = CastScalarFunctions.CoerceToColumnType(value, ticket.Type, ticket.ArrayElementType);
+        }
+        catch (CamusDBException e)
+        {
+            throw TypeChangeRefused(ticket, $"the default of the column does not convert to type {ticket.Type}: {e.Message}");
+        }
+
+        if (converted.Type != ticket.Type)
+            throw TypeChangeRefused(ticket, $"the default of the column, of type {value.Type}, does not convert to type {ticket.Type}");
+
+        return converted;
+    }
+
+    /// <summary>
+    /// The columns that the new edition reads after the type change: the readable columns of <paramref name="table"/>
+    /// with <paramref name="replacement"/> in place of <paramref name="old"/>.
+    /// </summary>
+    private static List<IndexExpressionColumn> NewEditionColumns(TableSchema table, TableColumnSchema old, IndexExpressionColumn replacement)
+    {
+        List<IndexExpressionColumn> columns = ReadableColumns(table);
+        columns.RemoveAll(c => string.Equals(c.Id, old.Id, StringComparison.Ordinal));
+        columns.Add(replacement);
+        return columns;
+    }
+
+    /// <summary>
+    /// <paramref name="name"/> in backquotes, for the SQL text of an expression. A column name can be a word that the
+    /// parser reads as a keyword (<c>`select`</c>), and the implicit <c>DOWN USING</c> of <c>SET NOT NULL</c> is the
+    /// name of the column alone.
+    /// </summary>
+    private static string QuotedColumn(string name) => "`" + name + "`";
+
+    private static CamusDBException TypeChangeRefused(AlterColumnTypeTicket ticket, string reason) => new(
+        CamusDBErrorCodes.InvalidInput,
+        $"{ticket.Statement} cannot change column '{ticket.TableName}.{ticket.ColumnName}' in an edition block: {reason}");
+
+    /// <summary>The columns of <paramref name="table"/> that its edition reads, as the expression binder sees them.</summary>
+    private static List<IndexExpressionColumn> ReadableColumns(TableSchema table)
+    {
+        List<IndexExpressionColumn> columns = new(table.Columns?.Count ?? 0);
+
+        foreach (TableColumnSchema column in table.Columns ?? [])
+        {
+            if (SchemaElementStateRules.IsReadable(column))
+                columns.Add(IndexExpressionColumn.From(column));
+        }
+
+        return columns;
+    }
+
+    private static string UsingClause(AlterTableTicket ticket) =>
+        ticket.Operation == AlterTableOperation.DropColumn ? "DOWN USING" : "USING";
+
+    private static bool HasDefault(ColumnValue? value, string? function, string? sequence) =>
+        (value is not null && value.Type != ColumnType.Null) || function is not null || sequence is not null;
 
     private static bool IsIntroduced(Schema schema, string? id) => schema.Editions?.IsIntroduced(id) == true;
 
@@ -432,6 +862,11 @@ internal sealed class EditionLifecycleService
         {
             await AtStepAsync("complete:contract").ConfigureAwait(false);
             await DropRetiredRelationsAsync(database).ConfigureAwait(false);
+
+            // The previous edition takes no more requests, so no write computes a column that the new edition
+            // reads. A hidden column keeps its expression until its drop: the new edition still writes it.
+            await ClearColumnExpressionsAsync(database, static (_, column) => !EditionNames.IsRetiredColumnName(column.Name)).ConfigureAwait(false);
+            await DropColumnsAsync(database, static (_, column) => EditionNames.IsRetiredColumnName(column.Name), dropped: null).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         await StepAsync(database, "complete:end", new SchemaEditionStatePayload
@@ -466,6 +901,11 @@ internal sealed class EditionLifecycleService
         await using StatementDdlLock.Share? share = await EnterLockAsync(database).ConfigureAwait(false);
 
         EditionRecord record = Require(database, name);
+
+        // Checked before the first step, while the edition is still Active and nothing changed, and again on a run
+        // that finds the edition RollingBack, before its drops.
+        if (record.State is EditionState.Active or EditionState.RollingBack && record.Migration is { } toDrop)
+            RequireRollbackCanDrop(database.SharedSchema, record, toDrop);
 
         switch (record.State)
         {
@@ -505,6 +945,15 @@ internal sealed class EditionLifecycleService
             await AtStepAsync("rollback:drop").ConfigureAwait(false);
             await DropIntroducedAsync(database, migration, dropped).ConfigureAwait(false);
 
+            HashSet<(string, string)> added = [];
+            foreach (EditionIntroducedColumn column in migration.IntroducedColumns)
+                added.Add((column.TableId, column.ColumnId));
+
+            // The new edition takes no more requests, so no write computes a column that the previous edition
+            // reads. An added column keeps its expression until its drop: the previous edition still writes it.
+            await ClearColumnExpressionsAsync(database, (table, column) => !added.Contains((table.Id!, column.Id))).ConfigureAwait(false);
+            await DropColumnsAsync(database, (table, column) => added.Contains((table.Id!, column.Id)), dropped).ConfigureAwait(false);
+
             await AtStepAsync("rollback:restore").ConfigureAwait(false);
             await RenameTouchedAsync(database, migration, toMovingNames: false).ConfigureAwait(false);
         }).ConfigureAwait(false);
@@ -522,6 +971,73 @@ internal sealed class EditionLifecycleService
 
         dropped.Sort(StringComparer.OrdinalIgnoreCase);
         return $"The rollback of edition '{record.Name}' dropped what only that edition had: {string.Join(", ", dropped)}";
+    }
+
+    /// <summary>
+    /// Refuses the rollback of <paramref name="record"/> while an object that the migration did not create depends on
+    /// an object that it created: a foreign key that references a created table, a view that reads a created relation
+    /// or an added column, or a column default that draws from a created sequence. The rollback drops what the
+    /// migration created, and an ordinary drop refuses an object with a dependent, so the rollback would stop half
+    /// way. The guard of ordinary DDL (<see cref="EditionDeltaApplier.RequireNotTouchedByActiveMigration"/>) refuses
+    /// such a dependent while the edition is active; this check finds one that a catalog holds from before that
+    /// guard, while the edition can still be repaired. The error names each dependent.
+    /// </summary>
+    private static void RequireRollbackCanDrop(Schema shared, EditionRecord record, EditionMigration migration)
+    {
+        HashSet<string> introduced = new(migration.IntroducedIds, StringComparer.Ordinal);
+        SortedSet<string> blockers = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string id in introduced)
+        {
+            foreach (ForeignKeyPlan plan in shared.ForeignKeys.ParentPlansOf(id))
+            {
+                if (plan.IsSelfReference || introduced.Contains(plan.ChildTableId))
+                    continue;
+
+                string child = shared.TryGetRelationNameById(plan.ChildTableId, out string? childName) ? childName! : plan.ChildTableId;
+                blockers.Add($"foreign key '{plan.Constraint.Name}' of table '{child}'");
+            }
+
+            AddViewReaders(shared, introduced, ViewDependencyGraph.DirectDependentsOfTable(shared, id), blockers);
+            AddViewReaders(shared, introduced, ViewDependencyGraph.DirectDependentsOfView(shared, id), blockers);
+        }
+
+        foreach (EditionIntroducedColumn column in migration.IntroducedColumns)
+            AddViewReaders(shared, introduced, ViewDependencyGraph.DependentsOfColumn(shared, column.ColumnId), blockers);
+
+        foreach (TableSchema table in shared.Tables.Values)
+        {
+            if (table.Id is null || introduced.Contains(table.Id) || table.Columns is null)
+                continue;
+
+            foreach (TableColumnSchema column in table.Columns)
+            {
+                if (column.DefaultSequenceId is { } sequenceId && introduced.Contains(sequenceId))
+                    blockers.Add($"the default of column '{table.Name}.{column.Name}'");
+            }
+        }
+
+        if (blockers.Count == 0)
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.DependentObjectsExist,
+            $"Edition '{record.Name}' cannot roll back: {string.Join(", ", blockers)} depend on objects that the edition " +
+            "created, and the rollback drops them. Drop or change these first.");
+    }
+
+    /// <summary>Adds each view of <paramref name="readers"/> (names) that the migration did not create to <paramref name="blockers"/>.</summary>
+    private static void AddViewReaders(Schema shared, HashSet<string> introduced, List<string> readers, SortedSet<string> blockers)
+    {
+        foreach (string reader in readers)
+        {
+            string? readerId = shared.Views.TryGetValue(reader, out ViewSchema? view) ? view.Id
+                : shared.Tables.TryGetValue(reader, out TableSchema? table) ? table.Id
+                : null;
+
+            if (readerId is null || !introduced.Contains(readerId))
+                blockers.Add($"view '{reader}'");
+        }
     }
 
     /// <summary>
@@ -739,6 +1255,77 @@ internal sealed class EditionLifecycleService
         return false;
     }
 
+    /// <summary>
+    /// Drops each column that <paramref name="selects"/> picks, with the rules of an ordinary column drop, and
+    /// names each one in <paramref name="dropped"/>. The completion drops the columns that the migration hid;
+    /// the rollback drops the columns that the migration added. Each drop changes the schema only
+    /// (<see cref="AlterTableTicket.KeepsStoredRows"/>), so K columns cost K schema changes and no row rewrite. A
+    /// column that is gone already is skipped, so a second run drops the rest. Runs after the relation drops, so a view that the migration created and that
+    /// reads an added column is gone first.
+    /// </summary>
+    private async Task DropColumnsAsync(DatabaseDescriptor database, Func<TableSchema, TableColumnSchema, bool> selects, List<string>? dropped)
+    {
+        List<(string Table, TableColumnSchema Column)> picked = [];
+
+        foreach (TableSchema table in database.SharedSchema.Tables.Values.ToArray())
+        {
+            if (table.Id is null || table.Name is null || table.Columns is null)
+                continue;
+
+            foreach (TableColumnSchema column in table.Columns)
+            {
+                if (selects(table, column))
+                    picked.Add((table.Name, column));
+            }
+        }
+
+        foreach ((string tableName, TableColumnSchema column) in picked)
+        {
+            TableDescriptor descriptor = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
+
+            // Changes the schema only: the rows keep the cell, and no reader decodes it by the dropped id.
+            await schemaDdl.AlterColumnWithSequencesAsync(database, descriptor, new AlterTableTicket(
+                database.Name, tableName, AlterTableOperation.DropColumn, new ColumnInfo(column.Name, column.Type))
+            {
+                KeepsStoredRows = true,
+            }).ConfigureAwait(false);
+
+            dropped?.Add($"column {tableName}.{column.Name}");
+        }
+    }
+
+    /// <summary>
+    /// Clears the <c>USING</c> or <c>DOWN USING</c> expression of each column that <paramref name="selects"/> picks:
+    /// the columns that stay after the completion or the rollback. Runs before the column drops, because a drop
+    /// refuses a column that an expression reads (<see cref="TableColumnDropper.Validate"/>), and the old column of
+    /// <c>ALTER COLUMN … TYPE</c> is read by the expression of the new one. A column without an expression is
+    /// skipped, so a second run proposes nothing.
+    /// </summary>
+    private async Task ClearColumnExpressionsAsync(DatabaseDescriptor database, Func<TableSchema, TableColumnSchema, bool> selects)
+    {
+        List<(string Table, string ColumnId)> picked = [];
+
+        foreach (TableSchema table in database.SharedSchema.Tables.Values.ToArray())
+        {
+            if (table.Id is null || table.Name is null || table.Columns is null)
+                continue;
+
+            foreach (TableColumnSchema column in table.Columns)
+            {
+                if (column.UsingExpression is not null && selects(table, column))
+                    picked.Add((table.Name, column.Id));
+            }
+        }
+
+        foreach ((string tableName, string columnId) in picked)
+            await ProposeAsync(database, SchemaOp.SetColumnUsing, new SchemaColumnUsingPayload
+            {
+                TableName = tableName,
+                ColumnId = columnId,
+                Expression = null,
+            }).ConfigureAwait(false);
+    }
+
     private async Task DropTableAsync(DatabaseDescriptor database, TableSchema table)
     {
         TableDescriptor descriptor = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
@@ -902,7 +1489,7 @@ internal sealed class EditionLifecycleService
 
         await SchemaOpsPeerGate.RequireEveryPeerKnowsAsync(
             node,
-            SchemaOp.SetEditionDeadline,
+            SchemaOp.SetColumnUsing,
             lacking => $"Nodes {lacking} run a build that does not know schema editions; upgrade them, then run BEGIN EDITION again",
             silent => $"Nodes {silent} did not answer the check of their build; a schema edition needs an answer from each node of the cluster. " +
                       "Bring the nodes back or remove them from the cluster, then run BEGIN EDITION again").ConfigureAwait(false);

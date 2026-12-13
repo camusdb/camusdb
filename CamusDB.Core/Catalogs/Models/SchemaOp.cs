@@ -417,6 +417,15 @@ public enum SchemaOp
     /// Set or clear the deadline of an edition (payload: <c>SchemaEditionDeadlinePayload</c>), from
     /// <c>ALTER DATABASE … ALTER EDITION … SET (DEADLINE = …)</c>. The proposer computes the absolute time.
     /// </summary>
-    SetEditionDeadline = 51
+    SetEditionDeadline = 51,
+
+    /// <summary>
+    /// Set or clear the <c>UsingExpression</c> of one column (payload: <c>SchemaColumnUsingPayload</c>). An
+    /// edition block sets it on a column that it drops with <c>DOWN USING</c>, or on the old column of
+    /// <c>ALTER COLUMN … TYPE</c>; the completion and the rollback clear it. It changes how writers write the
+    /// table, so it fences the open writers of the table (<c>WriteShapeDeltaRules</c>). The peer check of
+    /// <c>BEGIN EDITION</c> requires each node to know this op.
+    /// </summary>
+    SetColumnUsing = 52
 }
 

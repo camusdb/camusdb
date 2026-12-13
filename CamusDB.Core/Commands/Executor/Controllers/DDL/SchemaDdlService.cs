@@ -650,7 +650,10 @@ internal sealed partial class SchemaDdlService
             identityAlways: column.IdentityAlways,
             identity: column.Identity,
             defaultSequenceName: column.DefaultSequenceName,
-            integerBits: column.IntegerBits);
+            integerBits: column.IntegerBits)
+        {
+            UsingExpression = column.UsingExpression
+        };
     }
 
     /// <summary>
@@ -1048,8 +1051,10 @@ internal sealed partial class SchemaDdlService
         if (FindColumn(table.Schema, column.Name) is not null)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Duplicate column '{column.Name}'");
 
+        // The new column of an edition type change takes the NOT NULL name of the column that it replaces: the two
+        // are one constraint while the edition is live.
         if (column.NotNullConstraintName is { } constraintName)
-            ConstraintNameRules.RequireUnused(table.Schema, constraintName);
+            ConstraintNameRules.RequireUnusedForNotNull(table.Schema, constraintName, column.UsingExpression?.ReplacesColumnId);
 
         int maxColumns = options.MaxColumnsPerTable;
         if (maxColumns > 0 && (table.Schema.Columns?.Count ?? 0) + 1 > maxColumns)

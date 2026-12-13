@@ -272,6 +272,12 @@ public sealed class TestSchemaChangeLogEntryCodec
             Error = "step failed",
         });
         yield return (SchemaOp.SetEditionDeadline, new SchemaEditionDeadlinePayload { Number = 2, Deadline = new HLCTimestamp(4, 5, 6) });
+        yield return (SchemaOp.SetColumnUsing, new SchemaColumnUsingPayload
+        {
+            TableName = "robots",
+            ColumnId = "c7",
+            Expression = new ColumnUsingExpression("upper(__camus_col_c2)", ColumnType.String, ["c2"], ColumnUsingDirection.Down, "v2", "name")
+        });
         yield return (SchemaOp.PendingChangeSet, new SchemaChangeSetPayload
         {
             ChangeSetId = "c1",

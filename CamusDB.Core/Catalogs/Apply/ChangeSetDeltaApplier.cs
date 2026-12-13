@@ -394,6 +394,7 @@ internal static class ChangeSetDeltaApplier
         SchemaOp.AddCheckConstraint or SchemaOp.DropCheckConstraint => entry.GetPayload<SchemaCheckConstraintPayload>().TableName,
         SchemaOp.SetColumnNotNull => entry.GetPayload<SchemaSetColumnNotNullPayload>().TableName,
         SchemaOp.SetColumnStorage => entry.GetPayload<SchemaSetColumnStoragePayload>().TableName,
+        SchemaOp.SetColumnUsing => entry.GetPayload<SchemaColumnUsingPayload>().TableName,
         SchemaOp.CreateTrigger => entry.GetPayload<SchemaCreateTriggerPayload>().TableName,
         SchemaOp.DropTrigger => entry.GetPayload<SchemaDropTriggerPayload>().TableName,
         SchemaOp.AddForeignKey => entry.GetPayload<SchemaAddForeignKeyPayload>().TableName,
