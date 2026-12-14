@@ -290,8 +290,10 @@ internal sealed class DatabaseLifecycleService
             // Re-validate the source is still registered under the semaphore. DropDatabase acquires
             // the same semaphore before unregistering, so if Drop won the race it will have already
             // removed the source from the registry by the time we get here. The check is by id: the source
-            // can be named by the alias of a renamed database, which has no name entry.
-            if (registry.GetById(sourceDescriptor.Id) is null)
+            // can be named by the alias of a renamed database, which has no name entry. A cache miss reads
+            // KV, because on a cluster the cache of this node can lack a database that another node created
+            // or renamed. The check after the publication reads KV in all cases.
+            if (await registry.TryResolveEntryByIdAsync(sourceDescriptor.Id).ConfigureAwait(false) is null)
                 throw new CamusDBException(
                     CamusDBErrorCodes.DatabaseDoesntExist,
                     $"Source database '{ticket.BranchFrom}' was dropped concurrently; branch creation aborted");
@@ -424,12 +426,15 @@ internal sealed class DatabaseLifecycleService
                 // so no orphan can exist without a recovery handle.
                 await registry.PendingBranches.TrackPendingBranchAsync(branchId).ConfigureAwait(false);
 
-                // Ancestry chain: immediate parent first, then its ancestors (nearest-parent ordering).
-                DatabaseRegistryEntry? sourceEntry = await registry.TryResolveEntryAsync(ticket.BranchFrom!).ConfigureAwait(false);
+                // Ancestry chain: immediate parent first, then its ancestors (nearest-parent ordering). The
+                // parent's ancestors come from the opened source descriptor, which loaded them from the registry
+                // entry of the source id and never changes them. A second lookup by the name in the statement
+                // can find nothing (an alias that expired after the open) or another database (an alias or a
+                // name given to another database), and the branch then lost or took the wrong inherited rows.
                 List<DatabaseBranchAncestor> ancestors =
                 [
                     new DatabaseBranchAncestor { DatabaseId = sourceDescriptor.Id, ForkTimestamp = forkT },
-                    .. (sourceEntry?.Ancestors ?? [])
+                    .. sourceDescriptor.Ancestors
                 ];
 
                 // Copy schema metadata into the branch namespace before publishing the registry entry.
@@ -782,7 +787,24 @@ internal sealed class DatabaseLifecycleService
                 // is unreachable before the descriptor is removed from the descriptor cache.
                 // If Drop throws after this point, the name is already freed for recreate rather
                 // than wedged (better failure mode than registering after Drop).
-                await registry.UnregisterAsync(ticket.DatabaseName).ConfigureAwait(false);
+                //
+                // The removal is by the id that the purge below uses. A rename on any node can move the
+                // database away from the name after it was resolved, and a create can then take the name.
+                // A removal by name alone then left the renamed database registered over purged data, or
+                // removed the other database.
+                try
+                {
+                    await registry.UnregisterAsync(ticket.DatabaseName, entry.Id).ConfigureAwait(false);
+                }
+                catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.DatabaseDoesntExist)
+                {
+                    // The refusal comes before the commit request, so the database is still registered
+                    // under another name. Its drop markers are removed so that nothing lists it as dropped.
+                    // Restart recovery and the orphan GC check the id again before they purge, so a marker
+                    // that this removal leaves does not destroy data.
+                    await UndoDropMarkerAsync(context, registry, entry.Id, deferred).ConfigureAwait(false);
+                    throw;
+                }
             }
             finally
             {
@@ -848,6 +870,27 @@ internal sealed class DatabaseLifecycleService
             // now-unregistered source id.
             if (dropIntentAcquired)
                 await registry.DropMarkers.ReleaseDropIntentAsync(entry.Id).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Removes the marker that <see cref="DropDatabase"/> wrote before its registry removal, when the removal refused
+    /// because the database is still registered under another name: the orphan record of a deferred drop, or the
+    /// dropping marker of a forced drop. Best-effort, because both readers of the markers check the id again before
+    /// they purge; a failure is logged and the refusal of the drop is still reported.
+    /// </summary>
+    private async Task UndoDropMarkerAsync(ExecutorContext context, DatabaseRegistry registry, string databaseId, bool deferred)
+    {
+        try
+        {
+            if (deferred)
+                await registry.Orphans.DeleteDatabaseOrphanAsync(databaseId).ConfigureAwait(false);
+            else
+                await registry.DropMarkers.ClearDroppingAsync(databaseId).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            context.Logger.LogWarning(ex, "Failed to remove the drop marker of database id {DatabaseId} after a refused drop", databaseId);
         }
     }
 
@@ -935,7 +978,7 @@ internal sealed class DatabaseLifecycleService
             alias = new DatabaseAliasRecord
             {
                 CreatedAt = now,
-                Deadline = ticket.AliasDeadline is { } length ? now + length : HLCTimestamp.Zero,
+                Deadline = ticket.AliasDeadline is { } length ? DeadlineAfter(now, length) : HLCTimestamp.Zero,
             };
         }
 
@@ -970,6 +1013,22 @@ internal sealed class DatabaseLifecycleService
     /// The cluster time of this node for the times of an alias. Standalone engines without a shared node use the
     /// wall clock in the HLC form, because they have no other node to agree with.
     /// </summary>
+    /// <summary>
+    /// The alias deadline <paramref name="length"/> after <paramref name="now"/>. A deadline past the last time that a
+    /// date can show (the end of year 9999) is refused: <c>SHOW DATABASE ALIASES</c> cannot render it, and the sum can
+    /// overflow the millisecond field of the timestamp.
+    /// </summary>
+    private static HLCTimestamp DeadlineAfter(HLCTimestamp now, TimeSpan length)
+    {
+        long maxMs = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+        if (length.TotalMilliseconds > maxMs - now.L)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                "DEADLINE is too long: the alias deadline must be before the year 10000");
+
+        return now + length;
+    }
+
     private HLCTimestamp NowForAlias() =>
         context.SharedNode is { } node
             ? node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId())

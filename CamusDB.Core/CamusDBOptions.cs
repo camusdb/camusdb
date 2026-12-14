@@ -1156,8 +1156,9 @@ public sealed record CamusDBOptions
     /// <summary>
     /// How often, in milliseconds, the leader of the registry partition removes the database aliases whose deadline
     /// passed (<c>RENAME DATABASE … WITH (ALIAS = true, DEADLINE = …)</c>). An alias resolves until its key is
-    /// removed, so it lives at most one interval past its deadline. Zero or less stops the removals. Default
-    /// 10 seconds.
+    /// removed. The loop waits one interval after the end of each pass, so an alias stays one interval or more after
+    /// its deadline; a long pass, a change of leader or a failed removal adds to the delay. Zero or less stops the
+    /// removals. Default 10 seconds.
     ///
     /// <para>Runtime: the loop reads the current options snapshot at each pass. Node scope: only the leader acts,
     /// and the value sets how late it acts.</para>

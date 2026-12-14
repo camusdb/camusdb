@@ -300,14 +300,28 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
 
     /// <summary>
     /// Fault fake: while armed, every write to the registry's cache-coherence generation stamp throws
-    /// a transport exception. The stamp write is the post-commit notification issued after every
-    /// registry mutation has already durably committed.
+    /// a transport exception. The stamp is written inside the KV transaction of each registry change,
+    /// as its last write before the commit request, so the fault fails the change before it can commit.
+    /// Also records the database id that a registration allocated while armed.
     /// </summary>
     private sealed class GenerationWriteThrowsKahuna : DelegatingKahuna
     {
         internal bool Armed;
+        internal string? LastArmedDatabaseId;
 
         public GenerationWriteThrowsKahuna(IKahuna inner) : base(inner) { }
+
+        public override async Task<(SequenceResponseType, SequenceAllocation)> LocateAndNextSequenceValue(
+            string name, string? idempotencyKey, SequenceDurability durability, CancellationToken cancellationToken)
+        {
+            (SequenceResponseType type, SequenceAllocation allocation) =
+                await base.LocateAndNextSequenceValue(name, idempotencyKey, durability, cancellationToken);
+
+            if (Armed && type == SequenceResponseType.Success && name.EndsWith("dbregistry/seq", StringComparison.Ordinal))
+                LastArmedDatabaseId = CamusDB.Core.Util.Base62.Encode(allocation.Start);
+
+            return (type, allocation);
+        }
 
         public override Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
             HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
@@ -360,15 +374,16 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
     }
 
     /// <summary>
-    /// A transport failure on the post-commit coherence notification must not fail the create: the
-    /// branch's registration is already durably committed when the notification is written, so the
-    /// old behavior — surfacing the failure and letting the abort path purge the branch's metadata,
-    /// release its snapshot hold, and clear its recovery marker while the registry entry survived —
-    /// destroyed a published branch. The create must succeed and the branch must stay fully intact.
+    /// A failure to write the generation stamp fails the branch create before its commit request, so the
+    /// registration is never published, and the abort path must leave nothing behind: no registry entry,
+    /// no branch metadata, no snapshot hold on the source and no pending-create marker. A create of the same
+    /// name then succeeds. The stamp used to be a post-commit notification, and a failure of it then had to
+    /// leave a committed branch intact; with the stamp inside the transaction, the change and the stamp
+    /// commit together or not at all.
     /// </summary>
     [Test]
     [NonParallelizable]
-    public async Task RegistrationNotificationFailure_DoesNotDestroyPublishedBranch()
+    public async Task AFailedGenerationWrite_FailsTheBranchCreate_AndLeavesNothingPublished()
     {
         GenerationWriteThrowsKahuna fault = new(TestNode!.Kahuna);
         await using DatabaseRegistry registry = await DatabaseRegistry.OpenForTestingAsync(TestNode!, fault, Options);
@@ -382,65 +397,80 @@ public sealed class TestBranchCreateFaultInjection : BaseTest
             txnState: null!, database: rootName,
             sql: "CREATE TABLE t (id OID PRIMARY KEY, name STRING)", parameters: null));
 
+        (_, _, int holdsBefore) = await rootDb.Kahuna.Kahuna.GetSnapshotFloor(CancellationToken.None);
+
         string branchName = "b_" + Guid.NewGuid().ToString("n");
         fault.Armed = true;
         try
         {
-            DatabaseDescriptor branch = await executor.CreateDatabase(
-                new CreateDatabaseTicket(branchName, ifNotExists: false, branchFrom: rootName));
-            Assert.That(branch, Is.Not.Null,
-                "the registration is committed before the notification, so the create must succeed");
+            Assert.CatchAsync(async () => await executor.CreateDatabase(
+                new CreateDatabaseTicket(branchName, ifNotExists: false, branchFrom: rootName)),
+                "the stamp is part of the registration, so its failure fails the create");
         }
         finally
         {
             fault.Armed = false;
         }
-        TrackDatabase(branchName, executor);
 
-        DatabaseRegistryEntry? entry = registry.Get(branchName);
-        Assert.That(entry, Is.Not.Null, "the committed registration must survive");
+        string? branchId = fault.LastArmedDatabaseId;
+        Assert.That(branchId, Is.Not.Null, "the create allocated an id before it failed");
+
+        Assert.That(await registry.TryResolveEntryAsync(branchName), Is.Null, "the failed create published no name");
+        Assert.That((await registry.ScanAllEntriesAsync()).Any(e => e.Id == branchId), Is.False,
+            "the failed create published no registry entry");
 
         (KeyValueResponseType metaType, _) = await TestNode.Kahuna.LocateAndTryGetValue(
-            HLCTimestamp.Zero, entry!.Id + "/meta/version", -1,
+            HLCTimestamp.Zero, branchId + "/meta/version", -1,
             HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None);
-        Assert.That(metaType, Is.EqualTo(KeyValueResponseType.Get),
-            "the published branch's schema metadata must not be purged");
+        Assert.That(metaType, Is.EqualTo(KeyValueResponseType.DoesNotExist),
+            "the abort path purges the metadata of a branch that was never published");
 
-        (_, _, int liveHolds) = await rootDb.Kahuna.Kahuna.GetSnapshotFloor(CancellationToken.None);
-        Assert.That(liveHolds, Is.GreaterThanOrEqualTo(1),
-            "the published branch's snapshot hold must not be released");
+        (_, _, int holdsAfter) = await rootDb.Kahuna.Kahuna.GetSnapshotFloor(CancellationToken.None);
+        Assert.That(holdsAfter, Is.EqualTo(holdsBefore), "the abort path releases the snapshot hold on the source");
 
-        Assert.That(await registry.PendingBranches.PendingMarkerExistsForTestingAsync(entry.Id), Is.False,
-            "a successful create must clear its pending-create marker");
+        Assert.That(await registry.PendingBranches.PendingMarkerExistsForTestingAsync(branchId!), Is.False,
+            "the abort path clears the pending-create marker");
+
+        DatabaseDescriptor branch = await executor.CreateDatabase(
+            new CreateDatabaseTicket(branchName, ifNotExists: false, branchFrom: rootName));
+        TrackDatabase(branchName, executor);
+        Assert.That(branch, Is.Not.Null, "nothing is left that blocks a create of the same name");
     }
 
     /// <summary>
-    /// The same notification hardening applies to every registry mutation: a drop whose unregister
-    /// has committed must not fail (or leave the name resolvable) because the coherence stamp write
-    /// threw afterwards.
+    /// The same rule applies to every registry change: a drop whose unregister cannot write the generation
+    /// stamp fails before the unregister commits, the database stays registered, and a drop without the
+    /// fault then removes it.
     /// </summary>
     [Test]
     [NonParallelizable]
-    public async Task UnregisterNotificationFailure_DoesNotFailTheDrop()
+    public async Task AFailedGenerationWrite_FailsTheDrop_AndTheDatabaseStays()
     {
         GenerationWriteThrowsKahuna fault = new(TestNode!.Kahuna);
         await using DatabaseRegistry registry = await DatabaseRegistry.OpenForTestingAsync(TestNode!, fault, Options);
         CommandExecutor executor = BuildExecutorWith(registry);
 
         string name = "s_" + Guid.NewGuid().ToString("n");
-        await executor.CreateDatabase(new CreateDatabaseTicket(name, ifNotExists: false));
+        DatabaseDescriptor database = await executor.CreateDatabase(new CreateDatabaseTicket(name, ifNotExists: false));
 
         fault.Armed = true;
         try
         {
-            await executor.DropDatabase(new DropDatabaseTicket(name));
+            Assert.CatchAsync(async () => await executor.DropDatabase(new DropDatabaseTicket(name)),
+                "the stamp is part of the unregister, so its failure fails the drop");
         }
         finally
         {
             fault.Armed = false;
         }
 
+        Assert.That((await registry.TryResolveEntryAsync(name))?.Id, Is.EqualTo(database.Id),
+            "a drop that failed before its commit leaves the database registered");
+
+        await executor.DropDatabase(new DropDatabaseTicket(name));
+
         Assert.That(registry.Get(name), Is.Null, "the drop must unregister the database");
+        Assert.That(await registry.TryResolveEntryAsync(name), Is.Null);
     }
 
     /// <summary>

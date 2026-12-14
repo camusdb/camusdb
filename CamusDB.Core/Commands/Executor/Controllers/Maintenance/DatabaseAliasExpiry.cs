@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Storage.Kv;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -21,6 +22,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Maintenance;
 /// No node stops to resolve an alias from its own clock, so all nodes agree on the alias, up to the generation
 /// lease of the registry cache. A leader clock that jumps forward removes an alias early: a client that still
 /// sends the old name gets the error of a name that does not exist, and no data is wrong.</para>
+///
+/// <para><b>Polling cadence.</b> The loop waits one interval after the end of each pass, so a due alias can stay
+/// for more than one interval: the length of a pass, a change of leader, and a removal that failed and waits for
+/// the next pass all add to the delay. A removal that fails is logged and the pass continues with the next
+/// alias.</para>
 /// </summary>
 internal sealed class DatabaseAliasExpiry : IAsyncDisposable
 {
@@ -99,7 +105,7 @@ internal sealed class DatabaseAliasExpiry : IAsyncDisposable
 
         HLCTimestamp at = now ?? sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
 
-        int removed = await registry.RemoveExpiredAliasesAsync(at, IsLeaderAsync, ct).ConfigureAwait(false);
+        int removed = await registry.RemoveExpiredAliasesAsync(at, IsLeaderAsync, ct, LogFailedRemoval).ConfigureAwait(false);
 
         if (removed > 0 && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Removed {Count} database alias(es) whose deadline passed", removed);
@@ -108,6 +114,9 @@ internal sealed class DatabaseAliasExpiry : IAsyncDisposable
     }
 
     private Task<bool> IsLeaderAsync(CancellationToken ct) => sharedNode.AmILeaderForKeyAsync(registry.RegistryBucket, ct).AsTask();
+
+    private void LogFailedRemoval(DatabaseAliasRecord alias, Exception ex) =>
+        logger.LogWarning(ex, "The removal of expired database alias '{Alias}' failed; it runs again at the next pass", alias.Alias);
 
     public async ValueTask DisposeAsync()
     {

@@ -1375,13 +1375,6 @@ internal sealed class SchemaQuerier
     }
 
     /// <summary>
-    /// Lists root databases that were dropped but retained as recoverable orphans. Backing data comes
-    /// from the registry (scanned by the caller, since <see cref="SchemaQuerier"/> has no registry
-    /// handle), mirroring <see cref="ShowDatabases"/>. Each row is the orphan's id (to feed
-    /// <c>CREATE DATABASE ... RELINK TO</c>), its former name, drop time, and reclamation deadline.
-    /// A non-null <paramref name="principal"/> sees only the orphans of databases it holds a grant on.
-    /// </summary>
-    /// <summary>
     /// Rows of <c>SHOW DATABASE ALIASES</c>, sorted by database and alias. An alias is listed under the current name
     /// of its database, from <paramref name="entries"/>, and only when <paramref name="principal"/> can see that
     /// database: an alias names a database as much as its name does. An alias whose database is no longer
@@ -1428,6 +1421,13 @@ internal sealed class SchemaQuerier
         }
     }
 
+    /// <summary>
+    /// Lists root databases that were dropped but retained as recoverable orphans. Backing data comes
+    /// from the registry (scanned by the caller, since <see cref="SchemaQuerier"/> has no registry
+    /// handle), mirroring <see cref="ShowDatabases"/>. Each row is the orphan's id (to feed
+    /// <c>CREATE DATABASE ... RELINK TO</c>), its former name, drop time, and reclamation deadline.
+    /// A non-null <paramref name="principal"/> sees only the orphans of databases it holds a grant on.
+    /// </summary>
     internal async IAsyncEnumerable<QueryResultRow> ShowOrphanDatabases(
         IReadOnlyList<OrphanDatabaseRecord> orphans, Principal? principal)
     {
@@ -2547,9 +2547,23 @@ internal sealed class SchemaQuerier
     private static string IsoFromUtc(DateTime value) =>
         DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
-    /// <summary>Formats Unix-epoch milliseconds (the HLC physical component) as UTC ISO-8601 with millisecond precision.</summary>
-    private static string IsoFromUnixMs(long unixMs) =>
-        DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+    /// <summary>
+    /// Formats Unix-epoch milliseconds (the HLC physical component) as UTC ISO-8601 with millisecond precision. A value
+    /// outside the range of a date (before year 1 or after year 9999) renders as its millisecond number: a stored
+    /// value, such as the deadline of an alias written before that range was checked, must not make a SHOW statement
+    /// fail.
+    /// </summary>
+    private static string IsoFromUnixMs(long unixMs)
+    {
+        if (unixMs < MinUnixMs || unixMs > MaxUnixMs)
+            return unixMs.ToString(CultureInfo.InvariantCulture);
+
+        return DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+    }
+
+    private static readonly long MinUnixMs = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
+
+    private static readonly long MaxUnixMs = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
 
     /// <summary>The pattern of every SHOW statement. Matching is case-sensitive, as in <c>LIKE</c>.</summary>
     private static bool LikeMatch(string value, string pattern) =>

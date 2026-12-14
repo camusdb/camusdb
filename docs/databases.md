@@ -71,10 +71,10 @@ The alias key (`_system/dbregistry/alias:{name}`) is written in the same KV tran
 - `DROP DATABASE shop` through an alias is refused, also with `IF EXISTS`. The error gives the current name. A drop names the database by its name.
 - `RENAME DATABASE` names the database by its name. A rename through an alias throws `DatabaseDoesntExist`.
 - A rename back to the old name removes the alias in the same transaction. A rename that changes only the letter case keeps no alias.
-- A database has at most 8 aliases. One more is refused with `SchemaLimitExceeded` (`CADB0408`). A rename without `ALIAS = true` has no limit.
-- `DROP DATABASE` removes all aliases of the database, so their names become free.
+- A database has at most 8 aliases. A rename that would give it a ninth alias is refused with `SchemaLimitExceeded` (`CADB0408`). A rename back to one of its aliases removes that alias, so it does not add to the count. The count is read under the lock of the name key, so two renames of one database on two nodes cannot both pass the limit. A rename without `ALIAS = true` has no limit.
+- `DROP DATABASE` removes all aliases of the database, so their names become free. The drop removes the registry entry only when the name still belongs to the database it checked. If a rename on another node moved the database away first, the drop is refused with `DatabaseDoesntExist` and no data is removed.
 
-`DEADLINE` takes a duration with the units of an edition deadline, such as `'2 hours'` or `'7 days'`. A month and a year are refused, because their length depends on the calendar. `DEADLINE` without `ALIAS = true` is refused. The leader of the registry partition removes an alias whose deadline passed. The check runs every `database_alias_check_interval_ms` (default 10 seconds), so an alias lives at most one interval past its deadline.
+`DEADLINE` takes a duration with the units of an edition deadline, such as `'2 hours'` or `'7 days'`. A month and a year are refused, because their length depends on the calendar. A deadline after the year 9999 is refused with `InvalidInput`. `DEADLINE` without `ALIAS = true` is refused. The leader of the registry partition removes an alias whose deadline passed. The removal loop waits `database_alias_check_interval_ms` (default 10 seconds) after the end of each pass. An alias therefore stays for one interval or more after its deadline. The length of a pass, a change of leader and a failed removal can make the delay longer. A failed removal is logged, and the next pass tries it again.
 
 To remove an alias before its deadline:
 
@@ -97,7 +97,7 @@ SHOW DATABASE ALIASES;
 
 `SHOW DATABASE ALIASES` lists only the aliases of the databases that the caller can see. `ALTER DATABASE … DROP ALIAS` needs a superuser, as `RENAME DATABASE` does.
 
-In cluster mode, each node caches the aliases it resolves. `RENAME DATABASE`, `DROP ALIAS` and `DROP DATABASE` return only after the registry generation lease (`registry_generation_lease_ms`) passed on every node. After the statement returns, no node resolves a removed alias or a renamed name from its cache. A removal by the deadline has the same bound.
+In cluster mode, each node caches the aliases it resolves. Each change of the registry moves the registry generation in its own KV transaction, so a change that commits always tells the caches of the other nodes. `RENAME DATABASE`, `DROP ALIAS` and `DROP DATABASE` return only after the registry generation lease (`registry_generation_lease_ms`) passed on every node. After the statement returns, no node resolves a removed alias or a renamed name from its cache. A removal pass for deadlines returns after the same wait.
 
 ## Error codes
 

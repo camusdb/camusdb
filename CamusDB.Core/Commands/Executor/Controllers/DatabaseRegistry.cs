@@ -522,57 +522,72 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     }
 
     /// <summary>
-    /// Moves the shared registry generation so every other node's next cache hit revalidates against KV.
-    /// Called after a mutation (Register/Unregister/Rename) has durably committed, so the generation only
-    /// moves once the change is visible. Best-effort: if the write fails the mutation is already committed
-    /// and must not be undone — coherence for that one change degrades to "observed on the next mutation or
-    /// restart" rather than immediately. Returns the new generation (or the current local value on failure)
-    /// so the mutating node can adopt it and avoid revalidating itself.
+    /// Moves the shared registry generation inside <paramref name="tx"/>, the KV transaction of a registry change,
+    /// and returns the generation that the change publishes when the transaction commits. Every registry change
+    /// calls it as the last write before its commit request.
     ///
-    /// <para>The value written is immaterial — the revision the store assigns the write is the generation —
-    /// so this is a blind write with no read-modify-write and therefore no race between two nodes bumping
-    /// at once: each gets its own revision, and both are above what any reader last adopted.</para>
+    /// <para>The move commits with the change or not at all. A change that commits always moves the generation, so
+    /// a cache hit on another node can never stay trusted after a committed rename, drop or alias removal because a
+    /// separate notification failed or the process stopped after the commit. A failure of the write fails the change
+    /// before its commit request.</para>
     ///
-    /// <para>Because the failure is silent, the bounded retry matters here as much as it does for id
-    /// allocation: a leadership blip that skipped the bump would leave every other node serving a stale
-    /// registry cache with nothing said about it anywhere.</para>
-    ///
-    /// <para><b>This method must never throw.</b> Every caller invokes it after its mutation has
-    /// durably committed, so an escaping exception (a transport fault, a routing failure) converts a
-    /// committed registration into an apparent failure. The caller's compensation then destroys state
-    /// that belongs to a published database — a registered branch was left pointing at purged metadata
-    /// exactly this way. A failed bump therefore degrades to the same "observed on the next mutation or
-    /// restart" coherence as a non-<c>Set</c> response, and the local generation is returned unchanged.</para>
+    /// <para>The generation key is read under its lock, so the value returned is exact: Kahuna gives each write of
+    /// a key the revision after the one before (see <see cref="ReadGenerationAsync"/> for the offset of one). Two
+    /// changes on two nodes take the lock one after the other, and each gets its own generation. The lock is the last
+    /// one the transaction takes, so the wait for it adds no lock cycle with the name and alias keys.</para>
     /// </summary>
-    private async Task<long> BumpGenerationAsync()
+    private async Task<long> StampGenerationAsync(KvTransaction tx)
     {
-        try
-        {
-            (KeyValueResponseType type, long revision, _) = await RetryWhileAsync(
-                () => kahuna.LocateAndTrySetKeyValue(
-                    HLCTimestamp.Zero, GenerationKey, GenerationMarker, null, -1,
-                    KeyValueFlags.Set, 0, KeyValueDurability.Persistent, CancellationToken.None),
-                r => r.Type is KeyValueResponseType.MustRetry or KeyValueResponseType.WaitingForReplication,
-                ValueStopwatch.StartNew()
-            ).ConfigureAwait(false);
+        await AcquireRegistryKeyLockAsync(tx, GenerationKey).ConfigureAwait(false);
 
-            if (type == KeyValueResponseType.Set)
-                return revision + 1;
-        }
-        catch (Exception)
-        {
-            // A thrown transport fault is the same outcome as a non-Set response: the notification
-            // did not land. The mutation it announces is already committed and must not be undone,
-            // so the failure stays here.
-        }
+        (KeyValueResponseType getType, ReadOnlyKeyValueEntry? current) = await kahuna.LocateAndTryGetValue(
+            tx.TransactionId, GenerationKey, -1,
+            HLCTimestamp.Zero, KeyValueDurability.Persistent, CancellationToken.None
+        ).ConfigureAwait(false);
+        KahunaRetryPolicy.ThrowIfReadRefused(getType);
 
-        return Volatile.Read(ref loadedGeneration);
+        if (getType is not (KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist))
+            throw new CamusDBException(
+                CamusDBErrorCodes.SystemSpaceCorrupt,
+                $"Failed to read registry key '{GenerationKey}': {getType}");
+
+        long before = getType == KeyValueResponseType.Get && current is not null ? current.Revision + 1 : 0;
+
+        await WriteRegistryKey(tx, GenerationKey, GenerationMarker).ConfigureAwait(false);
+        return before + 1;
     }
 
     /// <summary>
-    /// Marks the local cache as reflecting generation <paramref name="generation"/>. Called by a mutating
-    /// path after it has both updated the in-memory cache in place and bumped the generation, so this node
-    /// does not needlessly revalidate against its own just-applied change.
+    /// Records on this node a change that its own transaction published at generation <paramref name="published"/>
+    /// (<see cref="StampGenerationAsync"/>). Called under <see cref="writeSem"/>, after the commit and after the caches
+    /// hold the change.
+    ///
+    /// <para>The whole cache is marked current only when it was current at the generation just before
+    /// <paramref name="published"/>: then this change is the only one between. Otherwise a change on another node came
+    /// between, which this cache has not seen, and marking the whole cache current would hide it until the next
+    /// reconcile. In that case only the name that this change wrote is recorded as current
+    /// (<see cref="nameValidatedAt"/>), and every other cached name is read again on its next hit.</para>
+    /// </summary>
+    private void AdoptPublishedGeneration(long published, string? writtenName = null, DatabaseRegistryEntry? written = null)
+    {
+        if (Volatile.Read(ref loadedGeneration) == published - 1)
+        {
+            AdoptGeneration(published);
+            return;
+        }
+
+        RaiseLeaseFloor(published);
+
+        if (writtenName is not null && written is not null)
+            nameValidatedAt[writtenName] = (published, written);
+
+        InvalidateBackgroundSnapshot();
+    }
+
+    /// <summary>
+    /// Marks the local cache as reflecting generation <paramref name="generation"/>. Only a caller that knows the
+    /// cache holds every change up to <paramref name="generation"/> may call it: a full reconcile, or
+    /// <see cref="AdoptPublishedGeneration"/> when this node's own change is the only one since the cache was current.
     /// </summary>
     private void AdoptGeneration(long generation)
     {
@@ -581,18 +596,26 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         if (generation > current)
             Volatile.Write(ref loadedGeneration, generation);
 
-        // This node's own change is known without a read, so a lease that predates it must not make the
-        // cache look stale against itself. The expiry is kept: nothing else was learned about other nodes.
+        RaiseLeaseFloor(generation);
+
+        // Every local registration/unregistration/rename passes through here, which makes this the one
+        // place that knows the shared background snapshot has just gone stale.
+        InvalidateBackgroundSnapshot();
+    }
+
+    /// <summary>
+    /// Raises the generation of the current lease to <paramref name="generation"/>, a generation this node knows
+    /// without a read because its own change published it. The expiry is kept: nothing was learned about other nodes.
+    /// A lease below a known generation would only make a stale hit look current.
+    /// </summary>
+    private void RaiseLeaseFloor(long generation)
+    {
         lock (generationLeaseSync)
         {
             GenerationLease? lease = Volatile.Read(ref generationLease);
             if (lease is not null && generation > lease.Generation)
                 Volatile.Write(ref generationLease, lease with { Generation = generation });
         }
-
-        // Every local registration/unregistration/rename passes through here, which makes this the one
-        // place that knows the shared background snapshot has just gone stale.
-        InvalidateBackgroundSnapshot();
     }
 
     /// <summary>
@@ -723,6 +746,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             if (overwrite)
             {
+                RetireIdMappingOfName(normalized, entry.Id);
                 byName[normalized] = entry;
                 byId[entry.Id] = entry;
             }
@@ -742,24 +766,19 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     private long CaptureCacheEpoch() => Volatile.Read(ref cacheMutationEpoch);
 
     /// <summary>
-    /// Refreshes <b>one</b> name against KV and returns what it resolves to now, or null if it no longer
-    /// exists. This is what a stale cache hit costs on the foreground resolve path: a single point read,
-    /// not a scan of the whole registry bucket.
-    ///
-    /// <para><b>Why not just revalidate everything.</b> The generation stamp is deliberately coarse — any
-    /// mutation anywhere invalidates every cached name — so under steady DDL churn a full rebuild would
-    /// run on the resolve path of user statements, and its cost grows with the number of registered
-    /// databases. A caller opening one database only needs the truth about that one name.</para>
-    ///
-    /// <para><b>The generation is deliberately not adopted here.</b> Adopting it would claim the entire
-    /// cache is current on the strength of having checked a single key, which is exactly the stale-hit
-    /// bug the stamp exists to prevent. The cost of that honesty is that other names keep revalidating
-    /// until a full reconcile runs; the background snapshot performs one, so a node converges within a
-    /// sweep rather than on a user's statement.</para>
-    ///
-    /// <para>Caller must hold <see cref="writeSem"/>: the upsert/evict below must not interleave with a
-    /// mutation's own cache update.</para>
+    /// Removes the id mapping of the database that the cache holds under <paramref name="normalizedName"/>, when KV
+    /// now registers the name to <paramref name="newId"/> and the old id still maps to this name. A name that changes
+    /// owner must not leave the old id with a name that it no longer has. Caller holds <see cref="cacheSync"/>.
     /// </summary>
+    private void RetireIdMappingOfName(string normalizedName, string newId)
+    {
+        if (byName.TryGetValue(normalizedName, out DatabaseRegistryEntry? previous)
+            && !string.Equals(previous.Id, newId, StringComparison.Ordinal)
+            && byId.TryGetValue(previous.Id, out DatabaseRegistryEntry? previousById)
+            && Normalize(previousById.Name) == normalizedName)
+            byId.TryRemove(previous.Id, out _);
+    }
+
     /// <summary>
     /// A registry read that came back neither <c>Get</c> nor <c>DoesNotExist</c> — still transient past the
     /// retry budget, or errored — carries no verdict on the name. It is surfaced as the retryable code so
@@ -775,6 +794,30 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             $"The registry entry for database '{name}' could not be read from Kahuna ({type}) — retry the statement from BeginAsync.");
     }
 
+    /// <summary>
+    /// Refreshes <b>one</b> name against KV and returns what it resolves to now, or null if it no longer
+    /// exists. This is what a stale cache hit costs on the foreground resolve path: a single point read,
+    /// not a scan of the whole registry bucket.
+    ///
+    /// <para><b>Why not just revalidate everything.</b> The generation stamp is deliberately coarse — any
+    /// mutation anywhere invalidates every cached name — so under steady DDL churn a full rebuild would
+    /// run on the resolve path of user statements, and its cost grows with the number of registered
+    /// databases. A caller opening one database only needs the truth about that one name.</para>
+    ///
+    /// <para><b>The generation is deliberately not adopted here.</b> Adopting it would claim the entire
+    /// cache is current on the strength of having checked a single key, which is exactly the stale-hit
+    /// bug the stamp exists to prevent. The cost of that honesty is that other names keep revalidating
+    /// until a full reconcile runs; the background snapshot performs one, so a node converges within a
+    /// sweep rather than on a user's statement.</para>
+    ///
+    /// <para>A name that KV now registers to another database id (dropped and created again, or renamed away and
+    /// taken by another database) also retires the id mapping of the old id when it still points at this name.
+    /// Without that, the old id kept a name that it no longer has, and each lookup by that id (the target of an
+    /// alias) found the wrong database and fell back to a scan of the registry.</para>
+    ///
+    /// <para>Caller must hold <see cref="writeSem"/>: the upsert/evict below must not interleave with a
+    /// mutation's own cache update.</para>
+    /// </summary>
     private async Task<DatabaseRegistryEntry?> RevalidateSingleNameLockedAsync(string normalizedName)
     {
         (KeyValueResponseType getType, ReadOnlyKeyValueEntry? kvEntry) = await KahunaRetryPolicy.RetryOnMustRetry(
@@ -804,6 +847,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             lock (cacheSync)
             {
+                RetireIdMappingOfName(normalizedName, loaded.Id);
                 byName[Normalize(loaded.Name)] = loaded;
                 byId[loaded.Id] = loaded;
                 cacheMutationEpoch++;
@@ -929,10 +973,14 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         {
             try
             {
-                await LoadOnceAsync().ConfigureAwait(false);
                 // Start coherent with the current generation so the first cache hit does not needlessly
-                // revalidate. Best-effort: on failure loadedGeneration stays 0 and the first hit revalidates.
-                Volatile.Write(ref loadedGeneration, await ReadGenerationAsync().ConfigureAwait(false));
+                // revalidate. The generation is read BEFORE the scan: a change that commits during the scan then
+                // leaves the cache marked older than it is, and a hit reads its name again. A read after the scan
+                // would mark the cache current for a change the scan did not see. A read that does not answer
+                // gives 0, and the first hit revalidates.
+                long generationBeforeScan = await ReadGenerationAsync().ConfigureAwait(false);
+                await LoadOnceAsync().ConfigureAwait(false);
+                Volatile.Write(ref loadedGeneration, generationBeforeScan);
                 return;
             }
             catch (Exception ex) when (StartupLoadRetry.ShouldRetry(ex, sw.ElapsedMilliseconds))
@@ -1011,6 +1059,12 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
     /// <summary>The local cache-mutation epoch, for tests that pin when it may move.</summary>
     internal long CacheMutationEpochForTesting => Volatile.Read(ref cacheMutationEpoch);
+
+    /// <summary>Test-only: the generation that this node's cache is marked current at.</summary>
+    internal long LoadedGenerationForTesting => Volatile.Read(ref loadedGeneration);
+
+    /// <summary>Test-only: a read of the shared generation from KV, with no lease.</summary>
+    internal Task<long> ReadGenerationForTestingAsync() => ReadGenerationAsync();
 
     /// <summary>
     /// Whether <paramref name="normalizedName"/> was re-read at <paramref name="generation"/> or later and
@@ -1126,10 +1180,17 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             && string.Equals(viaRename.Id, alias.DatabaseId, StringComparison.Ordinal))
             return viaRename;
 
+        // The scan only adds what the cache lacks, so it cannot replace a stale id mapping. The entry it finds
+        // replaces that mapping here, under the epoch read before the scan, so the next lookup through this alias
+        // resolves the current name without a scan.
+        long epochBeforeScan = CaptureCacheEpoch();
         foreach (DatabaseRegistryEntry entry in await ScanAllEntriesAsync().ConfigureAwait(false))
         {
             if (string.Equals(entry.Id, alias.DatabaseId, StringComparison.Ordinal))
+            {
+                TryBackfill(entry, epochBeforeScan, overwrite: true);
                 return entry;
+            }
         }
 
         return null;
@@ -1389,7 +1450,8 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     /// persistent store and the in-memory cache.
     ///
     /// <para><b>Failure contract.</b> Once this method returns, the registration is durably
-    /// committed; post-commit work (cache update, generation bump) cannot fail the call. When it
+    /// committed; post-commit work (the cache update) cannot fail the call. The generation stamp is
+    /// written inside the transaction, so a failure of it comes before the commit request. When it
     /// throws, the exception code states what a compensating caller may assume: any code other
     /// than <see cref="CamusDBErrorCodes.TransactionFinalizeUnresolved"/> means the entry is
     /// confirmed not published; <c>TransactionFinalizeUnresolved</c> means the commit outcome is
@@ -1464,6 +1526,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
             ).ConfigureAwait(false);
             bool commitAttempted = false;
+            long published;
             try
             {
                 // ifAbsent=true: write only when key is currently absent (SetIfNotExists).
@@ -1482,6 +1545,8 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 // The alias key is read under its lock in the same transaction, so a rename on another node
                 // cannot leave an alias under the name between the check and the commit.
                 await ReleaseAliasForNameAsync(tx, normalized, name, id).ConfigureAwait(false);
+
+                published = await StampGenerationAsync(tx).ConfigureAwait(false);
 
                 commitAttempted = true;
                 await transactions.CommitAsync(tx).ConfigureAwait(false);
@@ -1523,9 +1588,9 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 cacheMutationEpoch++;
             }
 
-            // Advance the shared generation so other nodes revalidate their caches and observe this new
-            // name; adopt it locally so this node does not revalidate against its own just-applied change.
-            AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
+            // The transaction moved the shared generation, so other nodes revalidate their caches and observe
+            // this new name. This node records its own change without a read.
+            AdoptPublishedGeneration(published, normalized, entry);
             return entry;
         }
         finally
@@ -1535,14 +1600,28 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     }
 
     /// <summary>
-    /// Removes the registry entry for <paramref name="name"/> from both the persistent
-    /// store and the in-memory cache, with every alias of the database. No-op if the name is not in the
-    /// cache of this node.
+    /// Removes the registry entry for <paramref name="name"/> from both the persistent store and the in-memory cache,
+    /// with every alias of the database, in one KV transaction. The name key is read under its lock, so the decision
+    /// is made on what KV registers now, never on the cache of this node.
+    ///
+    /// <para>With <paramref name="expectedId"/>, the entry is removed only when KV registers that id under the name.
+    /// <c>DROP DATABASE</c> passes the id it checked and will purge: between the check and the removal, a statement on
+    /// any node can rename the database away, and can then register the name for another database. A removal by name
+    /// alone then left the renamed database registered while the drop purged its data, or removed the other
+    /// database. Without <paramref name="expectedId"/>, the entry that KV holds under the name is removed, and a name
+    /// that KV does not register is a no-op.</para>
+    ///
+    /// <para>The aliases of the id are listed inside the transaction, after the name key is locked. Every alias of
+    /// an id is written by a rename of that id, which first locks the current name key of the id, so no alias of
+    /// the id is added until this transaction ends. Each alias key is read again under its lock and removed only
+    /// when it still names the id: an alias that another statement removed and gave to another database stays.</para>
     /// </summary>
-    /// <exception cref="CamusDBException"><c>DatabaseDoesntExist</c> when KV no longer registers the cached entry
-    /// under <paramref name="name"/>: a statement on another node renamed or dropped it. Nothing is removed.</exception>
-    public async Task UnregisterAsync(string name)
+    /// <exception cref="CamusDBException"><c>DatabaseDoesntExist</c> when <paramref name="expectedId"/> is given and KV
+    /// does not register it under <paramref name="name"/>: a statement renamed or dropped the database. It is thrown
+    /// before the commit request, so nothing was removed.</exception>
+    public async Task UnregisterAsync(string name, string? expectedId = null)
     {
+        string displayName = name;
         name = Normalize(name);
 
         bool waitOutLeases = false;
@@ -1550,36 +1629,48 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         await writeSem.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!byName.TryGetValue(name, out DatabaseRegistryEntry? entry))
-                return;
-
-            // The aliases go with the database, so a dropped database leaves no name reserved. The list is read
-            // before the transaction: an alias that a rename on another node writes after the read names an id
-            // that is no longer registered, and a registration of that name removes it.
-            List<DatabaseAliasRecord> aliases = AliasesOf(await ListAliasesAsync().ConfigureAwait(false), entry.Id);
+            DatabaseRegistryEntry stored;
+            List<DatabaseAliasRecord> removedAliases = [];
+            long published;
 
             KvTransaction tx = await transactions.BeginAsync(
                 CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
             ).ConfigureAwait(false);
             try
             {
-                // The same check as a rename: the cache can hold a name that a statement on another node renamed
-                // or dropped. A drop through such a name must not remove a database that KV registers under
-                // another name, so the name key is read under its lock first.
-                DatabaseRegistryEntry? stored = await ReadEntryLockedAsync(tx, NameKey(name)).ConfigureAwait(false);
-                if (stored is null || !string.Equals(stored.Id, entry.Id, StringComparison.Ordinal))
+                DatabaseRegistryEntry? current = await ReadEntryLockedAsync(tx, NameKey(name)).ConfigureAwait(false);
+                if (current is null || (expectedId is not null && !string.Equals(current.Id, expectedId, StringComparison.Ordinal)))
                 {
                     await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                    EvictStaleName(name, entry);
+
+                    if (byName.TryGetValue(name, out DatabaseRegistryEntry? cached)
+                        && (current is null || !string.Equals(cached.Id, current.Id, StringComparison.Ordinal)))
+                        EvictStaleName(name, cached);
+
+                    if (expectedId is null)
+                        return;
+
                     throw new CamusDBException(
                         CamusDBErrorCodes.DatabaseDoesntExist,
-                        $"Database '{entry.Name}' was renamed or dropped by another statement; it was not dropped");
+                        $"Database '{displayName}' was renamed or dropped by another statement; it was not dropped");
                 }
+
+                stored = current;
 
                 await DeleteRegistryKey(tx, NameKey(name)).ConfigureAwait(false);
 
-                foreach (DatabaseAliasRecord alias in aliases)
-                    await DeleteRegistryKey(tx, AliasKey(Normalize(alias.Alias))).ConfigureAwait(false);
+                foreach (DatabaseAliasRecord alias in AliasesOf(await ListAliasesAsync().ConfigureAwait(false), stored.Id))
+                {
+                    string aliasKey = AliasKey(Normalize(alias.Alias));
+                    DatabaseAliasRecord? owned = await ReadAliasLockedAsync(tx, aliasKey).ConfigureAwait(false);
+                    if (owned is null || !string.Equals(owned.DatabaseId, stored.Id, StringComparison.Ordinal))
+                        continue;
+
+                    await DeleteRegistryKey(tx, aliasKey).ConfigureAwait(false);
+                    removedAliases.Add(owned);
+                }
+
+                published = await StampGenerationAsync(tx).ConfigureAwait(false);
 
                 await transactions.CommitAsync(tx).ConfigureAwait(false);
             }
@@ -1591,24 +1682,28 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             lock (cacheSync)
             {
-                byName.TryRemove(name, out _);
-                byId.TryRemove(entry.Id, out _);
+                if (byName.TryGetValue(name, out DatabaseRegistryEntry? cached) && string.Equals(cached.Id, stored.Id, StringComparison.Ordinal))
+                    byName.TryRemove(name, out _);
 
-                foreach (DatabaseAliasRecord alias in aliases)
+                byId.TryRemove(stored.Id, out _);
+
+                foreach (DatabaseAliasRecord alias in removedAliases)
                     byAlias.TryRemove(Normalize(alias.Alias), out _);
 
+                nameValidatedAt.TryRemove(name, out _);
                 cacheMutationEpoch++;
             }
 
-            // Advance the shared generation so other nodes drop their now-stale cache hit for this name.
-            AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
+            // The transaction moved the shared generation, so other nodes drop their now-stale cache hit for
+            // this name.
+            AdoptPublishedGeneration(published);
             waitOutLeases = true;
         }
         finally
         {
             writeSem.Release();
 
-            // Outside the lock, and on the success path only (the flag is set after the bump).
+            // Outside the lock, and on the success path only (the flag is set after the commit).
             if (waitOutLeases)
                 await WaitOutGenerationLeasesAsync().ConfigureAwait(false);
         }
@@ -1645,11 +1740,14 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             RegistryRetraction outcome;
             bool commitAttempted = false;
+            long published = 0;
             try
             {
                 outcome = await DeleteRegistryKeyIfIdAsync(tx, NameKey(normalized), expectedId).ConfigureAwait(false);
                 if (outcome == RegistryRetraction.Retracted)
                 {
+                    published = await StampGenerationAsync(tx).ConfigureAwait(false);
+
                     commitAttempted = true;
                     await transactions.CommitAsync(tx).ConfigureAwait(false);
                 }
@@ -1695,7 +1793,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             if (outcome == RegistryRetraction.Retracted)
             {
-                AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
+                AdoptPublishedGeneration(published);
                 waitOutLeases = true;
             }
 
@@ -1781,13 +1879,25 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     /// rename that changes only the case of the name writes no alias, because the old name is still the name. A
     /// rename to a name that is an alias of this database removes that alias in the same transaction. A rename
     /// to a name that is an alias of another database is refused.</para>
+    ///
+    /// <para>Every decision is made on locked KV reads, never on the cache of this node. On a cluster the cache can
+    /// lack the old name, or still hold a name that another node renamed away, and a decision on it refused a valid
+    /// rename or moved an entry that KV no longer registers. The old name key is locked first. It is the current
+    /// name key of the id, and every alias of an id is written by a rename that locks that key first. So the alias
+    /// count read after that lock stays valid until the commit, and two renames of one database cannot both pass the
+    /// limit.</para>
+    ///
+    /// <para>The alias is not written into the alias cache of this node. A removal on another node can commit
+    /// between this commit and a cache write, and an entry written after the commit then kept the removed alias
+    /// alive here. The first lookup reads the alias key, under a generation read before that key.</para>
     /// </summary>
     /// <param name="alias">The alias to keep under the old name, or null for none. The rename fills in its
     /// names and its database id; the caller gives its times.</param>
     /// <exception cref="CamusDBException">
-    ///   <c>DatabaseDoesntExist</c> if <paramref name="oldName"/> is not registered;
+    ///   <c>DatabaseDoesntExist</c> if <paramref name="oldName"/> is not registered (an alias is not a name);
     ///   <c>DatabaseAlreadyExists</c> if <paramref name="newName"/> is already taken or reserved;
-    ///   <c>SchemaLimitExceeded</c> if the database already has <see cref="MaxAliasesPerDatabase"/> aliases.
+    ///   <c>SchemaLimitExceeded</c> if the rename would give the database more than <see cref="MaxAliasesPerDatabase"/>
+    ///   aliases. All are thrown before the commit request.
     /// </exception>
     public async Task RenameAsync(string oldName, string newName, DatabaseAliasRecord? alias = null)
     {
@@ -1800,66 +1910,64 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 CamusDBErrorCodes.DatabaseNameReserved,
                 $"'{newName}' is a reserved database name");
 
+        // A case-only rename (mydb -> MyDb) targets the SAME normalized KV key, so it must overwrite
+        // that key in place rather than SetIfNotExists (which would see the existing key and fail) and
+        // must not delete it afterward. A true rename to a different normalized name still uses
+        // ifAbsent to guard against a concurrent node registering the new name.
+        bool caseOnlyRename = normalizedOld == normalizedNew;
+
         bool waitOutLeases = false;
 
         await writeSem.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!byName.TryGetValue(normalizedOld, out DatabaseRegistryEntry? existing))
-                throw new CamusDBException(
-                    CamusDBErrorCodes.DatabaseDoesntExist,
-                    $"Database '{oldName}' is not registered");
-
-            // A pure case-change rename (mydb -> MyDb) keeps the same normalized key, so the "already
-            // exists" guard must skip it — the new name occupies the same cache slot as the old one.
-            if (normalizedOld != normalizedNew && byName.ContainsKey(normalizedNew))
-                throw new CamusDBException(
-                    CamusDBErrorCodes.DatabaseAlreadyExists,
-                    $"Database '{newName}' is already registered");
-
-            // A case-only rename (mydb -> MyDb) targets the SAME normalized KV key, so it must overwrite
-            // that key in place rather than SetIfNotExists (which would see the existing key and fail) and
-            // must not delete it afterward. A true rename to a different normalized name still uses
-            // ifAbsent to guard against a concurrent node registering the new name.
-            bool caseOnlyRename = normalizedOld == normalizedNew;
-
-            DatabaseAliasRecord? keptAlias = null;
-            if (alias is not null && !caseOnlyRename)
-            {
-                if (AliasesOf(await ListAliasesAsync().ConfigureAwait(false), existing.Id).Count >= MaxAliasesPerDatabase)
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.SchemaLimitExceeded,
-                        $"Database '{existing.Name}' already has {MaxAliasesPerDatabase} aliases, the maximum. " +
-                        $"Drop one with ALTER DATABASE {existing.Name} DROP ALIAS <name>, or rename without ALIAS = true");
-
-                keptAlias = new DatabaseAliasRecord
-                {
-                    Alias = existing.Name,
-                    DatabaseId = existing.Id,
-                    RenamedTo = newName,
-                    CreatedAt = alias.CreatedAt,
-                    Deadline = alias.Deadline,
-                };
-            }
-
             DatabaseRegistryEntry updated;
+            long published;
 
             KvTransaction tx = await transactions.BeginAsync(
                 CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
             ).ConfigureAwait(false);
             try
             {
-                // The cache of this node can hold a name that a statement on another node renamed or dropped. The
-                // old name key is read under its lock, so the rename moves only the entry that KV registers under the
-                // name now: a stale cache cannot register one database under two names.
                 DatabaseRegistryEntry? stored = await ReadEntryLockedAsync(tx, NameKey(normalizedOld)).ConfigureAwait(false);
-                if (stored is null || !string.Equals(stored.Id, existing.Id, StringComparison.Ordinal))
+                if (stored is null)
                 {
                     await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                    EvictStaleName(normalizedOld, existing);
+
+                    if (byName.TryGetValue(normalizedOld, out DatabaseRegistryEntry? cached))
+                        EvictStaleName(normalizedOld, cached);
+
                     throw new CamusDBException(
                         CamusDBErrorCodes.DatabaseDoesntExist,
                         $"Database '{oldName}' is not registered");
+                }
+
+                DatabaseAliasRecord? keptAlias = null;
+                if (alias is not null && !caseOnlyRename)
+                {
+                    // A rename back to an alias of this database removes that alias, so it keeps the count.
+                    List<DatabaseAliasRecord> aliases = AliasesOf(await ListAliasesAsync().ConfigureAwait(false), stored.Id);
+                    int countAfter = aliases.Count + 1;
+                    foreach (DatabaseAliasRecord existingAlias in aliases)
+                    {
+                        if (IsSameName(existingAlias.Alias, newName))
+                            countAfter--;
+                    }
+
+                    if (countAfter > MaxAliasesPerDatabase)
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.SchemaLimitExceeded,
+                            $"Database '{stored.Name}' already has {aliases.Count} aliases, and the maximum is {MaxAliasesPerDatabase}. " +
+                            $"Drop one with ALTER DATABASE {stored.Name} DROP ALIAS <name>, or rename without ALIAS = true");
+
+                    keptAlias = new DatabaseAliasRecord
+                    {
+                        Alias = stored.Name,
+                        DatabaseId = stored.Id,
+                        RenamedTo = newName,
+                        CreatedAt = alias.CreatedAt,
+                        Deadline = alias.Deadline,
+                    };
                 }
 
                 // Copy-then-change, never rebuild by hand: everything except the name must survive a
@@ -1881,7 +1989,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 }
                 if (!caseOnlyRename)
                 {
-                    await ReleaseAliasForNameAsync(tx, normalizedNew, newName, existing.Id).ConfigureAwait(false);
+                    await ReleaseAliasForNameAsync(tx, normalizedNew, newName, stored.Id).ConfigureAwait(false);
                     await DeleteRegistryKey(tx, NameKey(normalizedOld)).ConfigureAwait(false);
                 }
                 if (keptAlias is not null)
@@ -1889,6 +1997,9 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                     byte[] aliasBytes = MetaJsonSerializer.Serialize(keptAlias, MetaJsonContext.Default.DatabaseAliasRecord);
                     await WriteRegistryKey(tx, AliasKey(normalizedOld), aliasBytes).ConfigureAwait(false);
                 }
+
+                published = await StampGenerationAsync(tx).ConfigureAwait(false);
+
                 await transactions.CommitAsync(tx).ConfigureAwait(false);
             }
             catch
@@ -1899,23 +2010,26 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
             lock (cacheSync)
             {
+                // A cache that held the old name for another database (a stale entry) loses that id mapping too.
+                RetireIdMappingOfName(normalizedOld, updated.Id);
+
                 if (!caseOnlyRename)
+                {
                     byName.TryRemove(normalizedOld, out _);
+                    nameValidatedAt.TryRemove(normalizedOld, out _);
+                }
+
+                RetireIdMappingOfName(normalizedNew, updated.Id);
                 byName[normalizedNew] = updated;
-                byId[existing.Id] = updated;
+                byId[updated.Id] = updated;
                 byAlias.TryRemove(normalizedNew, out _);
+                byAlias.TryRemove(normalizedOld, out _);
                 cacheMutationEpoch++;
             }
 
-            // Advance the shared generation so other nodes stop resolving the old name and pick up the new.
-            long generation = await BumpGenerationAsync().ConfigureAwait(false);
-            AdoptGeneration(generation);
-
-            if (keptAlias is not null)
-            {
-                lock (cacheSync)
-                    byAlias[normalizedOld] = new AliasCacheEntry(keptAlias, generation);
-            }
+            // The transaction moved the shared generation, so other nodes stop resolving the old name and pick up
+            // the new.
+            AdoptPublishedGeneration(published, normalizedNew, updated);
 
             waitOutLeases = true;
         }
@@ -1923,7 +2037,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         {
             writeSem.Release();
 
-            // Outside the lock, and on the success path only (the flag is set after the bump).
+            // Outside the lock, and on the success path only (the flag is set after the commit).
             if (waitOutLeases)
                 await WaitOutGenerationLeasesAsync().ConfigureAwait(false);
         }
@@ -2044,9 +2158,13 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     public Task<DatabaseAliasRecord?> TryGetAliasAsync(string name) => ReadAliasAsync(HLCTimestamp.Zero, Normalize(name));
 
     /// <summary>
-    /// Every alias in KV, with the aliases that other nodes wrote: a scan of the registry bucket. For
-    /// <c>SHOW DATABASE ALIASES</c>, the limit check of a rename, a drop and the expiry pass; never for a
-    /// per-statement path.
+    /// Every alias in KV, with the aliases that other nodes wrote. For <c>SHOW DATABASE ALIASES</c>, the limit check
+    /// of a rename, a drop and the expiry pass; never for a per-statement path.
+    ///
+    /// <para>The scan covers only the alias keys of the registry bucket: it starts at the alias key prefix and ends
+    /// at that prefix followed by <see cref="KvStoreConstants.IndexKeySentinel"/>, and Kahuna stops at the end key. Its
+    /// cost follows the number of aliases, not the number of databases, so the expiry pass with no alias reads no
+    /// entry, and a drop or a rename does not read the whole registry under <see cref="writeSem"/>.</para>
     /// </summary>
     public Task<IReadOnlyList<DatabaseAliasRecord>> ListAliasesAsync() => RegistryKeyspace.RetryTransientScanAsync(async () =>
     {
@@ -2059,8 +2177,8 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             await foreach ((string key, ReadOnlyKeyValueEntry kve) in kahuna.LocateAndScanRange(
                 tx.TransactionId,
                 RegistryBucket,
-                null, true,
-                null, true,
+                prefix, true,
+                prefix + KvStoreConstants.IndexKeySentinel, true,
                 1000,
                 HLCTimestamp.Zero,
                 KeyValueDurability.Persistent,
@@ -2111,6 +2229,8 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         await writeSem.WaitAsync().ConfigureAwait(false);
         try
         {
+            long published;
+
             KvTransaction tx = await transactions.BeginAsync(
                 CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
             ).ConfigureAwait(false);
@@ -2123,6 +2243,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                         $"Database '{entry.Name}' has no alias '{aliasName}'");
 
                 await DeleteRegistryKey(tx, key).ConfigureAwait(false);
+                published = await StampGenerationAsync(tx).ConfigureAwait(false);
                 await transactions.CommitAsync(tx).ConfigureAwait(false);
             }
             catch
@@ -2138,14 +2259,14 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 cacheMutationEpoch++;
             }
 
-            AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
+            AdoptPublishedGeneration(published);
             waitOutLeases = true;
         }
         finally
         {
             writeSem.Release();
 
-            // Outside the lock, and on the success path only (the flag is set after the bump).
+            // Outside the lock, and on the success path only (the flag is set after the commit).
             if (waitOutLeases)
                 await WaitOutGenerationLeasesAsync().ConfigureAwait(false);
         }
@@ -2153,13 +2274,24 @@ public sealed class DatabaseRegistry : IAsyncDisposable
 
     /// <summary>
     /// Removes each alias whose deadline is at or before <paramref name="now"/>, for the leader of the registry
-    /// partition (<see cref="Maintenance.DatabaseAliasExpiry"/>). Each removal is its own KV transaction, which
-    /// reads the alias again under its lock and removes it only when it still has the same database and deadline:
-    /// a pass that a former leader started cannot remove an alias that a later rename wrote again.
-    /// <paramref name="stillLeader"/> is asked before each removal, and the pass stops when it answers false.
-    /// Returns the number of aliases removed.
+    /// partition (<see cref="Maintenance.DatabaseAliasExpiry"/>). Returns the number of aliases removed.
+    ///
+    /// <para>Each removal is its own KV transaction, which reads the alias again under its lock and removes it only
+    /// when it still has the same database and deadline, and which moves the generation in the same commit. So a
+    /// removal that a former leader makes is still correct: it cannot remove an alias that a later rename wrote
+    /// again, and another node never keeps a removed alias as a cache hit. The leadership check only keeps one node
+    /// doing the work. <paramref name="stillLeader"/> is asked after <see cref="writeSem"/> is taken, before each
+    /// removal, because the wait for the lock can be long. The pass stops when it answers false.</para>
+    ///
+    /// <para>A removal that fails (a lock that stays taken, a transport fault) goes to <paramref name="onFailure"/> and
+    /// the pass continues with the next alias. One bad alias must not keep every other due alias alive. The next pass
+    /// tries the failed alias again.</para>
     /// </summary>
-    internal async Task<int> RemoveExpiredAliasesAsync(HLCTimestamp now, Func<CancellationToken, Task<bool>> stillLeader, CancellationToken ct)
+    internal async Task<int> RemoveExpiredAliasesAsync(
+        HLCTimestamp now,
+        Func<CancellationToken, Task<bool>> stillLeader,
+        CancellationToken ct,
+        Action<DatabaseAliasRecord, Exception>? onFailure = null)
     {
         List<DatabaseAliasRecord> due = [];
         foreach (DatabaseAliasRecord alias in await ListAliasesAsync().ConfigureAwait(false))
@@ -2178,52 +2310,17 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             {
                 ct.ThrowIfCancellationRequested();
 
-                if (!await stillLeader(ct).ConfigureAwait(false))
-                    break;
-
                 string normalized = Normalize(alias.Alias);
                 string key = AliasKey(normalized);
 
                 await writeSem.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    KvTransaction tx = await transactions.BeginAsync(
-                        CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
-                    ).ConfigureAwait(false);
+                    if (!await stillLeader(ct).ConfigureAwait(false))
+                        break;
 
-                    bool deleted = false;
-                    try
-                    {
-                        DatabaseAliasRecord? current = await ReadAliasLockedAsync(tx, key).ConfigureAwait(false);
-                        if (current is not null
-                            && string.Equals(current.DatabaseId, alias.DatabaseId, StringComparison.Ordinal)
-                            && current.Deadline == alias.Deadline)
-                        {
-                            await DeleteRegistryKey(tx, key).ConfigureAwait(false);
-                            await transactions.CommitAsync(tx).ConfigureAwait(false);
-                            deleted = true;
-                        }
-                        else
-                        {
-                            await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                        }
-                    }
-                    catch
-                    {
-                        await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                        throw;
-                    }
-
-                    if (deleted)
-                    {
-                        lock (cacheSync)
-                        {
-                            byAlias.TryRemove(normalized, out _);
-                            cacheMutationEpoch++;
-                        }
-
+                    if (await TryRemoveExpiredAliasLockedAsync(alias, normalized, key, onFailure).ConfigureAwait(false))
                         removed++;
-                    }
                 }
                 finally
                 {
@@ -2233,16 +2330,65 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         }
         finally
         {
-            // One move of the generation for the pass. The pass returns one lease after it, so a test that runs a
-            // pass sees no cached alias on another node after it returns.
+            // The pass returns one lease after its last removal, so a test that runs a pass sees no cached alias on
+            // another node after it returns.
             if (removed > 0)
-            {
-                AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
                 await WaitOutGenerationLeasesAsync().ConfigureAwait(false);
-            }
         }
 
         return removed;
+    }
+
+    /// <summary>
+    /// Removes one due alias for <see cref="RemoveExpiredAliasesAsync"/>, when KV still holds it with the same database
+    /// and deadline. Returns false when the alias changed or the removal failed; a failure goes to
+    /// <paramref name="onFailure"/>, or is thrown when there is none. Caller holds <see cref="writeSem"/>.
+    /// </summary>
+    private async Task<bool> TryRemoveExpiredAliasLockedAsync(
+        DatabaseAliasRecord alias, string normalized, string key, Action<DatabaseAliasRecord, Exception>? onFailure)
+    {
+        long published;
+
+        try
+        {
+            KvTransaction tx = await transactions.BeginAsync(
+                CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite
+            ).ConfigureAwait(false);
+            try
+            {
+                DatabaseAliasRecord? current = await ReadAliasLockedAsync(tx, key).ConfigureAwait(false);
+                if (current is null
+                    || !string.Equals(current.DatabaseId, alias.DatabaseId, StringComparison.Ordinal)
+                    || current.Deadline != alias.Deadline)
+                {
+                    await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+                    return false;
+                }
+
+                await DeleteRegistryKey(tx, key).ConfigureAwait(false);
+                published = await StampGenerationAsync(tx).ConfigureAwait(false);
+                await transactions.CommitAsync(tx).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+                throw;
+            }
+        }
+        catch (Exception ex) when (onFailure is not null && ex is not OperationCanceledException)
+        {
+            onFailure(alias, ex);
+            return false;
+        }
+
+        lock (cacheSync)
+        {
+            byAlias.TryRemove(normalized, out _);
+            cacheMutationEpoch++;
+        }
+
+        AdoptPublishedGeneration(published);
+        return true;
     }
 
     /// <summary>
@@ -2295,6 +2441,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             ).ConfigureAwait(false);
 
             bool written;
+            long published = 0;
             try
             {
                 // expectedId turns the write into a compare-and-set under the key's exclusive lock:
@@ -2310,6 +2457,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 }
                 else
                 {
+                    published = await StampGenerationAsync(tx).ConfigureAwait(false);
                     await transactions.CommitAsync(tx).ConfigureAwait(false);
                 }
             }
@@ -2341,7 +2489,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
                 cacheMutationEpoch++;
             }
 
-            AdoptGeneration(await BumpGenerationAsync().ConfigureAwait(false));
+            AdoptPublishedGeneration(published, normalized, updated);
         }
         finally
         {
@@ -2524,9 +2672,10 @@ public sealed class DatabaseRegistry : IAsyncDisposable
             // a point read per open forever on a node that reads but never writes.
             //
             // A local mutation that landed mid-scan makes the scanned list older than the cache, so the
-            // rewrite is skipped for this sweep: the generation check alone does not catch that case when
-            // the mutation's best-effort generation bump failed. Under writeSem the epoch cannot move, so
-            // the single check inside the lock is decisive.
+            // rewrite is skipped for this sweep. The generation check alone does not catch that case: a
+            // mutation that does not adopt the whole cache (another change came between) leaves
+            // loadedGeneration below the generation read before the scan. Under writeSem the epoch cannot
+            // move, so the single check inside the lock is decisive.
             if (isClusterMode && Volatile.Read(ref loadedGeneration) < generationBeforeScan)
             {
                 await writeSem.WaitAsync().ConfigureAwait(false);
@@ -2583,14 +2732,8 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     // -----------------------------------------------------------------------
 
     /// <summary>
-    /// Writes <paramref name="value"/> to <paramref name="key"/> within the supplied transaction.
-    /// When <paramref name="ifAbsent"/> is <c>true</c>, uses <see cref="KeyValueFlags.SetIfNotExists"/>:
-    /// the write succeeds only when the key is currently absent.  Returns <c>true</c> if the key
-    /// was written, <c>false</c> if the key already existed (only possible when <paramref name="ifAbsent"/>
-    /// is <c>true</c>; always returns <c>true</c> for plain writes).
-    /// </summary>
-    /// <summary>
-    /// Writes a registry key inside <paramref name="tx"/>, under that key's exclusive lock.
+    /// Writes a registry key inside <paramref name="tx"/>, under that key's exclusive lock. Returns true when the key
+    /// was written.
     ///
     /// <para><paramref name="ifAbsent"/> makes the write a create (returns false when the key already
     /// exists). <paramref name="expectedId"/> makes it a compare-and-set: the key must already exist

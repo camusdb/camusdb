@@ -10,6 +10,8 @@ using NUnit.Framework;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 using CamusDB.Core;
@@ -18,6 +20,11 @@ using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Transactions;
+using CamusDB.Tests.Storage;
+using Kahuna;
+using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
 namespace CamusDB.Tests.CommandsExecutor;
@@ -458,6 +465,159 @@ internal sealed class TestDatabaseAliases : BaseTest
             await reopened.DisposeAsync();
         }
     }
+
+    /// <summary>
+    /// Starts a <c>DROP DATABASE</c> of <paramref name="database"/> and holds it at its DDL gate, after its checks and
+    /// its drop intent, until the returned release runs.
+    /// </summary>
+    private static async Task<(Task Drop, Func<Task> Release)> HeldDropAsync(
+        CommandExecutor executor, DatabaseRegistry registry, DatabaseDescriptor database, string name, bool force)
+    {
+        await database.SchemaDdlSemaphore.WaitAsync();
+        Task drop = executor.DropDatabase(new DropDatabaseTicket(name, force: force));
+
+        for (int i = 0; i < 200 && !await registry.DropMarkers.HasDropIntentAsync(database.Id); i++)
+            await Task.Delay(10);
+        Assert.IsTrue(await registry.DropMarkers.HasDropIntentAsync(database.Id), "the drop reached its DDL gate");
+
+        return (drop, () =>
+        {
+            database.SchemaDdlSemaphore.Release();
+            return Task.CompletedTask;
+        });
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ADropThatARenameOvertakes_IsRefused_AndKeepsTheData(bool force)
+    {
+        (string name, DatabaseDescriptor database, CommandExecutor executor) = await CreateItemsAsync();
+        DatabaseRegistry registry = await executor.GetDatabaseRegistryAsync();
+
+        (Task drop, Func<Task> release) = await HeldDropAsync(executor, registry, database, name, force);
+        string renamed;
+        try
+        {
+            renamed = await RenameWithAliasAsync(executor, name);
+        }
+        finally
+        {
+            await release();
+        }
+
+        CamusDBException? e = Assert.ThrowsAsync<CamusDBException>(async () => await drop);
+        Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, e!.Code);
+
+        Assert.AreEqual(renamed, await registry.TryResolveNameByIdAsync(database.Id), "the database stays registered");
+        Assert.AreEqual(1, (await QueryAs(executor, renamed, "SELECT id FROM items")).Count, "the drop purged nothing");
+        Assert.AreEqual(1, (await QueryAs(executor, name, "SELECT id FROM items")).Count, "the alias stays");
+
+        if (!force)
+            Assert.IsNull(await registry.Orphans.TryGetDatabaseOrphanAsync(database.Id), "the refused drop removed its orphan record");
+    }
+
+    [Test]
+    public async Task ADropThatARenameAndACreateOvertake_RemovesNeitherDatabase()
+    {
+        (string name, DatabaseDescriptor database, CommandExecutor executor) = await CreateItemsAsync();
+        DatabaseRegistry registry = await executor.GetDatabaseRegistryAsync();
+        string renamed = NewName();
+
+        (Task drop, Func<Task> release) = await HeldDropAsync(executor, registry, database, name, force: true);
+        DatabaseDescriptor other;
+        try
+        {
+            await Server(executor, $"ALTER DATABASE {name} RENAME TO {renamed}");
+            TrackDatabase(renamed, executor);
+            other = await executor.CreateDatabase(new CreateDatabaseTicket(name: name, ifNotExists: false));
+        }
+        finally
+        {
+            await release();
+        }
+
+        CamusDBException? e = Assert.ThrowsAsync<CamusDBException>(async () => await drop);
+        Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, e!.Code);
+
+        Assert.AreEqual(other.Id, await registry.TryResolveIdAsync(name), "the database that took the name stays");
+        Assert.AreEqual(database.Id, await registry.TryResolveIdAsync(renamed), "the renamed database stays");
+        Assert.AreEqual(1, (await QueryAs(executor, renamed, "SELECT id FROM items")).Count, "the drop purged nothing");
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ABranchThroughAnAlias_ThatGoesAwayDuringTheFork_KeepsItsInheritedRows(bool reassign)
+    {
+        (string root, _, CommandExecutor executor) = await CreateItemsAsync();
+        DatabaseRegistry registry = await executor.GetDatabaseRegistryAsync();
+
+        string source = NewName();
+        DatabaseDescriptor sourceDatabase = await executor.CreateDatabase(new CreateDatabaseTicket(source, false, root));
+        TrackDatabase(source, executor);
+        string renamed = await RenameWithAliasAsync(executor, source);
+        Assert.AreEqual(1, registry.Get(renamed)!.Ancestors.Count);
+
+        string branch = NewName();
+        await sourceDatabase.SchemaDdlSemaphore.WaitAsync();
+        Task<DatabaseDescriptor> creating = executor.CreateDatabase(new CreateDatabaseTicket(branch, false, source));
+        try
+        {
+            await Task.Delay(100);
+            Assert.IsFalse(creating.IsCompleted, "the branch waits at the DDL gate of its source");
+
+            // The alias that named the source goes away, and another database can take its name.
+            await Server(executor, $"ALTER DATABASE {renamed} DROP ALIAS {source}");
+            if (reassign)
+                await executor.CreateDatabase(new CreateDatabaseTicket(source, false));
+        }
+        finally
+        {
+            sourceDatabase.SchemaDdlSemaphore.Release();
+        }
+
+        await creating;
+        TrackDatabase(branch, executor);
+
+        DatabaseRegistryEntry child = (await registry.TryResolveEntryAsync(branch))!;
+        Assert.AreEqual(2, child.Ancestors.Count, "the branch keeps the parent and the grandparent");
+        Assert.AreEqual(sourceDatabase.Id, child.Ancestors[0].DatabaseId);
+        Assert.AreEqual(1, (await QueryAs(executor, branch, "SELECT id FROM items")).Count, "the branch reads the row of the root");
+    }
+
+    [Test]
+    public async Task ADeadlinePastTheYear9999_IsRefused()
+    {
+        (string name, _, CommandExecutor executor) = await CreateItemsAsync();
+        string to = NewName();
+
+        CamusDBException e = await Refused(() => Server(executor, $"RENAME DATABASE {name} TO {to} WITH (ALIAS = true, DEADLINE = '4000000 days')"));
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, e.Code);
+        StringAssert.Contains("DEADLINE is too long", e.Message);
+
+        DatabaseRegistry registry = await executor.GetDatabaseRegistryAsync();
+        Assert.IsNotNull(await registry.TryResolveEntryAsync(name), "the refused rename changed nothing");
+        Assert.IsNull(await registry.TryResolveEntryAsync(to));
+    }
+
+    [Test]
+    public async Task ShowDatabaseAliases_RendersAStoredDeadlineOutsideTheDateRange()
+    {
+        (string name, _, CommandExecutor executor) = await CreateItemsAsync();
+        DatabaseRegistry registry = await executor.GetDatabaseRegistryAsync();
+        string renamed = NewName();
+
+        // A deadline that the rename statement now refuses, written as an older version could write it.
+        const long farDeadlineMs = 300_000_000_000_000;
+        await registry.RenameAsync(name, renamed, new DatabaseAliasRecord
+        {
+            CreatedAt = HoursFromNow(0),
+            Deadline = new HLCTimestamp(0, farDeadlineMs, 0),
+        });
+        TrackDatabase(renamed, executor);
+
+        Dictionary<string, Dictionary<string, ColumnValue>> aliases = await Aliases(executor);
+        Assert.AreEqual(farDeadlineMs.ToString(System.Globalization.CultureInfo.InvariantCulture), aliases[name]["deadline"].StrValue);
+    }
 }
 
 /// <summary>
@@ -668,12 +828,16 @@ internal sealed class TestDatabaseAliasCoherence : BaseTest
             Assert.AreEqual(id, (await b.TryResolveEntryAsync(old))!.Id, "B caches the alias");
 
             HLCTimestamp later = new(0, DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeMilliseconds(), 0);
+
+            // A former leader removes nothing, while the alias is due.
+            int asked = 0;
+            Assert.AreEqual(0, await a.RemoveExpiredAliasesAsync(later, _ => Task.FromResult(++asked < 0), default));
+            Assert.AreEqual(1, asked, "the pass asks for leadership before the removal");
+            Assert.AreEqual(id, (await b.TryResolveEntryAsync(old))!.Id, "the alias stays when the pass is not on the leader");
+
             Assert.AreEqual(1, await a.RemoveExpiredAliasesAsync(later, Leader, default));
 
             Assert.IsNull(await b.TryResolveEntryAsync(old));
-
-            // A former leader stops at once.
-            Assert.AreEqual(0, await a.RemoveExpiredAliasesAsync(later, _ => Task.FromResult(false), default));
         }
         finally
         {
@@ -745,8 +909,11 @@ internal sealed class TestDatabaseAliasCoherence : BaseTest
 
             await a.RenameAsync(old, renamed);
 
-            CamusDBException? e = Assert.ThrowsAsync<CamusDBException>(async () => await b.UnregisterAsync(old));
+            CamusDBException? e = Assert.ThrowsAsync<CamusDBException>(async () => await b.UnregisterAsync(old, id));
             Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, e!.Code);
+
+            // Without an id, a name that KV does not register is a no-op, also on a node whose cache still has it.
+            await b.UnregisterAsync(old);
 
             Assert.AreEqual(id, (await a.TryResolveEntryAsync(renamed))!.Id, "the database stays registered under its new name");
         }
@@ -813,5 +980,480 @@ internal sealed class TestDatabaseAliasCoherence : BaseTest
         {
             await restarted.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// Test-only wrapper of the store under one registry: it runs a step of another registry at a set point of a
+    /// registry change (after a scan, after a commit, before the write of the generation key), counts the scans, and
+    /// can fail the lock of one key. Each step runs once. All other calls go to the embedded store.
+    /// </summary>
+    private sealed class RegistryGate(IKahuna inner) : DelegatingKahuna(inner)
+    {
+        public Func<Task>? BeforeGenerationWrite;
+
+        public Func<Task>? AfterScan;
+
+        public Func<Task>? AfterCommit;
+
+        public string? FailLockOn;
+
+        public int Scans;
+
+        public override async Task<KeyValueWriteAnswer> LocateAndTrySetKeyValue(
+            HLCTimestamp transactionId, string key, byte[]? value, byte[]? compareValue, long compareRevision,
+            KeyValueFlags flags, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
+            long routedGeneration = 0, string coordinatorKey = "", TransactionOperationId operationId = default)
+        {
+            if (key.EndsWith("/generation", StringComparison.Ordinal) && Interlocked.Exchange(ref BeforeGenerationWrite, null) is { } step)
+                await step();
+
+            return await base.LocateAndTrySetKeyValue(
+                transactionId, key, value, compareValue, compareRevision, flags, expiresMs, durability, cancellationToken,
+                routedGeneration, coordinatorKey, operationId);
+        }
+
+        public override async IAsyncEnumerable<(string Key, ReadOnlyKeyValueEntry Entry)> LocateAndScanRange(
+            HLCTimestamp txId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive,
+            int pageSize, HLCTimestamp readTimestamp, KeyValueDurability durability,
+            [EnumeratorCancellation] CancellationToken ct, string coordinatorKey = "", TransactionOperationId operationId = default,
+            KeyValueScanObservationSink? observations = null, KeyValueReadMode readMode = KeyValueReadMode.Default)
+        {
+            Interlocked.Increment(ref Scans);
+
+            await foreach ((string Key, ReadOnlyKeyValueEntry Entry) row in base.LocateAndScanRange(
+                txId, prefix, startKey, startInclusive, endKey, endInclusive, pageSize, readTimestamp, durability, ct,
+                coordinatorKey, operationId, observations, readMode))
+                yield return row;
+
+            if (Interlocked.Exchange(ref AfterScan, null) is { } step)
+                await step();
+        }
+
+        public override async Task<TransactionCommitAnswer> LocateAndCommitTransaction(TransactionHandle handle, CancellationToken cancellationToken)
+        {
+            TransactionCommitAnswer answer = await base.LocateAndCommitTransaction(handle, cancellationToken);
+
+            if (Interlocked.Exchange(ref AfterCommit, null) is { } step)
+                await step();
+
+            return answer;
+        }
+
+        public override Task<(KeyValueResponseType, string, KeyValueDurability, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireExclusiveLock(
+            HLCTimestamp transactionId, string key, int expiresMs, KeyValueDurability durability, CancellationToken cancellationToken,
+            string coordinatorKey = "", TransactionOperationId operationId = default)
+        {
+            if (FailLockOn is { } failing && key.EndsWith(failing, StringComparison.Ordinal))
+                throw new InvalidOperationException($"injected lock failure on '{key}'");
+
+            return base.LocateAndTryAcquireExclusiveLock(transactionId, key, expiresMs, durability, cancellationToken, coordinatorKey, operationId);
+        }
+    }
+
+    private CamusDBOptions NoLease => Options with { RegistryGenerationLeaseMs = 0 };
+
+    private Task<DatabaseRegistry> GatedNodeAsync(RegistryGate gate, CamusDBOptions? options = null) =>
+        DatabaseRegistry.OpenForTestingAsync(TestNode!, gate, options ?? Options, isClusterMode: true);
+
+    [Test]
+    public async Task EachRegistryChange_PublishesTheGenerationThatKvHolds()
+    {
+        await using DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, Options, isClusterMode: true);
+
+        async Task AssertCurrent(string change)
+        {
+            long stored = await a.ReadGenerationForTestingAsync();
+            Assert.Greater(stored, 0, change);
+            Assert.AreEqual(stored, a.LoadedGenerationForTesting, $"{change}: the node marks its cache current at the generation in KV");
+        }
+
+        string old = NewName(), renamed = NewName(), retracted = NewName();
+        string id = await a.AllocateIdAsync();
+
+        await a.RegisterAsync(old, id);
+        await AssertCurrent("register");
+
+        await a.RenameAsync(old, renamed, Alias(deadlineHours: 1));
+        await AssertCurrent("rename with alias");
+
+        await a.SetCommentAsync(renamed, "note");
+        await AssertCurrent("comment");
+
+        await a.DropAliasAsync(renamed, old);
+        await AssertCurrent("drop alias");
+
+        string retractedId = await a.AllocateIdAsync();
+        await a.RegisterAsync(retracted, retractedId);
+        await a.RetractRegistrationAsync(retracted, retractedId);
+        await AssertCurrent("retract");
+
+        await a.UnregisterAsync(renamed, id);
+        await AssertCurrent("unregister");
+    }
+
+    [Test]
+    public async Task AnUnregisterById_AfterTheNameWentToAnotherDatabase_IsRefused_AndRemovesNothing()
+    {
+        (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
+        try
+        {
+            string old = NewName(), renamed = NewName();
+            string first = await a.AllocateIdAsync();
+            await a.RegisterAsync(old, first);
+            Assert.AreEqual(first, await b.TryResolveIdAsync(old), "B caches the old name");
+
+            await a.RenameAsync(old, renamed);
+            string second = await a.AllocateIdAsync();
+            await a.RegisterAsync(old, second);
+
+            CamusDBException? e = Assert.ThrowsAsync<CamusDBException>(async () => await b.UnregisterAsync(old, first));
+            Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, e!.Code);
+
+            Assert.AreEqual(second, await a.TryResolveIdAsync(old), "the database that took the name stays");
+            Assert.AreEqual(first, await a.TryResolveIdAsync(renamed), "the renamed database stays");
+        }
+        finally
+        {
+            await Dispose(a, b);
+        }
+    }
+
+    [Test]
+    public async Task AnUnregister_OnANodeThatNeverCachedTheName_RemovesTheEntry()
+    {
+        (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
+        try
+        {
+            string name = NewName();
+            string id = await a.AllocateIdAsync();
+            await a.RegisterAsync(name, id);
+            Assert.IsNull(b.Get(name), "B opened before the registration and has not cached the name");
+
+            await b.UnregisterAsync(name, id);
+
+            Assert.IsNull(await a.TryResolveEntryAsync(name), "the removal reads KV, not the cache of the node");
+            Assert.IsNull(await b.TryResolveEntryAsync(name));
+        }
+        finally
+        {
+            await Dispose(a, b);
+        }
+    }
+
+    [Test]
+    public async Task AnAliasGivenToAnotherDatabase_DuringAnUnregister_Stays()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate, NoLease);
+        await using DatabaseRegistry b = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName(), other = NewName();
+        string first = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, first);
+        await a.RenameAsync(old, renamed, Alias());
+
+        string second = await b.AllocateIdAsync();
+        bool ran = false;
+
+        // The unregister lists the aliases of the first database. Before it removes them, another node removes the
+        // alias, registers its name for a second database, and keeps it again as an alias of that database.
+        gate.AfterScan = async () =>
+        {
+            ran = true;
+            await b.DropAliasAsync(renamed, old);
+            await b.RegisterAsync(old, second);
+            await b.RenameAsync(old, other, Alias());
+        };
+
+        await a.UnregisterAsync(renamed, first);
+
+        Assert.IsTrue(ran, "the other node ran inside the unregister");
+        Assert.AreEqual(second, (await b.TryGetAliasAsync(old))?.DatabaseId, "the alias of the second database stays");
+        Assert.AreEqual(second, await b.TryResolveIdAsync(old));
+        Assert.IsNull(await b.TryResolveEntryAsync(renamed), "the first database is removed");
+    }
+
+    [Test]
+    public async Task AnAliasRemovedOnAnotherNode_RightAfterTheRenameCommits_DoesNotResolveOnTheRenamer()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate);
+        await using DatabaseRegistry b = await DatabaseRegistry.OpenAsync(TestNode!, Options, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+
+        bool ran = false;
+        gate.AfterCommit = async () =>
+        {
+            ran = true;
+            await b.DropAliasAsync(renamed, old);
+        };
+
+        await a.RenameAsync(old, renamed, Alias());
+
+        Assert.IsTrue(ran, "the removal ran between the commit of the rename and its return");
+        Assert.IsNull(await b.TryGetAliasAsync(old));
+        Assert.IsNull(await a.TryResolveIdAsync(old), "the renamer must not keep the removed alias in its cache");
+        Assert.AreEqual(id, await a.TryResolveIdAsync(renamed));
+    }
+
+    [Test]
+    public async Task AFailedGenerationWrite_FailsTheChange_AndNoNodeKeepsAStaleView()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate);
+        await using DatabaseRegistry b = await DatabaseRegistry.OpenAsync(TestNode!, Options, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+        await a.RenameAsync(old, renamed, Alias());
+        Assert.AreEqual(id, await b.TryResolveIdAsync(old), "B caches the alias");
+
+        // The generation moves in the transaction of the change, so a failure to write it fails the change.
+        gate.BeforeGenerationWrite = () => throw new InvalidOperationException("generation unavailable");
+        Assert.ThrowsAsync<InvalidOperationException>(async () => await a.DropAliasAsync(renamed, old));
+
+        Assert.IsNotNull(await b.TryGetAliasAsync(old), "the failed change left the alias in KV");
+        Assert.AreEqual(id, await a.TryResolveIdAsync(old));
+        Assert.AreEqual(id, await b.TryResolveIdAsync(old));
+
+        await a.DropAliasAsync(renamed, old);
+
+        Assert.IsNull(await b.TryResolveIdAsync(old), "a committed removal reaches the cache of the other node");
+        Assert.IsNull(await a.TryResolveIdAsync(old));
+    }
+
+    [Test]
+    public async Task AWarmOldName_ThenAChangeOnThisNode_StillStopsResolvingTheRemovedAlias()
+    {
+        (DatabaseRegistry a, DatabaseRegistry b) = await TwoNodesAsync();
+        try
+        {
+            string old = NewName(), renamed = NewName(), other = NewName();
+            string id = await a.AllocateIdAsync();
+            await a.RegisterAsync(old, id);
+            Assert.AreEqual(id, await b.TryResolveIdAsync(old), "B caches the old name");
+
+            await a.RenameAsync(old, renamed, Alias());
+            await a.DropAliasAsync(renamed, old);
+
+            // A change of B comes after changes of A that B has not seen. It must not mark the cache of B current.
+            await b.RegisterAsync(other, await b.AllocateIdAsync());
+
+            Assert.IsNull(await b.TryResolveIdAsync(old), "the old name and its removed alias must not resolve");
+            Assert.AreEqual(id, await b.TryResolveIdAsync(renamed));
+        }
+        finally
+        {
+            await Dispose(a, b);
+        }
+    }
+
+    [Test]
+    public async Task AChangeDuringTheLoadOfTheRegistry_IsSeenAtTheFirstLookup()
+    {
+        await using DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, Options, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+
+        RegistryGate gate = new(TestNode!.Kahuna);
+        bool ran = false;
+        gate.AfterScan = async () =>
+        {
+            ran = true;
+            await a.RenameAsync(old, renamed);
+        };
+
+        await using DatabaseRegistry b = await GatedNodeAsync(gate);
+
+        Assert.IsTrue(ran, "the rename committed after the load scan");
+        Assert.IsNull(await b.TryResolveEntryAsync(old), "a name that the load cached before a rename must not resolve");
+        Assert.AreEqual(id, await b.TryResolveIdAsync(renamed));
+    }
+
+    [Test]
+    public async Task ARenameBack_OnANodeWithAStaleCache_Succeeds()
+    {
+        await using DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+
+        await using DatabaseRegistry b = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+        Assert.IsNotNull(b.Get(old), "B loaded the old name");
+
+        await a.RenameAsync(old, renamed, Alias());
+        Assert.AreEqual(id, await b.TryResolveIdAsync(renamed));
+
+        // The cache of B still has the old name. The rename back reads KV and is allowed.
+        await b.RenameAsync(renamed, old);
+
+        DatabaseRegistryEntry? back = await a.TryResolveEntryAsync(old);
+        Assert.AreEqual(id, back!.Id);
+        Assert.AreEqual(old, back.Name, "the old name is the name again");
+        Assert.IsNull(await a.TryGetAliasAsync(old), "the rename back removed the alias");
+        Assert.IsNull(await a.TryResolveEntryAsync(renamed));
+    }
+
+    [Test]
+    public async Task ARenameToAnAliasOfTheSameDatabase_AtTheLimit_IsAllowed()
+    {
+        await using DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+
+        string[] names = new string[DatabaseRegistry.MaxAliasesPerDatabase + 1];
+        for (int i = 0; i < names.Length; i++)
+            names[i] = NewName();
+
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(names[0], id);
+        for (int i = 0; i < DatabaseRegistry.MaxAliasesPerDatabase; i++)
+            await a.RenameAsync(names[i], names[i + 1], Alias());
+
+        Assert.AreEqual(DatabaseRegistry.MaxAliasesPerDatabase, (await a.ListAliasesAsync()).Count);
+
+        // The rename removes the alias it takes and keeps one: the count does not change.
+        await a.RenameAsync(names[^1], names[0], Alias());
+
+        IReadOnlyList<DatabaseAliasRecord> aliases = await a.ListAliasesAsync();
+        Assert.AreEqual(DatabaseRegistry.MaxAliasesPerDatabase, aliases.Count);
+        Assert.IsTrue(aliases.Any(alias => alias.Alias == names[^1]), "the last name is an alias now");
+        Assert.AreEqual(names[0], (await a.TryResolveEntryAsync(names[0]))!.Name);
+    }
+
+    [Test]
+    public async Task ARoundTripRenameDuringARename_CannotPassTheAliasLimit()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate, NoLease);
+        await using DatabaseRegistry b = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+
+        int last = DatabaseRegistry.MaxAliasesPerDatabase - 1;
+        string[] names = new string[last + 2];
+        for (int i = 0; i < names.Length; i++)
+            names[i] = NewName();
+        string temporary = NewName();
+
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(names[0], id);
+        for (int i = 0; i < last; i++)
+            await a.RenameAsync(names[i], names[i + 1], Alias());
+
+        // The rename of A counts the aliases. Another node then renames the database away and back with an alias,
+        // which would add one more alias after the count.
+        Task? roundTrip = null;
+        gate.AfterScan = async () =>
+        {
+            roundTrip = Task.Run(async () =>
+            {
+                await b.RenameAsync(names[last], temporary);
+                await b.RenameAsync(temporary, names[last], Alias());
+            });
+            await Task.Delay(200);
+        };
+
+        await a.RenameAsync(names[last], names[last + 1], Alias());
+
+        Assert.IsNotNull(roundTrip, "the other node started inside the rename");
+        Assert.ThrowsAsync<CamusDBException>(async () => await roundTrip!, "the round trip waits for the lock of the name and then finds it gone");
+        Assert.AreEqual(DatabaseRegistry.MaxAliasesPerDatabase, (await a.ListAliasesAsync()).Count);
+    }
+
+    [Test]
+    public async Task RepeatedLookupsThroughAnAlias_AfterTheNameWentToAnotherDatabase_ScanTheRegistryOnce()
+    {
+        await using DatabaseRegistry a = await DatabaseRegistry.OpenAsync(TestNode!, NoLease, isClusterMode: true);
+
+        string old = NewName(), renamed = NewName(), latest = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+        await a.RenameAsync(old, renamed, Alias());
+
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry b = await GatedNodeAsync(gate, NoLease);
+        Assert.AreEqual(renamed, (await b.TryResolveEntryAsync(old))!.Name);
+
+        // The name that B caches for the database goes to another database.
+        await a.RenameAsync(renamed, latest);
+        await a.RegisterAsync(renamed, await a.AllocateIdAsync());
+        Assert.AreEqual(latest, (await b.TryResolveEntryAsync(old))!.Name);
+
+        gate.Scans = 0;
+        for (int i = 0; i < 10; i++)
+            Assert.AreEqual(latest, (await b.TryResolveEntryAsync(old))!.Name);
+
+        Assert.AreEqual(0, gate.Scans, "a lookup after the first resolves the current name from the cache and one point read");
+    }
+
+    [Test]
+    public async Task AnExpiryPass_ChecksLeadershipAfterItTakesTheRegistryLock()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate);
+
+        string old = NewName(), renamed = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(old, id);
+        await a.RenameAsync(old, renamed, Alias(deadlineHours: 1));
+
+        // A comment write holds the registry lock of A until the test lets it go.
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        gate.BeforeGenerationWrite = async () =>
+        {
+            entered.SetResult();
+            await release.Task;
+        };
+        Task comment = a.SetCommentAsync(renamed, "held");
+        await entered.Task;
+
+        bool leader = true;
+        int scansBefore = gate.Scans;
+        HLCTimestamp later = new(0, DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeMilliseconds(), 0);
+        Task<int> pass = a.RemoveExpiredAliasesAsync(later, _ => Task.FromResult(leader), default);
+
+        for (int i = 0; i < 200 && Volatile.Read(ref gate.Scans) == scansBefore; i++)
+            await Task.Delay(10);
+        await Task.Delay(100);
+
+        // Leadership moves while the pass waits for the lock.
+        leader = false;
+        release.SetResult();
+        await comment;
+
+        Assert.AreEqual(0, await pass, "a pass that lost leadership while it waited removes nothing");
+        Assert.IsNotNull(await a.TryGetAliasAsync(old));
+    }
+
+    [Test]
+    public async Task AFailedAliasRemoval_IsReported_AndThePassRemovesTheOthers()
+    {
+        RegistryGate gate = new(TestNode!.Kahuna);
+        await using DatabaseRegistry a = await GatedNodeAsync(gate);
+
+        string first = NewName(), second = NewName(), current = NewName();
+        string id = await a.AllocateIdAsync();
+        await a.RegisterAsync(first, id);
+        await a.RenameAsync(first, second, Alias(deadlineHours: 1));
+        await a.RenameAsync(second, current, Alias(deadlineHours: 1));
+
+        HLCTimestamp later = new(0, DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeMilliseconds(), 0);
+        List<string> failed = [];
+        gate.FailLockOn = "/alias:" + first;
+
+        Assert.AreEqual(1, await a.RemoveExpiredAliasesAsync(later, Leader, default, (alias, _) => failed.Add(alias.Alias)));
+
+        CollectionAssert.AreEqual(new[] { first }, failed, "the failure is reported with its alias");
+        Assert.IsNotNull(await a.TryGetAliasAsync(first), "the failed alias stays for the next pass");
+        Assert.IsNull(await a.TryGetAliasAsync(second), "the failure did not stop the pass");
+
+        gate.FailLockOn = null;
+        Assert.AreEqual(1, await a.RemoveExpiredAliasesAsync(later, Leader, default));
+        Assert.IsNull(await a.TryGetAliasAsync(first));
     }
 }
