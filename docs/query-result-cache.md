@@ -136,6 +136,12 @@ A query goes through the cache path only if it meets **all** of the following co
 All other queries read live storage. A join with a hint, or a hint in a `WHERE`-clause subquery, is
 inert. The hint is ignored.
 
+During a [schema edition](schema-editions.md) migration, some queries read a derived view of the
+catalog, and these queries do not use the cache. They are a query that names the previous edition, and a
+query with no edition while the new edition is `Active` or `RollingBack`. A hinted query of this kind
+reports `bypass` with `cache-disabled`. A query that names the new edition reads the shared catalog and
+uses the cache as usual. With no live migration, every query uses the cache as usual.
+
 ### Observing what happened
 
 Each response to a hinted query carries the cache metadata in the following table. A client does

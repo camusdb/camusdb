@@ -68,6 +68,13 @@ and the index of the new table stays.
   created for itself has a name that starts with `~`, which SQL cannot write; `DROP CONSTRAINT`
   removes it. See [foreign-keys.md](foreign-keys.md).
 
+## In an edition block
+
+In a `BEGIN EDITION` block, `DROP INDEX` on a table that both editions see is refused with `CADB0538`.
+Drop the index before or after the migration. On a table that the block created, `DROP INDEX` works as
+usual. The completion of a type change drops the index that a copy replaced, with the same staged drop and
+background purge as this statement. See [schema-editions.md](schema-editions.md).
+
 ## Privileges
 
 `DROP INDEX` needs the `INDEX` privilege on the table, the same as `CREATE INDEX`. The privilege is

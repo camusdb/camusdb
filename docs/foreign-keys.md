@@ -377,6 +377,8 @@ Then it drops the owned index, if there is one.
 | `RELINK` of a dropped child table | The table is restored, and its constraints are dropped. Its parents can be gone since the table was dropped. The statement returns a warning that names each dropped constraint. Add each one again with `ALTER TABLE ... ADD CONSTRAINT`, which validates the restored rows. A formerly owned index becomes an ordinary index. |
 | `DROP DATABASE` | No constraint checks |
 | `CREATE TABLE ... AS SELECT` | The new table gets no constraint |
+| `ALTER COLUMN ... TYPE` in a schema edition block, of a referencing or a referenced column | Refused. A type change cannot keep the constraint on two columns. See [schema-editions.md](schema-editions.md#dependents-of-a-changed-column). |
+| `ADD CONSTRAINT ... FOREIGN KEY` outside an edition block, to a table or a column that a live edition block created | Refused, `CADB0855`. A rollback of the edition drops the table or the column, and the constraint would then reference nothing. Complete the edition first, or add the constraint inside the block. |
 
 These rules also run when a change is applied on each node, in log order. Two conflicting changes
 sent to two nodes at the same time therefore cannot both succeed. For example, an `ADD CONSTRAINT`

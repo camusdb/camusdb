@@ -240,6 +240,11 @@ has now. It does not match them against this map.
 - `DROP COLUMN` on a column that an index expression reads is refused, as it is for a key column. Drop
   the index first.
 - `DROP INDEX` and `RENAME INDEX` work as for any index.
+- A type change in a schema edition block (`ALTER COLUMN … TYPE … USING … DOWN USING …`) builds a copy of
+  the index on the new column, and types the expression again for the new type. The type change is refused
+  when the copied expression is not valid for the new type, when the new key is a `jsonb` or an array
+  value, or when a `DESC` key has a type that cannot sort in descending order. See
+  [schema-editions.md](schema-editions.md#dependents-of-a-changed-column).
 
 ## SHOW CREATE TABLE, SHOW INDEXES and camus-dump
 

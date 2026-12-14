@@ -59,6 +59,20 @@ CREATE DATABASE sales;               -- brand-new empty database, new id
 -- the old 'sales' data is still recoverable under its orphan id via RELINK
 ```
 
+### A table that a schema edition dropped
+
+A `DROP TABLE` in a [schema edition](schema-editions.md) block does not drop the table. It gives the table
+a hidden name, and the previous edition continues to use the table. `COMPLETE EDITION` then drops the table
+with a non-`FORCE` drop. In a root database, the table therefore becomes an orphan:
+
+- `SHOW ORPHAN TABLES` lists it with a `former_name` that starts with `#retired_t`, followed by the table
+  id. The name that the table had before the edition is not in the listing.
+- `CREATE TABLE name RELINK TO 'id'` recovers it, as any other dropped table, until its retention ends.
+
+A rollback of the edition does not drop the table: it gives the table its name back. The tables that an
+edition block created are dropped by a rollback in the same way, and they become orphans too. In a branch
+database, both drops are immediate.
+
 ## Immediate drop — `FORCE`
 
 Append `FORCE` to bypass deferral and physically delete the data. Use it when you are certain the data

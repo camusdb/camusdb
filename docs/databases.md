@@ -54,6 +54,11 @@ A completed rename gives the following guarantees.
 - In-flight operations on the database continue uninterrupted. A node that did not run the rename shows the old display name until its next open of the database. This is harmless. The name is display-only.
 - Renaming to an existing or reserved name throws `DatabaseAlreadyExists` or `DatabaseNameReserved`.
 
+A database rename is not a schema change, so a [schema edition](schema-editions.md) cannot hold it. The
+database registry is outside the schema of the database. To give the clients of the old name time to move,
+keep the old name as an alias (next section). A rename during a migration does not change the editions:
+`old@v2` and `new@v2` select the same edition when the old name is an alias.
+
 ## Rename with an alias
 
 A rename can keep the old name as an alias of the database, so that clients that still send the old name continue to work while they move to the new name.

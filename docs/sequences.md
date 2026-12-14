@@ -502,6 +502,15 @@ identity column.
 because they are stored outside the database's keyspaces. The dropper reads the catalog and the
 pending counter records to learn which counters the database owns before it deletes that catalog.
 
+**Schema editions** ([schema-editions.md](schema-editions.md)). In an edition block, `ALTER SEQUENCE …
+RENAME TO` gives the sequence a new name in the new edition, and the previous edition keeps the old name.
+`DROP SEQUENCE` hides the sequence from the new edition, and the completion drops it. A sequence that the
+block creates exists in the new edition only, and a rollback drops it with its counter. Both editions use
+one counter, so `nextval` gives unique values to both. A column default holds the sequence by id, so a
+rename does not change the default. A column with a sequence default cannot have a `USING` expression, and
+its type cannot change in a block. Outside the block, during the migration, a sequence default that names a
+sequence that the block created is refused with `CADB0855`.
+
 **Branching a database** ([database branching](database-branching.md)) gives the branch separate
 counters, each seeded at the source's reserved ceiling. Seeding from the ceiling is correct. The
 ceiling is above all values that the source issued. This means that the branch cannot collide with

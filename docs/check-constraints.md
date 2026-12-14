@@ -240,6 +240,21 @@ The auto-generated constraint name (`t_a_check`) does not change.
 constraint. Drop the constraint first. This matches the rule for a column of an index or a foreign
 key. PostgreSQL drops the constraint together with the column instead.
 
+### Schema editions
+
+During a schema edition migration (see [schema-editions.md](schema-editions.md)), a CHECK follows the
+column name in each edition:
+
+- A column that the edition block renamed keeps its CHECK. Each edition reads the condition with its own
+  column name.
+- A type change (`ALTER COLUMN … TYPE … USING … DOWN USING …`) keeps one constraint with one name. Each
+  edition checks its own column. A value that a write computes for the column of the other edition must
+  also meet the condition, or the write fails with `CADB0857`. A write whose own value breaks the condition
+  fails with `CADB0303` first.
+- The condition must be valid for the new type, or the type change is refused.
+- A type change is refused when the CHECK also reads another column that the block added or changed.
+- A rollback of the edition gives the condition its first column name back.
+
 ### Error code
 
 | Condition                              | Code       | HTTP |

@@ -414,6 +414,22 @@ writer of the table does not need it. See
 the database's **schema leader**, the same as view and sequence DDL. On a follower, the statement
 returns an error that names the leader.
 
+**Schema editions.** A trigger has no edition. During a [schema edition](schema-editions.md) migration,
+one trigger fires for the writes of both editions. These rules apply:
+
+- The trigger gets the table and the row in the shape of the edition of the write. For a write of the
+  previous edition, or a write with no edition, `TableName` is the previous table name, and the row has
+  the column names of the previous edition. A column that only the new edition sees is not in the row.
+- The `USING` and `DOWN USING` expressions run after the `BEFORE` triggers. An update computes an
+  expression when the statement, or a `BEFORE` trigger, changed a column that the expression reads.
+- The fill of a new column does not fire triggers.
+- In the edition block, a rename or a drop of a column that a typed trigger maps, or that the body of an
+  inline trigger names, is refused with `CADB0530`. A type change of such a column is refused too.
+- During the migration, a write that names an edition (`shop@v2` or `shop@base`) fails with `CADB0400`
+  when a trigger of the table runs SQL through `Sql` or `context.Sql`. The SQL of the trigger has no
+  edition, and the transaction of the write refuses a statement for another edition. A write with no
+  edition is not affected, and the fault stops at the completion or the rollback of the edition.
+
 ### Typed trigger rows
 
 A trigger that implements `ICamusTrigger<TRow>` receives OLD and NEW as instances of `TRow`, a row

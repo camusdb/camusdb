@@ -454,6 +454,28 @@ ALTER VIEW open_orders RENAME TO active_orders;
 
 The view's id is unchanged. This means that dependents continue to resolve.
 
+## Views in a schema edition
+
+In a `BEGIN EDITION` block (see [schema-editions.md](schema-editions.md)):
+
+- `ALTER VIEW … RENAME TO` and `ALTER MATERIALIZED VIEW … RENAME TO` give the view a new name in the new
+  edition. The previous edition keeps the old name until the completion.
+- `DROP VIEW` hides the view from the new edition. The previous edition reads it until the completion drops
+  it.
+- `CREATE VIEW` creates a view that only the new edition sees. A rollback of the edition drops it.
+- `CREATE OR REPLACE VIEW` can replace a view that the block created only. To change the body of a view that
+  both editions read, create a view with a new name in the block, and drop the old one.
+
+A view reads its relations and columns by id. During a migration, a view therefore reads the column of the
+edition of the request: a view that reads a column of a type change gives the old type in the previous
+edition and the new type in the new edition. The completion moves the view to the new column. A view that
+computes with such a column, and does not only output it, makes the type change fail with `CADB0530`. A
+materialized view that reads the column, directly or through other views, makes the type change fail too.
+
+Outside the block, during the migration, a `CREATE VIEW` that reads a relation that the block created is
+refused with `CADB0855`, because a rollback drops that relation. Create the view in the block, or after the
+completion.
+
 ---
 
 ## Ownership and security

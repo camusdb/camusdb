@@ -132,3 +132,29 @@ a value into it that the removal loses.
 
 The checks for a duplicate column name, a taken NOT NULL constraint name and
 `max_columns_per_table` run again under the DDL gate. Two concurrent statements cannot both pass them.
+
+## In an edition block
+
+In a `BEGIN EDITION` block, `ADD COLUMN` on a table that both editions see adds the column to the new edition
+only (see [schema-editions.md](schema-editions.md)). The previous edition does not see the column, but its
+writes still give the column a value:
+
+- With `USING (expr)`, a write of the previous edition, and the fill of the existing rows, give the column
+  the value of the expression. A `NOT NULL` column then needs no default.
+- Without `USING`, a write of the previous edition gives the column its default. A `NOT NULL` column then
+  needs a `DEFAULT`, or the statement is refused with `CADB0400`.
+
+```sql
+BEGIN;
+BEGIN EDITION 'v2';
+ALTER TABLE orders ADD COLUMN region string NOT NULL USING ('unknown');
+ALTER TABLE docs ADD COLUMN size int64 NULL USING (length(body));
+COMMIT;
+```
+
+With both `DEFAULT` and `USING`, a write of the new edition uses the default, and a write of the previous
+edition uses the expression. An identity column and a sequence default cannot have `USING`. `USING` outside
+an edition block, in `CREATE TABLE`, and on a table that the block created is refused. The fill runs in the
+statement, as for an ordinary `ADD COLUMN`, so a row that the expression cannot compute fails the statement
+and the block. A rollback of the edition drops the column with its values.
+

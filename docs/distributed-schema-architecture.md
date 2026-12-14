@@ -1011,6 +1011,9 @@ To scale to databases with many tables, metadata is stored per object, not as on
                                           change set that is not published or aborted yet (§9.2)
 {db}/meta/ddlcommit:{id}                → the decision key of a change set: "committed" or
                                           "aborted" (§9.2)
+{db}/meta/edition:{number}              → EditionRecord — one schema edition and, for the live
+                                          migration, its EditionMigration; the number has 19
+                                          digits, so the keys sort by number (§9.3)
 {db}/meta/usingoutcome:{tableId}~{columnId}
                                         → the outcome of the USING expression of a column that
                                           an edition block added: "failed:{message}" from a
@@ -1243,8 +1246,9 @@ rather than rebuilding from row zero. Two ordering/accounting details make this 
 ### 7.4 Positional row encoding & why renames are free (`RowEncoder`)
 
 Rows are stored as `byte[]` values keyed `{dbId}:{tableId}|r/{rowId}`. The wire format is
-**positional**: a 4-byte schema-version header, the rowId, then one slot per column **in
-schema order** — no column names in the bytes. Index entries are keyed
+**positional**: a 4-byte schema-version header, then the values of the columns **in schema order**
+(`CompiledRowCodec`) — no column names in the bytes. The row id is not in the value: it is in the
+KV key. Index entries are keyed
 `{dbId}:{tableId}|i:{indexId}/...`.
 
 Therefore:
@@ -1372,7 +1376,8 @@ either node neither loses a write nor reads a half-built element.
 `SchemaChangeCoordinator` is the component that **drives** the staged sequence — it turns a
 high-level intent ("add column X", "build index Y") into the successive `SetElementState`
 deltas, waiting for the cluster ack gate between each one. It runs **on the schema leader**
-(followers forward DDL via §5.3) and only in cluster mode (`isClusterMode == true`).
+(followers forward DDL via §5.3), in cluster mode and on a standalone node: a standalone node has a
+one-node schema log, and its job record lets a restart finish or remove a column whose fill did not end.
 
 **Job model & drive loop.** `RunJobAsync(database, SchemaChangeJob{ table, element, kind,
 targetState }, columnDefinition?, indexBuildInfo?)`:
@@ -1767,8 +1772,8 @@ and `TestClusterIndexBuildUnderOptimisticWrites` for an index created while a no
 With `transactional_ddl_enabled` on, a schema statement inside an explicit transaction becomes part of
 that transaction, with the PostgreSQL rule: the statements after it in the same transaction see the
 change, other transactions see nothing of it until `COMMIT`, `COMMIT` makes the change visible
-together with the rows, and `ROLLBACK` undoes both. The setting is off by default. When it is off, a
-schema statement commits at once in a transaction of its own, as before.
+together with the rows, and `ROLLBACK` undoes both. The setting is on by default. When it is off, a
+schema statement commits at once in a transaction of its own.
 
 The same protocol runs on a single node and in a cluster, because both keep the schema in a schema
 log (a single node has a one-node Raft schema log).
@@ -2532,6 +2537,78 @@ on three nodes, a transaction that begins on the same node or on another one whi
 waiter that gives up, the statements that share the lock, and the statements of one node that end while
 those of another node run.
 
+### 9.3 Schema editions
+
+A schema edition is a named version of the catalog that a request selects with `database@edition`. The user
+guide is [schema-editions.md](schema-editions.md). This section describes the model. The paragraphs of §9.2
+on the `USING` expressions of an edition block, the deadline, the use of each edition, the dependents of a
+type change and index renames give the details of each part.
+
+**Records and deltas.** `SchemaEditions` on `Schema` holds one `EditionRecord` for each edition: number,
+name, state, parent, the HLC times of its creation and of its last state change, the deadline, the time at
+which the deadline closed the previous edition, the last error, and the `Forgotten` flag. Each record is
+stored at `{db}/meta/edition:{number}` (19 digits, so the keys sort by number). The record of the live
+migration holds an `EditionMigration`: the ids of the relations and columns that the block created, and the
+previous names of the relations, columns and indexes that it renamed. Six schema ops change editions:
+`BeginEdition`, `SetEditionState`, `SetEditionDeadline`, `SetColumnUsing`, `RefusePreviousEdition` and
+`ForgetEditions`. `EditionDeltaApplier` applies them. The applier never reads a clock: each time in a record
+comes from the proposer in the payload, so a replay and a second delivery give the same state. A state step
+names the state that it expects, so a second statement that runs against a changed state is refused.
+
+**The block.** `BEGIN EDITION` opens the private schema of the transaction (§9.2) and records the
+`BeginEdition` delta. `EditionLifecycleService.RequireAllowedInBlock` limits the statements of the block. A
+`DROP` in the block is a rename to a hidden name (`#retired_…`), so the relation keeps its storage and the
+previous edition reads it under its previous name. While the migration records, `EditionDeltaApplier`
+records each rename, create and drop in the `EditionMigration`. At the `COMMIT`, the change set gets a last
+delta that moves the edition from `Starting` to `Active`. The publish of the change set therefore makes the
+edition `Active` on every node in one step, and no node ever sees a `Starting` edition.
+
+**The edition view.** The previous edition is a derived `Schema`, built by `EditionView.Build` from the
+shared schema and the `EditionMigration`. Renamed relations and columns are copies that carry their previous
+names. The copies keep the id, the storage id, the layout version and the indexes of the original, so both
+editions read and write the same rows. There are two views: the strict view of the previous edition, and the
+implicit view of a request with no edition, which also holds the names that only the new edition has. A view
+is built once for each schema version under the schema lock, and it has its own map of table descriptors
+and its own bound-query cache. The new edition reads the shared schema directly. With no live migration, no
+view exists and name resolution does no new work.
+
+**Selection.** The SQL entry points take the edition off the database name and enter an `EditionSelection`
+in an async-local frame (`EditionScope.EnterFrame`). They open nothing. `DatabaseOpener.Open` resolves the
+selection after its visibility check (`EditionScope.AttachAsync`): it refuses an unknown or closed edition
+(`CADB0853`) and the previous edition after the deadline (`CADB0858`), and it counts the use. While a view is
+in scope, `DatabaseDescriptor.Schema`, `TableDescriptors` and `BoundQueries` return the view, so each lookup
+by name finds the names of the edition with no change at the lookup sites. `DatabaseDescriptor.Cache` is
+null then, so a statement of a view does not use the result cache. The first statement of a transaction
+binds its edition number on the `KvTransaction` (`EditionScope.BindAtFirstStatement`). A schema statement
+suppresses the scope and binds to the shared schema.
+
+**The pin by identity.** A rename changes no stored format: row keys and index keys use the storage id, an
+index names its columns by id, and a view body holds column-id and relation-id tokens. The schema pin
+(§9) therefore finds a relation by id when its name misses (`SelectStatementExecutor.FindCatalogSchema`,
+`SharedViewOf`), so a transaction that read through an old name commits after the publish. The layout
+version check and the write-shape fence stay. The publish of a change set fences the writers of each table
+that it changes, so a transaction that wrote such a table before the publish of a block gets the retryable
+`CADB0502` at its commit.
+
+**Column expressions in the write path.** A column can hold a `ColumnUsingExpression`: SQL text with
+column-id tokens, the result type, the ids of the columns that it reads, the direction (`Up` or `Down`) and
+the edition whose writes compute it. A type change is two expressions: `Up` on the new column and `Down` on
+the old column. `ComputedColumns` computes them in `RowInserter`, `RowUpdater` and `RowUpserter`, after the
+`BEFORE` triggers and before the checks. A write computes each column that has an expression, is writable,
+and is not readable in the edition of the write. An update computes a column only when it changed a column
+that the expression reads. `RowEncoder.MissingColumnValue` gives a row from before the column NULL for a
+column with an `Up` expression, not the default, so the fill computes that row.
+
+**Completion and rollback.** `COMPLETE EDITION` and `ROLLBACK EDITION` run their steps in the statement on
+the node that runs it, each step one schema change through `CatalogsManager.ProposeChangeSetEntryAsync`.
+There is no job record. A failed step records its error in the edition record, and the same statement
+continues from the recorded state. The completion: `Active → Completing` (the parent goes to `Retired`), a
+second use check, the move of the views to the new columns, the drops through the ordinary drop paths (a
+column drop changes the schema only, `AlterTableTicket.KeepsStoredRows`), then `Completing → Current`.
+The rollback: `Active → RollingBack`, the drops of what the block created, then two rename passes (first to
+`#moving_{id}`, then to the previous name, so swapped names resolve), then `RollingBack → RolledBack`. While
+a step runs, other schema statements of the database are refused with `CADB0855`.
+
 ---
 
 ## 10. Failure handling & compensation
@@ -2816,3 +2893,7 @@ on an older layout decode with their own version and read `age` with current vis
 - **Broader failure-injection coverage.** The in-process harness supports concurrent DML during
   ALTER, coordinator failover mid-sequence, node rejoin replay, dead-member lease, and persist-
   failure recovery scenarios — worth expanding into a standing suite.
+- **Edition lifecycle without a job record.** `COMPLETE EDITION` and `ROLLBACK EDITION` run their steps in
+  the statement (§9.3). A stop of the process or a change of leader in the middle leaves the edition in
+  `Completing` or `RollingBack` until an operator runs the statement again. The completion does not drain
+  the open transactions of the previous edition: their next statement is refused with `CADB0853`.

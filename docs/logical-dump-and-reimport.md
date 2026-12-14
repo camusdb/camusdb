@@ -208,6 +208,12 @@ statements shown, and recreate them after the reimport.
 | Database branches | `SHOW BRANCHES FROM parent;` | See the note below |
 | Physical backups | Not needed | Take a fresh full backup after the reimport |
 
+**Schema editions.** The dump does not carry [schema editions](schema-editions.md). The reimported
+database has the edition `base` only, so a client that names another edition, such as `shop@v2`, gets
+`CADB0853`. Dump a database when it has no live migration: complete or roll back the edition first. During
+a migration, a request with no edition sees a renamed table under its old name and its new name, so a dump
+by the plain database name writes that table two times.
+
 **Branches.** `SHOW DATABASES` lists a branch as a separate database. This means that
 `--all-databases` dumps it. The dump reads the branch through its lineage and writes all rows it
 sees. The reimported copy is therefore an independent database that contains all of the branch's

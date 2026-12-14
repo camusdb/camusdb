@@ -1059,6 +1059,18 @@ What the transaction meets:
 Database-scoped statements (`CREATE DATABASE`, users, grants, `SET CLUSTER SETTING`) do not join the
 transaction, with the setting on or off.
 
+**Edition blocks.** A transaction whose first schema statement is `BEGIN EDITION` is an edition block (see
+[schema-editions.md](schema-editions.md)). It uses the mechanism of this section, with more rules: the
+block accepts a fixed set of schema statements, it refuses row writes, and its `COMMIT` publishes a new
+schema edition next to the current one. `BEGIN EDITION` needs this setting on.
+
+**A transaction keeps its edition.** A request can name a schema edition with `database@edition`. The first
+statement of a transaction selects the edition, and the later statements of the transaction use it. A
+later statement that names another edition is refused with `CADB0400`. The completion of an edition does
+not wait for the open transactions of the previous edition: their next statement is refused with
+`CADB0853`. A transaction that wrote a table that an edition block changed gets the retryable `CADB0502` at
+its commit, when the block committed first.
+
 The commit protocol, the recovery of a commit whose node fails, and the DDL lock are described in
 [distributed-schema-architecture.md](distributed-schema-architecture.md) §9.2.
 

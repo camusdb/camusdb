@@ -283,6 +283,21 @@ inline `KEY` and `UNIQUE KEY` of `CREATE TABLE`.
 | `CREATE UNIQUE INDEX k ON d (v, V)` | `CADB0400` | `CREATE INDEX` | The same reason. |
 | `CREATE INDEX k ON d (v) INCLUDE (v)` | `CADB0400` | `CREATE INDEX` | Each entry would store the column two times, in the key and in the `INCLUDE` payload, and an index-only read would have two places for one output column. The key already holds the value, so `INCLUDE` adds nothing. |
 
+## Schema editions
+
+CamusDB changes a column type, and makes other breaking schema changes, through
+[schema editions](schema-editions.md). PostgreSQL has no schema editions.
+
+- `ALTER TABLE … ALTER COLUMN … TYPE` is accepted only in a `BEGIN EDITION` block, and it needs both
+  `USING (up)` and `DOWN USING (down)`. Outside a block it is refused with `CADB0400`. PostgreSQL changes
+  the type in place and converts each row one time with `USING`. In CamusDB, the new edition gets a new
+  column, and `USING` also runs for each write of the previous edition until the completion.
+- `ALTER COLUMN … SET NOT NULL USING (up)`, `ADD COLUMN … USING (expr)` and `DROP COLUMN … DOWN USING (expr)`
+  are CamusDB forms. They are accepted only in a `BEGIN EDITION` block.
+- CamusDB has no `search_path`. A request selects an edition with the database name, as in `shop@v2`.
+  Tools for PostgreSQL, such as pgroll, select a version of the schema with `search_path`.
+- A database name cannot hold `@`, because `@` starts the edition name.
+
 ## Forms that CamusDB does not have yet
 
 These forms return a clear error. This means that no answer is wrong. `d` has the rows `(1, 10)` and `(2, 20)`, and `em` is empty.

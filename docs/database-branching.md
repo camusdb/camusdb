@@ -241,6 +241,15 @@ fork timestamp.
   schedules the purge of the branch's own index key space ([drop-index.md](drop-index.md)). The
   statements remove no data themselves, so they do not depend on the size of the branch overlay
   or of the parent's data; the purge costs O(branch overlay).
+- **A branch copies the schema editions of its source.** A fork during a migration copies the `Active`
+  edition with its migration data. The branch then completes or rolls back its own copy, and the source
+  does the same with its edition, each without effect on the other. The edition names of the source stay
+  reserved in the branch. The use counts of `SHOW EDITIONS` start at zero in the branch. A fork is refused
+  with `CADB0400` while an edition of the source is `Completing` or `RollingBack`. It is also refused while
+  an open edition block adds a column or an index copy to a table of the source, because that column or
+  index is not public yet. A deadline that passed before the fork
+  closes the previous edition of the branch at the first check. See
+  [schema-editions.md](schema-editions.md).
 
 ---
 
