@@ -69,7 +69,7 @@ See [Query Result Cache](#query-result-cache) below.
 
 ### Native .NET
 
-CamusDB's engine is written in modern C#. It is a single .NET process, from the SQL parser down to the embedded [Kahuna](https://github.com/kahunakv/kahuna) storage node, with [RocksDB](https://rocksdb.org/) underneath for persistence. Because the engine itself is pure .NET, you extend it with ordinary C#. An extension can use your own NuGet libraries and business logic directly in the database layer. You read and debug the engine with the same .NET tools, and you can use it on any platform that .NET 10 supports. Clients talk to it over a JSON/HTTP API or a gRPC API with a .NET client library.
+CamusDB's engine is written in modern C#. It is a single .NET process, from the SQL parser down to the embedded [Kahuna](https://github.com/kahunakv/kahuna) storage node, with [RocksDB](https://rocksdb.org/) underneath for persistence. Because the engine itself is pure .NET, you extend it with ordinary C#. An extension can use your own NuGet libraries and business logic directly in the database layer. You read and debug the engine with the same .NET tools, and you can use it on any platform that .NET 10/11 supports. Clients talk to it over a JSON/HTTP API or a gRPC API with a .NET client library.
 
 ### Browser playground
 
@@ -115,7 +115,7 @@ Features
 - **Runtime cluster settings**: `SET CLUSTER SETTING` and `RESET CLUSTER SETTING` change a defined subset of the configuration across the cluster at runtime.
 - **Learned client routing**: servers attach advisory routing metadata to SQL responses. A client with several endpoints uses it to send repeated statements straight to the node that leads their data.
 - **Logical dump and reimport**: move data across storage revisions or machines with `camus-dump` and `camus-cli`.
-- **Multi-platform**: any platform that .NET 10 supports.
+- **Multi-platform**: any platform that .NET 10/11 supports.
 
 SQL examples
 ------------
@@ -187,7 +187,7 @@ run `camusdb` in a terminal. The node reads `%APPDATA%\camusdb\config.yml`, whic
 writes, and stores its data in `%LOCALAPPDATA%\camusdb`.
 
 CamusDB also ships as a .NET global tool. To install it, you need the
-[.NET 10 runtime or SDK](https://dotnet.microsoft.com/download). If .NET 10 is not installed, the
+[.NET runtime or SDK](https://dotnet.microsoft.com/download). If .NET 10 is not installed, the
 tool starts on the next major runtime, for example .NET 11.
 
 ```bash
@@ -367,7 +367,7 @@ If there is no file, CamusDB starts on built-in defaults. It merges CLI flags an
 
 ## Requirements
 - .NET 11 SDK. The libraries also target `net11.0`, and only the .NET 11 SDK restores them.
-- .NET 10 runtime, to run the server and the tests, which target `net10.0`
+- .NET 10/11 runtime, to run the server and the tests, which target `net10.0`
 - Docker (optional, for cluster setup)
 
 ## Testing
