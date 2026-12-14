@@ -1855,6 +1855,30 @@ public sealed class CommandExecutor : IAsyncDisposable
     public Task<TableDescriptor> OpenTableWithDescriptor(DatabaseDescriptor descriptor, OpenTableTicket ticket)
         => schemaDdl.OpenTableWithDescriptor(descriptor, ticket);
 
+    /// <summary>
+    /// Opens the table <paramref name="tableName"/> for an operator call that names the database and the table as a
+    /// SQL statement does. A <c>database@edition</c> name selects that edition, and a name with no edition during a
+    /// migration reads the previous edition first. The table that it returns has the table, column and index names of
+    /// that edition, so an index name in the call resolves as a <c>FORCE_INDEX</c> hint of the same request does.
+    ///
+    /// <para>The call does not count as a use of the edition (<c>SHOW EDITIONS</c>): the counters show the clients
+    /// that still need an edition, and an operator call is not one. The edition rules still apply: a refused edition,
+    /// or a previous edition after its deadline, refuses the open.</para>
+    /// </summary>
+    public async Task<TableDescriptor> OpenTableInEdition(string databaseName, string tableName)
+    {
+        string name = databaseName;
+
+        if (NeedsEdition(databaseName))
+        {
+            name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, options.MaxIdentifierLength, out string? edition);
+            CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, tx: null, use: null);
+        }
+
+        DatabaseDescriptor database = await OpenDatabase(name).ConfigureAwait(false);
+        return await OpenTableWithDescriptor(database, new OpenTableTicket(name, tableName)).ConfigureAwait(false);
+    }
+
 
 
     /// <summary>

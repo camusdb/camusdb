@@ -48,12 +48,20 @@ internal abstract partial class SchemaEditionScenarios : SharedNodeBaseTest
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) =>
         defaults with { TransactionalDdlEnabled = true, CoordinatorJobSweepIntervalMs = 0, EditionRecentUseMs = 0 };
 
+    /// <summary>
+    /// Test-only: a query result cache for the next engine that the test creates. The host gives each engine one; these
+    /// scenarios run without one, and a test of a cached result sets it before it creates its engine.
+    /// </summary>
+    private CamusDB.Core.Cache.QueryResultCache? nextEngineResultCache;
+
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)
     {
         CommandValidator validator = new(options);
         CatalogsManager catalogsManager = new(logger);
+        CamusDB.Core.Cache.QueryResultCache? cache = nextEngineResultCache;
+        nextEngineResultCache = null;
         return new(validator, catalogsManager, logger, options,
-            sharedNode: SharedNode, registry: sharedRegistry!, isClusterMode: ClusterMode);
+            sharedNode: SharedNode, registry: sharedRegistry!, isClusterMode: ClusterMode, cache: cache);
     }
 
     private async Task<(string Db, DatabaseDescriptor Database, CommandExecutor Executor)> CreateSeededAsync()

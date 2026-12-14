@@ -508,9 +508,10 @@ public sealed class ClusterController : CommandsController
     /// <summary>
     /// Divides one key space of a relation at its median key, through Kahuna's manual range split.
     /// <c>database</c> and <c>table</c> name the relation; <c>index</c> null names its row space, a name
-    /// names one of its readable indexes. The split key is chosen here (<see cref="RangeSplitKeyChooser"/>):
-    /// a client cannot name a row key, because row keys are ordered by the stored row id and not by any
-    /// column.
+    /// names one of its readable indexes. <c>database</c> can name a schema edition (<c>shop@v42</c>), and the
+    /// table and index names resolve in the edition of the request, as a SQL statement resolves them. The split
+    /// key is chosen here (<see cref="RangeSplitKeyChooser"/>): a client cannot name a row key, because row keys
+    /// are ordered by the stored row id and not by any column.
     ///
     /// <para>Why this exists: a split's timing is otherwise a function of load and of the trigger's
     /// settle windows. A fault-injection harness that must place a cutover at a chosen moment, such as
@@ -559,10 +560,9 @@ public sealed class ClusterController : CommandsController
                     CamusDBErrorCodes.InvalidInput,
                     "'maxKeys' must be at least 2: a split needs a key on each side of the split key");
 
-            DatabaseDescriptor database = await executor.OpenDatabase(request.Database).ConfigureAwait(false);
-            TableDescriptor table = await executor
-                .OpenTableWithDescriptor(database, new OpenTableTicket(request.Database, request.Table))
-                .ConfigureAwait(false);
+            // The names resolve in the edition of the request, as in SHOW RANGES: during a migration an index has
+            // one name in each edition, and both name the same key space.
+            TableDescriptor table = await executor.OpenTableInEdition(request.Database, request.Table).ConfigureAwait(false);
 
             string keySpace = ShowRangesReader.ResolveKeySpace(table, request.Index);
             response.KeySpace = keySpace;

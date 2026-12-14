@@ -2165,6 +2165,20 @@ these rules:
   whose body names the column in its text, and an index or a CHECK that also reads another column that the
   block added or changed.
 
+**Index renames.** `ALTER TABLE t RENAME INDEX a TO b` in an edition block records the previous name in
+`EditionMigration.RenamedIndexes`, by index id, as the index swap of a type change does. The view of the previous
+edition gives the index its previous name, so a `FORCE_INDEX` hint, `SHOW INDEXES`, `SHOW RANGES` and the split
+call of the cluster API find the index under the name of the edition of the request. Both names reach one index and
+one key space, so writes of both editions keep one set of entries. The implicit view of a request with no edition
+gives the previous name only, as for a column of a table that kept its name. The completion keeps the new name, and
+the rollback gives the previous name back through a moving name, so two indexes that swapped names can take each
+other's names. A rename and a rename back in one block leave no record. The block refuses the rename of an index
+with no id, whose entries are stored under its name, and of an index with a hidden name. A rename does not change
+`TableSchema.Version`. The publish of the block evicts the descriptor of the table on each node, each rename of the
+rollback does the same, and the edition view is built again for each schema version, so no cached plan keeps an
+index under the name of the other edition. A statement resolves its hint when it plans, before the result cache
+answers it, so a cached result never answers a hint on a name that the edition of the request does not have.
+
 **Every exit frees the DDL lock.** A commit or a rollback that is cut off (a cancelled request, a transport
 fault, a failed close of the working set) leaves the transaction without an outcome, and the client may
 never come back. The transactions manager frees the lock on each of those exits, and the resolver decides

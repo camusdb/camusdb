@@ -184,6 +184,10 @@ internal sealed class EditionLifecycleService
             case NodeType.AlterTableSetNotNull when ast.extendedOne is not null:
                 return;
 
+            case NodeType.AlterTableRenameIndex:
+                RequireIndexRenamableInBlock(overlaySchema, ast);
+                return;
+
             case NodeType.CreateOrReplaceView:
             {
                 // A new view, or a view the block created. Replacing a view that the previous edition reads
@@ -209,6 +213,41 @@ internal sealed class EditionLifecycleService
             $"{ast.nodeType} is not supported in an edition block on a relation that the previous edition uses; " +
             "an edition block accepts CREATE, RENAME and DROP, ADD COLUMN, DROP COLUMN, ALTER COLUMN ... TYPE and SET NOT NULL ... USING, " +
             "and any statement on a relation that the block created");
+    }
+
+    /// <summary>
+    /// Refuses <c>ALTER TABLE t RENAME INDEX a TO b</c> in an edition block for an index that cannot have one name in
+    /// each edition. The rename records the previous name in the edition data
+    /// (<see cref="EditionMigration.RenamedIndexes"/>), and the view of the previous edition gives the index that name
+    /// back (<see cref="EditionView"/>). Two kinds of index cannot take part:
+    /// <list type="bullet">
+    /// <item>An index with no id. Its entries are stored under its name (<see cref="TableIndexSchema.KvId"/>), and the
+    /// edition data finds an index by its id. The rename outside a block refuses it for the same reason.</item>
+    /// <item>An index with a hidden name. A type change in the block gave it that name, and the migration owns it.</item>
+    /// </list>
+    /// An index of a table that the block created needs no edition data, so this check lets it pass. A name that is not
+    /// an index of the table gets the error of the rename itself.
+    /// </summary>
+    private static void RequireIndexRenamableInBlock(Schema overlaySchema, NodeAst ast)
+    {
+        string tableName = ast.leftAst?.yytext ?? "";
+        string indexName = ast.rightAst?.yytext ?? "";
+
+        if (!overlaySchema.Tables.TryGetValue(tableName, out TableSchema? table) || IsIntroduced(overlaySchema, table.Id)
+            || table.Indexes?.Find(i => string.Equals(i.Name, indexName, StringComparison.OrdinalIgnoreCase)) is not { } index)
+            return;
+
+        if (EditionNames.IsHidden(index.Name))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"Index '{index.Name}' of table '{tableName}' belongs to the migration of the edition block; it cannot be renamed");
+
+        if (string.IsNullOrEmpty(index.Id))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"Cannot rename index '{index.Name}' of table '{tableName}' in an edition block: its entries are stored under its " +
+                "name, so the two editions cannot read it under two names. After the migration, drop it and create it again " +
+                "under the new name");
     }
 
     /// <summary>

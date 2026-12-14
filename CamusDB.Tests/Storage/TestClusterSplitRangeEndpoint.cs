@@ -28,6 +28,8 @@ using CamusDB.Core;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Transactions;
 using CamusDB.Core.Util.ObjectIds;
 using CamusDB.App.Controllers;
 using CamusDB.App.Models;
@@ -135,6 +137,55 @@ public sealed class TestClusterSplitRangeEndpoint : KeyRangeSplitFixture
         Assert.That(body.Status, Is.EqualTo("Refused"));
         Assert.That(body.Reason, Does.Contain("no_such_index"));
         Assert.That(result.StatusCode, Is.Not.EqualTo(200));
+    }
+
+    /// <summary>
+    /// During a migration an index has one name in each schema edition. The call names the index as a SQL statement of
+    /// the same request does: by the previous name through the previous edition and with no edition, and by the new name
+    /// through the new edition. Each of these names reaches the one key space of the index. A name of the other edition
+    /// is unknown. <c>maxKeys</c> 2 stops each call after it resolved the key space, so no range changes.
+    /// </summary>
+    [Test]
+    public async Task SplitRange_ResolvesTheIndexNameInTheEditionOfTheRequest()
+    {
+        (string db, CommandExecutor executor, TableDescriptor table, _) = await SetupTableAsync();
+        DatabaseDescriptor database = await executor.OpenDatabase(db);
+        string keySpace = table.Store.IndexKeySpace(table.Indexes["amount_idx"].Id!);
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        tx.MarkSessionOwned();
+        try
+        {
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, db, "BEGIN EDITION 'v1'", null));
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, db, "ALTER TABLE readings RENAME INDEX amount_idx TO readings_by_amount", null));
+            await database.Transactions.CommitAsync(tx);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+
+        foreach ((string name, string index) in new[] { (db + "@base", "amount_idx"), (db, "amount_idx"), (db + "@v1", "readings_by_amount") })
+        {
+            JsonResult result = await WithBody(Controller(executor),
+                $"{{\"database\":\"{name}\",\"table\":\"readings\",\"index\":\"{index}\",\"maxKeys\":2}}").SplitRange();
+
+            ClusterSplitRangeResponse body = (ClusterSplitRangeResponse)result.Value!;
+            Assert.That(body.KeySpace, Is.EqualTo(keySpace), $"{name}: {body.Status} {body.Reason}");
+            Assert.That(body.Reason, Does.Contain("maxKeys"), name);
+        }
+
+        foreach ((string name, string index) in new[] { (db + "@v1", "amount_idx"), (db + "@base", "readings_by_amount"), (db, "readings_by_amount") })
+        {
+            JsonResult result = await WithBody(Controller(executor),
+                $"{{\"database\":\"{name}\",\"table\":\"readings\",\"index\":\"{index}\",\"maxKeys\":2}}").SplitRange();
+
+            ClusterSplitRangeResponse body = (ClusterSplitRangeResponse)result.Value!;
+            Assert.That(body.KeySpace, Is.Empty, name);
+            Assert.That(body.Reason, Does.Contain(index), name);
+        }
+
+        Assert.That(Descriptors(keySpace).Count, Is.EqualTo(1), "nothing was divided");
     }
 
     /// <summary>
