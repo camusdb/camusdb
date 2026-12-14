@@ -114,6 +114,7 @@ namespace CamusDB.Core.Catalogs;
 [JsonSerializable(typeof(DatabaseBranchAncestor))]
 [JsonSerializable(typeof(List<DatabaseBranchAncestor>))]
 [JsonSerializable(typeof(DatabaseRegistryEntry))]
+[JsonSerializable(typeof(DatabaseAliasRecord))]
 [JsonSerializable(typeof(AuthAlgorithm))]
 [JsonSerializable(typeof(Privilege))]
 [JsonSerializable(typeof(GrantScopeKind))]

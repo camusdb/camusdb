@@ -76,6 +76,8 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
 
     private DDL.EditionDeadlineWatcher? editionDeadlines;
 
+    private DatabaseAliasExpiry? aliasExpiry;
+
     /// <summary>The databases this node has open, for the check of edition deadlines.</summary>
     private readonly Func<IEnumerable<DatabaseDescriptor>> openDatabases;
 
@@ -210,6 +212,12 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
         DDL.EditionDeadlineWatcher deadlines = new(executor.EditionLifecycle, openDatabases, context.Logger, options);
         deadlines.Start();
         editionDeadlines = deadlines;
+
+        // Database alias deadlines. Leader-elected on the registry key, as the orphan reclaimer is: the aliases
+        // live in the registry partition, and one clock decides when an alias ends.
+        DatabaseAliasExpiry expiry = new(node, registry, context.Logger, options);
+        expiry.Start();
+        aliasExpiry = expiry;
     }
 
     /// <summary>
@@ -232,6 +240,7 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
         ttlScheduler?.ApplyOptions(next);
         ttlSweeper?.ApplyOptions(next);
         editionDeadlines?.ApplyOptions(next);
+        aliasExpiry?.ApplyOptions(next);
     }
 
     /// <summary>
@@ -243,6 +252,17 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
     {
         await WhenStartedAsync().ConfigureAwait(false);
         return editionDeadlines is null ? 0 : await editionDeadlines.RunPassAsync(now, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Forces one removal pass of the database aliases whose deadline passed, and returns the number removed. It
+    /// removes nothing on a node that does not lead the registry partition. <paramref name="now"/> replaces the
+    /// clock, so a test can pass a deadline without a wait.
+    /// </summary>
+    internal async Task<int> RunDatabaseAliasPassAsync(Kommander.Time.HLCTimestamp? now, CancellationToken ct)
+    {
+        await WhenStartedAsync().ConfigureAwait(false);
+        return aliasExpiry is null ? 0 : await aliasExpiry.RunPassAsync(now, ct).ConfigureAwait(false);
     }
 
     /// <summary>Row-level TTL counters for <c>SHOW ENGINE STATS</c>; null when TTL is not running here.</summary>
@@ -343,5 +363,8 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
 
         if (editionDeadlines is not null)
             await editionDeadlines.DisposeAsync().ConfigureAwait(false);
+
+        if (aliasExpiry is not null)
+            await aliasExpiry.DisposeAsync().ConfigureAwait(false);
     }
 }

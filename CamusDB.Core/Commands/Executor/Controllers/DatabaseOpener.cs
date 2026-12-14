@@ -178,12 +178,22 @@ internal sealed class DatabaseOpener
 
         string id = entry.Id;
 
+        // A request through the alias of a renamed database names it by its old name. The descriptor takes the
+        // name of the registry entry, so a path that resolves the database again by the descriptor name still
+        // finds it after the alias is removed.
+        string currentName = DatabaseRegistry.IsSameName(entry.Name, name) ? name : entry.Name;
+
         // A failed load must not stay cached: it fails while a partition has no leader, and the database
         // has to open once a leader returns, with no restart of the node.
         AsyncLazy<DatabaseDescriptor> lazy = databaseDescriptors.Descriptors.GetOrAdd(
-            id, _ => new(() => LoadDatabase(registry, entry, name), AsyncLazyFlags.RetryOnFailure));
+            id, _ => new(() => LoadDatabase(registry, entry, currentName), AsyncLazyFlags.RetryOnFailure));
 
         DatabaseDescriptor descriptor = await lazy;
+
+        // Only the node that ran a rename refreshes the name of its descriptor at the rename. Another node learns
+        // the new name here, at its next open after its registry entry changed.
+        if (!DatabaseRegistry.IsSameName(descriptor.Name, entry.Name))
+            descriptor.SetName(entry.Name);
 
         // Guard: if the database was dropped after we resolved the lazy, fail fast
         // with a clean error rather than letting callers hit a disposed Kahuna node.

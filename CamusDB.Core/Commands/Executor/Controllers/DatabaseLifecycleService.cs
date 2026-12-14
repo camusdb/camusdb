@@ -100,12 +100,16 @@ internal sealed class DatabaseLifecycleService
         DatabaseRegistryEntry? existing = await registry.TryResolveEntryAsync(name).ConfigureAwait(false);
         if (existing is not null)
         {
+            // An alias resolves to its database, so IF NOT EXISTS finds that database, as a client that still
+            // sends the old name expects.
             if (ticket.IfNotExists)
                 return await context.DatabaseOpener.Open(name).ConfigureAwait(false);
 
             throw new CamusDBException(
                 CamusDBErrorCodes.DatabaseAlreadyExists,
-                $"Database '{name}' already exists");
+                DatabaseRegistry.IsSameName(existing.Name, name)
+                    ? $"Database '{name}' already exists"
+                    : $"Database '{name}' already exists as an alias of database '{existing.Name}'");
         }
 
         if (TestInterceptAfterExistenceCheck is { } afterExistenceCheck)
@@ -285,8 +289,9 @@ internal sealed class DatabaseLifecycleService
         {
             // Re-validate the source is still registered under the semaphore. DropDatabase acquires
             // the same semaphore before unregistering, so if Drop won the race it will have already
-            // removed the source from the registry by the time we get here.
-            if (registry.Get(ticket.BranchFrom!) is null)
+            // removed the source from the registry by the time we get here. The check is by id: the source
+            // can be named by the alias of a renamed database, which has no name entry.
+            if (registry.GetById(sourceDescriptor.Id) is null)
                 throw new CamusDBException(
                     CamusDBErrorCodes.DatabaseDoesntExist,
                     $"Source database '{ticket.BranchFrom}' was dropped concurrently; branch creation aborted");
@@ -632,7 +637,20 @@ internal sealed class DatabaseLifecycleService
         context.Validator.Validate(ticket);
 
         DatabaseRegistry registry = await context.Registry.ConfigureAwait(false);
-        DatabaseRegistryEntry? entry = registry.Get(ticket.DatabaseName);
+
+        // Resolved through the registry rules, so a name that a rename on another node replaced is read again from
+        // KV: the rename waits out the generation leases before it returns.
+        DatabaseRegistryEntry? entry = await registry.TryResolveEntryAsync(ticket.DatabaseName).ConfigureAwait(false);
+
+        // A drop names the database by its name. An alias is refused even with IF EXISTS: the name resolves to a
+        // database, so a silent success would tell the caller that no such database is left, and a drop through
+        // the alias would remove a database that its clients know by another name.
+        if (entry is not null && !DatabaseRegistry.IsSameName(entry.Name, ticket.DatabaseName))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"'{ticket.DatabaseName}' is an alias of database '{entry.Name}'. Drop the database by its name (DROP DATABASE {entry.Name}), " +
+                $"or remove the alias (ALTER DATABASE {entry.Name} DROP ALIAS {ticket.DatabaseName})");
+
         if (entry is null)
         {
             if (ticket.IfExists)
@@ -908,8 +926,21 @@ internal sealed class DatabaseLifecycleService
     {
         DatabaseRegistry registry = await context.Registry.ConfigureAwait(false);
 
-        // Delegates all validation (old-exists, new-free, reserved-name check) to the registry.
-        await registry.RenameAsync(ticket.OldName, ticket.NewName).ConfigureAwait(false);
+        // The alias times are cluster times from this node's clock, the proposer of the change. The leader of the
+        // registry partition compares the deadline with its own clock, and no other node reads it.
+        DatabaseAliasRecord? alias = null;
+        if (ticket.KeepAlias)
+        {
+            HLCTimestamp now = NowForAlias();
+            alias = new DatabaseAliasRecord
+            {
+                CreatedAt = now,
+                Deadline = ticket.AliasDeadline is { } length ? now + length : HLCTimestamp.Zero,
+            };
+        }
+
+        // Delegates all validation (old-exists, new-free, reserved-name check, alias limit) to the registry.
+        await registry.RenameAsync(ticket.OldName, ticket.NewName, alias).ConfigureAwait(false);
 
         // The descriptor cache is keyed by id (which is unchanged after rename), so the existing
         // cached descriptor continues to serve Open(newName) via the same live Kahuna node.
@@ -924,6 +955,25 @@ internal sealed class DatabaseLifecycleService
         // honest rather than relying on every caller getting it right.
         await RefreshCachedDescriptorNameAsync(registry, ticket.NewName).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// <c>ALTER DATABASE … DROP ALIAS</c>: removes an alias that a rename kept. The registry checks that the alias
+    /// names the database, in the KV transaction that removes it.
+    /// </summary>
+    public async Task DropDatabaseAlias(string databaseName, string aliasName)
+    {
+        DatabaseRegistry registry = await context.Registry.ConfigureAwait(false);
+        await registry.DropAliasAsync(databaseName, aliasName).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The cluster time of this node for the times of an alias. Standalone engines without a shared node use the
+    /// wall clock in the HLC form, because they have no other node to agree with.
+    /// </summary>
+    private HLCTimestamp NowForAlias() =>
+        context.SharedNode is { } node
+            ? node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId())
+            : new HLCTimestamp(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), 0);
 
     /// <summary>
     /// Points the cached descriptor's display name at <paramref name="newName"/> after a committed

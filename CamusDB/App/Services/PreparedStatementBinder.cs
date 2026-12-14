@@ -63,6 +63,7 @@ public static class PreparedStatementBinder
         NodeType.ShowAncestors or
         NodeType.ShowOrphanTables or
         NodeType.ShowOrphanDatabases or
+        NodeType.ShowDatabaseAliases or
         NodeType.ShowIndexes or
         NodeType.ShowStatistics or
         NodeType.ShowGrants or

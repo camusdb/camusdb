@@ -202,13 +202,21 @@ internal sealed class ServerLevelStatementDispatcher
                 {
                     string oldName = ast.leftAst!.yytext!;
                     string newName = ast.rightAst!.yytext!;
+                    (bool keepAlias, TimeSpan? aliasDeadline) = DatabaseRenameOptions.Read(ast.extendedOne);
 
                     await databaseLifecycle
-                        .RenameDatabase(new RenameDatabaseTicket(oldName, newName))
+                        .RenameDatabase(new RenameDatabaseTicket(oldName, newName, keepAlias, aliasDeadline))
                         .ConfigureAwait(false);
 
                     return ServerLevelOutcome.Done();
                 }
+
+            case NodeType.DropDatabaseAlias:
+                await databaseLifecycle
+                    .DropDatabaseAlias(ast.leftAst!.yytext!, ast.rightAst!.yytext!)
+                    .ConfigureAwait(false);
+
+                return ServerLevelOutcome.Done();
 
             // A database comment lives on the cross-database registry entry, so it is handled here —
             // before any database is opened — alongside the other database-scoped DDL.

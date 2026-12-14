@@ -833,6 +833,13 @@ public class ConfigDefinition
     public int EditionDeadlineCheckIntervalMs { get; set; } = 5_000;
 
     /// <summary>
+    /// How often the leader of the registry partition removes the database aliases whose deadline passed, in
+    /// milliseconds. Maps to <c>CamusDBOptions.DatabaseAliasCheckIntervalMs</c> (yml
+    /// <c>database_alias_check_interval_ms</c>). Zero or less stops the removals. Default 10 000.
+    /// </summary>
+    public int DatabaseAliasCheckIntervalMs { get; set; } = 10_000;
+
+    /// <summary>
     /// The window of recent use of a previous edition, in milliseconds. Maps to
     /// <c>CamusDBOptions.EditionRecentUseMs</c> (yml <c>edition_recent_use_ms</c>). Zero or less turns the
     /// completion guard off. Default 60 000.

@@ -1247,6 +1247,13 @@ public sealed class CommandExecutor : IAsyncDisposable
     internal Task<int> RunEditionDeadlinePassAsync(Kommander.Time.HLCTimestamp? now = null, CancellationToken ct = default)
         => backgroundSchedulers is null ? Task.FromResult(0) : backgroundSchedulers.RunEditionDeadlinePassAsync(now, ct);
 
+    /// <summary>
+    /// Test hook: runs one removal pass of the database aliases whose deadline passed, and returns the number
+    /// removed. Only the leader of the registry partition removes aliases. <paramref name="now"/> replaces the clock.
+    /// </summary>
+    internal Task<int> RunDatabaseAliasPassAsync(Kommander.Time.HLCTimestamp? now = null, CancellationToken ct = default)
+        => backgroundSchedulers is null ? Task.FromResult(0) : backgroundSchedulers.RunDatabaseAliasPassAsync(now, ct);
+
     /// <summary>The databases whose load ended on this engine. A load that has not ended or that failed is left out.</summary>
     private IEnumerable<DatabaseDescriptor> OpenDatabases()
     {

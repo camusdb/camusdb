@@ -35,6 +35,8 @@ public static class StatementScope
         NodeType.CreateDatabaseRelink or
         NodeType.DropDatabase or NodeType.DropDatabaseIfExists or
         NodeType.RenameDatabase or
+        // A database alias lives in the registry next to the name entries, so its removal is a registry change.
+        NodeType.DropDatabaseAlias or
         NodeType.CommentOnDatabase or
         // The lifecycle of a schema edition names its database in the SQL, as RENAME DATABASE does. The
         // dispatcher opens that database itself and runs the step as a job on the schema leader.
@@ -143,6 +145,8 @@ public static class StatementScope
         NodeType.ShowBranches or
         NodeType.ShowAncestors or
         NodeType.ShowOrphanDatabases or
+        // The aliases of renamed databases live in the registry, not in any database.
+        NodeType.ShowDatabaseAliases or
         // Names its own target database and reads only that database's in-memory schema, so the
         // context database and a transaction on it play no part.
         NodeType.ShowTablesFrom or

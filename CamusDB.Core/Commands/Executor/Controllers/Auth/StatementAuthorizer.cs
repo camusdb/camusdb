@@ -179,7 +179,7 @@ internal sealed class StatementAuthorizer
         if (ast.nodeType is NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists
             or NodeType.CreateDatabaseBranch or NodeType.CreateDatabaseBranchIfNotExists
             or NodeType.CreateDatabaseRelink or NodeType.DropDatabase or NodeType.DropDatabaseIfExists
-            or NodeType.RenameDatabase or NodeType.CommentOnDatabase
+            or NodeType.RenameDatabase or NodeType.DropDatabaseAlias or NodeType.CommentOnDatabase
             or NodeType.BeginEdition or NodeType.CompleteEdition or NodeType.RollbackEdition or NodeType.AlterEditionSet)
         {
             if (!principal.IsSuperuser)
@@ -402,7 +402,7 @@ internal sealed class StatementAuthorizer
         // gated on its target database instead, by the database opener, and its rows are filtered
         // per table, as SHOW TABLES is.
         if (ast.nodeType is NodeType.ShowDatabases or NodeType.ShowBranches or NodeType.ShowAncestors
-            or NodeType.ShowOrphanDatabases or NodeType.ShowTablesFrom)
+            or NodeType.ShowOrphanDatabases or NodeType.ShowDatabaseAliases or NodeType.ShowTablesFrom)
             return;
 
         // CREATE TABLE is checked at DATABASE scope here — the table does not exist yet, so it cannot

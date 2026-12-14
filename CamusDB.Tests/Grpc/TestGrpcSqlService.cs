@@ -1308,6 +1308,56 @@ public class TestGrpcSqlService : BaseTest
         GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 12, "id");
     }
 
+    // ─── Rename with an alias ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// After <c>RENAME DATABASE … WITH (ALIAS = true)</c>, every RPC that names a database accepts the old
+    /// name: autocommit writes, an explicit transaction (its begin path is the one HTTP uses), DDL and
+    /// queries. All of them reach the same data. After <c>DROP ALIAS</c>, the old name is unknown again,
+    /// also when the RPCs above opened the database by that name first.
+    /// </summary>
+    [Test]
+    public async Task RenameWithAlias_TheOldNameWorksForEveryCall()
+    {
+        string old = await CreateTestDatabaseWithTableAsync(
+            "CREATE TABLE items (id oid PRIMARY KEY, name string(100))");
+        string renamed = "db" + Guid.NewGuid().ToString("n");
+
+        await service.ExecuteDdl(DdlRequest("", $"RENAME DATABASE {old} TO {renamed} WITH (ALIAS = true)"), Ctx());
+
+        NonQueryReply autocommit = await service.ExecuteNonQuery(
+            NonQueryRequest(old, "INSERT INTO items (id, name) VALUES (gen_id(), 'autocommit')"), Ctx());
+        Assert.That(autocommit.AffectedRows, Is.EqualTo(1));
+
+        TxnHandle handle = await service.StartTransaction(new StartTxnRequest { Database = old }, Ctx());
+        NonQueryReply inTransaction = await service.ExecuteNonQuery(new SqlRequest
+        {
+            Database  = old,
+            Sql       = "INSERT INTO items (id, name) VALUES (gen_id(), 'in-transaction')",
+            TxnHandle = handle,
+        }, Ctx());
+        Assert.That(inTransaction.AffectedRows, Is.EqualTo(1));
+        await service.CommitTransaction(handle, Ctx());
+
+        await service.ExecuteDdl(DdlRequest(old, "CREATE TABLE more (id oid PRIMARY KEY)"), Ctx());
+
+        (List<QueryStreamMessage> byOld, _) = await QueryAsync(old, "SELECT name FROM items");
+        GrpcAssert.AssertSchemaFirst(byOld, expectedRowCount: 2, "name");
+        (List<QueryStreamMessage> byNew, _) = await QueryAsync(renamed, "SELECT name FROM items");
+        GrpcAssert.AssertSchemaFirst(byNew, expectedRowCount: 2, "name");
+        (List<QueryStreamMessage> moreByNew, _) = await QueryAsync(renamed, "SELECT id FROM more");
+        GrpcAssert.AssertSchemaFirst(moreByNew, expectedRowCount: 0, "id");
+
+        await service.ExecuteDdl(DdlRequest("", $"ALTER DATABASE {renamed} DROP ALIAS {old}"), Ctx());
+
+        RpcException ex = Assert.ThrowsAsync<RpcException>(async () =>
+            await QueryAsync(old, "SELECT name FROM items"))!;
+        Assert.That(ex.StatusCode, Is.EqualTo(StatusCode.NotFound));
+
+        (List<QueryStreamMessage> afterDrop, _) = await QueryAsync(renamed, "SELECT name FROM items");
+        GrpcAssert.AssertSchemaFirst(afterDrop, expectedRowCount: 2, "name");
+    }
+
 }
 
 /// <summary>

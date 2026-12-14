@@ -114,6 +114,7 @@ public class ConfigReader
         "edition_max_deadline_ms",
         "edition_min_deadline_ms",
         "edition_deadline_check_interval_ms",
+        "database_alias_check_interval_ms",
         "edition_recent_use_ms",
         "edition_history_limit",
         "transaction_finalize_retry_budget_ms",

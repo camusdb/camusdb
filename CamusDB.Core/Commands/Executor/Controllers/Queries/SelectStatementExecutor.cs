@@ -729,6 +729,19 @@ internal sealed class SelectStatementExecutor
             return (null!, schemaQuerier.ShowOrphanDatabases(orphans, statementAuthorizer.VisibilityPrincipal(ticket)));
         }
 
+        // SHOW DATABASE ALIASES lists the aliases that renames kept, from the registry: no database context. Both
+        // lists are read from KV, so the statement sees the aliases and the names that other nodes wrote.
+        if (ast.nodeType == NodeType.ShowDatabaseAliases)
+        {
+            DatabaseRegistry reg = await context.Registry.ConfigureAwait(false);
+            IReadOnlyList<DatabaseAliasRecord> aliases = await reg.ListAliasesAsync().ConfigureAwait(false);
+            IReadOnlyList<DatabaseRegistryEntry> entries = aliases.Count == 0 ? [] : await reg.ScanAllEntriesAsync().ConfigureAwait(false);
+            if (schemaOut is not null)
+                schemaOut.Schema = DerivedTableSchemaBuilder.ShowDatabaseAliasesSchema;
+            Principal? aliasPrincipal = await statementAuthorizer.DatabaseVisibilityPrincipalAsync(ticket).ConfigureAwait(false);
+            return (null!, SchemaQuerier.ShowDatabaseAliases(aliases, entries, aliasPrincipal));
+        }
+
         // SHOW BRANCHES and SHOW ANCESTORS operate on the registry directly.
         if (ast.nodeType is NodeType.ShowBranches or NodeType.ShowAncestors)
         {

@@ -488,6 +488,7 @@ internal sealed class TestShowGrantsTransports : BaseTest
             (NodeType.ShowAncestors,       $"SHOW ANCESTORS FROM {db}"),
             (NodeType.ShowTablesFrom,      $"SHOW TABLES FROM {db}"),
             (NodeType.ShowOrphanDatabases, "SHOW ORPHAN DATABASES"),
+            (NodeType.ShowDatabaseAliases, "SHOW DATABASE ALIASES"),
             (NodeType.ShowGrants,          $"SHOW GRANTS FOR {user}"),
             (NodeType.ShowAllGrants,       "SHOW GRANTS FOR *"),
             (NodeType.ShowUsers,           "SHOW USERS"),

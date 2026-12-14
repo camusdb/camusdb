@@ -162,6 +162,7 @@ stat    : select_stmt { $$.n = $1.n; }
         | create_database_stmt { $$.n = $1.n; }
         | drop_database_stmt { $$.n = $1.n; }
         | rename_database_stmt { $$.n = $1.n; }
+        | alter_database_alias_stmt { $$.n = $1.n; }
         | alter_database_edition_stmt { $$.n = $1.n; }
         | alter_table_stmt { $$.n = $1.n; }
         | show_stmt { $$.n = $1.n; }
@@ -995,7 +996,19 @@ drop_database_stmt : TDROP TDATABASE any_identifier { $$.n = new(NodeType.DropDa
    RENAME DATABASE for the database case was an inconsistency users hit. */
 rename_database_stmt : TRENAME TDATABASE any_identifier TTO any_identifier { $$.n = new(NodeType.RenameDatabase, $3.n, $5.n, null, null, null, null, null, null); }
                      | TALTER TDATABASE any_identifier TRENAME TTO any_identifier { $$.n = new(NodeType.RenameDatabase, $3.n, $6.n, null, null, null, null, null, null); }
+                     /* WITH (ALIAS = true [, DEADLINE = '<duration>']) keeps the old name as an alias of the database. */
+                     | TRENAME TDATABASE any_identifier TTO any_identifier TWITH LPAREN table_setting_list RPAREN { $$.n = new(NodeType.RenameDatabase, $3.n, $5.n, $8.n, null, null, null, null, null); }
+                     | TALTER TDATABASE any_identifier TRENAME TTO any_identifier TWITH LPAREN table_setting_list RPAREN { $$.n = new(NodeType.RenameDatabase, $3.n, $6.n, $9.n, null, null, null, null, null); }
                      ;
+
+/* ALTER DATABASE <name> DROP ALIAS <alias>. ALIAS is a plain identifier, checked in the action, so that it
+   does not become a reserved word. */
+alter_database_alias_stmt : TALTER TDATABASE any_identifier TDROP TIDENTIFIER any_identifier
+                            {
+                                RequireWord($5.s, "alias", "Expected: ALTER DATABASE <name> DROP ALIAS <alias>");
+                                $$.n = new(NodeType.DropDatabaseAlias, $3.n, $6.n, null, null, null, null, null, null);
+                            }
+                          ;
 
 /* The lifecycle of a schema edition. COMPLETE, EDITION and DEADLINE are plain identifiers, checked in
    the actions, so that none of them becomes a reserved word. */
@@ -1318,6 +1331,12 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
              the ON makes the shape longer than SHOW CREATE FUNCTION, so the two do not collide. */
           | TSHOW TCREATE TIDENTIFIER any_identifier TON any_identifier { $$.n = ShowCreateTriggerStatement($3.s, $4.n, $6.n); }
           | TSHOW TDATABASE { $$.n = NodeAst.ShowDatabase; }
+          /* SHOW DATABASE ALIASES: ALIASES is a plain identifier, checked in the action. */
+          | TSHOW TDATABASE TIDENTIFIER
+          {
+            RequireWord($3.s, "aliases", "Expected: SHOW DATABASE ALIASES");
+            $$.n = new(NodeType.ShowDatabaseAliases, null, null, null, null, null, null, null, null);
+          }
           | TSHOW TDATABASES { $$.n = NodeAst.ShowDatabases; }
           | TSHOW TDATABASES TLIKE string { $$.n = new(NodeType.ShowDatabases, $4.n, null, null, null, null, null, null, null); }
           | TSHOW TINDEXES TFROM any_identifier { $$.n = new(NodeType.ShowIndexes, $4.n, null, null, null, null, null, null, null); }

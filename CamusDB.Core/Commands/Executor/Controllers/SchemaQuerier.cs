@@ -1381,6 +1381,53 @@ internal sealed class SchemaQuerier
     /// <c>CREATE DATABASE ... RELINK TO</c>), its former name, drop time, and reclamation deadline.
     /// A non-null <paramref name="principal"/> sees only the orphans of databases it holds a grant on.
     /// </summary>
+    /// <summary>
+    /// Rows of <c>SHOW DATABASE ALIASES</c>, sorted by database and alias. An alias is listed under the current name
+    /// of its database, from <paramref name="entries"/>, and only when <paramref name="principal"/> can see that
+    /// database: an alias names a database as much as its name does. An alias whose database is no longer
+    /// registered resolves to nothing and is not listed.
+    /// </summary>
+    internal static async IAsyncEnumerable<QueryResultRow> ShowDatabaseAliases(
+        IReadOnlyList<DatabaseAliasRecord> aliases, IReadOnlyList<DatabaseRegistryEntry> entries, Principal? principal)
+    {
+        await Task.CompletedTask;
+
+        Dictionary<string, string> nameById = new(entries.Count, StringComparer.Ordinal);
+        foreach (DatabaseRegistryEntry entry in entries)
+            nameById[entry.Id] = entry.Name;
+
+        List<(string Database, DatabaseAliasRecord Alias)> listed = new(aliases.Count);
+        foreach (DatabaseAliasRecord alias in aliases)
+        {
+            if (!nameById.TryGetValue(alias.DatabaseId, out string? database))
+                continue;
+
+            if (principal is not null && !principal.CanSeeDatabase(alias.DatabaseId))
+                continue;
+
+            listed.Add((database, alias));
+        }
+
+        listed.Sort(static (a, b) =>
+        {
+            int byDatabase = string.Compare(a.Database, b.Database, StringComparison.OrdinalIgnoreCase);
+            return byDatabase != 0 ? byDatabase : string.Compare(a.Alias.Alias, b.Alias.Alias, StringComparison.OrdinalIgnoreCase);
+        });
+
+        foreach ((string database, DatabaseAliasRecord alias) in listed)
+        {
+            Dictionary<string, ColumnValue> row = new(StringComparer.OrdinalIgnoreCase)
+            {
+                { "alias",      new ColumnValue(ColumnType.String, alias.Alias) },
+                { "database",   new ColumnValue(ColumnType.String, database) },
+                { "created_at", new ColumnValue(ColumnType.String, IsoFromUnixMs(alias.CreatedAt.L)) },
+                { "deadline",   new ColumnValue(ColumnType.String, alias.Deadline.IsNull() ? "never" : IsoFromUnixMs(alias.Deadline.L)) },
+            };
+
+            yield return new QueryResultRow(default, row);
+        }
+    }
+
     internal async IAsyncEnumerable<QueryResultRow> ShowOrphanDatabases(
         IReadOnlyList<OrphanDatabaseRecord> orphans, Principal? principal)
     {

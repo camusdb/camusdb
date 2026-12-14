@@ -615,8 +615,9 @@ public sealed record CamusDBOptions
     /// How long, in milliseconds, a cluster node trusts a read of the database registry's generation
     /// stamp before reading it again. Resolving a database name then costs a Kahuna read once per lease
     /// per node instead of once per statement. The price is paid by the mutations that can make another
-    /// node's cached name wrong: <c>DROP DATABASE</c>, <c>RENAME DATABASE</c> and a retracted create wait
-    /// out one lease (plus a small margin) before they return. 0 reads the stamp on every resolve.
+    /// node's cached name wrong: <c>DROP DATABASE</c>, <c>RENAME DATABASE</c>, <c>ALTER DATABASE … DROP ALIAS</c>,
+    /// the removal of an alias whose deadline passed, and a retracted create wait out one lease (plus a small
+    /// margin) before they return. 0 reads the stamp on every resolve.
     /// Ignored in standalone mode, where the registry cache is authoritative.
     ///
     /// <para>Must be the same on every node: a node trusting a longer lease than the mutating node
@@ -1151,6 +1152,18 @@ public sealed record CamusDBOptions
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int EditionDeadlineCheckIntervalMs { get; init; } = 5_000;
+
+    /// <summary>
+    /// How often, in milliseconds, the leader of the registry partition removes the database aliases whose deadline
+    /// passed (<c>RENAME DATABASE … WITH (ALIAS = true, DEADLINE = …)</c>). An alias resolves until its key is
+    /// removed, so it lives at most one interval past its deadline. Zero or less stops the removals. Default
+    /// 10 seconds.
+    ///
+    /// <para>Runtime: the loop reads the current options snapshot at each pass. Node scope: only the leader acts,
+    /// and the value sets how late it acts.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
+    public int DatabaseAliasCheckIntervalMs { get; init; } = 10_000;
 
     /// <summary>
     /// The window, in milliseconds, of recent use of the previous edition of a migration. <c>COMPLETE EDITION</c>

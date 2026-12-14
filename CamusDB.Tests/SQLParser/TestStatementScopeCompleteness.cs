@@ -49,6 +49,7 @@ public sealed class TestStatementScopeCompleteness
         [NodeType.DropDatabase] = "database-scoped",
         [NodeType.DropDatabaseIfExists] = "database-scoped",
         [NodeType.AlterEditionSet] = "database-scoped: changes the deadline of a schema edition",
+        [NodeType.DropDatabaseAlias] = "database-scoped: removes a registry alias of a renamed database",
         [NodeType.CreateUser] = "server-scoped (auth keyspace)",
         [NodeType.CreateUserIfNotExists] = "server-scoped (auth keyspace)",
         [NodeType.AlterUser] = "server-scoped (auth keyspace)",

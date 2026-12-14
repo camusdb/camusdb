@@ -332,6 +332,12 @@ public enum NodeType
     CreateDatabaseRelink,
     DropDatabase,
     DropDatabaseIfExists,
+
+    /// <summary>
+    /// <c>RENAME DATABASE a TO b</c> or <c>ALTER DATABASE a RENAME TO b</c>, with an optional
+    /// <c>WITH (ALIAS = true [, DEADLINE = '…'])</c>. <c>leftAst</c> = the old name; <c>rightAst</c> = the new name;
+    /// <c>extendedOne</c> = the option list, or null.
+    /// </summary>
     RenameDatabase,
     ShowIndexes,
     Explain,
@@ -1467,4 +1473,17 @@ public enum NodeType
     /// database. <c>leftAst</c> = the edition name (a String node).
     /// </summary>
     ShowEdition,
+
+    /// <summary>
+    /// <c>ALTER DATABASE d DROP ALIAS a</c>: removes the alias <c>a</c> that a rename of <c>d</c> kept.
+    /// <c>leftAst</c> = the database identifier; <c>rightAst</c> = the alias identifier. <c>ALIAS</c> is a plain
+    /// identifier, checked in the action.
+    /// </summary>
+    DropDatabaseAlias,
+
+    /// <summary>
+    /// <c>SHOW DATABASE ALIASES</c>: the aliases that renames kept, for the databases the caller can see; resolved
+    /// from the registry with no open database. <c>ALIASES</c> is a plain identifier, checked in the action.
+    /// </summary>
+    ShowDatabaseAliases,
 }

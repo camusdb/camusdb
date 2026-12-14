@@ -369,6 +369,7 @@ public static class ConfigResolver
         EditionMaxDeadlineMs = config.EditionMaxDeadlineMs,
         EditionMinDeadlineMs = config.EditionMinDeadlineMs,
         EditionDeadlineCheckIntervalMs = config.EditionDeadlineCheckIntervalMs,
+        DatabaseAliasCheckIntervalMs = config.DatabaseAliasCheckIntervalMs,
         EditionRecentUseMs = config.EditionRecentUseMs,
         EditionHistoryLimit = config.EditionHistoryLimit,
         TransactionFinalizeRetryBudgetMs = config.TransactionFinalizeRetryBudgetMs,

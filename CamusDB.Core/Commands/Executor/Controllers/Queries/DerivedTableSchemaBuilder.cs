@@ -262,6 +262,19 @@ internal static class DerivedTableSchemaBuilder
         new("expires_at",  ColumnType.String),
     ];
 
+    /// <summary>
+    /// <c>SHOW DATABASE ALIASES</c>: one row per alias that a rename kept. <c>database</c> is the current name of
+    /// the database, which can differ from the name the rename gave it. <c>deadline</c> is <c>never</c> for an
+    /// alias that lives until a statement removes it.
+    /// </summary>
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowDatabaseAliasesSchema =
+    [
+        new("alias",      ColumnType.String),
+        new("database",   ColumnType.String),
+        new("created_at", ColumnType.String),
+        new("deadline",   ColumnType.String),
+    ];
+
     // SHOW ENGINE STATS: one row per aggregated instrument + tag-set from the embedded Kommander and
     // Kahuna meters. total/min/max/last are NULL where the metric kind does not define them — a
     // counter has no min, a gauge has no sum.
