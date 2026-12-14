@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core.Catalogs.Editions;
+using Kommander.Time;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 
@@ -13,7 +14,7 @@ namespace CamusDB.Core.Catalogs.Apply;
 
 /// <summary>
 /// Applies the edition deltas (<see cref="SchemaOp.BeginEdition"/>, <see cref="SchemaOp.SetEditionState"/>,
-/// <see cref="SchemaOp.SetEditionDeadline"/>), and records the deltas of a <c>BEGIN EDITION</c> block as the
+/// <see cref="SchemaOp.SetEditionDeadline"/>, <see cref="SchemaOp.RefusePreviousEdition"/>, <see cref="SchemaOp.ForgetEditions"/>), and records the deltas of a <c>BEGIN EDITION</c> block as the
 /// migration of the new edition (<see cref="RecordBlockDelta"/>).
 ///
 /// <para><b>Every change builds a new <see cref="SchemaEditions"/></b> and stores it in
@@ -29,7 +30,9 @@ namespace CamusDB.Core.Catalogs.Apply;
 /// </summary>
 internal static class EditionDeltaApplier
 {
-    internal static bool IsEditionOp(SchemaOp op) => op is SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline;
+    internal static bool IsEditionOp(SchemaOp op) =>
+        op is SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline or SchemaOp.RefusePreviousEdition
+            or SchemaOp.ForgetEditions;
 
     /// <summary>
     /// Creates the edition in <see cref="EditionState.Starting"/> with an empty migration that records the
@@ -125,6 +128,7 @@ internal static class EditionDeltaApplier
                 RenamedRelations = migration.RenamedRelations,
                 RenamedColumns = migration.RenamedColumns,
                 IntroducedColumns = migration.IntroducedColumns,
+                RenamedIndexes = migration.RenamedIndexes,
             };
 
         EditionRecord changed = record.With(
@@ -144,7 +148,11 @@ internal static class EditionDeltaApplier
         schema.Editions = next;
     }
 
-    /// <summary>Sets or clears the deadline of an edition. Only an edition whose migration is live has one.</summary>
+    /// <summary>
+    /// Sets or clears the deadline of an edition. Only an edition whose migration is live has one. A new deadline
+    /// takes back a refusal of the previous edition (<see cref="EditionRecord.PreviousRefusedAt"/>): the previous
+    /// edition takes requests again until the new deadline passes.
+    /// </summary>
     internal static void ApplySetEditionDeadline(Schema schema, SchemaEditionDeadlinePayload payload)
     {
         SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
@@ -162,19 +170,80 @@ internal static class EditionDeltaApplier
                 CamusDBErrorCodes.EditionNotSelectable,
                 $"Edition '{record.Name}' is {record.State}; only an edition that is starting or active has a deadline");
 
-        schema.Editions = editions.With(record.With(deadline: payload.Deadline));
+        schema.Editions = editions.With(record.With(deadline: payload.Deadline, previousRefusedAt: HLCTimestamp.Zero));
+    }
+
+    /// <summary>
+    /// Closes the previous edition to requests because the deadline of <paramref name="payload"/> passed. Applies
+    /// only while the edition is active and its deadline is the one the proposer read: a new deadline or a
+    /// lifecycle step that applied first makes the proposal stale, and every node refuses it in the same way. A
+    /// re-delivered entry finds the refusal recorded and does nothing.
+    /// </summary>
+    internal static void ApplyRefusePreviousEdition(Schema schema, SchemaEditionRefusalPayload payload)
+    {
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+
+        if (editions.Find(payload.Number) is not { } record)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.EditionNotSelectable,
+                $"Edition number {payload.Number} does not exist");
+
+        if (record.Deadline != payload.Deadline || payload.Deadline.IsNull())
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"The deadline of edition '{record.Name}' changed; the previous edition keeps taking requests");
+
+        if (!record.PreviousRefusedAt.IsNull())
+            return;
+
+        if (record.State != EditionState.Active)
+            throw new SchemaDeltaRefusedException(
+                CamusDBErrorCodes.ConcurrentSchemaChange,
+                $"Edition '{record.Name}' is {record.State}, not Active; its deadline closes nothing");
+
+        schema.Editions = editions.With(record.With(previousRefusedAt: payload.At));
+    }
+
+    /// <summary>
+    /// Marks each finished edition of <paramref name="payload"/> as forgotten. A number with no record, a record that
+    /// is forgotten already, and a record that is not finished are skipped: a finished state never changes, so the
+    /// skip is the same on every node, and a delta applied two times changes nothing the second time. The records
+    /// change in one pass and publish one snapshot, so a delta that forgets many editions costs one copy of the list.
+    /// </summary>
+    internal static void ApplyForgetEditions(Schema schema, SchemaEditionForgetPayload payload)
+    {
+        SchemaEditions editions = schema.Editions ?? SchemaEditions.Baseline;
+        HashSet<long> numbers = [.. payload.Numbers];
+
+        List<EditionRecord>? records = null;
+        for (int i = 0; i < editions.Records.Count; i++)
+        {
+            EditionRecord record = editions.Records[i];
+            if (!numbers.Contains(record.Number) || record is not { Forgotten: false, State: EditionState.Retired or EditionState.RolledBack })
+                continue;
+
+            records ??= [.. editions.Records];
+            records[i] = record.With(forgotten: true, clearError: true);
+        }
+
+        if (records is not null)
+            schema.Editions = new SchemaEditions(records);
     }
 
     /// <summary>
     /// The numbers of the edition records that the checkpoint of <paramref name="entry"/> writes: the edition
-    /// the delta names, and its parent.
+    /// the delta names, and its parent. For <see cref="SchemaOp.ForgetEditions"/>, each forgotten edition.
     /// </summary>
     internal static IEnumerable<long> RecordsWrittenBy(Schema schema, SchemaChangeLogEntry entry)
     {
+        if (entry.Op == SchemaOp.ForgetEditions)
+            return entry.GetPayload<SchemaEditionForgetPayload>().Numbers;
+
         long number = entry.Op switch
         {
             SchemaOp.BeginEdition => entry.GetPayload<SchemaBeginEditionPayload>().Number,
             SchemaOp.SetEditionState => entry.GetPayload<SchemaEditionStatePayload>().Number,
+            SchemaOp.RefusePreviousEdition => entry.GetPayload<SchemaEditionRefusalPayload>().Number,
             _ => entry.GetPayload<SchemaEditionDeadlinePayload>().Number,
         };
 
@@ -212,6 +281,26 @@ internal static class EditionDeltaApplier
                 SchemaEditionDeadlinePayload payload = entry.GetPayload<SchemaEditionDeadlinePayload>();
                 return (editions ?? SchemaEditions.Baseline).Find(payload.Number) is { } record && record.Deadline == payload.Deadline;
             }
+            case SchemaOp.RefusePreviousEdition:
+            {
+                SchemaEditionRefusalPayload payload = entry.GetPayload<SchemaEditionRefusalPayload>();
+                return (editions ?? SchemaEditions.Baseline).Find(payload.Number) is { } record
+                    && record.Deadline == payload.Deadline
+                    && !record.PreviousRefusedAt.IsNull();
+            }
+            case SchemaOp.ForgetEditions:
+            {
+                // A record that the apply skipped stays as it was, so only a finished record that is not forgotten
+                // shows that the delta did not apply.
+                SchemaEditionForgetPayload payload = entry.GetPayload<SchemaEditionForgetPayload>();
+                foreach (long number in payload.Numbers)
+                {
+                    if ((editions ?? SchemaEditions.Baseline).Find(number) is { Forgotten: false, State: EditionState.Retired or EditionState.RolledBack })
+                        return false;
+                }
+
+                return true;
+            }
             default:
                 return false;
         }
@@ -233,6 +322,8 @@ internal static class EditionDeltaApplier
     /// On a table of both editions ADD COLUMN stages the column on the shared table during the statement, and
     /// the change set holds only the step that makes it readable; on a table with no row it can also be one
     /// add delta. A rename of such a column records nothing: the previous edition has no name for it.</item>
+    /// <item>A rename of an index of a table that the migration did not create keeps the first name of the index,
+    /// as for a column. <c>ALTER COLUMN … TYPE</c> renames the indexes of the column it changes this way.</item>
     /// </list>
     /// </summary>
     internal static void RecordBlockDelta(Schema schema, SchemaChangeLogEntry entry)
@@ -300,6 +391,15 @@ internal static class EditionDeltaApplier
                     next = WithRenamedColumn(migration, tableId, column.Id, payload.ElementName ?? "", payload.NewName);
                 break;
             }
+            case SchemaOp.RenameIndex:
+            {
+                SchemaRenamePayload payload = entry.GetPayload<SchemaRenamePayload>();
+                if (schema.Tables.TryGetValue(payload.TableName, out TableSchema? table) && table.Id is { } tableId
+                    && !editions.IsIntroduced(tableId)
+                    && table.Indexes?.Find(i => string.Equals(i.Name, payload.NewName, StringComparison.OrdinalIgnoreCase)) is { Id: { } indexId })
+                    next = WithRenamedIndex(migration, tableId, indexId, payload.ElementName ?? "", payload.NewName);
+                break;
+            }
             case SchemaOp.AddColumn:
             {
                 SchemaAlterColumnPayload payload = entry.GetPayload<SchemaAlterColumnPayload>();
@@ -343,6 +443,7 @@ internal static class EditionDeltaApplier
             RenamedRelations = migration.RenamedRelations,
             RenamedColumns = migration.RenamedColumns,
             IntroducedColumns = [.. migration.IntroducedColumns, new EditionIntroducedColumn { TableId = tableId, ColumnId = column.Id }],
+            RenamedIndexes = migration.RenamedIndexes,
         };
     }
 
@@ -362,6 +463,7 @@ internal static class EditionDeltaApplier
             RenamedRelations = migration.RenamedRelations,
             RenamedColumns = migration.RenamedColumns,
             IntroducedColumns = migration.IntroducedColumns,
+            RenamedIndexes = migration.RenamedIndexes,
         };
     }
 
@@ -406,14 +508,36 @@ internal static class EditionDeltaApplier
         return Copy(migration, renamedColumns: [.. migration.RenamedColumns, new EditionRenamedColumn { TableId = tableId, ColumnId = columnId, PreviousName = oldName }]);
     }
 
+    private static EditionMigration? WithRenamedIndex(EditionMigration migration, string tableId, string indexId, string oldName, string newName)
+    {
+        int index = migration.RenamedIndexes.FindIndex(i =>
+            string.Equals(i.TableId, tableId, StringComparison.Ordinal) && string.Equals(i.IndexId, indexId, StringComparison.Ordinal));
+
+        if (index >= 0)
+        {
+            if (!string.Equals(migration.RenamedIndexes[index].PreviousName, newName, StringComparison.Ordinal))
+                return null;
+
+            List<EditionRenamedIndex> without = [.. migration.RenamedIndexes];
+            without.RemoveAt(index);
+            return Copy(migration, renamedIndexes: without);
+        }
+
+        return Copy(migration, renamedIndexes: [.. migration.RenamedIndexes, new EditionRenamedIndex { TableId = tableId, IndexId = indexId, PreviousName = oldName }]);
+    }
+
     private static EditionMigration Copy(
-        EditionMigration migration, List<EditionRenamedRelation>? renamedRelations = null, List<EditionRenamedColumn>? renamedColumns = null) => new()
+        EditionMigration migration,
+        List<EditionRenamedRelation>? renamedRelations = null,
+        List<EditionRenamedColumn>? renamedColumns = null,
+        List<EditionRenamedIndex>? renamedIndexes = null) => new()
     {
         Recording = migration.Recording,
         IntroducedIds = migration.IntroducedIds,
         RenamedRelations = renamedRelations ?? migration.RenamedRelations,
         RenamedColumns = renamedColumns ?? migration.RenamedColumns,
         IntroducedColumns = migration.IntroducedColumns,
+        RenamedIndexes = renamedIndexes ?? migration.RenamedIndexes,
     };
 
     /// <summary>

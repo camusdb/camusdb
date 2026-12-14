@@ -826,6 +826,26 @@ public class ConfigDefinition
     public long EditionMinDeadlineMs { get; set; } = 60_000;
 
     /// <summary>
+    /// How often each node checks edition deadlines, in milliseconds. Maps to
+    /// <c>CamusDBOptions.EditionDeadlineCheckIntervalMs</c> (yml <c>edition_deadline_check_interval_ms</c>). Zero or
+    /// less stops the checks. Default 5 000.
+    /// </summary>
+    public int EditionDeadlineCheckIntervalMs { get; set; } = 5_000;
+
+    /// <summary>
+    /// The window of recent use of a previous edition, in milliseconds. Maps to
+    /// <c>CamusDBOptions.EditionRecentUseMs</c> (yml <c>edition_recent_use_ms</c>). Zero or less turns the
+    /// completion guard off. Default 60 000.
+    /// </summary>
+    public long EditionRecentUseMs { get; set; } = 60_000;
+
+    /// <summary>
+    /// The number of finished editions that <c>SHOW EDITIONS</c> keeps. Maps to
+    /// <c>CamusDBOptions.EditionHistoryLimit</c> (yml <c>edition_history_limit</c>). Zero or less keeps all. Default 20.
+    /// </summary>
+    public int EditionHistoryLimit { get; set; } = 20;
+
+    /// <summary>
     /// Total wall-clock budget in milliseconds for retrying one commit/rollback/close against the
     /// coordinator's non-terminal <c>MustRetry</c> before surfacing CADB0509. &lt;= 0 attempts the
     /// finalize once. Default 15 000 (15 s).

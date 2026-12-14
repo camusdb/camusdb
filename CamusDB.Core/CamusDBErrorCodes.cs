@@ -1419,6 +1419,26 @@ public static class CamusDBErrorCodes
     public const string ComputedColumnValueInvalid = "CADB0857";
 
     /// <summary>
+    /// The deadline of an active schema edition passed, so the previous edition takes no requests: a request that
+    /// names it, and a request with no edition, which uses the previous edition until the completion. The message
+    /// names the two editions and the deadline. Select the new edition (<c>database@edition</c>), or give the
+    /// edition a new deadline with <c>ALTER DATABASE … ALTER EDITION … SET (DEADLINE = …)</c>, which opens the
+    /// previous edition again, or complete or roll back the edition. <c>SHOW EDITIONS</c> and the lifecycle
+    /// statements still run with the database name alone, and an open transaction can still commit or roll back.
+    /// Maps to HTTP 409 and gRPC <c>FAILED_PRECONDITION</c>.
+    /// </summary>
+    public const string EditionPreviousRefused = "CADB0858";
+
+    /// <summary>
+    /// <c>ALTER DATABASE … COMPLETE EDITION</c> found recent use of the previous edition: a statement that named it,
+    /// or a statement that named no edition, in the last <c>edition_recent_use_ms</c> on any node, or a node that did
+    /// not answer, so its use is not known. Those clients use the new edition after the completion. The message gives
+    /// the counts and the time of the last statement. Move the clients, wait, or add <c>FORCE</c> to complete anyway.
+    /// Maps to HTTP 409 and gRPC <c>FAILED_PRECONDITION</c>.
+    /// </summary>
+    public const string EditionInUse = "CADB0859";
+
+    /// <summary>
     /// Returns the HTTP status that a REST endpoint sends for <paramref name="code"/>. A caller mistake
     /// maps to a 4xx status, a retryable conflict maps to 409, and a fault of the server maps to a 5xx
     /// status. A code with no entry maps to 500, so a new code is a server fault until it gets an
@@ -1607,6 +1627,8 @@ public static class CamusDBErrorCodes
         EditionMigrationActive => 409,
         NodeBuildTooOld => 409,
         ComputedColumnValueInvalid => 400,
+        EditionPreviousRefused => 409,
+        EditionInUse => 409,
         _ => 500
 
     };

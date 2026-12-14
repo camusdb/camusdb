@@ -406,14 +406,36 @@ internal static class StoredBodyColumns
         return null;
     }
 
+    /// <summary>
+    /// The column <paramref name="columnId"/> of <paramref name="table"/>. During an edition migration, a column that
+    /// <c>ALTER COLUMN … TYPE</c> replaced has a hidden name in the new edition, and a body that reads it reads its
+    /// new column there: the column whose <c>UP</c> expression names it (<see cref="ColumnUsingExpression.ReplacesColumnId"/>).
+    /// The previous edition gives the old column its name back, so a body there reads the old column. The completion
+    /// moves each body to the id of the new column.
+    /// </summary>
     private static TableColumnSchema? FindColumnById(TableSchema table, string columnId)
     {
+        TableColumnSchema? found = null;
+
         foreach (TableColumnSchema column in table.Columns ?? [])
         {
             if (string.Equals(column.Id, columnId, StringComparison.Ordinal))
+            {
+                found = column;
+                break;
+            }
+        }
+
+        if (found is null || !Catalogs.Editions.EditionNames.IsRetiredColumnName(found.Name))
+            return found;
+
+        foreach (TableColumnSchema column in table.Columns!)
+        {
+            if (string.Equals(column.UsingExpression?.ReplacesColumnId, columnId, StringComparison.Ordinal)
+                && SchemaElementStateRules.IsReadable(column))
                 return column;
         }
 
-        return null;
+        return found;
     }
 }

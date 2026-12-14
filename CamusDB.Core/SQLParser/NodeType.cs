@@ -1461,4 +1461,10 @@ public enum NodeType
     /// Accepted in an edition block only.
     /// </summary>
     ConstraintUsing,
+
+    /// <summary>
+    /// <c>SHOW EDITION 'name'</c>: the changes of the live migration that creates the edition, in the context
+    /// database. <c>leftAst</c> = the edition name (a String node).
+    /// </summary>
+    ShowEdition,
 }

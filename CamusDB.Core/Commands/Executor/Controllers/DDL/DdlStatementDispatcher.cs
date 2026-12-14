@@ -739,7 +739,7 @@ internal sealed class DdlStatementDispatcher
                             CamusDBErrorCodes.InvalidInput,
                             $"{typeTicket.Statement} is allowed only inside a BEGIN EDITION block, where the previous edition keeps the old column");
 
-                    bool changed = await editionLifecycle.AlterColumnTypeInBlockAsync(database, typeTicket).ConfigureAwait(false);
+                    bool changed = await editionLifecycle.AlterColumnTypeInBlockAsync(database, typeTicket, ticket).ConfigureAwait(false);
                     return new ExecuteDDLSQLResult(database, changed);
                 }
 

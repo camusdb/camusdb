@@ -208,6 +208,8 @@ internal static class WriteShapeDeltaRules
             case SchemaOp.BeginEdition:
             case SchemaOp.SetEditionState:
             case SchemaOp.SetEditionDeadline:
+            case SchemaOp.RefusePreviousEdition:
+            case SchemaOp.ForgetEditions:
                 return WriteShapeTargets.None;
 
             // A column expression changes what a write of the table must compute: a writer planned before it

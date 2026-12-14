@@ -834,6 +834,11 @@ internal sealed class SelectStatementExecutor
                 snapshot, await DroppedRoutineGrantsAsync(snapshot.Entries.SelectMany(entry => entry.Grants)).ConfigureAwait(false)));
         }
 
+        // SHOW EDITIONS and SHOW EDITION read the edition records of the shared schema, and an operator must reach
+        // them with the database name alone, also while a passed deadline closes the previous edition to requests.
+        if (ast.nodeType is NodeType.ShowEditions or NodeType.ShowEdition)
+            Catalogs.Editions.EditionScope.Suppress();
+
         DatabaseDescriptor database;
         using (Diagnostics.QueryStageProfile.Measure(Diagnostics.QueryStage.DbOpen))
             database = await context.DatabaseOpener.Open(ticket.DatabaseName);
@@ -893,7 +898,11 @@ internal sealed class SelectStatementExecutor
         // SET TRANSACTION family — those must be the first statement per standard SQL semantics.
         if (!DML.SetTransactionStatement.IsSetTransactionStatement(ast.nodeType))
         {
-            Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+            // SHOW EDITIONS and SHOW EDITION read the edition records, not the catalog of an edition. They leave
+            // the transaction free, so a statement after them can still select the edition it names.
+            if (ast.nodeType is not (NodeType.ShowEditions or NodeType.ShowEdition))
+                Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
+
             ticket.TxnState.MarkStatementExecuted();
         }
 
@@ -1113,7 +1122,19 @@ internal sealed class SelectStatementExecutor
                 {
                     if (schemaOut is not null)
                         schemaOut.Schema = DerivedTableSchemaBuilder.ShowEditionsSchema;
-                    return (database, SchemaQuerier.ShowEditions(database).ToAsyncEnumerable());
+
+                    // The use counts are in the memory of each node, so they are collected from every node.
+                    Catalogs.Editions.ClusterEditionUse editionUse = new(
+                        await queryActivityService.GatherEditionUseAsync(database.Id, ticket.CancellationToken).ConfigureAwait(false));
+
+                    return (database, SchemaQuerier.ShowEditions(database, editionUse).ToAsyncEnumerable());
+                }
+
+            case NodeType.ShowEdition:
+                {
+                    if (schemaOut is not null)
+                        schemaOut.Schema = DerivedTableSchemaBuilder.ShowEditionSchema;
+                    return (database, (await SchemaQuerier.ShowEditionAsync(database, SqlStringLiteral.Decode(ast.leftAst?.yytext ?? "")).ConfigureAwait(false)).ToAsyncEnumerable());
                 }
 
             case NodeType.ShowOrphanTables:

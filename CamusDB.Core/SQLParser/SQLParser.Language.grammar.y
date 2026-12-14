@@ -1002,9 +1002,16 @@ rename_database_stmt : TRENAME TDATABASE any_identifier TTO any_identifier { $$.
 alter_database_edition_stmt
     : TALTER TDATABASE any_identifier TIDENTIFIER TIDENTIFIER string
       {
-          RequireWord($4.s, "complete", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>'");
-          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>'");
+          RequireWord($4.s, "complete", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>' [FORCE]");
+          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>' [FORCE]");
           $$.n = new(NodeType.CompleteEdition, $3.n, $6.n, null, null, null, null, null, null);
+      }
+    /* FORCE completes the edition while the previous edition still has recent use. */
+    | TALTER TDATABASE any_identifier TIDENTIFIER TIDENTIFIER string TFORCE
+      {
+          RequireWord($4.s, "complete", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>' [FORCE]");
+          RequireWord($5.s, "edition", "Expected: ALTER DATABASE <name> COMPLETE EDITION '<edition>' [FORCE]");
+          $$.n = new(NodeType.CompleteEdition, $3.n, $6.n, null, null, null, null, null, "force");
       }
     | TALTER TDATABASE any_identifier TROLLBACK TIDENTIFIER string
       {
@@ -1469,6 +1476,12 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
           }
           /* SHOW TRIGGERS ON <table>: TRIGGERS is a plain identifier, checked in the action. */
           | TSHOW TIDENTIFIER TON any_identifier { $$.n = ShowTriggersOnStatement($2.s, $4.n); }
+          /* SHOW EDITION '<edition>': EDITION is a plain identifier, checked in the action. */
+          | TSHOW TIDENTIFIER string
+          {
+            RequireWord($2.s, "edition", "Expected: SHOW EDITION '<edition>'");
+            $$.n = new(NodeType.ShowEdition, $3.n, null, null, null, null, null, null, null);
+          }
           | TSHOW TIDENTIFIER TLIKE string
           {
             if (string.Equals($2.s, "variables", System.StringComparison.OrdinalIgnoreCase))

@@ -280,4 +280,21 @@ internal static partial class Log
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Disk free-space probe failed; disk-space admission is inactive until it recovers: {Message}")]
     public static partial void LogDiskSpaceProbeFailed(ILogger logger, string message);
+
+    // Schema editions
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Database {DbName}: edition {Edition} is now {State}")]
+    public static partial void LogEditionStateChanged(ILogger logger, string dbName, string edition, string state);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Database {DbName}: the deadline of edition {Edition} is now {Deadline}")]
+    public static partial void LogEditionDeadlineChanged(ILogger logger, string dbName, string edition, string deadline);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Database {DbName}: a statement with no edition used edition {Previous} during the migration to edition {Edition} (client {Client}). {Count} such statements on this node in this migration; this line repeats at most once a minute for each database")]
+    public static partial void LogEditionUnnamedRequest(ILogger logger, string dbName, string previous, string edition, string client, long count);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Database {DbName}: the edition history was not shortened ({Code}: {Reason}); the next completion or rollback tries again")]
+    public static partial void LogEditionHistoryNotShortened(ILogger logger, string dbName, string code, string reason);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Database {DbName}: the deadline of edition {Edition} closed edition {Previous} to requests, and edition {Previous} was in use in the last {WindowMs} ms. During this migration, {Named} statement(s) named edition {Previous} and {Unnamed} statement(s) named no edition, on the nodes that answered ({Unanswered} did not)")]
+    public static partial void LogEditionClosedInUse(ILogger logger, string dbName, string edition, string previous, long windowMs, long named, long unnamed, int unanswered);
 }

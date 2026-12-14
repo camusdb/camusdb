@@ -37,9 +37,20 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 ///
 /// <para><b>When.</b> An insert computes each such column. An update computes it again only when the statement,
 /// or a BEFORE trigger, changed a column that the expression reads; otherwise the column keeps its stored value.
+/// A value of the other edition that the old type cannot hold exactly stays as it is through an update of another
+/// column.
 /// Both run after the BEFORE triggers and before the type, NOT NULL, CHECK, UNIQUE and foreign key checks, so the
 /// computed value goes through each check of the row. The fill of a new column computes it for each row written
 /// before the column existed (<c>TableColumnAdder</c>).</para>
+///
+/// <para><b>The CHECK of the other edition.</b> The old and the new column of a type change answer to one name, one in
+/// each edition, and a CHECK reads that name (<see cref="Catalogs.Apply.CheckConstraintColumnRules.RenamesFor"/>). A
+/// write checks the column that its edition sees. A value that the write computes for the hidden column of the pair
+/// must also meet each CHECK that reads the name, because the other edition reads it under that name: the CHECK is
+/// evaluated with the hidden column in place of the name (<see cref="Entry.Partner"/>). A value that breaks it fails as
+/// a value that the expression cannot give. An update that keeps the stored value of the hidden column and changes
+/// another column that such a CHECK reads evaluates the CHECK with the stored value, so the other edition never reads
+/// a row that breaks its CHECK.</para>
 ///
 /// <para><b>Cost.</b> The plan of a column list is built once and kept with the list: every schema change makes a
 /// new list. A table with no such column costs one lookup for each statement.</para>
@@ -58,7 +69,12 @@ internal sealed class ComputedColumns
     /// the column of each name, in the same order, and whether the column belongs to an edition block that did not
     /// commit yet (<see cref="PendingUsingOutcome.IsPending"/>).
     /// </summary>
-    internal sealed record Entry(TableColumnSchema Column, NodeAst Expression, string[] ReadColumns, TableColumnSchema?[] ReadSchemas, bool Pending);
+    /// <param name="Partner">
+    /// The other column of the type change pair of <paramref name="Column"/>, when the writer sees it and does not see
+    /// <paramref name="Column"/>: the CHECK constraints that read the partner apply to the computed value too. Null for
+    /// any other column.
+    /// </param>
+    internal sealed record Entry(TableColumnSchema Column, NodeAst Expression, string[] ReadColumns, TableColumnSchema?[] ReadSchemas, bool Pending, TableColumnSchema? Partner = null);
 
     /// <summary>
     /// The plan of each column list, or a null plan for a list with nothing to compute. Keyed by the list instance:
@@ -67,6 +83,21 @@ internal sealed class ComputedColumns
     private static readonly ConditionalWeakTable<List<TableColumnSchema>, StrongBox<ComputedColumns?>> Plans = new();
 
     private readonly string tableName;
+
+    private readonly TableSchema schema;
+
+    // The CHECK constraints of each entry with a partner, for the constraint list they were built from.
+    private PartnerChecks? partnerChecks;
+
+    /// <summary>
+    /// One CHECK that reads the partner of an entry: <see cref="Own"/> reads the partner by its name, and
+    /// <see cref="Computed"/> reads the column of the entry in its place. <see cref="Reads"/> holds the names that
+    /// <see cref="Own"/> reads.
+    /// </summary>
+    private sealed record PartnerCheck(string Name, NodeAst Own, NodeAst Computed, string[] Reads);
+
+    /// <summary>The CHECK constraints of the entries with a partner, built from the constraint list <see cref="Source"/>.</summary>
+    private sealed record PartnerChecks(List<CheckConstraintSchema>? Source, Dictionary<string, List<PartnerCheck>> ByColumn);
 
     // True for a write of the previous edition through a table with the names of the new edition: a value for a
     // computed column is refused.
@@ -80,8 +111,9 @@ internal sealed class ComputedColumns
     /// </summary>
     internal bool HasPending { get; }
 
-    private ComputedColumns(string tableName, Entry[] entries, bool refusesValues)
+    private ComputedColumns(TableSchema schema, string tableName, Entry[] entries, bool refusesValues)
     {
+        this.schema = schema;
         this.tableName = tableName;
         this.refusesValues = refusesValues;
         Entries = entries;
@@ -104,15 +136,17 @@ internal sealed class ComputedColumns
         if (Plans.TryGetValue(columns, out StrongBox<ComputedColumns?>? cached))
             return cached.Value;
 
-        ComputedColumns? plan = Build(schema.Name ?? "", columns, schema.WritesAsPreviousEdition);
+        ComputedColumns? plan = Build(schema, columns);
 
         // Two threads can build the same plan; the plans are equal, so either one is kept.
         Plans.AddOrUpdate(columns, new StrongBox<ComputedColumns?>(plan));
         return plan;
     }
 
-    private static ComputedColumns? Build(string tableName, List<TableColumnSchema> columns, bool writesAsPreviousEdition)
+    private static ComputedColumns? Build(TableSchema schema, List<TableColumnSchema> columns)
     {
+        string tableName = schema.Name ?? "";
+        bool writesAsPreviousEdition = schema.WritesAsPreviousEdition;
         List<Entry>? entries = null;
         IReadOnlyList<IndexExpressionColumn>? binderColumns = null;
 
@@ -135,10 +169,33 @@ internal sealed class ComputedColumns
             for (int i = 0; i < reads.Length; i++)
                 readSchemas[i] = columns.Find(c => string.Equals(c.Name, reads[i], StringComparison.OrdinalIgnoreCase));
 
-            (entries ??= []).Add(new Entry(column, bound, reads, readSchemas, PendingUsingOutcome.IsPending(column)));
+            (entries ??= []).Add(new Entry(column, bound, reads, readSchemas, PendingUsingOutcome.IsPending(column), VisiblePartner(column, expression, columns)));
         }
 
-        return entries is null ? null : new ComputedColumns(tableName, [.. entries], writesAsPreviousEdition);
+        return entries is null ? null : new ComputedColumns(schema, tableName, [.. entries], writesAsPreviousEdition);
+    }
+
+    /// <summary>
+    /// The other column of the type change pair of <paramref name="column"/> when the writer sees it and does not see
+    /// <paramref name="column"/>, or null. The new column names the column it replaces in its <c>UP</c> expression; the
+    /// old column is named by the <c>UP</c> expression of its new column.
+    /// </summary>
+    private static TableColumnSchema? VisiblePartner(TableColumnSchema column, ColumnUsingExpression expression, List<TableColumnSchema> columns)
+    {
+        if (SchemaElementStateRules.IsReadable(column))
+            return null;
+
+        foreach (TableColumnSchema other in columns)
+        {
+            bool pair = expression.Direction == ColumnUsingDirection.Up
+                ? string.Equals(other.Id, expression.ReplacesColumnId, StringComparison.Ordinal)
+                : string.Equals(other.UsingExpression?.ReplacesColumnId, column.Id, StringComparison.Ordinal);
+
+            if (pair)
+                return SchemaElementStateRules.IsReadable(other) ? other : null;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -229,9 +286,10 @@ internal sealed class ComputedColumns
     /// <summary>
     /// Computes again, in <paramref name="newRow"/>, each column whose expression reads a column of
     /// <paramref name="assigned"/> or of <paramref name="changedByTrigger"/>. Returns the columns computed, or
-    /// null when none was. Every other computed column keeps the value of the stored row. A pending column that the
-    /// expression cannot compute is NULL, and its failure goes to <paramref name="pendingFailures"/> when the caller
-    /// passes a list.
+    /// null when none was. Every other computed column keeps the value of the stored row; when the update changed
+    /// another column that a CHECK of its partner reads, the stored value must still meet that CHECK. A pending column
+    /// that the expression cannot compute is NULL, and its failure goes to <paramref name="pendingFailures"/> when the
+    /// caller passes a list.
     /// </summary>
     internal List<TableColumnSchema>? ComputeForUpdate(
         Dictionary<string, ColumnValue> newRow,
@@ -244,13 +302,72 @@ internal sealed class ComputedColumns
         foreach (Entry entry in Entries)
         {
             if (!ReadsAny(entry, assigned) && !ReadsAnyOf(entry, changedByTrigger))
+            {
+                if (entry.Partner is not null && PartnerChecksOf(entry) is { Count: > 0 } checks
+                    && (ChecksReadAny(checks, assigned) || ChecksReadAnyOf(checks, changedByTrigger)))
+                    RequireStoredMeetsPartnerChecks(entry, newRow, pendingFailures);
+
                 continue;
+            }
 
             newRow[entry.Column.Name] = ComputeOrRecord(entry, newRow, pendingFailures);
             (computed ??= []).Add(entry.Column);
         }
 
         return computed;
+    }
+
+    /// <summary>
+    /// Evaluates each CHECK of the partner of <paramref name="entry"/> with the value that the row stores for the
+    /// column of the entry. The update decodes that value (<see cref="AddReadColumns"/>). A failure for a pending
+    /// column goes to <paramref name="pendingFailures"/>, as a failure of its expression does.
+    /// </summary>
+    private void RequireStoredMeetsPartnerChecks(Entry entry, Dictionary<string, ColumnValue> newRow, List<PendingUsingFailure>? pendingFailures)
+    {
+        if (!newRow.TryGetValue(entry.Column.Name, out ColumnValue? stored))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInternalOperation,
+                $"The update of table '{tableName}' did not decode column '{entry.Column.Name}', which a CHECK of the other edition reads");
+
+        try
+        {
+            RequirePartnerChecks(entry, newRow, stored, stored: true);
+        }
+        catch (CamusDBException e) when (e.Code == CamusDBErrorCodes.ComputedColumnValueInvalid && entry.Pending && pendingFailures is not null)
+        {
+            pendingFailures.Add(new PendingUsingFailure(entry.Column, e.Message));
+        }
+    }
+
+    private static bool ChecksReadAny(List<PartnerCheck> checks, IReadOnlySet<string> names)
+    {
+        foreach (PartnerCheck check in checks)
+        {
+            foreach (string read in check.Reads)
+            {
+                if (names.Contains(read))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ChecksReadAnyOf(List<PartnerCheck> checks, IReadOnlyList<TableColumnSchema>? columns)
+    {
+        if (columns is null)
+            return false;
+
+        foreach (TableColumnSchema column in columns)
+        {
+            foreach (PartnerCheck check in checks)
+            {
+                if (check.Reads.Contains(column.Name, StringComparer.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -270,7 +387,8 @@ internal sealed class ComputedColumns
 
     /// <summary>
     /// Adds the names of the columns that the expressions read, for each expression that an update that assigns
-    /// <paramref name="assigned"/> computes again, so the update decodes them. The inputs of another expression
+    /// <paramref name="assigned"/> computes again, so the update decodes them. A column that keeps its stored value
+    /// is added when the update changes another column that a CHECK of its partner reads. The inputs of another expression
     /// are not decoded: a row that keeps its stored value of the column does not read them, and a large input
     /// stored out of line would be fetched for nothing. An update with BEFORE triggers decodes every column, so a
     /// column that a trigger changes is covered.
@@ -281,6 +399,8 @@ internal sealed class ComputedColumns
         {
             if (ReadsAny(entry, assigned))
                 names.UnionWith(entry.ReadColumns);
+            else if (entry.Partner is not null && PartnerChecksOf(entry) is { Count: > 0 } checks && ChecksReadAny(checks, assigned))
+                names.Add(entry.Column.Name);
         }
     }
 
@@ -296,6 +416,12 @@ internal sealed class ComputedColumns
     /// </summary>
     internal ColumnValue Compute(Entry entry, IReadOnlyDictionary<string, ColumnValue> row)
     {
+        Diagnostics.ServerDiagnostics.RecordEditionComputations(
+            entry.Column.UsingExpression?.Direction == ColumnUsingDirection.Down
+                ? Diagnostics.ServerDiagnostics.Tags.ComputeDirection.Down
+                : Diagnostics.ServerDiagnostics.Tags.ComputeDirection.Up,
+            1);
+
         IReadOnlyDictionary<string, ColumnValue> source = row;
         Dictionary<string, ColumnValue>? inputs = null;
 
@@ -367,7 +493,136 @@ internal sealed class ComputedColumns
             }
         }
 
+        if (entry.Partner is not null)
+            RequirePartnerChecks(entry, row, result);
+
         return result;
+    }
+
+    /// <summary>
+    /// Evaluates each CHECK that reads the partner of <paramref name="entry"/> with the computed
+    /// <paramref name="result"/> in place of the partner. A NULL result passes, as it passes a CHECK.
+    /// </summary>
+    private void RequirePartnerChecks(Entry entry, IReadOnlyDictionary<string, ColumnValue> row, ColumnValue result, bool stored = false)
+    {
+        if (PartnerChecksOf(entry) is not { Count: > 0 } checks)
+            return;
+
+        ComputedRow values = new(row, entry.Column.Name, result, schema.Columns);
+        ComputedRow own = new(row, null, ColumnValue.Null, schema.Columns);
+
+        foreach ((string name, NodeAst ownCondition, NodeAst condition, _) in checks)
+        {
+            bool? passes;
+
+            try
+            {
+                // A value of the writer that breaks the CHECK fails as a CHECK violation of the write, which the
+                // CHECK enforcement of the write reports after this step.
+                Queries.OwnedExpressionTypes.TypeCheckCondition(ownCondition, schema);
+                if (CheckEvaluator.Evaluate(ownCondition, own) == false)
+                    continue;
+
+                Queries.OwnedExpressionTypes.TypeCheckCondition(condition, schema);
+                passes = CheckEvaluator.Evaluate(condition, values);
+            }
+            catch (CamusDBException e)
+            {
+                throw Failed(entry, $"CHECK constraint \"{name}\" of column '{entry.Partner!.Name}' does not evaluate on the value: {e.Message}");
+            }
+
+            if (passes == false)
+                throw Failed(entry, stored
+                    ? $"the stored value breaks CHECK constraint \"{name}\" of column '{entry.Partner!.Name}' with the new values of the row"
+                    : $"the value breaks CHECK constraint \"{name}\" of column '{entry.Partner!.Name}'");
+        }
+    }
+
+    /// <summary>
+    /// The CHECK constraints that read the partner of <paramref name="entry"/>, each with the column of the entry in
+    /// place of the partner. Built once for each constraint list of the table: an ADD or DROP CONSTRAINT replaces the
+    /// list.
+    /// </summary>
+    private List<PartnerCheck>? PartnerChecksOf(Entry entry)
+    {
+        List<CheckConstraintSchema>? source = schema.CheckConstraints;
+
+        if (Volatile.Read(ref partnerChecks) is not { } built || !ReferenceEquals(built.Source, source))
+        {
+            Dictionary<string, List<PartnerCheck>> byColumn = new(StringComparer.Ordinal);
+
+            foreach (Entry candidate in Entries)
+            {
+                if (candidate.Partner is not { } partner || source is null)
+                    continue;
+
+                List<PartnerCheck> list = [];
+                Dictionary<string, string> rename = new(1, StringComparer.OrdinalIgnoreCase) { [partner.Name] = candidate.Column.Name };
+
+                foreach (CheckConstraintSchema check in source)
+                {
+                    if (check.ParsedCondition is not { } condition || !Catalogs.Apply.CheckConstraintColumnRules.Reads(check, partner.Name))
+                        continue;
+
+                    list.Add(new PartnerCheck(
+                        check.Name,
+                        condition,
+                        Catalogs.Apply.CheckConstraintColumnRules.WithReferencesRenamed(condition, rename),
+                        Catalogs.Apply.CheckConstraintColumnRules.ReferencedNames(condition)));
+                }
+
+                byColumn[candidate.Column.Id] = list;
+            }
+
+            built = new PartnerChecks(source, byColumn);
+            Volatile.Write(ref partnerChecks, built);
+        }
+
+        return built.ByColumn.TryGetValue(entry.Column.Id, out List<PartnerCheck>? checks) ? checks : null;
+    }
+
+    /// <summary>
+    /// A row with one more value, for the CHECK of a partner column: the computed column holds its value, and a column
+    /// of the table that the row does not hold reads as NULL, as <see cref="CheckEnforcer"/> reads it.
+    /// </summary>
+    private sealed class ComputedRow(
+        IReadOnlyDictionary<string, ColumnValue> row, string? computedName, ColumnValue computed, List<TableColumnSchema>? columns)
+        : IReadOnlyDictionary<string, ColumnValue>
+    {
+        public bool TryGetValue(string key, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out ColumnValue value)
+        {
+            if (computedName is not null && string.Equals(key, computedName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = computed;
+                return true;
+            }
+
+            if (row.TryGetValue(key, out value))
+                return true;
+
+            if (columns?.Exists(c => string.Equals(c.Name, key, StringComparison.OrdinalIgnoreCase)) == true)
+            {
+                value = ColumnValue.Null;
+                return true;
+            }
+
+            return false;
+        }
+
+        public ColumnValue this[string key] => TryGetValue(key, out ColumnValue? value) ? value : throw new KeyNotFoundException(key);
+
+        public bool ContainsKey(string key) => TryGetValue(key, out _);
+
+        public IEnumerable<string> Keys => computedName is null ? row.Keys : row.Keys.Append(computedName);
+
+        public IEnumerable<ColumnValue> Values => Keys.Select(key => this[key]);
+
+        public int Count => Keys.Count();
+
+        public IEnumerator<KeyValuePair<string, ColumnValue>> GetEnumerator() =>
+            Keys.Select(key => new KeyValuePair<string, ColumnValue>(key, this[key])).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     /// <summary>

@@ -305,6 +305,61 @@ public class TestCheckConstraintColumnChanges : SetOperationsTestBase
 
         Assert.IsNull(CheckConstraintColumnRules.WithColumnRenamed(checks, "q", "r"));
     }
+
+    /// <summary>
+    /// The edition lifecycle gives a column a hidden name, which no SQL text can hold. A plain rename to it cannot
+    /// render the condition. The rename rule of a table puts the id token of the column in the text and the hidden
+    /// name in the parsed condition, and a rename back to a name that SQL can hold takes the token out again.
+    /// </summary>
+    [Test]
+    public void RenamesFor_AHiddenName_KeepsTheTextParseable_AndTheConditionOnTheColumn()
+    {
+        TableColumnSchema val = new("c7", "val", ColumnType.Integer64, notNull: false, defaultValue: null);
+        CheckConstraintSchema check = new() { Name = "c1", Expression = "val > 0", ReferencedColumns = ["val"] };
+        check.ParsedCondition = SQLParserProcessor.ParseCondition(check.Expression);
+        TableSchema table = new() { Id = "t1", Name = "limits", Columns = [val], CheckConstraints = [check] };
+
+        Assert.Throws<CamusDBException>(() => CheckConstraintColumnRules.WithColumnRenamed(table.CheckConstraints, "val", "#moving_c7"));
+
+        List<CheckConstraintSchema>? hidden = CheckConstraintColumnRules.RenamesFor(table, val, "#moving_c7");
+
+        Assert.IsNotNull(hidden);
+        Assert.AreEqual("__camus_col_c7 > 0", hidden![0].Expression);
+        Assert.AreEqual("#moving_c7", hidden[0].ParsedCondition!.leftAst!.yytext);
+        CollectionAssert.AreEqual(new[] { "#moving_c7" }, hidden[0].ReferencedColumns);
+
+        TableColumnSchema moved = val.WithName("#moving_c7");
+        table.Columns = [moved];
+        table.CheckConstraints = hidden;
+
+        // A load of the stored text finds the hidden name again from the token.
+        Assert.AreEqual("#moving_c7", CheckConstraintColumnRules.ParseResolved(hidden[0].Expression, table).leftAst!.yytext);
+
+        List<CheckConstraintSchema>? back = CheckConstraintColumnRules.RenamesFor(table, moved, "val");
+
+        Assert.IsNotNull(back);
+        Assert.AreEqual("val > 0", back![0].Expression);
+        Assert.AreEqual("val", back[0].ParsedCondition!.leftAst!.yytext);
+    }
+
+    /// <summary>
+    /// <c>ALTER COLUMN … TYPE</c> in an edition block swaps the names of the old column and of its new column. A rename
+    /// of either column of the pair to a hidden name keeps the condition, so the condition reads the column that holds
+    /// the name after the swap.
+    /// </summary>
+    [Test]
+    public void RenamesFor_AColumnOfATypeChangePair_KeepsTheCondition()
+    {
+        TableColumnSchema old = new("c1", "amount", ColumnType.Integer64, notNull: false, defaultValue: null);
+        TableColumnSchema replacement = new("c2", "#type_cc1", ColumnType.String, notNull: false, defaultValue: null,
+            usingExpression: new ColumnUsingExpression("CAST(__camus_col_c1 AS string)", ColumnType.String, ["c1"], ColumnUsingDirection.Up, "base", "amount", replacesColumnId: "c1"));
+        CheckConstraintSchema check = new() { Name = "c1", Expression = "amount IS NOT NULL", ReferencedColumns = ["amount"] };
+        TableSchema table = new() { Id = "t1", Name = "orders", Columns = [old, replacement], CheckConstraints = [check] };
+
+        Assert.IsTrue(CheckConstraintColumnRules.IsPairColumn(table, old));
+        Assert.IsTrue(CheckConstraintColumnRules.IsPairColumn(table, replacement));
+        Assert.IsNull(CheckConstraintColumnRules.RenamesFor(table, old, "#retired_cc1"));
+    }
 }
 
 /// <summary>Every case of <see cref="TestCheckConstraintColumnChanges"/> in standalone mode.</summary>

@@ -827,7 +827,7 @@ internal sealed class StatementAuthorizer
             // A trigger changes what every write to the table does, which is the ALTER TABLE bar.
             or NodeType.CreateTrigger or NodeType.DropTrigger => Privilege.Alter,
         NodeType.ShowTables or NodeType.ShowTablesFrom or NodeType.ShowColumns or NodeType.ShowIndexes or NodeType.ShowCreateTable
-            or NodeType.ShowDatabase or NodeType.ShowOrphanTables or NodeType.ShowEditions => Privilege.Select,
+            or NodeType.ShowDatabase or NodeType.ShowOrphanTables or NodeType.ShowEditions or NodeType.ShowEdition => Privilege.Select,
         // Statistics report bounds drawn from real column values, so reading them is a read of the
         // table's data — the same bar as selecting from it, and deliberately not a superuser gate.
         NodeType.ShowStatistics => Privilege.Select,

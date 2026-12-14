@@ -426,6 +426,24 @@ public enum SchemaOp
     /// table, so it fences the open writers of the table (<c>WriteShapeDeltaRules</c>). The peer check of
     /// <c>BEGIN EDITION</c> requires each node to know this op.
     /// </summary>
-    SetColumnUsing = 52
+    SetColumnUsing = 52,
+
+    /// <summary>
+    /// Close the previous edition of an active migration to requests, because the deadline of the new edition
+    /// passed (payload: <c>SchemaEditionRefusalPayload</c>). Only the schema leader proposes it, from its own
+    /// clock; every other node applies the delta and never reads a clock. It applies only while the edition is
+    /// still active with the same deadline, so a proposal that a new deadline or a lifecycle step overtook
+    /// changes nothing. <c>SetEditionDeadline</c> takes the refusal back.
+    /// </summary>
+    RefusePreviousEdition = 53,
+
+    /// <summary>
+    /// Take old finished editions out of <c>SHOW EDITIONS</c> (payload: <c>SchemaEditionForgetPayload</c>). The
+    /// proposer picks the oldest <c>Retired</c> and <c>RolledBack</c> records past the history limit after a
+    /// completion or a rollback. Each record stays in the catalog with <c>Forgotten</c> set, so its name stays
+    /// reserved and its number is never given again. A record that is not finished is skipped, the same way on every
+    /// node.
+    /// </summary>
+    ForgetEditions = 54
 }
 

@@ -1132,3 +1132,29 @@ public sealed class SchemaEditionDeadlinePayload
     /// <summary>The absolute deadline, computed by the proposer, or zero to clear it.</summary>
     public Kommander.Time.HLCTimestamp Deadline { get; set; }
 }
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.ForgetEditions"/>: the finished editions that leave <c>SHOW EDITIONS</c>. Their
+/// records stay, with <c>Forgotten</c> set, so their names stay reserved.
+/// </summary>
+public sealed class SchemaEditionForgetPayload
+{
+    /// <summary>The numbers of the finished editions to take out of the listing.</summary>
+    public List<long> Numbers { get; set; } = [];
+}
+
+/// <summary>
+/// Payload for <see cref="SchemaOp.RefusePreviousEdition"/>. Applies only while the edition <see cref="Number"/>
+/// is active and its deadline is still <see cref="Deadline"/>: a new deadline, or a step of the completion or the
+/// rollback, makes the proposal stale, and a stale proposal is refused the same way on every node.
+/// </summary>
+public sealed class SchemaEditionRefusalPayload
+{
+    public long Number { get; set; }
+
+    /// <summary>The deadline that passed, as the proposer read it in the edition record.</summary>
+    public Kommander.Time.HLCTimestamp Deadline { get; set; }
+
+    /// <summary>The time of the proposer when it saw the deadline pass.</summary>
+    public Kommander.Time.HLCTimestamp At { get; set; }
+}

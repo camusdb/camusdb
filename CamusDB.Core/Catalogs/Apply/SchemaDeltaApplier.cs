@@ -127,6 +127,8 @@ internal static class SchemaDeltaApplier
             SchemaOp.BeginEdition => ApplyChangeSetOp(() => EditionDeltaApplier.ApplyBeginEdition(schema, SchemaDeltaApplier.DecodePayload<SchemaBeginEditionPayload>(entry))),
             SchemaOp.SetEditionState => ApplyChangeSetOp(() => EditionDeltaApplier.ApplySetEditionState(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionStatePayload>(entry))),
             SchemaOp.SetEditionDeadline => ApplyChangeSetOp(() => EditionDeltaApplier.ApplySetEditionDeadline(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionDeadlinePayload>(entry))),
+            SchemaOp.RefusePreviousEdition => ApplyChangeSetOp(() => EditionDeltaApplier.ApplyRefusePreviousEdition(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionRefusalPayload>(entry))),
+            SchemaOp.ForgetEditions => ApplyChangeSetOp(() => EditionDeltaApplier.ApplyForgetEditions(schema, SchemaDeltaApplier.DecodePayload<SchemaEditionForgetPayload>(entry))),
             _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Unknown schema operation '{entry.Op}'")
         };
 
@@ -332,7 +334,8 @@ internal static class SchemaDeltaApplier
             SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             // Edition ops touch no relation; the edition record is the proof.
-            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => EditionDeltaApplier.WasApplied(schema, entry),
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline or SchemaOp.RefusePreviousEdition
+                or SchemaOp.ForgetEditions => EditionDeltaApplier.WasApplied(schema, entry),
             _ => schema.SchemaVersion >= entry.ToVersion
 
         };

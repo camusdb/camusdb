@@ -118,6 +118,26 @@ public sealed class QueryActivityService
             static (channel, target, token) => channel.GetNodeStatsAsync(target, token),
             cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// The statements of each schema edition on this node; see <see cref="Catalogs.Editions.EditionUseRegistry"/>.
+    /// The statement entry points count into it.
+    /// </summary>
+    internal Catalogs.Editions.EditionUseRegistry EditionUse { get; } = new();
+
+    /// <summary>This node's own counts of edition use for a database. Opens no database.</summary>
+    public Catalogs.Editions.NodeEditionUse LocalEditionUse(string databaseId) => EditionUse.Snapshot(databaseId);
+
+    /// <summary>
+    /// The edition use of every member for one database: this node's first, then one entry per peer. A standalone
+    /// node gives its own entry only. A peer that does not answer gives an entry with an error, so a caller can tell
+    /// "no use" from "not known".
+    /// </summary>
+    public async Task<List<NodeAnswer<Catalogs.Editions.NodeEditionUse>>> GatherEditionUseAsync(string databaseId, CancellationToken cancellationToken)
+        => await GatherAsync(
+            () => LocalEditionUse(databaseId),
+            (channel, target, token) => channel.GetEditionUseAsync(target, databaseId, token),
+            cancellationToken).ConfigureAwait(false);
+
     /// <summary>This node's own index counters. Opens no database. See <see cref="IndexUsageRegistry.Snapshot"/>.</summary>
     public NodeIndexUsage LocalIndexUsage(string databaseId, string? tableId) => indexUsage.Snapshot(databaseId, tableId);
 

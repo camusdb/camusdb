@@ -543,7 +543,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     {
         string name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, options.MaxIdentifierLength, out string? edition);
 
-        CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, tx);
+        CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, tx, queryActivityService.EditionUse);
         return edition is null ? databaseName : name;
     }
 
@@ -755,11 +755,12 @@ public sealed class CommandExecutor : IAsyncDisposable
             () => sharedNode?.Raft.GetLocalEndpoint() ?? "");
 
         // Standalone Raft lists quorum witnesses as nodes; they serve no statements, so a standalone
-        // engine has no peers to ask.
+        // engine has no peers to ask. A node that is not in cluster mode has only those phantom witnesses,
+        // also under an executor in cluster mode.
         queryActivityService = new Diagnostics.QueryActivityService(
             queryActivity,
             activityTransport,
-            () => isClusterMode && sharedNode is not null ? PeerEndpoints(sharedNode) : [],
+            () => isClusterMode && sharedNode is { IsClusterMode: true } ? PeerEndpoints(sharedNode) : [],
             indexUsage,
             options);
 
@@ -796,7 +797,8 @@ public sealed class CommandExecutor : IAsyncDisposable
                 metadataDiscovery,
                 // Resolved per call, not captured: the host wires its probe onto this executor after
                 // construction, so reading it now would freeze the answer at "no load forever".
-                () => ForegroundLoadProbe?.Invoke() ?? 0
+                () => ForegroundLoadProbe?.Invoke() ?? 0,
+                OpenDatabases
             );
 
         databaseLifecycle = new DatabaseLifecycleService(
@@ -885,7 +887,8 @@ public sealed class CommandExecutor : IAsyncDisposable
         );
         rowCommands = new Controllers.DML.RowCommandService(
             executorContext, rowInserter, rowUpdater, rowDeleter, queryExecutor, sequenceBinder);
-        EditionLifecycle = new Controllers.DDL.EditionLifecycleService(executorContext, catalogs, schemaDdl, sequenceDdl, sqlParserCache);
+        queryActivityService.EditionUse.AttachLogger(logger);
+        EditionLifecycle = new Controllers.DDL.EditionLifecycleService(executorContext, catalogs, schemaDdl, sequenceDdl, sqlParserCache, queryActivityService, BuildViewSourceAsync);
         serverLevelDispatcher = new Controllers.ServerLevelStatementDispatcher(
             executorContext, sqlExecutor, databaseLifecycle, schemaDdl, userAdmin, clusterSettings,
             queryActivityService, statementAuthorizer, EditionLifecycle);
@@ -1237,6 +1240,24 @@ public sealed class CommandExecutor : IAsyncDisposable
         => backgroundSchedulers is null ? Task.FromResult(0) : backgroundSchedulers.RunOrphanReclaimAsync();
 
     /// <summary>
+    /// Forces one check of the edition deadlines (<see cref="Controllers.DDL.EditionDeadlineWatcher"/>) and returns
+    /// the number of previous editions it closed. <paramref name="now"/> replaces the clock of each database. For
+    /// tests.
+    /// </summary>
+    internal Task<int> RunEditionDeadlinePassAsync(Kommander.Time.HLCTimestamp? now = null, CancellationToken ct = default)
+        => backgroundSchedulers is null ? Task.FromResult(0) : backgroundSchedulers.RunEditionDeadlinePassAsync(now, ct);
+
+    /// <summary>The databases whose load ended on this engine. A load that has not ended or that failed is left out.</summary>
+    private IEnumerable<DatabaseDescriptor> OpenDatabases()
+    {
+        foreach (Nito.AsyncEx.AsyncLazy<DatabaseDescriptor> lazy in databaseDescriptors.Descriptors.Values)
+        {
+            if (lazy.IsStarted && lazy.Task.IsCompletedSuccessfully)
+                yield return lazy.Task.Result;
+        }
+    }
+
+    /// <summary>
     /// Clears this node's crash remnants: stale drop-intent markers, interrupted <c>DROP DATABASE</c>
     /// keyspace purges, and orphan branch metadata namespaces. Runs on startup ahead of the reclaimer;
     /// reachable here because tests invoke the production scrub path directly rather than
@@ -1404,11 +1425,11 @@ public sealed class CommandExecutor : IAsyncDisposable
             Diagnostics.QueryActivityEntry? activity = queryActivity.Begin(ticket, cancellable: false, executing: true);
 
             if (activity is null)
-                return await ExecuteNonSQLQueryTimed(ticket, activity: null).ConfigureAwait(false);
+                return WithEditionNotice(await ExecuteNonSQLQueryTimed(ticket, activity: null).ConfigureAwait(false));
 
             try
             {
-                return await ExecuteNonSQLQueryTimed(ticket, activity).ConfigureAwait(false);
+                return WithEditionNotice(await ExecuteNonSQLQueryTimed(ticket, activity).ConfigureAwait(false));
             }
             finally
             {
@@ -1420,6 +1441,21 @@ public sealed class CommandExecutor : IAsyncDisposable
             if (ownsDeadline)
                 deadline!.End();
         }
+    }
+
+    /// <summary>
+    /// Adds to the warning of <paramref name="result"/> the deadline note of the edition selection of this statement
+    /// (<see cref="CamusDB.Core.Catalogs.Editions.EditionSelection.DeadlineNoticeText"/>): a client that still uses the
+    /// previous edition learns when that edition stops taking requests. The selection was entered in the frame of
+    /// <see cref="ExecuteNonSQLQuery"/>, so it is still the current one here.
+    /// </summary>
+    private static ExecuteNonSQLResult WithEditionNotice(ExecuteNonSQLResult result)
+    {
+        if (CamusDB.Core.Catalogs.Editions.EditionScope.Current?.DeadlineNoticeText is not { } notice)
+            return result;
+
+        string warning = result.Warning is null ? notice : result.Warning + "; " + notice;
+        return new ExecuteNonSQLResult(result.Database, result.Table, result.ModifiedRows, warning, result.ReturningColumns, result.ReturningRows);
     }
 
     private async Task<ExecuteNonSQLResult> ExecuteNonSQLQueryTimed(ExecuteSQLTicket ticket, Diagnostics.QueryActivityEntry? activity)

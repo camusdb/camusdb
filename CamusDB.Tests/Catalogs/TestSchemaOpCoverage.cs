@@ -236,7 +236,8 @@ public sealed class TestSchemaOpCoverage
             // Answered from the record of the extension, the function or the procedure.
             SchemaOp.SetExtensionPublicExecute, SchemaOp.SetFunctionPublicExecute, SchemaOp.SetProcedurePublicExecute,
             // Answered from the edition records, by number, state and deadline.
-            SchemaOp.BeginEdition, SchemaOp.SetEditionState, SchemaOp.SetEditionDeadline
+            SchemaOp.BeginEdition, SchemaOp.SetEditionState, SchemaOp.SetEditionDeadline, SchemaOp.RefusePreviousEdition,
+            SchemaOp.ForgetEditions
         ];
 
         // A structurally checked op answers "not applied" against an empty schema even when the

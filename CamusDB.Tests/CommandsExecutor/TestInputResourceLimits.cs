@@ -412,6 +412,9 @@ internal sealed class TestInputResourceLimits : BaseTest
 
         public Task<NodeStats> GetNodeStatsAsync(string target, CancellationToken ct)
             => throw new NotSupportedException();
+
+        public Task<CamusDB.Core.Catalogs.Editions.NodeEditionUse> GetEditionUseAsync(string target, string databaseId, CancellationToken ct)
+            => throw new NotSupportedException();
     }
 
     /// <summary>

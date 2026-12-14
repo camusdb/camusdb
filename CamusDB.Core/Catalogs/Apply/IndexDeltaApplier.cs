@@ -149,19 +149,7 @@ internal static class IndexDeltaApplier
 
         tableSchema.ReplaceIndexes(
             ix => string.Equals(ix.Name, payload.ElementName, StringComparison.OrdinalIgnoreCase),
-            old => new TableIndexSchema(
-                id: old.Id,
-                name: payload.NewName,
-                columnIds: old.ColumnIds,
-                type: old.Type,
-                state: old.State,
-                startOffset: old.StartOffset,
-                columnDirections: old.ColumnDirections,
-                includeColumnIds: old.IncludeColumnIds,
-                comment: old.Comment,
-                ownerConstraintId: old.OwnerConstraintId,
-                keyExpressions: old.KeyExpressions
-            ));
+            old => old.WithName(payload.NewName));
 
         // TableSchema.Version is intentionally NOT bumped: indexes are not part of row encoding.
         return tableSchema;

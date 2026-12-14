@@ -34,6 +34,9 @@ public static class ClusterActivityWire
     /// <summary>The path of the peer endpoint that reads its disk, CPU and memory.</summary>
     public const string NodeStatsPath = "/internal/activity/node-stats";
 
+    /// <summary>The counts of schema edition use of one database on the target node.</summary>
+    public const string EditionUsePath = "/internal/activity/edition-use";
+
     /// <summary>The body of a list request: who asks, so the peer can filter its rows.</summary>
     public sealed record ListRequest(ActivityViewer Viewer);
 
@@ -66,4 +69,7 @@ public static class ClusterActivityWire
     /// read node stats, which <see cref="ActivityViewer"/> cannot express because it has no privileges.
     /// </summary>
     public sealed record NodeStatsRequest;
+
+    /// <summary>The body of <see cref="EditionUsePath"/>.</summary>
+    public sealed record EditionUseRequest(string DatabaseId);
 }

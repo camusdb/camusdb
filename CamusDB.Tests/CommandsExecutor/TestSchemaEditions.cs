@@ -43,8 +43,10 @@ internal abstract partial class SchemaEditionScenarios : SharedNodeBaseTest
 {
     protected abstract bool ClusterMode { get; }
 
+    // These scenarios complete editions right after they use the previous edition. The guard on that
+    // (EditionRecentUseMs) has its own tests, which build an engine with it on.
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) =>
-        defaults with { TransactionalDdlEnabled = true, CoordinatorJobSweepIntervalMs = 0 };
+        defaults with { TransactionalDdlEnabled = true, CoordinatorJobSweepIntervalMs = 0, EditionRecentUseMs = 0 };
 
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)
     {
@@ -1078,8 +1080,9 @@ internal abstract partial class SchemaEditionScenarios : SharedNodeBaseTest
 [NonParallelizable]
 internal sealed class TestSchemaEditionsConcurrency : BaseTest
 {
+    // The completion here races other statements; the recent-use guard is tested in SchemaEditionScenarios.
     protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults) =>
-        defaults with { TransactionalDdlEnabled = true, CoordinatorJobSweepIntervalMs = 0 };
+        defaults with { TransactionalDdlEnabled = true, CoordinatorJobSweepIntervalMs = 0, EditionRecentUseMs = 0 };
 
     private async Task<(DatabaseDescriptor Database, CommandExecutor Executor)> CreateSeededAsync()
     {

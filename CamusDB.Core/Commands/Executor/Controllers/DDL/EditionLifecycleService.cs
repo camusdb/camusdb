@@ -13,6 +13,7 @@ using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.SQLParser;
 using CamusDB.Core.Transactions;
@@ -57,14 +58,27 @@ internal sealed class EditionLifecycleService
 
     private readonly SqlParserCache sqlParserCache;
 
+    private readonly Diagnostics.QueryActivityService activity;
+
+    // Builds the row source of a view body without reading a row, as CREATE VIEW does, to get its output columns.
+    private readonly Func<DatabaseDescriptor, NodeAst, ExecuteSQLTicket, Task<SelectRowSource>> viewSource;
+
     internal EditionLifecycleService(
-        ExecutorContext context, CatalogsManager catalogs, SchemaDdlService schemaDdl, SequenceDdlService sequenceDdl, SqlParserCache sqlParserCache)
+        ExecutorContext context,
+        CatalogsManager catalogs,
+        SchemaDdlService schemaDdl,
+        SequenceDdlService sequenceDdl,
+        SqlParserCache sqlParserCache,
+        Diagnostics.QueryActivityService activity,
+        Func<DatabaseDescriptor, NodeAst, ExecuteSQLTicket, Task<SelectRowSource>> viewSource)
     {
         this.context = context;
         this.catalogs = catalogs;
         this.schemaDdl = schemaDdl;
         this.sequenceDdl = sequenceDdl;
         this.sqlParserCache = sqlParserCache;
+        this.activity = activity;
+        this.viewSource = viewSource;
     }
 
     /// <summary>
@@ -125,7 +139,7 @@ internal sealed class EditionLifecycleService
                 Name = name,
                 ParentNumber = editions.Current.Number,
                 CreatedAt = now,
-                Deadline = deadline is { } span ? now + span : HLCTimestamp.Zero,
+                Deadline = deadline is { } span && span != EditionStatementOptions.NoDeadline ? now + span : HLCTimestamp.Zero,
             }),
         };
 
@@ -362,15 +376,18 @@ internal sealed class EditionLifecycleService
     /// The completion drops the old column, and the rollback drops the new one, as for an ADD COLUMN and a DROP
     /// COLUMN of the block.
     ///
-    /// <para>The completion drops the old column with an ordinary drop, so the refusals of a drop apply now
-    /// (<see cref="TableColumnDropper.Validate"/>): a column of an index, of a foreign key, of a CHECK or of a view,
-    /// and a column that another <c>USING</c> expression reads. This release also refuses a primary key column, an
-    /// identity column, a column with a sequence or a function default, the row-level TTL column, a storage setting
-    /// that the new type cannot hold, a column that the block added, and a table that the block created. A constant
-    /// default is kept when it converts to the new type. The new column comes last in the column order of the new
-    /// edition.</para>
+    /// <para>The completion drops the old column, so each dependent of the old column must move to the new one
+    /// (<see cref="EditionColumnDependents"/>). An ordered index gets a copy over the new column, built before the
+    /// renames; the copy takes the name of the index in the new edition, and the index keeps its name in the previous
+    /// edition. A CHECK reads the column of each edition by name. A view whose body names the column by id reads the
+    /// new column in the new edition. Every other dependent refuses the statement: a primary key, a GIN index, an index
+    /// of a constraint, a foreign key, a materialized view, a trigger, the row-level TTL setting and another
+    /// <c>USING</c> expression. This release also refuses an identity column, a column with a sequence or a function
+    /// default, a storage setting that the new type cannot hold, a column that the block added, and a table that the
+    /// block created. A constant default is kept when it converts to the new type. The new column comes last in the
+    /// column order of the new edition.</para>
     /// </summary>
-    internal async Task<bool> AlterColumnTypeInBlockAsync(DatabaseDescriptor database, AlterColumnTypeTicket ticket)
+    internal async Task<bool> AlterColumnTypeInBlockAsync(DatabaseDescriptor database, AlterColumnTypeTicket ticket, ExecuteSQLTicket sqlTicket)
     {
         Schema schema = database.Schema;
 
@@ -385,6 +402,11 @@ internal sealed class EditionLifecycleService
         IReadOnlySet<string>? introducedColumns = editions.IntroducedColumns(table.Id);
 
         TableDescriptor descriptor = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
+
+        // The new column is added and filled on the shared table, which does not have an earlier change of the table
+        // in this block. The staged add refuses that case too; this check names the statement that the user wrote.
+        if (TransactionSchemaScope.OverlayFor(database) is { } overlay)
+            Catalogs.Transactional.TransactionalDdlRules.RequireStageableSharedTable(overlay, descriptor, ticket.Statement);
 
         TableColumnSchema old = descriptor.Schema.Columns?.Find(c =>
                 SchemaElementStateRules.IsReadable(c) && string.Equals(c.Name, ticket.ColumnName, StringComparison.OrdinalIgnoreCase))
@@ -403,7 +425,13 @@ internal sealed class EditionLifecycleService
                 DownSql = ticket.DownSql ?? QuotedColumn(old.Name),
             };
 
-        RequireTypeChangeAllowed(database, descriptor, old, ticket, introducedColumns);
+        List<TableIndexSchema> copied = RequireTypeChangeAllowed(database, descriptor, old, ticket, introducedColumns);
+        RequireRoomForIndexCopies(database, descriptor, ticket, copied.Count);
+
+        // Before any work: this rule reads only the stored view bodies. The bind of each view needs the new column and
+        // runs after the renames (RequireViewsReadNewTypeAsync).
+        if (old.Type != ticket.Type || old.ArrayElementType != ticket.ArrayElementType)
+            RequirePlainReadsOfNewType(database.Schema, ticket, old);
 
         ColumnValue? newDefault = ConvertDefault(ticket, old);
         bool notNull = old.NotNull || ticket.SetNotNull;
@@ -457,10 +485,17 @@ internal sealed class EditionLifecycleService
 
         // The down expression is checked before the add and its fill: the new column has no id yet, so a
         // placeholder stands for it. The expression is bound again to the real id after the add.
+        IndexExpressionColumn placeholder = new(EditionNames.HiddenPlaceholderId, old.Name, ticket.Type, ticket.ArrayElementType, true);
+
         IndexExpressionBinder.PrepareColumnUsing(
             descriptor.Name, downTarget, downSql,
-            NewEditionColumns(descriptor.Schema, old, new IndexExpressionColumn(EditionNames.HiddenPlaceholderId, old.Name, ticket.Type, ticket.ArrayElementType, true)),
+            NewEditionColumns(descriptor.Schema, old, placeholder),
             static _ => null, ColumnUsingDirection.Down, newEdition);
+
+        // Each index copy is checked against the new type before any work, with the placeholder for the new column.
+        foreach (TableIndexSchema index in copied)
+            WithCopyRefusal(ticket, old, index, () => EditionColumnDependents.CopyOf(
+                descriptor.Schema, index, old, placeholder, NewEditionColumns(descriptor.Schema, old, placeholder)));
 
         await schemaDdl.AlterColumnWithSequencesAsync(
             database, descriptor, new AlterTableTicket(database.Name, table.Name!, AlterTableOperation.AddColumn, replacement)).ConfigureAwait(false);
@@ -477,6 +512,19 @@ internal sealed class EditionLifecycleService
             NewEditionColumns(afterAdd.Schema, old, IndexExpressionColumn.From(added) with { Name = old.Name }),
             static _ => null, ColumnUsingDirection.Down, newEdition);
 
+        // The copies read the values of the new column, so they are built after its fill. A write of either edition
+        // computes the new column and keeps each copy up to date while it is built.
+        IndexExpressionColumn replacementColumn = IndexExpressionColumn.From(added) with { Name = old.Name, IsPublic = true };
+
+        foreach (TableIndexSchema index in copied)
+            await WithCopyRefusalAsync(ticket, old, index, () => schemaDdl.StageIndexCopyAsync(database, table.Name!, shared =>
+            {
+                TableIndexSchema current = shared.Schema.Indexes?.Find(i => string.Equals(i.Id, index.Id, StringComparison.Ordinal))
+                    ?? throw new CamusDBException(CamusDBErrorCodes.ConcurrentSchemaChange, $"Index '{index.Name}' of table '{table.Name}' is gone");
+
+                return EditionColumnDependents.CopyOf(shared.Schema, current, old, replacementColumn, NewEditionColumns(shared.Schema, old, replacementColumn));
+            }, ticket.Statement)).ConfigureAwait(false);
+
         AlterColumnTicket hide = new(
             database.Name, table.Name!, new ColumnInfo(old.Name, old.Type), AlterTableOperation.RenameColumn,
             EditionNames.RetiredColumnName(old.Id));
@@ -484,25 +532,276 @@ internal sealed class EditionLifecycleService
         AlterColumnTicket takeName = new(
             database.Name, table.Name!, new ColumnInfo(replacementName, ticket.Type), AlterTableOperation.RenameColumn, old.Name);
 
-        // The down expression and the two renames are deltas of the change set of the block, which publishes them
-        // together with the new column.
+        // The down expression and the renames are deltas of the change set of the block, which publishes them together
+        // with the new column and the index copies. Each copy takes the name of the index it replaces, which takes a
+        // hidden name; the previous edition gives the names back (EditionView).
         await schemaDdl.ExecuteDdlInTransaction(database,
             async tx =>
             {
                 await catalogs.ReplicateSetColumnUsingAsync(database, table.Name!, old.Id, down).ConfigureAwait(false);
                 await catalogs.AlterTable(database, hide, tx).ConfigureAwait(false);
-                return await catalogs.AlterTable(database, takeName, tx).ConfigureAwait(false);
+                TableSchema renamed = await catalogs.AlterTable(database, takeName, tx).ConfigureAwait(false);
+
+                foreach (TableIndexSchema index in copied)
+                {
+                    await catalogs.RenameIndexInTableAsync(database, new AlterIndexTicket(
+                        database.Name, table.Name!, index.Name, [], AlterIndexOperation.RenameIndex,
+                        newName: EditionNames.RetiredIndexName(index.Id!)), tx).ConfigureAwait(false);
+
+                    await catalogs.RenameIndexInTableAsync(database, new AlterIndexTicket(
+                        database.Name, table.Name!, EditionNames.ReplacementIndexName(index.Id!), [], AlterIndexOperation.RenameIndex,
+                        newName: index.Name), tx).ConfigureAwait(false);
+
+                    // The build of a copy carries no comment.
+                    if (index.Comment is not null)
+                        await catalogs.ReplicateSetCommentAsync(database, table.Name!, CommentTarget.Index, index.Name, index.Comment).ConfigureAwait(false);
+                }
+
+                return renamed;
             },
             tableNames: [table.Name!]).ConfigureAwait(false);
+
+        // After the renames, so a body that reads the old column binds to the new column, as a request of the new
+        // edition does. A refusal fails the statement, and the rollback of the block removes the column and the copies.
+        await RequireViewsReadNewTypeAsync(database, ticket, sqlTicket, old).ConfigureAwait(false);
 
         return true;
     }
 
     /// <summary>
-    /// The refusals of <see cref="AlterColumnTypeInBlockAsync"/> that do not depend on the expressions. A refusal of
-    /// the drop check keeps its code and gets a prefix that says why a type change drops a column.
+    /// The views and materialized views that read column <paramref name="columnId"/>: each one whose body reads it, and
+    /// each one that reads such a view, at any depth. Each name once, with whether it is materialized.
     /// </summary>
-    private static void RequireTypeChangeAllowed(
+    private static List<(string Name, bool Materialized)> ViewsReading(Schema schema, string columnId)
+    {
+        List<(string Name, bool Materialized)> found = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string direct in ViewDependencyGraph.DependentsOfColumn(schema, columnId))
+        {
+            Add(direct);
+
+            string? id = schema.Views.TryGetValue(direct, out ViewSchema? view) ? view.Id
+                : schema.Tables.TryGetValue(direct, out TableSchema? relation) ? relation.Id
+                : null;
+
+            if (id is null)
+                continue;
+
+            foreach (string dependent in ViewDependencyGraph.TransitiveDependentsOfView(schema, id))
+                Add(dependent);
+        }
+
+        return found;
+
+        void Add(string name)
+        {
+            if (!seen.Add(name))
+                return;
+
+            bool materialized = schema.Tables.TryGetValue(name, out TableSchema? table) && table.IsMaterializedView;
+            if (materialized || schema.Views.ContainsKey(name))
+                found.Add((name, materialized));
+        }
+    }
+
+    private static ViewDefinition? DefinitionOf(Schema schema, string name, bool materialized) =>
+        materialized
+            ? schema.Tables.TryGetValue(name, out TableSchema? table) ? table.ViewDefinition : null
+            : schema.Views.TryGetValue(name, out ViewSchema? view) ? view.Definition : null;
+
+    /// <summary>
+    /// The output columns of the stored body of view <paramref name="viewName"/>, bound in <paramref name="schema"/> as a
+    /// query that reads the view binds it. No row is read. A body that does not bind throws the error of the bind.
+    /// </summary>
+    private async Task<IReadOnlyList<DerivedColumnSchema>> BindViewAsync(
+        DatabaseDescriptor database, Schema schema, string viewName, ViewDefinition definition, ExecuteSQLTicket ticket)
+    {
+        NodeAst body = SQLParserProcessor.Parse(definition.Sql);
+
+        if (StoredBodyBinder.MayContainReferences(definition.Sql))
+            body = StoredBodyBinder.ResolveStoredForm(schema, body, viewName);
+
+        await using SelectRowSource source = await viewSource(database, body, ticket).ConfigureAwait(false);
+        return [.. source.Columns];
+    }
+
+    /// <summary>
+    /// Refuses the type change when a view that reads the old column, directly or through other views, cannot read
+    /// the new type:
+    /// <list type="bullet">
+    /// <item>When the column type changes, a view can read the column only as an output column with no change, and a
+    /// view that reads that output column can read it only in the same way (<see cref="RequirePlainReadsOfNewType"/>,
+    /// which the statement runs before its add).
+    /// The binder checks an operator, a comparison and a CASE or COALESCE against the column types when it binds, but a
+    /// function call and any expression over a column of another view only when it reads a row, so a bind alone does
+    /// not find every expression that fails with the new type.</item>
+    /// <item>A materialized view that reads such an output column is refused: its stored rows keep the old type, so its
+    /// next refresh would fail. A materialized view that reads only other columns of the view passes.</item>
+    /// <item>Each view that reads the column, directly or through other views, must bind with the new type.</item>
+    /// </list>
+    /// The new declared types of the views are set at the completion (<see cref="MoveViewsToNewColumnsAsync"/>).
+    /// </summary>
+    private async Task RequireViewsReadNewTypeAsync(DatabaseDescriptor database, AlterColumnTypeTicket ticket, ExecuteSQLTicket sqlTicket, TableColumnSchema old)
+    {
+        Schema schema = database.Schema;
+
+        foreach ((string name, bool materialized) in ViewsReading(schema, old.Id))
+        {
+            if (DefinitionOf(schema, name, materialized) is not { } definition)
+                continue;
+
+            string kind = materialized ? "materialized view" : "view";
+            IReadOnlyList<DerivedColumnSchema> bound;
+
+            try
+            {
+                bound = await BindViewAsync(database, schema, name, definition, sqlTicket).ConfigureAwait(false);
+            }
+            catch (CamusDBException e)
+            {
+                throw DependentRefused(ticket, $"{kind} '{name}' does not read the new type: {e.Message}. Drop or replace the {kind} first");
+            }
+
+            if (!materialized)
+                continue;
+
+            List<ViewColumnSchema> declared = definition.Columns ?? [];
+            for (int i = 0; i < Math.Min(declared.Count, bound.Count); i++)
+            {
+                if (declared[i].Type != bound[i].Type)
+                    throw DependentRefused(ticket,
+                        $"materialized view '{name}' stores column '{declared[i].Name}' as {declared[i].Type}, and the new edition gives it "
+                        + $"type {bound[i].Type}. Drop the materialized view first");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Follows the value of the old column through the views: from each view whose body reads the column, to each view
+    /// or materialized view that reads an output column that returns it. A view that reads the value in any place other
+    /// than an output column with no change, and a materialized view that reads it at all, refuses the statement. The
+    /// match of an output column in a reading view is by name (<see cref="EditionColumnDependents.ViewUses"/>), so it
+    /// can refuse a view that reads another column with the same name, and it never passes a view that reads the value.
+    /// </summary>
+    private static void RequirePlainReadsOfNewType(Schema schema, AlterColumnTypeTicket ticket, TableColumnSchema old)
+    {
+        string token = StoredColumnRef.Format(old.Id);
+        string change = $"its type changes from {old.Type} to {ticket.Type}";
+
+        Queue<(string Name, string What, Func<string, bool> Matches)> pending = new();
+        foreach (string direct in ViewDependencyGraph.DependentsOfColumn(schema, old.Id))
+            pending.Enqueue((direct, $"column '{ticket.TableName}.{ticket.ColumnName}'", name => string.Equals(name, token, StringComparison.OrdinalIgnoreCase)));
+
+        // The view graph has no cycle (ViewDependencyGraph.RequireAcyclic), so the walk ends.
+        while (pending.TryDequeue(out (string Name, string What, Func<string, bool> Matches) item))
+        {
+            bool materialized = schema.Tables.TryGetValue(item.Name, out TableSchema? relation) && relation.IsMaterializedView;
+            if (DefinitionOf(schema, item.Name, materialized) is not { } definition)
+                continue;
+
+            (List<int> plain, bool otherUse) = EditionColumnDependents.ViewUses(definition.Sql, item.Matches);
+            if (plain.Count == 0 && !otherUse)
+                continue;
+
+            if (materialized)
+                throw DependentRefused(ticket, $"materialized view '{item.Name}' reads {item.What}, and {change}; its stored rows keep the old type. " +
+                    "Drop the materialized view first");
+
+            if (otherUse)
+                throw DependentRefused(ticket, $"view '{item.Name}' computes with {item.What}, and {change}; a view can read a value whose type " +
+                    "changes only as an output column. Drop or replace the view first");
+
+            HashSet<string> outputs = new(StringComparer.OrdinalIgnoreCase);
+            foreach (int position in plain)
+            {
+                if (definition.Columns is { } columns && position < columns.Count)
+                    outputs.Add(columns[position].Name);
+            }
+
+            string? id = relation?.Id ?? (schema.Views.TryGetValue(item.Name, out ViewSchema? view) ? view.Id : null);
+            if (outputs.Count == 0 || id is null)
+                continue;
+
+            string what = string.Join(", ", outputs.Select(output => $"column '{item.Name}.{output}'"));
+            foreach (string dependent in ViewDependencyGraph.DirectDependentsOfView(schema, id)
+                         .Concat(ViewDependencyGraph.DirectDependentsOfTable(schema, id))
+                         .Distinct(StringComparer.OrdinalIgnoreCase))
+                pending.Enqueue((dependent, what, outputs.Contains));
+        }
+    }
+
+    /// <summary>
+    /// Refuses the type change with <see cref="CamusDBErrorCodes.SchemaLimitExceeded"/> when its index copies take the
+    /// table past <see cref="CamusDBOptions.MaxIndexesPerTable"/>. Until the completion the table holds each old index
+    /// and its copy, and each write maintains both, so the copies count as a <c>CREATE INDEX</c> does.
+    /// </summary>
+    private static void RequireRoomForIndexCopies(DatabaseDescriptor database, TableDescriptor table, AlterColumnTypeTicket ticket, int copies)
+    {
+        int max = database.Options.MaxIndexesPerTable;
+        if (max <= 0 || copies == 0)
+            return;
+
+        int count = 0;
+        foreach (string key in table.AllIndexes.Keys)
+        {
+            if (!key.StartsWith('~'))
+                count++;
+        }
+
+        if (count + copies > max)
+            throw new CamusDBException(
+                CamusDBErrorCodes.SchemaLimitExceeded,
+                $"{ticket.Statement} cannot change column '{ticket.TableName}.{ticket.ColumnName}' in an edition block: it copies {copies} " +
+                $"index(es) onto the new column, and table '{table.Name}' would have {count + copies} indexes, above the maximum of {max} " +
+                "indexes per table. The old indexes go at the completion of the edition. Drop an index first");
+    }
+
+    private static CamusDBException DependentRefused(AlterColumnTypeTicket ticket, string reason) => new(
+        CamusDBErrorCodes.DependentObjectsExist,
+        $"{ticket.Statement} cannot change column '{ticket.TableName}.{ticket.ColumnName}' in an edition block: {reason}. " +
+        "The statement adds a new column, and the completion of the edition drops the old one");
+
+    /// <summary>
+    /// Runs <paramref name="check"/>, and gives a refusal a prefix that names the index whose copy it refused. The code
+    /// of the refusal is kept.
+    /// </summary>
+    private static void WithCopyRefusal(AlterColumnTypeTicket ticket, TableColumnSchema old, TableIndexSchema index, Func<IndexBuildInfo> check)
+    {
+        try
+        {
+            check();
+        }
+        catch (CamusDBException e)
+        {
+            throw CopyRefused(ticket, old, index, e);
+        }
+    }
+
+    private static async Task WithCopyRefusalAsync(AlterColumnTypeTicket ticket, TableColumnSchema old, TableIndexSchema index, Func<Task> build)
+    {
+        try
+        {
+            await build().ConfigureAwait(false);
+        }
+        catch (CamusDBException e)
+        {
+            throw CopyRefused(ticket, old, index, e);
+        }
+    }
+
+    private static CamusDBException CopyRefused(AlterColumnTypeTicket ticket, TableColumnSchema old, TableIndexSchema index, CamusDBException e) => new(
+        e.Code,
+        $"{ticket.Statement} on column '{old.Name}' builds a copy of index '{index.Name}' over the new column, and the copy failed: {e.Message}",
+        e);
+
+    /// <summary>
+    /// The refusals of <see cref="AlterColumnTypeInBlockAsync"/> that do not depend on the expressions, and the
+    /// indexes that get a copy over the new column. A dependent of the old column that cannot move to the new column
+    /// refuses the statement (<see cref="EditionColumnDependents"/>), with a reason that says why a type change moves
+    /// it.
+    /// </summary>
+    private static List<TableIndexSchema> RequireTypeChangeAllowed(
         DatabaseDescriptor database, TableDescriptor table, TableColumnSchema old, AlterColumnTypeTicket ticket, IReadOnlySet<string>? introducedColumns)
     {
         if (introducedColumns?.Contains(old.Id) == true)
@@ -536,18 +835,37 @@ internal sealed class EditionLifecycleService
         if (old.Storage is not null && !TableColumnSchema.SupportsStorageStrategy(ticket.Type))
             throw TypeChangeRefused(ticket, $"the column has the storage setting {old.Storage}, and a column of type {ticket.Type} cannot hold it");
 
-        try
+        // The columns that the block added or changed already. A dependent that also reads one of them is refused: its
+        // copy would read the new column of one change and the old column of another.
+        HashSet<string> changed = new(StringComparer.Ordinal);
+        if (introducedColumns is not null)
+            changed.UnionWith(introducedColumns);
+        foreach (TableColumnSchema column in table.Schema.Columns ?? [])
         {
-            TableColumnDropper.Validate(database, table, new AlterColumnTicket(
-                database.Name, table.Name, new ColumnInfo(old.Name, old.Type), AlterTableOperation.DropColumn));
+            if (column.UsingExpression is not null)
+                changed.Add(column.Id);
+        }
 
-            ViewDependencyMaintainer.RequireNoDependentViewsOnColumn(database.Schema, table.Name, old.Name, old.Id, renaming: false);
-        }
-        catch (CamusDBException e)
+        List<TableIndexSchema> copied = [];
+
+        foreach (ColumnDependent dependent in EditionColumnDependents.List(
+            database.Schema, table.Schema, old, new ExpressionType(ticket.Type, ticket.ArrayElementType ?? ColumnType.Null), changed))
         {
-            throw new CamusDBException(e.Code,
-                $"{ticket.Statement} on column '{old.Name}' adds a new column, and the completion of the edition drops the old one. {e.Message}");
+            if (dependent.Rule == ColumnDependentRule.Refuse)
+                throw new CamusDBException(
+                    dependent.Kind is ColumnDependentKind.Check or ColumnDependentKind.ForeignKey or ColumnDependentKind.View
+                        or ColumnDependentKind.MaterializedView or ColumnDependentKind.Trigger
+                        ? CamusDBErrorCodes.DependentObjectsExist
+                        : CamusDBErrorCodes.InvalidInput,
+                    $"{ticket.Statement} cannot change column '{ticket.TableName}.{ticket.ColumnName}' in an edition block: {dependent.Reason}. " +
+                    "The statement adds a new column, and the completion of the edition drops the old one");
+
+            if (dependent.Rule == ColumnDependentRule.CopyOnNewColumn
+                && table.Schema.Indexes?.Find(i => string.Equals(i.Name, dependent.Name, StringComparison.OrdinalIgnoreCase)) is { } index)
+                copied.Add(index);
         }
+
+        return copied;
     }
 
     /// <summary>
@@ -821,6 +1139,13 @@ internal sealed class EditionLifecycleService
     /// </list>
     /// A run that finds the edition in <see cref="EditionState.Completing"/> continues at step 2; a run that finds
     /// it complete does nothing. A step that fails records its error in the edition and fails the statement.
+    ///
+    /// <para>A statement without <c>FORCE</c> is refused while the previous edition had recent use
+    /// (<see cref="RequireNoRecentPreviousUseAsync"/>). The check runs before step 1, and again after every live node
+    /// applied step 1, which closes the previous edition to new requests: a request that the previous edition took
+    /// between the first check and step 1 then counts too. When the second check refuses, the edition goes back to
+    /// <see cref="EditionState.Active"/> and the previous edition takes requests again
+    /// (<see cref="RequireNoUseBeforeCloseAsync"/>). A run that continues at step 2 does not check it again.</para>
     /// </summary>
     internal async Task CompleteAsync(ExecuteSQLTicket ticket, NodeAst ast)
     {
@@ -837,6 +1162,10 @@ internal sealed class EditionLifecycleService
         switch (record.State)
         {
             case EditionState.Active:
+                bool force = string.Equals(ast.yytext, "force", StringComparison.Ordinal);
+                if (!force)
+                    await RequireNoRecentPreviousUseAsync(database, record, ticket.CancellationToken).ConfigureAwait(false);
+
                 await StepAsync(database, "complete:start", new SchemaEditionStatePayload
                 {
                     Number = record.Number,
@@ -844,6 +1173,9 @@ internal sealed class EditionLifecycleService
                     State = EditionState.Completing,
                     ParentState = EditionState.Retired,
                 }).ConfigureAwait(false);
+
+                if (!force)
+                    await RequireNoUseBeforeCloseAsync(database, record).ConfigureAwait(false);
                 break;
 
             case EditionState.Completing:
@@ -866,9 +1198,17 @@ internal sealed class EditionLifecycleService
             await PendingUsingOutcome.DeleteSealsAsync(database).ConfigureAwait(false);
             await DropRetiredRelationsAsync(database).ConfigureAwait(false);
 
+            // Before the expressions go: the pairs of a type change are found by the UP expressions.
+            await MoveViewsToNewColumnsAsync(database, ticket.Principal).ConfigureAwait(false);
+
             // The previous edition takes no more requests, so no write computes a column that the new edition
             // reads. A hidden column keeps its expression until its drop: the new edition still writes it.
             await ClearColumnExpressionsAsync(database, static (_, column) => !EditionNames.IsRetiredColumnName(column.Name)).ConfigureAwait(false);
+
+            // Before the column drops: a drop refuses a column that an index reads.
+            if (database.SharedSchema.Editions?.Find(record.Number)?.Migration is { } migration)
+                await DropRetiredIndexesAsync(database, migration).ConfigureAwait(false);
+
             await DropColumnsAsync(database, static (_, column) => EditionNames.IsRetiredColumnName(column.Name), dropped: null).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
@@ -879,6 +1219,97 @@ internal sealed class EditionLifecycleService
             State = EditionState.Current,
             ClearsMigration = true,
         }).ConfigureAwait(false);
+
+        await ForgetOldEditionsAsync(database).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The second use check of a completion, after the step to <see cref="EditionState.Completing"/>. The publish of
+    /// that step waits until every live node applied it, so no node admits a new request for the previous edition, and
+    /// each request that a node took before is counted. A refusal moves the edition back to
+    /// <see cref="EditionState.Active"/> and the previous edition back to <see cref="EditionState.Current"/>, so the
+    /// previous edition takes requests again; between the two steps its requests get an error. When the step back
+    /// fails, the edition stays <see cref="EditionState.Completing"/>, and the next run of the completion finishes it.
+    /// The check does not take the cancel of the statement: a cancel here would leave the edition half closed.
+    /// </summary>
+    private async Task RequireNoUseBeforeCloseAsync(DatabaseDescriptor database, EditionRecord record)
+    {
+        try
+        {
+            await AtStepAsync("complete:recheck").ConfigureAwait(false);
+            await RequireNoRecentPreviousUseAsync(database, record, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (CamusDBException refused) when (refused.Code == CamusDBErrorCodes.EditionInUse)
+        {
+            try
+            {
+                await StepAsync(database, "complete:reopen", new SchemaEditionStatePayload
+                {
+                    Number = record.Number,
+                    ExpectedState = EditionState.Completing,
+                    State = EditionState.Active,
+                    ParentState = EditionState.Current,
+                }).ConfigureAwait(false);
+            }
+            catch (CamusDBException failed)
+            {
+                throw new CamusDBException(
+                    CamusDBErrorCodes.EditionInUse,
+                    $"{refused.Message}. The completion closed the previous edition and could not open it again ({failed.Message}); " +
+                    "run the completion again to finish it", refused);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Refuses the completion of <paramref name="record"/> with <see cref="CamusDBErrorCodes.EditionInUse"/> while
+    /// the previous edition had use inside <see cref="CamusDBOptions.EditionRecentUseMs"/>: a statement that named it,
+    /// or a statement that named no edition during this migration, on any node. Those clients use the new edition
+    /// after the completion, and an old client then fails on the new schema. A node that does not answer refuses too,
+    /// because its use is not known. <c>FORCE</c> skips this check.
+    ///
+    /// <para>The counts are in memory on each node and a restart sets them to zero, so a node that restarted inside
+    /// the window reports less use than it had. A statement that the deadline refused is not counted, so a closed
+    /// previous edition stops blocking the completion one window after its last accepted statement.</para>
+    /// </summary>
+    private async Task RequireNoRecentPreviousUseAsync(DatabaseDescriptor database, EditionRecord record, CancellationToken ct)
+    {
+        long windowMs = database.Options.EditionRecentUseMs;
+        if (windowMs <= 0)
+            return;
+
+        SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
+        EditionRecord previous = editions.Previous ?? editions.Current;
+
+        ClusterEditionUse use = new(await activity.GatherEditionUseAsync(database.Id, ct).ConfigureAwait(false));
+        string force = $"ALTER DATABASE {database.Name} COMPLETE EDITION '{record.Name}' FORCE";
+
+        if (use.UnansweredNodes > 0)
+            throw new CamusDBException(
+                CamusDBErrorCodes.EditionInUse,
+                $"Edition '{record.Name}' of database '{database.Name}' is not completed: {use.UnansweredNodes} node(s) did not "
+                + $"report their use of edition '{previous.Name}' ({string.Join("; ", use.Errors)}). Run the statement again, "
+                + $"or run {force} to complete it anyway");
+
+        long since = Now(database).L - windowMs;
+        (long named, long namedLastMs) = use.Named(previous.Number);
+        (long unnamed, long unnamedLastMs) = use.Unnamed(record.Number);
+
+        if (namedLastMs < since && unnamedLastMs < since)
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.EditionInUse,
+            $"Edition '{record.Name}' of database '{database.Name}' is not completed: edition '{previous.Name}' was used in the "
+            + $"last {windowMs} ms. {named} statement(s) named edition '{previous.Name}'{LastAt(namedLastMs)}, and {unnamed} "
+            + $"statement(s) named no edition{LastAt(unnamedLastMs)}. After the completion, these clients use edition "
+            + $"'{record.Name}'. Move them to edition '{record.Name}' ({database.Name}@{record.Name}), or run {force} to "
+            + "complete it anyway");
+
+        static string LastAt(long unixMs) =>
+            unixMs <= 0 ? "" : $" (the last at {DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffZ})";
     }
 
     /// <summary>
@@ -946,6 +1377,10 @@ internal sealed class EditionLifecycleService
 
             // Before the added columns go: the seals are found by the UP expressions.
             await PendingUsingOutcome.DeleteSealsAsync(database).ConfigureAwait(false);
+
+            // Before the column drops: a drop refuses a column that an index reads.
+            await RestoreIndexesAsync(database, migration).ConfigureAwait(false);
+
             await RenameTouchedAsync(database, migration, toMovingNames: true).ConfigureAwait(false);
 
             await AtStepAsync("rollback:drop").ConfigureAwait(false);
@@ -971,6 +1406,8 @@ internal sealed class EditionLifecycleService
             State = EditionState.RolledBack,
             ClearsMigration = true,
         }).ConfigureAwait(false);
+
+        await ForgetOldEditionsAsync(database).ConfigureAwait(false);
 
         if (dropped.Count == 0)
             return null;
@@ -1048,6 +1485,8 @@ internal sealed class EditionLifecycleService
 
     /// <summary>
     /// Runs <c>ALTER DATABASE d ALTER EDITION 'name' SET (DEADLINE = '…')</c>. The deadline counts from now.
+    /// <c>DEADLINE = 'none'</c> removes the deadline. Either form opens the previous edition again when the old
+    /// deadline closed it (<see cref="EditionRecord.PreviousRefusedAt"/>).
     /// </summary>
     internal async Task SetDeadlineAsync(ExecuteSQLTicket ticket, NodeAst ast)
     {
@@ -1072,8 +1511,137 @@ internal sealed class EditionLifecycleService
         await ProposeAsync(database, SchemaOp.SetEditionDeadline, new SchemaEditionDeadlinePayload
         {
             Number = record.Number,
-            Deadline = Now(database) + deadline,
+            Deadline = deadline == EditionStatementOptions.NoDeadline ? HLCTimestamp.Zero : Now(database) + deadline,
         }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Closes the previous edition of <paramref name="database"/> to requests when the deadline of its active
+    /// edition passed at <paramref name="now"/>. Called by <see cref="EditionDeadlineWatcher"/> on each node; it
+    /// proposes only on the schema leader of the database, so one clock decides, and it never completes or rolls
+    /// back the edition. Returns the refused edition, or null when nothing was due or this node does not lead.
+    ///
+    /// <para>The conditions are read again under the DDL lock, and the delta applies only while the edition is
+    /// active with the same deadline (<see cref="EditionDeltaApplier.ApplyRefusePreviousEdition"/>), so a deadline
+    /// that a statement moved meanwhile wins. A refused proposal raises its error; the caller logs it and tries at
+    /// its next pass.</para>
+    ///
+    /// <para>The decision is the decision of the leader that sends it. Leadership is checked again after the waits,
+    /// and the proposal goes to the local schema log only: a node that lost leadership during a wait does not
+    /// forward its decision to the new leader, whose clock can disagree. The log refuses an entry of a node that is
+    /// no longer the leader, and the next pass on the new leader decides with its own clock. A cancel of
+    /// <paramref name="ct"/> stops the pass before the send; after the send the proposal runs to its end.</para>
+    ///
+    /// <para><paramref name="requirePeers"/> checks the builds of the peers once for each pass, for all databases
+    /// (<see cref="RequirePeersKnowRefusalAsync"/>).</para>
+    /// </summary>
+    internal async Task<EditionRecord?> RefusePreviousIfDueAsync(DatabaseDescriptor database, HLCTimestamp now, Func<Task> requirePeers, CancellationToken ct)
+    {
+        if (!IsDue(database.SharedSchema.Editions, now))
+            return null;
+
+        if (!await database.Kahuna.AmISchemaLeaderAsync(database.Id, ct).ConfigureAwait(false))
+            return null;
+
+        await requirePeers().WaitAsync(ct).ConfigureAwait(false);
+
+        using DatabaseUseHandle _ = database.Use();
+        await using StatementDdlLock.Share? share = await EnterLockAsync(database).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        SchemaEditions? editions = database.SharedSchema.Editions;
+        if (!IsDue(editions, now))
+            return null;
+
+        if (!await database.Kahuna.AmISchemaLeaderAsync(database.Id, ct).ConfigureAwait(false))
+            return null;
+
+        EditionRecord record = editions!.Migrating!;
+
+        await ProposeAsync(database, SchemaOp.RefusePreviousEdition, new SchemaEditionRefusalPayload
+        {
+            Number = record.Number,
+            Deadline = record.Deadline,
+            At = now,
+        }, ct, leaderOnly: true).ConfigureAwait(false);
+
+        return record;
+
+        static bool IsDue(SchemaEditions? editions, HLCTimestamp now) =>
+            editions?.Migrating is { State: EditionState.Active } migrating
+            && !migrating.Deadline.IsNull()
+            && migrating.PreviousRefusedAt.IsNull()
+            && migrating.Deadline <= now;
+    }
+
+    /// <summary>
+    /// Takes the oldest finished editions past <see cref="CamusDBOptions.EditionHistoryLimit"/> out of
+    /// <c>SHOW EDITIONS</c> with one <see cref="SchemaOp.ForgetEditions"/> delta. Runs after the last step of a
+    /// completion or a rollback, under the DDL lock of that statement. The statement succeeded already, so a failure
+    /// here is logged and the next completion or rollback tries again; a node that does not know the delta also skips
+    /// it, because an edition can start on an older build.
+    /// </summary>
+    private async Task ForgetOldEditionsAsync(DatabaseDescriptor database)
+    {
+        int limit = database.Options.EditionHistoryLimit;
+        if (limit <= 0)
+            return;
+
+        SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
+        List<long> finished = [];
+        foreach (EditionRecord record in editions.Listed)
+        {
+            if (record.State is EditionState.Retired or EditionState.RolledBack)
+                finished.Add(record.Number);
+        }
+
+        if (finished.Count <= limit)
+            return;
+
+        // Records are sorted by number, so the first ones are the oldest.
+        List<long> forget = finished.GetRange(0, finished.Count - limit);
+
+        try
+        {
+            if (context.IsClusterMode && context.SharedNode is { } node)
+                await SchemaOpsPeerGate.RequireEveryPeerKnowsAsync(
+                    node,
+                    SchemaOp.ForgetEditions,
+                    lacking => $"Nodes {lacking} run a build that cannot shorten the edition history",
+                    silent => $"Nodes {silent} did not answer the check of their build").ConfigureAwait(false);
+
+            await ProposeAsync(database, SchemaOp.ForgetEditions, new SchemaEditionForgetPayload { Numbers = forget }).ConfigureAwait(false);
+        }
+        catch (CamusDBException failure)
+        {
+            Log.LogEditionHistoryNotShortened(context.Logger, database.Name, failure.Code, failure.Message);
+        }
+    }
+
+    /// <summary>
+    /// Logs a warning when the previous edition that the deadline of <paramref name="record"/> closed at
+    /// <paramref name="at"/> had use inside <see cref="CamusDBOptions.EditionRecentUseMs"/> on any node. Those
+    /// clients now get <see cref="CamusDBErrorCodes.EditionPreviousRefused"/>, so this is the line to alert on. Runs
+    /// after the refusal, outside the DDL lock, because it asks every node.
+    /// </summary>
+    internal async Task WarnIfClosedInUseAsync(DatabaseDescriptor database, EditionRecord record, HLCTimestamp at, CancellationToken ct)
+    {
+        long windowMs = database.Options.EditionRecentUseMs;
+        if (windowMs <= 0)
+            return;
+
+        SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
+        EditionRecord previous = editions.Find(record.ParentNumber ?? 0) ?? editions.Current;
+
+        ClusterEditionUse use = new(await activity.GatherEditionUseAsync(database.Id, ct).ConfigureAwait(false));
+        long since = at.L - windowMs;
+        (long named, long namedLastMs) = use.Named(previous.Number);
+        (long unnamed, long unnamedLastMs) = use.Unnamed(record.Number);
+
+        if (namedLastMs < since && unnamedLastMs < since)
+            return;
+
+        Log.LogEditionClosedInUse(context.Logger, database.Name, record.Name, previous.Name, windowMs, named, unnamed, use.UnansweredNodes);
     }
 
     private async Task<(DatabaseDescriptor Database, string Name)> OpenAsync(NodeAst ast)
@@ -1332,6 +1900,206 @@ internal sealed class EditionLifecycleService
             }).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Moves each view that reads a column that <c>ALTER COLUMN … TYPE</c> replaced to the new column, and gives each
+    /// view that reads such a view the types that its body now gives:
+    /// <list type="bullet">
+    /// <item>The body of a view that reads the old column is bound again: the id token of the old column becomes the
+    /// id of the new column, and the list of the columns that the view reads follows. The body is resolved to names and
+    /// bound back to ids as a tree, so a string literal that looks like a token stays as it is.</item>
+    /// <item>Each declared column of an affected view takes the type of its bound body, a computed column too.</item>
+    /// </list>
+    /// The completion calls it before the expressions go, because the pairs are found by the <c>UP</c> expressions and
+    /// a stored body that reads the old column binds to the new column through them, and before the old columns go,
+    /// because a drop refuses a column that a view reads. The block statement checked that each view binds
+    /// (<see cref="RequireViewsReadNewTypeAsync"/>). A view that a later statement changed so that it does not bind
+    /// stops the completion with the error, and the completion runs again after the user drops or replaces the view. A
+    /// moved view has no old id and the types of its body, so a second run proposes nothing.
+    /// </summary>
+    private async Task MoveViewsToNewColumnsAsync(DatabaseDescriptor database, Principal? principal)
+    {
+        Schema shared = database.SharedSchema;
+        KvTransaction? bindTx = null;
+
+        try
+        {
+            foreach (TableSchema table in shared.Tables.Values.ToArray())
+            {
+                foreach (TableColumnSchema replacement in table.Columns ?? [])
+                {
+                    if (replacement.UsingExpression?.ReplacesColumnId is not { } oldId || table.Id is null)
+                        continue;
+
+                    HashSet<string> direct = new(ViewDependencyGraph.DependentsOfColumn(shared, oldId), StringComparer.OrdinalIgnoreCase);
+
+                    foreach ((string name, bool materialized) in ViewsReading(shared, oldId))
+                    {
+                        if (materialized || !shared.Views.TryGetValue(name, out ViewSchema? view) || view.Definition is not { } definition)
+                            continue;
+
+                        bindTx ??= await database.Transactions.BeginAsync().ConfigureAwait(false);
+                        ExecuteSQLTicket bindTicket = new(bindTx, database.Name, definition.Sql, null, principal);
+
+                        IReadOnlyList<DerivedColumnSchema> bound;
+                        try
+                        {
+                            bound = await BindViewAsync(database, shared, name, definition, bindTicket).ConfigureAwait(false);
+                        }
+                        catch (CamusDBException e)
+                        {
+                            throw new CamusDBException(
+                                CamusDBErrorCodes.DependentObjectsExist,
+                                $"View '{name}' does not read the new column '{replacement.Name}' of table '{table.Name}': {e.Message}. " +
+                                "Drop or replace the view, then run the completion again", e);
+                        }
+
+                        // A copy keeps every other field of the definition, such as the owner and the check option.
+                        ViewDefinition moved = definition.Copy();
+                        bool changed = false;
+
+                        if (direct.Contains(name))
+                        {
+                            NodeAst body = StoredBodyBinder.ResolveStoredForm(shared, SQLParserProcessor.Parse(definition.Sql), name);
+                            string sql = ViewBodyRenderer.RenderSelect(StoredBodyBinder.BindStoredForm(shared, body));
+
+                            if (!string.Equals(sql, definition.Sql, StringComparison.Ordinal))
+                            {
+                                moved.Sql = sql;
+                                changed = true;
+                            }
+
+                            if (definition.DependsOnColumnIds?.Contains(oldId) == true)
+                            {
+                                moved.DependsOnColumnIds = definition.DependsOnColumnIds
+                                    .Select(id => string.Equals(id, oldId, StringComparison.Ordinal) ? replacement.Id : id)
+                                    .Distinct(StringComparer.Ordinal)
+                                    .ToList();
+                                changed = true;
+                            }
+                        }
+
+                        if (definition.Columns is { } columns && columns.Count == bound.Count)
+                        {
+                            List<ViewColumnSchema> typed = new(columns.Count);
+                            for (int i = 0; i < columns.Count; i++)
+                            {
+                                ViewColumnSchema column = columns[i];
+                                if (column.Type == bound[i].Type)
+                                {
+                                    typed.Add(column);
+                                    continue;
+                                }
+
+                                typed.Add(new ViewColumnSchema { Name = column.Name, Type = bound[i].Type, SourceColumnName = column.SourceColumnName });
+                                changed = true;
+                            }
+
+                            moved.Columns = typed;
+                        }
+
+                        if (!changed)
+                            continue;
+
+                        await ProposeAsync(database, SchemaOp.ReplaceView, new SchemaViewPayload
+                        {
+                            ViewId = view.Id,
+                            ViewName = name,
+                            Definition = moved,
+                            Comment = view.Comment,
+                            ExpectedGeneration = view.Generation,
+                        }).ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (bindTx is not null)
+                await database.Transactions.RollbackIfNotCompletedAsync(bindTx).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Drops each index that a type change of the migration replaced with a copy: an index of
+    /// <see cref="EditionMigration.RenamedIndexes"/> whose name is still the retired name. The completion calls it after
+    /// the previous edition takes no more requests, and before the old columns go. A dropped index is not in the schema,
+    /// so a second run drops nothing.
+    /// </summary>
+    private async Task DropRetiredIndexesAsync(DatabaseDescriptor database, EditionMigration migration)
+    {
+        foreach (EditionRenamedIndex renamed in migration.RenamedIndexes)
+        {
+            if (FindTableById(database.SharedSchema, renamed.TableId) is not { Name: { } tableName } table
+                || table.Indexes?.Find(i => string.Equals(i.Id, renamed.IndexId, StringComparison.Ordinal)) is not { } index
+                || !EditionNames.IsRetiredIndexName(index.Name))
+                continue;
+
+            await DropIndexAsync(database, tableName, index.Name).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Gives each index of <see cref="EditionMigration.RenamedIndexes"/> its name in the previous edition, and drops
+    /// each copy that a type change built (an index whose previous name is <see cref="EditionNames.ReplacementIndexName"/>).
+    /// The copies go first, so their names are free. The other indexes go to a moving name and then to their previous
+    /// name, so two indexes that the migration swapped can take each other's names. Each step checks the current name,
+    /// so a second run after a failure does only what is left.
+    /// </summary>
+    private async Task RestoreIndexesAsync(DatabaseDescriptor database, EditionMigration migration)
+    {
+        foreach (EditionRenamedIndex renamed in migration.RenamedIndexes)
+        {
+            if (EditionNames.IsReplacementIndexName(renamed.PreviousName)
+                && FindIndex(database.SharedSchema, renamed) is ({ } tableName, { } index))
+                await DropIndexAsync(database, tableName, index.Name).ConfigureAwait(false);
+        }
+
+        foreach (bool toMoving in (bool[])[true, false])
+        {
+            foreach (EditionRenamedIndex renamed in migration.RenamedIndexes)
+            {
+                if (EditionNames.IsReplacementIndexName(renamed.PreviousName)
+                    || FindIndex(database.SharedSchema, renamed) is not ({ } tableName, { } index))
+                    continue;
+
+                string moving = EditionNames.MovingName(renamed.IndexId);
+                string target = toMoving ? moving : renamed.PreviousName;
+
+                if (string.Equals(index.Name, target, StringComparison.Ordinal)
+                    || (toMoving && string.Equals(index.Name, renamed.PreviousName, StringComparison.Ordinal)))
+                    continue;
+
+                AlterIndexTicket rename = new(database.Name, tableName, index.Name, [], AlterIndexOperation.RenameIndex, newName: target);
+
+                await schemaDdl.ExecuteDdlInTransaction(database,
+                    tx => catalogs.RenameIndexInTableAsync(database, rename, tx),
+                    tableNames: [tableName]).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static (string? TableName, TableIndexSchema? Index) FindIndex(Schema schema, EditionRenamedIndex renamed)
+    {
+        if (FindTableById(schema, renamed.TableId) is not { Name: { } tableName } table)
+            return (null, null);
+
+        return (tableName, table.Indexes?.Find(i => string.Equals(i.Id, renamed.IndexId, StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Drops the index <paramref name="indexName"/> of <paramref name="tableName"/> with the staged drop of
+    /// <c>DROP INDEX</c>: the index leaves the schema of every node, and its entries are purged in the background.
+    /// </summary>
+    private async Task DropIndexAsync(DatabaseDescriptor database, string tableName, string indexName)
+    {
+        TableDescriptor descriptor = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
+
+        await schemaDdl.ExecuteIndexDdlAsync(
+            database, descriptor,
+            new AlterIndexTicket(database.Name, tableName, indexName, [], AlterIndexOperation.DropIndex, ifExists: true),
+            static _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "An index drop runs no local work")).ConfigureAwait(false);
+    }
+
     private async Task DropTableAsync(DatabaseDescriptor database, TableSchema table)
     {
         TableDescriptor descriptor = await context.TableOpener.Open(database, table.Name!).ConfigureAwait(false);
@@ -1362,6 +2130,29 @@ internal sealed class EditionLifecycleService
     /// </summary>
     private async Task RenameTouchedAsync(DatabaseDescriptor database, EditionMigration migration, bool toMovingNames)
     {
+        // The new column of a type change holds the name of the column it replaces, and a CHECK reads that name.
+        // The column goes to a hidden name before its drop, and the CHECK keeps the name (CheckConstraintColumnRules),
+        // so the old column reads it again when the restore gives the name back.
+        if (toMovingNames)
+        {
+            foreach (EditionIntroducedColumn added in migration.IntroducedColumns)
+            {
+                if (FindTableById(database.SharedSchema, added.TableId) is not { } table
+                    || table.Columns?.Find(c => string.Equals(c.Id, added.ColumnId, StringComparison.Ordinal)) is not { } current
+                    || current.UsingExpression?.ReplacesColumnId is null
+                    || EditionNames.IsHidden(current.Name))
+                    continue;
+
+                AlterColumnTicket hide = new(
+                    database.Name, table.Name!, new ColumnInfo(current.Name!, current.Type), AlterTableOperation.RenameColumn,
+                    EditionNames.MovingName(current.Id));
+
+                await schemaDdl.ExecuteDdlInTransaction(database,
+                    tx => catalogs.AlterTable(database, hide, tx),
+                    tableNames: [table.Name!]).ConfigureAwait(false);
+            }
+        }
+
         foreach (EditionRenamedColumn column in migration.RenamedColumns)
         {
             if (FindTableById(database.SharedSchema, column.TableId) is not { } table
@@ -1442,9 +2233,15 @@ internal sealed class EditionLifecycleService
     /// checked on a copy under the schema lock, then published. On a follower the publisher forwards it to the
     /// schema leader. A refusal in log order is raised with its code.
     /// </summary>
-    private async Task ProposeAsync<T>(DatabaseDescriptor database, SchemaOp op, T payload)
+    /// <summary>
+    /// Builds, checks and proposes one delta of the lifecycle. <paramref name="ct"/> stops the waits for the locks and
+    /// is checked one last time before the send; after the send the proposal runs to its end, so a cancel never
+    /// leaves an outcome that nobody reads. <paramref name="leaderOnly"/> proposes to the local schema log and never
+    /// forwards to the leader (<see cref="SchemaChangePublisher.ForwardWhenNotLeader"/>): a follower gets a refusal.
+    /// </summary>
+    private async Task ProposeAsync<T>(DatabaseDescriptor database, SchemaOp op, T payload, CancellationToken ct = default, bool leaderOnly = false)
     {
-        await database.SchemaDdlSemaphore.WaitAsync().ConfigureAwait(false);
+        await database.SchemaDdlSemaphore.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             SchemaChangeLogEntry entry;
@@ -1452,6 +2249,8 @@ internal sealed class EditionLifecycleService
             await database.Schema.AcquireLockAsync().ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
+
                 entry = new SchemaChangeLogEntry
                 {
                     Ts = Now(database),
@@ -1469,12 +2268,31 @@ internal sealed class EditionLifecycleService
                 database.Schema.ReleaseLock();
             }
 
-            await catalogs.ProposeChangeSetEntryAsync(database, entry).ConfigureAwait(false);
+            await catalogs.ProposeChangeSetEntryAsync(database, entry, forwardWhenNotLeader: !leaderOnly).ConfigureAwait(false);
         }
         finally
         {
             database.SchemaDdlSemaphore.Release();
         }
+    }
+
+    /// <summary>
+    /// In cluster mode, refuses with <see cref="CamusDBErrorCodes.NodeBuildTooOld"/> when a roster peer answers that
+    /// its build cannot apply <see cref="SchemaOp.RefusePreviousEdition"/>. A peer that does not answer passes: the
+    /// start of the edition required an answer from every peer (<see cref="RequirePeersKnowEditionsAsync"/>), and a
+    /// peer with an older build that joins later stops at the first edition entry, before this one. The deadline
+    /// watcher calls it once for each pass, so a silent peer costs one probe timeout for each pass, not one for each
+    /// database.
+    /// </summary>
+    internal async Task RequirePeersKnowRefusalAsync()
+    {
+        if (!context.IsClusterMode || context.SharedNode is not { } node)
+            return;
+
+        await SchemaOpsPeerGate.RequirePeersKnowAsync(
+            node,
+            SchemaOp.RefusePreviousEdition,
+            lacking => $"Nodes {lacking} run a build that cannot close a previous edition at its deadline").ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1495,7 +2313,7 @@ internal sealed class EditionLifecycleService
 
         await SchemaOpsPeerGate.RequireEveryPeerKnowsAsync(
             node,
-            SchemaOp.SetColumnUsing,
+            SchemaOp.ForgetEditions,
             lacking => $"Nodes {lacking} run a build that does not know schema editions; upgrade them, then run BEGIN EDITION again",
             silent => $"Nodes {silent} did not answer the check of their build; a schema edition needs an answer from each node of the cluster. " +
                       "Bring the nodes back or remove them from the cluster, then run BEGIN EDITION again").ConfigureAwait(false);

@@ -23,9 +23,18 @@ internal static class EditionStatementOptions
     private const string DeadlineKey = "deadline";
 
     /// <summary>
-    /// The deadline in <paramref name="list"/>, or null when the list is null or does not name one.
-    /// The list is the <see cref="NodeType.UpdateList"/> / <see cref="NodeType.UpdateItem"/> shape of
-    /// the table settings.
+    /// The value that <see cref="ReadDeadline"/> returns for <c>DEADLINE = 'none'</c>: the edition has no deadline.
+    /// A real deadline is never zero, because the smallest deadline must be above zero.
+    /// </summary>
+    internal static readonly TimeSpan NoDeadline = TimeSpan.Zero;
+
+    // A string, because the option list of the grammar takes a string, a number or a boolean as a value.
+    private const string NoneText = "none";
+
+    /// <summary>
+    /// Reads the <c>DEADLINE</c> option of an edition statement: a duration in quotes inside the configured limits,
+    /// or <c>'none'</c> (<see cref="NoDeadline"/>). Null when the list is null or has no such option. The list is
+    /// the <see cref="NodeType.UpdateList"/> / <see cref="NodeType.UpdateItem"/> shape of the table settings.
     /// </summary>
     internal static TimeSpan? ReadDeadline(NodeAst? list, CamusDBOptions options)
     {
@@ -63,9 +72,12 @@ internal static class EditionStatementOptions
             if (value is not { nodeType: NodeType.String })
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInput,
-                    "DEADLINE takes a duration in quotes, for example DEADLINE = '2 hours'");
+                    "DEADLINE takes a duration in quotes, for example DEADLINE = '2 hours', or 'none'");
 
-            deadline = CheckLimits(EditionDuration.Parse(SqlStringLiteral.Decode(value.yytext ?? ""), "DEADLINE"), options);
+            string text = SqlStringLiteral.Decode(value.yytext ?? "");
+            deadline = string.Equals(text.Trim(), NoneText, StringComparison.OrdinalIgnoreCase)
+                ? NoDeadline
+                : CheckLimits(EditionDuration.Parse(text, "DEADLINE"), options);
         }
 
         return deadline;

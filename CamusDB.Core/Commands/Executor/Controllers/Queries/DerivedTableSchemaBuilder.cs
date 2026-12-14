@@ -610,8 +610,24 @@ internal static class DerivedTableSchemaBuilder
         new("created_at",       ColumnType.String),
         new("state_changed_at", ColumnType.String),
         new("deadline",         ColumnType.String),
+        new("previous_refused_at", ColumnType.String),
         new("is_default",       ColumnType.Bool),
         new("last_error",       ColumnType.String),
+        new("requests",         ColumnType.Integer64),
+        new("last_request_at",  ColumnType.String),
+        new("unnamed_requests", ColumnType.Integer64),
+        new("last_unnamed_request_at", ColumnType.String),
+        new("unanswered_nodes", ColumnType.Integer64),
+    ];
+
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowEditionSchema =
+    [
+        new("kind",          ColumnType.String),
+        new("object",        ColumnType.String),
+        new("name",          ColumnType.String),
+        new("previous_name", ColumnType.String),
+        new("detail",        ColumnType.String),
+        new("on_rollback",   ColumnType.String),
     ];
 
     internal static readonly IReadOnlyList<DerivedColumnSchema> ShowOrphanTablesSchema =

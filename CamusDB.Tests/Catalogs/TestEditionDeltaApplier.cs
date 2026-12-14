@@ -6,6 +6,7 @@
  */
 
 using System.Collections.Generic;
+using System.Linq;
 
 using NUnit.Framework;
 
@@ -139,6 +140,142 @@ internal sealed class TestEditionDeltaApplier
         SchemaDeltaRefusedException e = Assert.Throws<SchemaDeltaRefusedException>(
             () => EditionDeltaApplier.ApplySetEditionState(schema, Step(1, EditionState.Active, EditionState.Completing)))!;
         Assert.AreEqual(CamusDBErrorCodes.ConcurrentSchemaChange, e.Code);
+    }
+
+    private static Schema ActiveWithDeadline(HLCTimestamp deadline)
+    {
+        Schema schema = new();
+        SchemaBeginEditionPayload begin = Begin(1, "v1");
+        begin.Deadline = deadline;
+        EditionDeltaApplier.ApplyBeginEdition(schema, begin);
+        EditionDeltaApplier.ApplySetEditionState(schema, Step(1, EditionState.Starting, EditionState.Active, endsBlock: true));
+        return schema;
+    }
+
+    /// <summary>
+    /// The refusal of the previous edition applies one time: a re-delivered entry finds it recorded and changes
+    /// nothing, and a new deadline takes it back.
+    /// </summary>
+    /// <summary>
+    /// A forget marks each finished edition and skips a live one. A second apply changes nothing. A forgotten edition
+    /// leaves the listing, keeps its name and its number, and is still found by name.
+    /// </summary>
+    [Test]
+    public void Forget_AppliedTwice_MarksFinishedEditionsOnce_AndKeepsTheirNames()
+    {
+        Schema schema = new()
+        {
+            Editions = new SchemaEditions(
+            [
+                new EditionRecord { Number = 0, Name = "base", State = EditionState.Retired, CreatedAt = At, StateChangedAt = At },
+                new EditionRecord { Number = 1, Name = "v1", State = EditionState.RolledBack, ParentNumber = 0, CreatedAt = At, StateChangedAt = At, LastError = "x" },
+                new EditionRecord { Number = 2, Name = "v2", State = EditionState.Current, ParentNumber = 0, CreatedAt = At, StateChangedAt = At },
+            ]),
+        };
+
+        SchemaEditionForgetPayload forget = new() { Numbers = [0, 1, 2, 9] };
+        Assert.IsFalse(EditionDeltaApplier.WasApplied(schema, Entry(SchemaOp.ForgetEditions, forget)));
+
+        EditionDeltaApplier.ApplyForgetEditions(schema, forget);
+        SchemaEditions forgotten = schema.Editions!;
+
+        Assert.IsTrue(EditionDeltaApplier.WasApplied(schema, Entry(SchemaOp.ForgetEditions, forget)));
+        Assert.IsTrue(forgotten.Find("base")!.Forgotten);
+        Assert.IsTrue(forgotten.Find("v1")!.Forgotten);
+        Assert.IsNull(forgotten.Find("v1")!.LastError);
+        Assert.IsFalse(forgotten.Find("v2")!.Forgotten);
+        Assert.That(forgotten.Listed.Select(record => record.Name), Is.EqualTo(new[] { "v2" }));
+        Assert.AreEqual(3, forgotten.Records.Count);
+        Assert.AreEqual(3, forgotten.NextNumber);
+
+        EditionDeltaApplier.ApplyForgetEditions(schema, forget);
+        Assert.AreSame(forgotten, schema.Editions);
+        CollectionAssert.AreEquivalent(new long[] { 0, 1, 2, 9 }, EditionDeltaApplier.RecordsWrittenBy(schema, Entry(SchemaOp.ForgetEditions, forget)));
+    }
+
+    /// <summary>
+    /// A forget of many finished editions changes each of them and publishes one new snapshot, with the records in
+    /// number order. The live edition and the names stay.
+    /// </summary>
+    [Test]
+    public void Forget_ManyEditions_MarksEachOne_InOneSnapshot()
+    {
+        List<EditionRecord> records = [new EditionRecord { Number = 0, Name = "base", State = EditionState.Retired, CreatedAt = At, StateChangedAt = At }];
+        for (int i = 1; i < 2000; i++)
+            records.Add(new EditionRecord { Number = i, Name = "v" + i, State = EditionState.Retired, ParentNumber = i - 1, CreatedAt = At, StateChangedAt = At });
+        records.Add(new EditionRecord { Number = 2000, Name = "v2000", State = EditionState.Current, ParentNumber = 1999, CreatedAt = At, StateChangedAt = At });
+
+        Schema schema = new() { Editions = new SchemaEditions(records) };
+        SchemaEditionForgetPayload forget = new() { Numbers = Enumerable.Range(0, 1980).Select(n => (long)n).ToList() };
+
+        long before = System.GC.GetAllocatedBytesForCurrentThread();
+        EditionDeltaApplier.ApplyForgetEditions(schema, forget);
+        long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+
+        SchemaEditions forgotten = schema.Editions!;
+        Assert.AreEqual(2001, forgotten.Records.Count);
+        Assert.AreEqual(21, forgotten.Listed.Count());
+        Assert.IsTrue(forgotten.Find("v1979")!.Forgotten);
+        Assert.IsFalse(forgotten.Find("v1980")!.Forgotten);
+        Assert.AreEqual(EditionState.Current, forgotten.Current.State);
+        Assert.That(forgotten.Records.Select(record => record.Number), Is.Ordered);
+
+        // One copy of the list and one record for each forgotten edition; a copy for each record was 64 MB here.
+        Assert.That(allocated, Is.LessThan(4_000_000), "allocated bytes");
+    }
+
+    [Test]
+    public void Refusal_AppliedTwice_RecordsItOnce_AndANewDeadlineTakesItBack()
+    {
+        HLCTimestamp deadline = new(1, 2_000_000, 0);
+        Schema schema = ActiveWithDeadline(deadline);
+
+        SchemaEditionRefusalPayload refusal = new() { Number = 1, Deadline = deadline, At = new HLCTimestamp(1, 2_000_100, 0) };
+        Assert.IsFalse(EditionDeltaApplier.WasApplied(schema, Entry(SchemaOp.RefusePreviousEdition, refusal)));
+
+        EditionDeltaApplier.ApplyRefusePreviousEdition(schema, refusal);
+        SchemaEditions refused = schema.Editions!;
+        Assert.IsTrue(EditionDeltaApplier.WasApplied(schema, Entry(SchemaOp.RefusePreviousEdition, refusal)));
+        Assert.IsTrue(refused.Migrating!.RefusesPrevious);
+        Assert.AreEqual(refusal.At, refused.Migrating.PreviousRefusedAt);
+
+        EditionDeltaApplier.ApplyRefusePreviousEdition(schema, refusal);
+        Assert.AreSame(refused, schema.Editions);
+
+        SchemaEditionDeadlinePayload extended = new() { Number = 1, Deadline = new HLCTimestamp(1, 9_000_000, 0) };
+        EditionDeltaApplier.ApplySetEditionDeadline(schema, extended);
+        Assert.IsFalse(schema.Editions!.Migrating!.RefusesPrevious);
+        Assert.IsTrue(schema.Editions.Migrating.PreviousRefusedAt.IsNull());
+        Assert.IsFalse(EditionDeltaApplier.WasApplied(schema, Entry(SchemaOp.RefusePreviousEdition, refusal)));
+    }
+
+    /// <summary>
+    /// A refusal that a new deadline overtook, and a refusal of an edition that left the active state, are refused
+    /// on every node and change nothing. A removed deadline closes nothing either.
+    /// </summary>
+    [Test]
+    public void Refusal_ThatANewDeadlineOrAStepOvertook_IsRefused()
+    {
+        HLCTimestamp deadline = new(1, 2_000_000, 0);
+        Schema schema = ActiveWithDeadline(deadline);
+        SchemaEditionRefusalPayload stale = new() { Number = 1, Deadline = deadline, At = new HLCTimestamp(1, 2_000_100, 0) };
+
+        EditionDeltaApplier.ApplySetEditionDeadline(schema, new SchemaEditionDeadlinePayload { Number = 1, Deadline = new HLCTimestamp(1, 9_000_000, 0) });
+        SchemaDeltaRefusedException moved = Assert.Throws<SchemaDeltaRefusedException>(
+            () => EditionDeltaApplier.ApplyRefusePreviousEdition(schema, stale))!;
+        Assert.AreEqual(CamusDBErrorCodes.ConcurrentSchemaChange, moved.Code);
+        Assert.IsFalse(schema.Editions!.Migrating!.RefusesPrevious);
+
+        EditionDeltaApplier.ApplySetEditionDeadline(schema, new SchemaEditionDeadlinePayload { Number = 1, Deadline = HLCTimestamp.Zero });
+        Assert.Throws<SchemaDeltaRefusedException>(() => EditionDeltaApplier.ApplyRefusePreviousEdition(
+            schema, new SchemaEditionRefusalPayload { Number = 1, Deadline = HLCTimestamp.Zero, At = stale.At }));
+
+        Schema rolling = ActiveWithDeadline(deadline);
+        EditionDeltaApplier.ApplySetEditionState(rolling, Step(1, EditionState.Active, EditionState.RollingBack));
+        SchemaDeltaRefusedException stepped = Assert.Throws<SchemaDeltaRefusedException>(
+            () => EditionDeltaApplier.ApplyRefusePreviousEdition(rolling, stale))!;
+        Assert.AreEqual(CamusDBErrorCodes.ConcurrentSchemaChange, stepped.Code);
+        Assert.IsTrue(rolling.Editions!.Find(1)!.PreviousRefusedAt.IsNull());
     }
 
     /// <summary>

@@ -1695,6 +1695,41 @@ internal sealed partial class SchemaDdlService
     }
 
     /// <summary>
+    /// Builds <paramref name="indexInfo"/> on the shared table <paramref name="tableName"/> for the edition block of the
+    /// flow, as <see cref="StageIndexOnSharedTableAsync"/> builds a <c>CREATE INDEX</c>: owned by the change set of the
+    /// block, stopped <c>WriteOnly</c> after the backfill, with the step to <c>Public</c> in the change set. A failure,
+    /// such as a duplicate key of a unique copy, fails the statement, and the rollback of the block removes the index.
+    /// <c>ALTER COLUMN … TYPE</c> calls it for each index of the column it changes, after the new column is filled and
+    /// before the renames, so the copy reads the values of the new column.
+    /// </summary>
+    internal async Task StageIndexCopyAsync(DatabaseDescriptor database, string tableName, Func<TableDescriptor, IndexBuildInfo> build, string statement)
+    {
+        TransactionSchemaOverlay overlay = TransactionSchemaScope.OverlayFor(database)
+            ?? throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, $"{statement} builds an index copy only in an edition block");
+
+        TableDescriptor table = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
+
+        await database.DdlGate.EnterAsync(tableName, context.Logger).ConfigureAwait(false);
+        try
+        {
+            await RunOwnedStagedChangeAsync(database, overlay, table, statement, async () =>
+            {
+                TableDescriptor shared = await context.TableOpener.Open(database, tableName, waitForPendingChangeSet: false).ConfigureAwait(false);
+                IndexBuildInfo indexInfo = build(shared);
+
+                int steps = await StageIndexWithinGateAsync(database, shared.Id, shared.Name, indexInfo, overlay.ChangeSetId).ConfigureAwait(false);
+
+                return new OwnedStagedElement(shared.Id, shared.Name, steps, [indexInfo.IndexName], [(indexInfo.IndexName, SchemaElementKind.Index)]);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            database.SchemaDdlSemaphore.Release();
+            await FireDeferredStepDownIfRequestedAsync(database).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// What a statement staged on a shared table for an explicit transaction: the table's id and name, the
     /// number of schema versions the staged steps took, the element names of the job records it left (each
     /// owned by the transaction), and the elements whose step to <c>Public</c> joins the change set. A CHECK

@@ -110,18 +110,19 @@ internal static class EditionScope
     /// (<see cref="AttachAsync"/>). Until then, and when the statement reads the shared schema, lookups answer
     /// from the shared schema.
     /// </summary>
-    internal static void EnterFrame(string databaseName, string? requested, KvTransaction? tx)
+    internal static void EnterFrame(string databaseName, string? requested, KvTransaction? tx, EditionUseRegistry? use = null)
     {
         if (Volatile.Read(ref entered) == 0)
             Interlocked.Exchange(ref entered, 1);
 
-        current.Value = new EditionSelection(databaseName, requested, tx);
+        current.Value = new EditionSelection(databaseName, requested, tx, use);
     }
 
     /// <summary>
     /// Called by the database open when it hands out <paramref name="database"/>: resolves the selection that the
     /// statement entered for that name. Selects the edition (<see cref="Select"/>, which can refuse it) and builds
-    /// the view of the previous edition when the statement reads it. Only the first open of the statement
+    /// the view of the previous edition when the statement reads it. While the database has a live migration, the
+    /// statement is counted in the <see cref="EditionUseRegistry"/> that the entry point gave. Only the first open of the statement
     /// resolves; the others find the selection resolved.
     /// </summary>
     internal static ValueTask AttachAsync(string databaseName, DatabaseDescriptor database) =>
@@ -208,17 +209,18 @@ internal static class EditionScope
     }
 
     /// <summary>
-    /// Binds <paramref name="tx"/> to the edition its first statement reads, when the statement entered no
-    /// selection: the entry point enters one only after the process saw a migration, or for a request that
-    /// names an edition. Called by the SQL statement paths before they mark the first statement. A
+    /// Binds <paramref name="tx"/> to the edition that its first statement that reads the catalog reads, when the
+    /// statement entered no selection: the entry point enters one only after the process saw a migration, or for a
+    /// request that names an edition. Called by the SQL statement paths before they mark the statement. A
     /// transaction that started before the first migration must keep its edition too: when that migration
     /// completes, its edition is retired and its next statement is refused, and it does not move to the new
-    /// names halfway. Costs a field read and a field write: the binding of a database with no live migration
-    /// is one shared object.
+    /// names halfway. A statement that does not read the catalog of an edition, such as <c>SHOW EDITION</c> or a
+    /// <c>GRANT</c> to PUBLIC, does not bind, so a later statement binds the transaction. Costs a field read and a
+    /// field write: the binding of a database with no live migration is one shared object.
     /// </summary>
     internal static void BindAtFirstStatement(DatabaseDescriptor database, KvTransaction tx)
     {
-        if (tx.EditionBinding is not null || tx.HasExecutedStatement)
+        if (tx.EditionBinding is not null)
             return;
 
         SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
@@ -263,6 +265,26 @@ internal static class EditionScope
         return implicitRequest && migrating.State == EditionState.Active ? EditionBindingKind.Implicit : EditionBindingKind.Previous;
     }
 
+    /// <summary>
+    /// The error of a request for the previous edition after the deadline of <paramref name="refusing"/> passed.
+    /// The schema leader closed the previous edition with a delta, so every node gives the same answer once it
+    /// applied the delta.
+    /// </summary>
+    internal static CamusDBException PreviousRefused(DatabaseDescriptor database, SchemaEditions editions, EditionRecord refusing, bool implicitRequest)
+    {
+        string previous = editions.Previous?.Name ?? editions.Current.Name;
+        string deadline = DateTimeOffset.FromUnixTimeMilliseconds(refusing.Deadline.L).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        string who = implicitRequest
+            ? $"A request with no edition uses edition '{previous}' until the completion, and edition '{previous}'"
+            : $"Edition '{previous}'";
+
+        return new CamusDBException(
+            CamusDBErrorCodes.EditionPreviousRefused,
+            $"{who} of database '{database.Name}' takes no requests: the deadline of edition '{refusing.Name}' passed at {deadline}. " +
+            $"Select edition '{refusing.Name}' ({database.Name}@{refusing.Name}), or run ALTER DATABASE {database.Name} ALTER EDITION '{refusing.Name}' " +
+            "SET (DEADLINE = '…') to take requests again, or complete or roll back the edition");
+    }
+
     private static CamusDBException NotSelectable(DatabaseDescriptor database, SchemaEditions editions, string requested, EditionRecord? record)
     {
         string current = editions.Migrating is { State: EditionState.Completing } completing ? completing.Name : editions.Current.Name;
@@ -294,17 +316,26 @@ internal sealed class EditionSelection
 
     private KvTransaction? transaction;
 
+    private readonly EditionUseRegistry? use;
+
+    private bool counted;
+
+    private string? noticeDatabase;
+
+    private SchemaEditions? noticeEditions;
+
     private int resolving;
 
     private string? databaseId;
 
     private EditionView? view;
 
-    internal EditionSelection(string databaseName, string? requested, KvTransaction? transaction)
+    internal EditionSelection(string databaseName, string? requested, KvTransaction? transaction, EditionUseRegistry? use = null)
     {
         this.databaseName = databaseName;
         this.requested = requested;
         this.transaction = transaction;
+        this.use = use;
     }
 
     /// <summary>The id of the database once the statement opened it; null before.</summary>
@@ -312,6 +343,97 @@ internal sealed class EditionSelection
 
     /// <summary>The view the statement reads, or null for the shared schema.</summary>
     internal EditionView? View => Volatile.Read(ref view);
+
+    /// <summary>
+    /// A note for the response of a statement that used the previous edition while the new edition has a deadline:
+    /// the time after which the previous edition takes no requests. Null for any other statement. A response with a
+    /// warning field carries it (the no-rows statements); a query result has no such field.
+    /// </summary>
+    internal string? DeadlineNoticeText
+    {
+        get
+        {
+            if (Volatile.Read(ref noticeEditions) is not { Migrating: { } migrating } editions)
+                return null;
+
+            string previous = (editions.Previous ?? editions.Current).Name;
+            string due = DateTimeOffset.FromUnixTimeMilliseconds(migrating.Deadline.L).UtcDateTime
+                .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture);
+            return $"Edition '{previous}' of database '{noticeDatabase}' is the previous edition. After the deadline of edition "
+                + $"'{migrating.Name}' at {due}, it takes no requests";
+        }
+    }
+
+    /// <summary><see cref="EditionScope.Select"/>, with a refusal of a closed edition counted in the metrics.</summary>
+    private (EditionBindingKind Kind, long Number) SelectCounting(DatabaseDescriptor database, KvTransaction? tx, SchemaEditions editions)
+    {
+        try
+        {
+            return EditionScope.Select(database, requested, tx, editions);
+        }
+        catch (CamusDBException refused) when (refused.Code == CamusDBErrorCodes.EditionNotSelectable)
+        {
+            Diagnostics.ServerDiagnostics.RecordEditionRefused(Diagnostics.ServerDiagnostics.Tags.EditionRefusal.NotSelectable);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Counts the statement in the use of its edition, and in the metrics by the role of the edition: the previous
+    /// edition, the new one, or none named. Runs only while the database has a live migration.
+    /// </summary>
+    private void Count(DatabaseDescriptor database, SchemaEditions editions, long number)
+    {
+        string role = requested is null
+            ? Diagnostics.ServerDiagnostics.Tags.EditionRole.None
+            : number == editions.Migrating?.Number
+                ? Diagnostics.ServerDiagnostics.Tags.EditionRole.New
+                : Diagnostics.ServerDiagnostics.Tags.EditionRole.Previous;
+
+        Diagnostics.ServerDiagnostics.RecordEditionRequest(role);
+
+        if (use is null)
+            return;
+
+        long atMs = database.Kahuna.Raft.HybridLogicalClock.SendOrLocalEvent(database.Kahuna.Raft.GetLocalNodeId()).L;
+        long migrationNumber = editions.Migrating?.Number ?? 0;
+
+        if (requested is not null)
+        {
+            use.Record(database.Id, number, migrationNumber, atMs, editions);
+            return;
+        }
+
+        use.RecordUnnamed(
+            database.Id,
+            database.Name,
+            migrationNumber,
+            (editions.Previous ?? editions.Current).Name,
+            editions.Migrating?.Name ?? "",
+            Diagnostics.StatementOrigin.Current?.ClientAddress,
+            atMs,
+            editions);
+    }
+
+    /// <summary>
+    /// Counts the statement for the edition it selected and keeps the facts of the deadline warning. Called once the
+    /// selection is final: a selection that a lifecycle step overtook selects again, and can end in a refusal, which is
+    /// not use. Only the facts are kept here; the text of the warning is built when a write result asks for it.
+    /// </summary>
+    private void Accept(DatabaseDescriptor database, SchemaEditions editions, EditionBindingKind kind, long number)
+    {
+        if (editions.Migration is not null && !counted)
+        {
+            counted = true;
+            Count(database, editions, number);
+        }
+
+        if (kind != EditionBindingKind.Shared && editions.Migrating is { Deadline: var due } && !due.IsNull())
+        {
+            noticeDatabase = database.Name;
+            Volatile.Write(ref noticeEditions, editions);
+        }
+    }
 
     internal async ValueTask AttachAsync(string openedName, DatabaseDescriptor database)
     {
@@ -348,10 +470,20 @@ internal sealed class EditionSelection
                 }
             }
 
-            (EditionBindingKind kind, long _) = EditionScope.Select(database, requested, tx, editions);
+            (EditionBindingKind kind, long number) = SelectCounting(database, tx, editions);
+
+            if (kind != EditionBindingKind.Shared && editions.Migrating is { RefusesPrevious: true } refusing)
+            {
+                if (tx is not null)
+                    tx.EditionBinding = bindingBefore;
+
+                Diagnostics.ServerDiagnostics.RecordEditionRefused(Diagnostics.ServerDiagnostics.Tags.EditionRefusal.Deadline);
+                throw EditionScope.PreviousRefused(database, editions, refusing, implicitRequest: kind == EditionBindingKind.Implicit);
+            }
 
             if (kind == EditionBindingKind.Shared)
             {
+                Accept(database, editions, kind, number);
                 Volatile.Write(ref databaseId, database.Id);
                 return;
             }
@@ -360,6 +492,7 @@ internal sealed class EditionSelection
 
             if (selected is not null)
             {
+                Accept(database, editions, kind, number);
                 EditionScope.NoteView();
                 Volatile.Write(ref view, selected);
                 Volatile.Write(ref databaseId, database.Id);

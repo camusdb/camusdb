@@ -95,6 +95,57 @@ public static class ServerDiagnostics
         MatViewReclaims.Add(1, new TagList { { "outcome", outcome } });
     }
 
+    // ── Schema editions ────────────────────────────────────────────────────────
+    // Tagged by the role of an edition in the live migration, never by its name: an edition name is chosen by
+    // the user and has no bound. The per-edition counts are in SHOW EDITIONS (EditionUseRegistry).
+    private static readonly Counter<long> EditionRequests =
+        Meter.CreateCounter<long>("camus.edition.requests", unit: "{statement}", description: "Statements during a schema edition migration, by the role of the edition they named.");
+
+    private static readonly Counter<long> EditionRefusals =
+        Meter.CreateCounter<long>("camus.edition.refused", unit: "{statement}", description: "Statements that a schema edition refused, by reason.");
+
+    private static readonly Counter<long> EditionComputations =
+        Meter.CreateCounter<long>("camus.edition.computations", unit: "{value}", description: "USING and DOWN USING values that writes computed, by direction.");
+
+    private static readonly Counter<long> EditionFillRows =
+        Meter.CreateCounter<long>("camus.edition.fill_rows", unit: "{row}", description: "Rows for which the fill of an edition block computed a USING value; a retried batch counts again.");
+
+    /// <summary>Counts one statement of a live migration; <paramref name="role"/> is a <see cref="Tags.EditionRole"/> value.</summary>
+    public static void RecordEditionRequest(string role)
+    {
+        if (!Enabled)
+            return;
+
+        EditionRequests.Add(1, new TagList { { "role", role } });
+    }
+
+    /// <summary>Counts one statement that an edition refused; <paramref name="reason"/> is a <see cref="Tags.EditionRefusal"/> value.</summary>
+    public static void RecordEditionRefused(string reason)
+    {
+        if (!Enabled)
+            return;
+
+        EditionRefusals.Add(1, new TagList { { "reason", reason } });
+    }
+
+    /// <summary>Counts computed values; <paramref name="direction"/> is a <see cref="Tags.ComputeDirection"/> value.</summary>
+    public static void RecordEditionComputations(string direction, long values)
+    {
+        if (!Enabled || values <= 0)
+            return;
+
+        EditionComputations.Add(values, new TagList { { "direction", direction } });
+    }
+
+    /// <summary>Counts the rows of one batch of the fill of an edition block. A retried batch counts again.</summary>
+    public static void RecordEditionFillRows(long rows)
+    {
+        if (!Enabled || rows <= 0)
+            return;
+
+        EditionFillRows.Add(rows);
+    }
+
     // ── KV retry waits ─────────────────────────────────────────────────────────
     // One count per backoff sleep inside a KvTableStore retry loop, tagged by call site. Localizes
     // which retry loop a latency tail is spending its time in — added while chasing the back-to-back
@@ -507,6 +558,41 @@ public static class ServerDiagnostics
             public const string NoKeys = "no_keys";
 
             public static readonly IReadOnlyList<string> All = new[] { Released, Deferred, Dropped, Disabled, NoKeys };
+        }
+
+        /// <summary>The role of the edition that a statement named during a live migration.</summary>
+        public static class EditionRole
+        {
+            /// <summary>The edition the migration started from.</summary>
+            public const string Previous = "previous";
+
+            /// <summary>The edition that the migration creates.</summary>
+            public const string New = "new";
+
+            /// <summary>No edition named: the statement uses the previous edition until the completion.</summary>
+            public const string None = "none";
+
+            public static readonly IReadOnlyList<string> All = new[] { Previous, New, None };
+        }
+
+        /// <summary>Why an edition refused a statement.</summary>
+        public static class EditionRefusal
+        {
+            /// <summary>The deadline of the new edition passed and closed the previous edition (CADB0858).</summary>
+            public const string Deadline = "deadline";
+
+            /// <summary>The named edition does not exist or takes no requests in its state (CADB0853).</summary>
+            public const string NotSelectable = "not_selectable";
+
+            public static readonly IReadOnlyList<string> All = new[] { Deadline, NotSelectable };
+        }
+
+        /// <summary>The direction of a computed column value: <c>USING</c> or <c>DOWN USING</c>.</summary>
+        public static class ComputeDirection
+        {
+            public const string Up = "up";
+            public const string Down = "down";
+            public static readonly IReadOnlyList<string> All = new[] { Up, Down };
         }
 
         public static class Transport

@@ -140,6 +140,8 @@ public static class GrpcErrorMapper
         CamusDBErrorCodes.StatementNotAllowedInTransaction => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.EditionNotSelectable => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.EditionMigrationActive => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.EditionPreviousRefused => StatusCode.FailedPrecondition,
+        CamusDBErrorCodes.EditionInUse => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesContentsGeneration => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.SnapshotPrecedesBranchFork => StatusCode.FailedPrecondition,
         CamusDBErrorCodes.QueryNotCancellable => StatusCode.FailedPrecondition,

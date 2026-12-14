@@ -256,7 +256,7 @@ the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the gua
 deltas before it stages anything (§9.2).
 
 `BEGIN EDITION` uses the strict form, `SchemaOpsPeerGate.RequireEveryPeerKnowsAsync`, for the edition
-ops (up to `SetColumnUsing`, which sets and clears the `USING` expression of a column in a block). It also refuses with `CADB0856` while a peer does not answer, because
+ops (up to `ForgetEditions`, which takes old finished editions out of `SHOW EDITIONS`). It also refuses with `CADB0856` while a peer does not answer, because
 that peer can run any build. A migration stays live for a long time, and an older node that comes back
 during it stops at the first edition entry. The check runs at the statement and again at the `COMMIT`
 of the edition block. A node that is down therefore blocks `BEGIN EDITION` until it comes back or
@@ -2076,6 +2076,94 @@ second check in KV that gives the write the error of its expression. The removal
 rollback deletes its key. `COMPLETE EDITION` and `ROLLBACK EDITION` wait until every live node applied the
 current schema version, with no fence on those tables, and then delete the keys. A branch does not copy
 them. `PendingUsingOutcome` holds the protocol.
+
+**The deadline of an edition.** The deadline is an HLC time in the edition record. Each node runs
+`EditionDeadlineWatcher` over the databases it has open, every `edition_deadline_check_interval_ms`. Only the
+schema leader of a database acts: when its own clock passes the deadline of the active edition, it proposes
+`RefusePreviousEdition` under the DDL lock. The delta sets `PreviousRefusedAt` on every node, and from then a
+request that names the previous edition, or names no edition, is refused with `CADB0858`. No node refuses a
+request from its own clock. The delta applies only while the edition is active with the same deadline, so a
+proposal that a new deadline or a lifecycle step overtook changes nothing. A new deadline
+(`ALTER EDITION … SET (DEADLINE = …)`, or `'none'`) clears the flag, and a completion or a rollback ends it. The
+watcher never completes or rolls back an edition. A database that a restore or a branch brings with a deadline
+in the past is closed at the first pass after its open on the leader. A leader clock that jumps forward closes
+the previous edition early: clients get `CADB0858`, no data is wrong, and a new deadline opens it again. The
+leader must have the database open, so a database that no request opened on the leader is not checked. The
+leader checks its leadership again after its waits for the locks, and it proposes to its own schema log only:
+a node that lost leadership during a wait does not forward its decision to the new leader, whose clock can
+disagree. A cancel of the pass, as at shutdown, stops it before the send. A pass checks the builds of the peers
+once for all databases, and a peer that does not answer does not stop the deadline: the start of the edition
+already required an answer from each peer. A pass gives one database at most 30 seconds for its locks, and
+logs a warning for a deadline that it could not apply.
+
+**The use of each edition.** During a live migration each node counts, in memory, the statements that name
+each edition and the statements that name none, with the time of the last one
+(`EditionUseRegistry`). Nothing is counted while no migration is live, and a count takes no allocation
+after the first statement of an edition. The first statement of an edition also removes the counts of the
+editions that `ForgetEditions` took out of the listing, so a node keeps counts only for the listed editions.
+A restart sets the counts of a node to zero. `SHOW EDITIONS`, newest edition first,
+collects the counts of every node through the cluster activity channel (`requests`, `last_request_at`,
+`unnamed_requests`, `last_unnamed_request_at`), and `unanswered_nodes` gives the number of nodes whose counts
+are missing. `COMPLETE EDITION` without `FORCE` is refused with `CADB0859` while the previous edition, or a
+statement with no edition, had use inside `edition_recent_use_ms` on any node, or while a node does not
+answer: those clients use the new edition after the completion. The completion checks the use two times:
+before the step to `Completing`, and again after every live node applied that step, which closes the previous
+edition to new requests. A request that the previous edition took between the first check and the step counts
+in the second check; a refusal there moves the edition back to `Active`, and the previous edition takes
+requests again. A statement is counted only when its edition selection is final, so a statement that the
+deadline refused, at the start or after a lifecycle step overtook its selection, is not counted. The watcher logs a warning when the deadline closes a previous edition that had use inside the
+same window. A write of the previous edition carries the deadline in its warning field; a query result has
+no warning field. `SHOW EDITION 'name'` lists the changes of the live migration and what a rollback does to
+each. After a completion or a rollback, `ForgetEditions` takes the oldest finished editions past
+`edition_history_limit` out of `SHOW EDITIONS`. Their records stay with `Forgotten` set, so their names stay
+reserved and a request that names one is still refused.
+
+**The dependents of a type change.** `ALTER COLUMN … TYPE` and `SET NOT NULL … USING` in an edition block add
+a new column, rename the old column to a hidden name and give its name to the new column. The completion drops
+the old column. `EditionColumnDependents` lists each object that reads the old column, and gives it one of
+these rules:
+
+- An ordered index, unique or not, that reads the column as a key, an `INCLUDE` column or in an expression gets
+  a copy over the new column. The copy is built on the shared table after the fill of the new column, owned by
+  the change set of the block, as `CREATE INDEX` in a transaction is built. An expression key is typed again for
+  the new type, and a key that the new type cannot hold refuses the statement before any work. A duplicate key
+  of a unique copy fails the statement, and the rollback of the block removes the copy. The block then renames
+  the index to a hidden name and the copy to the name of the index. `EditionMigration.RenamedIndexes` records
+  both renames, so the previous edition reads the original under its name and the new edition reads the copy.
+  An index with a hidden name is not readable. Writes of both editions keep both indexes. The completion drops
+  the original. The rollback drops the copy and gives the original its name back.
+- A CHECK reads the column by name, so each edition checks the column that it sees. A value that a write computes
+  for the hidden column of the pair must also meet each CHECK that reads the name, because the other edition
+  reads it under that name: a value that breaks it fails with `CADB0857`. An update that changes another input
+  of such a CHECK and not the pair checks the stored value of the hidden column too, with the new values of the
+  row. The condition must type for the new
+  type, or the statement is refused. A rename of a column to a hidden name stores the id token of the column in
+  the text of a CHECK that reads it, because no SQL text can hold a hidden name. A rename of a column of the
+  pair keeps the text, so the condition follows the name. A rename of the new column in the same block keeps
+  the CHECK in both editions, and the rollback gives the condition back its first name: when the rollback hides
+  the new column, the text takes the id token of the column that it replaces.
+- A view whose body names the column by id reads the new column in a request of the new edition: the resolver of
+  the stored body takes the new column in place of a retired column that it replaces. When the type changes, a
+  view can read the column only as an output column with no change, and a view that reads that output column
+  can read it only in the same way: an expression, a predicate, a join, a grouping or an order over the value
+  refuses the statement with `CADB0530`, because the binder checks some expressions against the column types
+  only when it reads a row. A materialized view that reads such an output column, through any number of views,
+  is refused too: its stored rows keep the old type. After the renames, the statement binds each view that
+  reads the column, directly or through other views, in the new edition, and a view that does not bind refuses
+  it. The completion binds each body again as a tree, so a string literal that looks like an id token stays,
+  moves the list of the columns that the view reads to the new column, and gives each declared column of an
+  affected view the type of its bound body. A view that a later statement changed so that it does not bind stops
+  the completion with `CADB0530`; drop or replace it and run the completion again. A view keeps its declared
+  column types during the migration, so `SHOW COLUMNS` of the view shows the old type until the completion.
+- The copies of the indexes count against `max_indexes_per_table`, as `CREATE INDEX` does, because the table
+  holds each old index and its copy until the completion.
+- A type change runs on the shared table, so it cannot follow a change of the same table in the block that only
+  the change set holds, such as a rename. The statement is refused with a message that says to run it before the
+  other changes. Another staged element of the block, such as a second type change, does not refuse it.
+- The statement is refused for a primary key column, a GIN index, an index of a constraint, a foreign key, a
+  materialized view, a trigger, the row-level TTL column, the `USING` expression of another column, a view
+  whose body names the column in its text, and an index or a CHECK that also reads another column that the
+  block added or changed.
 
 **Every exit frees the DDL lock.** A commit or a rollback that is cut off (a cancelled request, a transport
 fault, a failed close of the working set) leaves the transaction without an outcome, and the client may

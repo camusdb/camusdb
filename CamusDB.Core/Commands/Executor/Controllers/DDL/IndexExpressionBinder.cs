@@ -151,8 +151,65 @@ internal static partial class IndexExpressionBinder
         string expressionSql,
         IReadOnlyList<IndexExpressionColumn> columns)
     {
-        NodeAst expression = SQLParserProcessor.ParseCondition(expressionSql);
+        (IndexKeyExpression stored, BoundIndexExpression? bound) = Prepare(
+            tableName, indexName, position, SQLParserProcessor.ParseCondition(expressionSql), columns, bind: true);
 
+        return (stored, bound!);
+    }
+
+    /// <summary>
+    /// The stored expression key part of a copy of an index: <paramref name="stored"/> with each column id in
+    /// <paramref name="columnIdMap"/> replaced by the id it maps to, validated and typed again against
+    /// <paramref name="columns"/>. <c>ALTER COLUMN … TYPE</c> in an edition block calls it for an index that reads the
+    /// column it changes, so the copy reads the new column and its key has the type that the new column gives. A
+    /// construct that the new type does not allow is refused as for a new index.
+    /// </summary>
+    internal static IndexKeyExpression PrepareCopy(
+        string tableName,
+        string indexName,
+        IndexKeyExpression stored,
+        IReadOnlyDictionary<string, string> columnIdMap,
+        IReadOnlyList<IndexExpressionColumn> columns)
+    {
+        NodeAst expression = SQLParserProcessor.ParseCondition(stored.Sql);
+        Dictionary<NodeAst, NodeAst> toNames = new(ReferenceEqualityComparer.Instance);
+
+        foreach (NodeAst identifier in ColumnReferences(expression))
+        {
+            if (!StoredColumnRef.TryGetColumnId(identifier.yytext, out string columnId))
+                continue;
+
+            if (columnIdMap.TryGetValue(columnId, out string? mapped))
+                columnId = mapped;
+
+            IndexExpressionColumn? column = null;
+            foreach (IndexExpressionColumn candidate in columns)
+            {
+                if (string.Equals(candidate.Id, columnId, StringComparison.Ordinal))
+                {
+                    column = candidate;
+                    break;
+                }
+            }
+
+            if (column is null)
+                throw Refused(indexName, $"column id '{columnId}' is not a column of table '{tableName}'");
+
+            toNames[identifier] = Identifier(column.Value.Name);
+        }
+
+        // The new column can be a placeholder that has no id yet, which no bound form can name.
+        return Prepare(tableName, indexName, stored.Position, NodeAstWalk.Replace(expression, toNames), columns, bind: false).Stored;
+    }
+
+    private static (IndexKeyExpression Stored, BoundIndexExpression? Bound) Prepare(
+        string tableName,
+        string indexName,
+        int position,
+        NodeAst expression,
+        IReadOnlyList<IndexExpressionColumn> columns,
+        bool bind)
+    {
         // A column is resolved by name, with or without the table's own name as qualifier.
         Dictionary<NodeAst, NodeAst> toTokens = new(ReferenceEqualityComparer.Instance);
         List<string> columnIds = [];
@@ -179,7 +236,7 @@ internal static partial class IndexExpressionBinder
         NodeAst storedAst = LowerFunctionNames(NodeAstWalk.Replace(expression, toTokens));
         IndexKeyExpression stored = new(position, Renderer.Instance.Render(storedAst), type, [.. columnIds]);
 
-        return (stored, Bind(stored, columns, tableName));
+        return (stored, bind ? Bind(stored, columns, tableName) : null);
     }
 
     /// <summary>
@@ -295,6 +352,28 @@ internal static partial class IndexExpressionBinder
     /// Parentheses never reach the AST, so they cannot change the text.
     /// </summary>
     internal static string? Canonical(NodeAst expression, Func<string, string?> resolveColumn)
+        => CanonicalCore(expression, resolveColumn);
+
+    /// <summary>
+    /// The display text of the stored expression <paramref name="sql"/>: each column id token in a column position
+    /// takes the name that <paramref name="nameOf"/> gives, quoted, and a token that it does not know stays. A string
+    /// literal is not a column position, so a literal that looks like a token stays as it is.
+    /// </summary>
+    internal static string RenderWithNames(string sql, Func<string, string?> nameOf)
+    {
+        NodeAst parsed = SQLParserProcessor.ParseCondition(sql);
+        Dictionary<NodeAst, NodeAst> toNames = new(ReferenceEqualityComparer.Instance);
+
+        foreach (NodeAst identifier in ColumnReferences(parsed))
+        {
+            if (StoredColumnRef.TryGetColumnId(identifier.yytext, out string columnId) && nameOf(columnId) is { } name)
+                toNames[identifier] = Identifier(QuoteName(name));
+        }
+
+        return toNames.Count == 0 ? sql : Renderer.Instance.Render(NodeAstWalk.Replace(parsed, toNames));
+    }
+
+    private static string? CanonicalCore(NodeAst expression, Func<string, string?> resolveColumn)
     {
         Dictionary<NodeAst, NodeAst> replacements = new(ReferenceEqualityComparer.Instance);
 

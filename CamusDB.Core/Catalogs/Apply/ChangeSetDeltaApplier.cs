@@ -371,7 +371,8 @@ internal static class ChangeSetDeltaApplier
             SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet or SchemaOp.AbortChangeSet => NoTable,
 
             // An edition record lives beside the tables; the migration data it holds names tables by id only.
-            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => NoTable,
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline or SchemaOp.RefusePreviousEdition
+                or SchemaOp.ForgetEditions => NoTable,
 
             _ => null
         };

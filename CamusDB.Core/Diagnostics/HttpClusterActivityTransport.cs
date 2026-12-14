@@ -76,6 +76,10 @@ public sealed class HttpClusterActivityTransport : IClusterActivityTransport
         => PostAsync<ClusterActivityWire.IndexUsageRequest, NodeIndexUsage>(
             targetRaftEndpoint, ClusterActivityWire.IndexUsagePath, new ClusterActivityWire.IndexUsageRequest(databaseId, tableId), cancellationToken);
 
+    public Task<Catalogs.Editions.NodeEditionUse> GetEditionUseAsync(string targetRaftEndpoint, string databaseId, CancellationToken cancellationToken)
+        => PostAsync<ClusterActivityWire.EditionUseRequest, Catalogs.Editions.NodeEditionUse>(
+            targetRaftEndpoint, ClusterActivityWire.EditionUsePath, new ClusterActivityWire.EditionUseRequest(databaseId), cancellationToken);
+
     public Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken)
         => PostAsync<ClusterActivityWire.NodeStatsRequest, NodeStats>(
             targetRaftEndpoint, ClusterActivityWire.NodeStatsPath, new ClusterActivityWire.NodeStatsRequest(), cancellationToken);

@@ -126,8 +126,7 @@ internal static class ColumnDeltaApplier
 
         // Built before anything changes: a condition that cannot be rendered refuses the rename with
         // the table untouched.
-        List<CheckConstraintSchema>? renamedChecks =
-            CheckConstraintColumnRules.WithColumnRenamed(tableSchema.CheckConstraints, current.Name, payload.NewName);
+        List<CheckConstraintSchema>? renamedChecks = CheckConstraintColumnRules.RenamesFor(tableSchema, current, payload.NewName);
 
         List<TableColumnSchema> columns = [.. tableSchema.Columns];
         columns[idx] = current.WithName(payload.NewName);

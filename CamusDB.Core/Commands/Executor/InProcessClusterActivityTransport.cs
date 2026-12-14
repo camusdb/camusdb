@@ -47,6 +47,9 @@ public sealed class InProcessClusterActivityTransport : IClusterActivityTranspor
     public Task<NodeIndexUsage> GetIndexUsageAsync(string targetRaftEndpoint, string databaseId, string? tableId, CancellationToken cancellationToken)
         => Task.FromResult(nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.LocalIndexUsage(databaseId, tableId));
 
+    public Task<Catalogs.Editions.NodeEditionUse> GetEditionUseAsync(string targetRaftEndpoint, string databaseId, CancellationToken cancellationToken)
+        => Task.FromResult(nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.LocalEditionUse(databaseId));
+
     public Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken)
         => Task.FromResult(nodes.Get(targetRaftEndpoint).Executor.QueryActivityService.LocalNodeStats());
 }

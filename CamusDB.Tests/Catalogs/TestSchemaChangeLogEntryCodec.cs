@@ -272,6 +272,8 @@ public sealed class TestSchemaChangeLogEntryCodec
             Error = "step failed",
         });
         yield return (SchemaOp.SetEditionDeadline, new SchemaEditionDeadlinePayload { Number = 2, Deadline = new HLCTimestamp(4, 5, 6) });
+        yield return (SchemaOp.RefusePreviousEdition, new SchemaEditionRefusalPayload { Number = 2, Deadline = new HLCTimestamp(4, 5, 6), At = new HLCTimestamp(4, 6, 0) });
+        yield return (SchemaOp.ForgetEditions, new SchemaEditionForgetPayload { Numbers = [0, 2] });
         yield return (SchemaOp.SetColumnUsing, new SchemaColumnUsingPayload
         {
             TableName = "robots",

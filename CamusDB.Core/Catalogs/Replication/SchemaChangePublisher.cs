@@ -88,7 +88,12 @@ internal sealed class SchemaChangePublisher
     /// </remarks>
     internal Func<DatabaseDescriptor, SchemaChangeLogEntry, Task<bool?>>? ForwardWhenNotLeader { get; set; }
 
-    internal async Task ReplicateAndWaitLocalApplyAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry)
+    /// <summary>
+    /// Proposes <paramref name="entry"/> and waits until this node applied it. With
+    /// <paramref name="forwardWhenNotLeader"/> false, a follower proposes to its own schema log and gets the refusal
+    /// of the log: a caller whose decision belongs to the leader that made it uses that.
+    /// </summary>
+    internal async Task ReplicateAndWaitLocalApplyAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry, bool forwardWhenNotLeader = true)
     {
         // A DDL statement of an explicit transaction with transactional DDL built this delta against the
         // transaction's private schema. It applies there and joins the transaction's change set; the
@@ -124,7 +129,7 @@ internal sealed class SchemaChangePublisher
 
         // On a follower the leader proposes, persists the checkpoint and waits for the acks; this node
         // only waits to apply the result.
-        if (ForwardWhenNotLeader is { } forward && await forward(database, entry).ConfigureAwait(false) is not null)
+        if (forwardWhenNotLeader && ForwardWhenNotLeader is { } forward && await forward(database, entry).ConfigureAwait(false) is not null)
             return;
 
         await WaitForPreviousVersionAcksAsync(database, entry).ConfigureAwait(false);

@@ -69,6 +69,15 @@ public sealed class ClusterActivityController : ControllerBase
         => executor.QueryActivityService.LocalIndexUsage(request.DatabaseId, request.TableId);
 
     /// <summary>
+    /// This node's counts of schema edition use for one database, by id, from memory. It opens no database, for
+    /// the reason <see cref="GetIndexUsage"/> gives.
+    /// </summary>
+    [HttpPost]
+    [Route(ClusterActivityWire.EditionUsePath)]
+    public ActionResult<CamusDB.Core.Catalogs.Editions.NodeEditionUse> GetEditionUse([FromBody] ClusterActivityWire.EditionUseRequest request)
+        => executor.QueryActivityService.LocalEditionUse(request.DatabaseId);
+
+    /// <summary>
     /// This node's disk, CPU and memory. The asking node has checked that its caller may read them. The
     /// collector answers from cached samples.
     /// </summary>

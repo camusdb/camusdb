@@ -73,6 +73,18 @@ public sealed class TestSQLParserEditions
         Assert.AreEqual(NodeType.CompleteEdition, ast.nodeType);
         Assert.AreEqual("shop", ast.leftAst!.yytext);
         Assert.AreEqual("v42", SqlStringLiteral.Decode(ast.rightAst!.yytext!));
+        Assert.IsNull(ast.yytext);
+    }
+
+    [Test]
+    public void CompleteEdition_Force()
+    {
+        NodeAst ast = SQLParserProcessor.Parse("ALTER DATABASE shop COMPLETE EDITION 'v42' FORCE");
+
+        Assert.AreEqual(NodeType.CompleteEdition, ast.nodeType);
+        Assert.AreEqual("shop", ast.leftAst!.yytext);
+        Assert.AreEqual("v42", SqlStringLiteral.Decode(ast.rightAst!.yytext!));
+        Assert.AreEqual("force", ast.yytext);
     }
 
     [Test]
@@ -122,6 +134,19 @@ public sealed class TestSQLParserEditions
     {
         NodeAst ast = SQLParserProcessor.Parse("ALTER DATABASE shop RENAME TO store");
         Assert.AreEqual(NodeType.RenameDatabase, ast.nodeType);
+    }
+
+    [Test]
+    public void ShowEdition()
+    {
+        NodeAst ast = SQLParserProcessor.Parse("SHOW EDITION 'v42'");
+
+        Assert.AreEqual(NodeType.ShowEdition, ast.nodeType);
+        Assert.AreEqual("v42", SqlStringLiteral.Decode(ast.leftAst!.yytext!));
+        Assert.AreEqual(NodeType.ShowEdition, SQLParserProcessor.Parse("show edition 'v42'").nodeType);
+
+        CamusDBException e = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW EDITIONZ 'v42'"))!;
+        StringAssert.Contains("SHOW EDITION '<edition>'", e.Message);
     }
 
     [Test]

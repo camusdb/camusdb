@@ -302,11 +302,14 @@ public sealed class SchemaReplicator
                 ? ChangeSetDeltaApplier.FindDecided(database.Schema, entry)
                 : null;
 
+            Editions.SchemaEditions? editionsBefore = database.Schema.Editions;
+
             PendingWriteFence? writeFence = entry.Op == SchemaOp.PublishChangeSet
                 ? ApplyPublishedChangeSet(database, entry)
                 : ApplyLiveDelta(database, entry);
 
             Log.LogSchemaChangeApplied(logger, entry.Op, database.Name, entry.FromVersion, entry.ToVersion);
+            LogEditionChanges(database, editionsBefore, database.Schema.Editions);
 
             Diagnostics.SchemaDiag.Log(
                 $"APPLIED node={database.Kahuna.Raft.GetLocalEndpoint()} db={database.Name} " +
@@ -348,6 +351,36 @@ public sealed class SchemaReplicator
     /// descriptors the delta changed, and fence the writers that planned without a new write obligation.
     /// Returns the fence of those writers, or null.
     /// </summary>
+    /// <summary>
+    /// Logs each edition that the delta created or moved to a new state, each new deadline, and the closing of the
+    /// previous edition by a deadline. Runs on every node for each committed delta, and not for a replay at load. The
+    /// edition set is immutable, so an unchanged set is the same instance and costs nothing.
+    /// </summary>
+    private void LogEditionChanges(DatabaseDescriptor database, Editions.SchemaEditions? before, Editions.SchemaEditions? after)
+    {
+        if (after is null || ReferenceEquals(before, after))
+            return;
+
+        foreach (Editions.EditionRecord record in after.Records)
+        {
+            Editions.EditionRecord? old = before?.Find(record.Number);
+
+            if (old is null || old.State != record.State)
+                Log.LogEditionStateChanged(logger, database.Name, record.Name, record.State.ToString());
+
+            if (old is not null && old.Deadline != record.Deadline)
+                Log.LogEditionDeadlineChanged(
+                    logger, database.Name, record.Name, record.Deadline.IsNull() ? "none" : IsoFromUnixMs(record.Deadline.L));
+
+            if (record.RefusesPrevious && old is not { RefusesPrevious: true })
+                Log.LogEditionStateChanged(
+                    logger, database.Name, (after.Previous ?? after.Current).Name, $"closed to requests by the deadline of edition {record.Name}");
+        }
+    }
+
+    private static string IsoFromUnixMs(long unixMs) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture);
+
     private static PendingWriteFence? ApplyLiveDelta(DatabaseDescriptor database, SchemaChangeLogEntry entry)
     {
         // Before the mutation, never after: the retired generation's column layout, index list and
@@ -862,7 +895,8 @@ public sealed class SchemaReplicator
             SchemaOp.SetFunctionPublicExecute => InlineFunctionDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             SchemaOp.SetProcedurePublicExecute => InlineProcedureDeltaApplier.WasSetPublicExecuteApplied(schema, DecodePayload<SchemaSetPublicExecutePayload>(entry)),
             // Edition ops touch no relation; the edition record is the proof.
-            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline => EditionDeltaApplier.WasApplied(schema, entry),
+            SchemaOp.BeginEdition or SchemaOp.SetEditionState or SchemaOp.SetEditionDeadline or SchemaOp.RefusePreviousEdition
+                or SchemaOp.ForgetEditions => EditionDeltaApplier.WasApplied(schema, entry),
             _ => schema.SchemaVersion >= entry.ToVersion
         };
     }

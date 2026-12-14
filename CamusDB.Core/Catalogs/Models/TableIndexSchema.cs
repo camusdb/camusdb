@@ -206,6 +206,23 @@ public sealed class TableIndexSchema
     }
 
     /// <summary>
+    /// The same stored index under another name: the id, and with it the key space of the entries, is kept. For the
+    /// persisted form only, whose column names are resolved at open time.
+    /// </summary>
+    internal TableIndexSchema WithName(string name) => new(
+        id: Id,
+        name: name,
+        columnIds: ColumnIds,
+        type: Type,
+        state: State,
+        startOffset: StartOffset,
+        columnDirections: ColumnDirections,
+        includeColumnIds: IncludeColumnIds,
+        comment: Comment,
+        ownerConstraintId: OwnerConstraintId,
+        keyExpressions: KeyExpressions);
+
+    /// <summary>
     /// Constructs a fully-populated entry for storage inside <see cref="TableSchema.Indexes"/>.
     /// Column names are absent (<see cref="Columns"/> is empty); they are resolved from
     /// <paramref name="columnIds"/> at open time. This constructor is also the JSON

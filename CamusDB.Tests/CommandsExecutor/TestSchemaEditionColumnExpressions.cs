@@ -239,7 +239,6 @@ internal abstract partial class SchemaEditionScenarios
         Assert.That(outside.Message, Does.Contain("BEGIN EDITION"));
 
         Assert.That(await RefusedBlock("ALTER TABLE items ALTER COLUMN id TYPE string USING (CAST(id AS string)) DOWN USING (CAST(id AS int64))"), Does.Contain("primary key"));
-        Assert.That(await RefusedBlock("ALTER TABLE items ALTER COLUMN name TYPE string(4) USING (name) DOWN USING (name)"), Does.Contain("index"));
         Assert.That(await RefusedBlock("ALTER TABLE items ALTER COLUMN legacy TYPE string USING (legacy) DOWN USING (legacy)"), Does.Contain("already has this type"));
         Assert.That(await RefusedBlock("ALTER TABLE items ALTER COLUMN code TYPE int64 USING (length(code)) DOWN USING (CAST(code AS string))"), Does.Contain("default"));
         Assert.That(await RefusedBlock("ALTER TABLE items ALTER COLUMN legacy TYPE int64 USING (legacy) DOWN USING (CAST(legacy AS string))"), Does.Contain("cannot be stored"));

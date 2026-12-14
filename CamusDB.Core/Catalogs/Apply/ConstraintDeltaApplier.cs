@@ -52,7 +52,7 @@ internal static class ConstraintDeltaApplier
         };
 
         if (!string.IsNullOrEmpty(payload.Expression))
-            check.ParsedCondition = SQLParserProcessor.ParseCondition(payload.Expression);
+            check.ParsedCondition = CheckConstraintColumnRules.ParseResolved(payload.Expression, tableSchema);
 
         tableSchema.CheckConstraints = [.. WithoutCheck(tableSchema.CheckConstraints, payload.ConstraintName), check];
         return tableSchema;
@@ -226,7 +226,8 @@ internal static class ConstraintDeltaApplier
             if (check.ParsedCondition is not null || string.IsNullOrEmpty(check.Expression))
                 continue;
 
-            check.ParsedCondition = SQLParserProcessor.ParseCondition(check.Expression);
+            // A condition over a column with a hidden name holds the id token of the column in its text.
+            check.ParsedCondition = CheckConstraintColumnRules.ParseResolved(check.Expression, tableSchema);
         }
     }
 }

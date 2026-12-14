@@ -34,7 +34,13 @@ public static class SchemaElementStateRules
         column.State is SchemaElementState.WriteOnly or SchemaElementState.Public;
 
     /// <summary>User-facing reads/plans may use this index (only when <see cref="SchemaElementState.Public"/>).</summary>
-    public static bool IsReadable(TableIndexSchema index) => index.State == SchemaElementState.Public;
+    /// <remarks>
+    /// An index with a hidden name (<see cref="Editions.EditionNames"/>) is not readable, as a column with one is not:
+    /// it is the copy or the original of an index that an edition type change replaced, and each edition reads its
+    /// own one under the visible name. DML still maintains it.
+    /// </remarks>
+    public static bool IsReadable(TableIndexSchema index) =>
+        index.State == SchemaElementState.Public && !Editions.EditionNames.IsHidden(index.Name);
 
     /// <summary>DML must maintain this index (<see cref="SchemaElementState.WriteOnly"/> or <see cref="SchemaElementState.Public"/>).</summary>
     public static bool IsWritable(TableIndexSchema index) =>

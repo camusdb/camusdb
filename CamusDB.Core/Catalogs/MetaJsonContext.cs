@@ -75,6 +75,8 @@ namespace CamusDB.Core.Catalogs;
 [JsonSerializable(typeof(SchemaBeginEditionPayload))]
 [JsonSerializable(typeof(SchemaEditionStatePayload))]
 [JsonSerializable(typeof(SchemaEditionDeadlinePayload))]
+[JsonSerializable(typeof(SchemaEditionRefusalPayload))]
+[JsonSerializable(typeof(SchemaEditionForgetPayload))]
 [JsonSerializable(typeof(CamusDB.Core.Catalogs.Editions.EditionRecord))]
 
 [JsonSerializable(typeof(ForeignKeyAction))]

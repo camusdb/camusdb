@@ -48,6 +48,10 @@ internal static class EditionNames
 
     private const string ReplacementColumnPrefix = "#type_c";
 
+    private const string RetiredIndexPrefix = "#retired_i";
+
+    private const string ReplacementIndexPrefix = "#type_i";
+
     /// <summary>
     /// The catalog name of a relation that a migration dropped, or that a rollback is about to drop. The
     /// relation keeps its storage under this name until the completion or the rollback drops it. Unique,
@@ -90,6 +94,27 @@ internal static class EditionNames
     /// immutable id of the replaced column, and a column has one type change in a block.
     /// </summary>
     internal static string ReplacementColumnName(string replacedColumnId) => ReplacementColumnPrefix + replacedColumnId;
+
+    /// <summary>
+    /// The name of an index that <c>ALTER COLUMN … TYPE</c> in an edition block replaced with a copy over the new
+    /// column. The previous edition still reads the index under its previous name until the completion drops it or
+    /// the rollback renames it back. Unique in the table, because it holds the immutable index id.
+    /// </summary>
+    internal static string RetiredIndexName(string indexId) => RetiredIndexPrefix + indexId;
+
+    /// <summary>True for an index name that <see cref="RetiredIndexName"/> made.</summary>
+    internal static bool IsRetiredIndexName(string? name) => name is not null && name.StartsWith(RetiredIndexPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The name of the copy of an index that <c>ALTER COLUMN … TYPE</c> builds in an edition block, from its build
+    /// until the block renames it to the name of the index it replaces. Unique in the table, because it holds the
+    /// immutable id of the replaced index. The rollback drops an index whose name in the previous edition is this
+    /// name.
+    /// </summary>
+    internal static string ReplacementIndexName(string replacedIndexId) => ReplacementIndexPrefix + replacedIndexId;
+
+    /// <summary>True for an index name that <see cref="ReplacementIndexName"/> made.</summary>
+    internal static bool IsReplacementIndexName(string? name) => name is not null && name.StartsWith(ReplacementIndexPrefix, StringComparison.Ordinal);
 
     /// <summary>
     /// A column id that no column has, for a check that binds an expression to a column before the column exists.

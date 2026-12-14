@@ -416,8 +416,8 @@ public sealed class CatalogsManager
     /// node applied it. The caller holds the DDL gate semaphore and no schema lock. See
     /// <c>Transactional.ChangeSetCommitter</c>.
     /// </summary>
-    internal Task ProposeChangeSetEntryAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry)
-        => publisher.ReplicateAndWaitLocalApplyAsync(database, entry);
+    internal Task ProposeChangeSetEntryAsync(DatabaseDescriptor database, SchemaChangeLogEntry entry, bool forwardWhenNotLeader = true)
+        => publisher.ReplicateAndWaitLocalApplyAsync(database, entry, forwardWhenNotLeader);
 
     /// <summary>
     /// Test-only. Commits a view creation through the schema log without taking this node's DDL gate,

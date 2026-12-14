@@ -7,6 +7,7 @@
  */
 
 using CamusDB.Core.CommandsExecutor.Controllers.Ttl;
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Util.ObjectIds;
@@ -16,7 +17,7 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Maintenance;
 
 /// <summary>
 /// Owns the engine's long-running background loops — the branch snapshot-floor renewer, the orphan
-/// reclaimer, the auto-analyze scheduler, and row-level TTL — together with the one thing that is
+/// reclaimer, the auto-analyze scheduler, row-level TTL and the check of edition deadlines — together with the one thing that is
 /// easy to get wrong about them: <b>the order they are started in</b>.
 ///
 /// <para>They are grouped rather than started independently because that order is load-bearing.
@@ -28,7 +29,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Maintenance;
 ///
 /// <para>Every loop is leader-elected on the registry partition, so exactly one node in a cluster
 /// runs each sweep. The TTL <em>span</em> work is the exception: planning is elected, but the spans
-/// themselves run on every node.</para>
+/// themselves run on every node. The check of edition deadlines runs on every node too, and acts only on
+/// the schema leader of each database.</para>
 /// </summary>
 internal sealed class BackgroundSchedulerHost : IAsyncDisposable
 {
@@ -72,6 +74,11 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
 
     private TtlSpanCoordinator? ttlCoordinator;
 
+    private DDL.EditionDeadlineWatcher? editionDeadlines;
+
+    /// <summary>The databases this node has open, for the check of edition deadlines.</summary>
+    private readonly Func<IEnumerable<DatabaseDescriptor>> openDatabases;
+
     internal BackgroundSchedulerHost(
         ExecutorContext context,
         CamusDBOptions options,
@@ -80,9 +87,11 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
         RowDeleter rowDeleter,
         StartupRecoveryService recovery,
         MetadataDiscoveryService discovery,
-        Func<int> foregroundLoad
+        Func<int> foregroundLoad,
+        Func<IEnumerable<DatabaseDescriptor>> openDatabases
     )
     {
+        this.openDatabases = openDatabases;
         this.context = context;
         this.options = options;
         this.tableAnalyzer = tableAnalyzer;
@@ -195,6 +204,12 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
         ttlScheduler = scheduler;
         ttlSweeper = ttlSweeperInstance;
         ttlCoordinator = ttlCoordinatorInstance;
+
+        // Edition deadlines. The loop runs on every node over the databases it has open; only the schema leader
+        // of a database proposes the refusal of its previous edition.
+        DDL.EditionDeadlineWatcher deadlines = new(executor.EditionLifecycle, openDatabases, context.Logger, options);
+        deadlines.Start();
+        editionDeadlines = deadlines;
     }
 
     /// <summary>
@@ -216,6 +231,18 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
         autoAnalyzeScheduler?.ApplyOptions(next);
         ttlScheduler?.ApplyOptions(next);
         ttlSweeper?.ApplyOptions(next);
+        editionDeadlines?.ApplyOptions(next);
+    }
+
+    /// <summary>
+    /// Forces one check of the edition deadlines and returns the number of previous editions it closed.
+    /// <paramref name="now"/> replaces the clock, so a test can pass a deadline without a wait. A cancel of
+    /// <paramref name="ct"/> stops the pass as the shutdown of the engine does.
+    /// </summary>
+    internal async Task<int> RunEditionDeadlinePassAsync(Kommander.Time.HLCTimestamp? now, CancellationToken ct)
+    {
+        await WhenStartedAsync().ConfigureAwait(false);
+        return editionDeadlines is null ? 0 : await editionDeadlines.RunPassAsync(now, ct).ConfigureAwait(false);
     }
 
     /// <summary>Row-level TTL counters for <c>SHOW ENGINE STATS</c>; null when TTL is not running here.</summary>
@@ -313,5 +340,8 @@ internal sealed class BackgroundSchedulerHost : IAsyncDisposable
 
         if (ttlScheduler is not null)
             await ttlScheduler.DisposeAsync().ConfigureAwait(false);
+
+        if (editionDeadlines is not null)
+            await editionDeadlines.DisposeAsync().ConfigureAwait(false);
     }
 }

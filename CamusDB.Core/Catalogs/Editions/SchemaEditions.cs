@@ -102,8 +102,24 @@ public sealed class SchemaEditions
         StateChangedAt = HLCTimestamp.Zero,
     };
 
-    /// <summary>Every edition of the database, by number.</summary>
+    /// <summary>
+    /// Every edition of the database, by number, the forgotten ones included (<see cref="EditionRecord.Forgotten"/>):
+    /// they keep their names reserved and their numbers taken.
+    /// </summary>
     public IReadOnlyList<EditionRecord> Records { get; }
+
+    /// <summary>The editions that <c>SHOW EDITIONS</c> lists: <see cref="Records"/> without the forgotten ones.</summary>
+    internal IEnumerable<EditionRecord> Listed
+    {
+        get
+        {
+            foreach (EditionRecord record in Records)
+            {
+                if (!record.Forgotten)
+                    yield return record;
+            }
+        }
+    }
 
     /// <summary>
     /// The edition in state <see cref="EditionState.Current"/>. During a completion no edition is in that

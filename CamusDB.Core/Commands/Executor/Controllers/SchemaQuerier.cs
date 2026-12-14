@@ -2191,18 +2191,29 @@ internal sealed class SchemaQuerier
         => value is null ? ColumnValue.Null : new ColumnValue(ColumnType.Float64, value.Value);
 
     /// <summary>
-    /// Lists the schema editions of <paramref name="database"/> by number, the implicit baseline included.
+    /// Lists the schema editions of <paramref name="database"/>, the newest first, the implicit baseline included.
     /// <c>is_default</c> marks the edition that a request with no edition uses. <c>last_error</c> is the error
-    /// that stopped the lifecycle job of the edition, if any.
+    /// that stopped the lifecycle job of the edition, if any. <c>previous_refused_at</c> is the time at which the
+    /// deadline of the edition closed the previous edition to requests, or NULL.
+    ///
+    /// <para>The use columns come from <paramref name="use"/>, the counts of every node that answered. Each node counts
+    /// only while a migration is live, and a restart of a node sets its counts to zero. <c>requests</c> counts the
+    /// statements that named the edition. <c>unnamed_requests</c> counts the statements that named no edition during
+    /// the migration that created the edition: those clients change edition at the completion.
+    /// <c>unanswered_nodes</c> is the number of nodes whose counts are missing.</para>
     /// </summary>
-    internal static IEnumerable<QueryResultRow> ShowEditions(DatabaseDescriptor database)
+    internal static IEnumerable<QueryResultRow> ShowEditions(DatabaseDescriptor database, CamusDB.Core.Catalogs.Editions.ClusterEditionUse use)
     {
         CamusDB.Core.Catalogs.Editions.SchemaEditions editions = database.SharedSchema.Editions ?? CamusDB.Core.Catalogs.Editions.SchemaEditions.Baseline;
         long defaultNumber = editions.Migrating is { State: CamusDB.Core.Catalogs.Editions.EditionState.Completing } completing
             ? completing.Number
             : editions.Current.Number;
 
-        foreach (CamusDB.Core.Catalogs.Editions.EditionRecord record in editions.Records)
+        // The newest edition first: the operator reads the live migration and its parent at the top.
+        List<CamusDB.Core.Catalogs.Editions.EditionRecord> listed = [.. editions.Listed];
+        listed.Sort(static (a, b) => b.Number.CompareTo(a.Number));
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRecord record in listed)
         {
             string? parent = record.ParentNumber is { } parentNumber ? editions.Find(parentNumber)?.Name : null;
 
@@ -2215,13 +2226,225 @@ internal sealed class SchemaQuerier
                 { "created_at",       new ColumnValue(ColumnType.String, IsoFromUnixMs(record.CreatedAt.L)) },
                 { "state_changed_at", new ColumnValue(ColumnType.String, IsoFromUnixMs(record.StateChangedAt.L)) },
                 { "deadline",         record.Deadline.IsNull() ? ColumnValue.Null : new ColumnValue(ColumnType.String, IsoFromUnixMs(record.Deadline.L)) },
+                { "previous_refused_at", record.PreviousRefusedAt.IsNull() ? ColumnValue.Null : new ColumnValue(ColumnType.String, IsoFromUnixMs(record.PreviousRefusedAt.L)) },
                 { "is_default",       new ColumnValue(ColumnType.Bool, record.Number == defaultNumber) },
                 { "last_error",       record.LastError is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, record.LastError) },
+                { "requests",         new ColumnValue(ColumnType.Integer64, use.Named(record.Number).Requests) },
+                { "last_request_at",  UseTime(use.Named(record.Number).LastMs) },
+                { "unnamed_requests", new ColumnValue(ColumnType.Integer64, use.Unnamed(record.Number).Requests) },
+                { "last_unnamed_request_at", UseTime(use.Unnamed(record.Number).LastMs) },
+                { "unanswered_nodes", new ColumnValue(ColumnType.Integer64, use.UnansweredNodes) },
             };
 
             yield return new QueryResultRow(default, row);
         }
     }
+
+    /// <summary>
+    /// Lists the changes of the live migration that creates the edition <paramref name="name"/>, one row for each,
+    /// with what a rollback does to it. A rollback drops what the migration created, with its data: the operator reads
+    /// that in <c>on_rollback</c> before the rollback. An edition with no live migration has no rows.
+    ///
+    /// <para><c>object</c> is the relation, or the table of a column, under its name in the new edition. A relation or
+    /// a column that the migration dropped keeps a hidden name until the completion, so its row gives the name of the
+    /// previous edition in <c>name</c>. <c>column_expression</c> rows give the <c>USING</c> and <c>DOWN USING</c>
+    /// expressions that the writes compute during the migration.</para>
+    /// </summary>
+    internal static async Task<List<QueryResultRow>> ShowEditionAsync(DatabaseDescriptor database, string name)
+    {
+        // The rows come from one generation of the catalog: an apply changes the maps of the schema in place under
+        // this lock, so a cursor that read them row by row could mix two generations or fail on a changed map.
+        Schema schema = database.SharedSchema;
+        await schema.AcquireLockAsync().ConfigureAwait(false);
+        try
+        {
+            return [.. ShowEdition(schema, database.Name, name)];
+        }
+        finally
+        {
+            schema.ReleaseLock();
+        }
+    }
+
+    private static IEnumerable<QueryResultRow> ShowEdition(Schema schema, string databaseName, string name)
+    {
+        CamusDB.Core.Catalogs.Editions.SchemaEditions editions = schema.Editions ?? CamusDB.Core.Catalogs.Editions.SchemaEditions.Baseline;
+        CamusDB.Core.Catalogs.Editions.EditionRecord record = editions.Find(name)
+            ?? throw new CamusDBException(CamusDBErrorCodes.EditionNotSelectable, $"Edition '{name}' does not exist in database '{databaseName}'");
+
+        if (record.Migration is not { } migration)
+            yield break;
+
+        Dictionary<string, (string Kind, string Name)> relations = new(StringComparer.Ordinal);
+        Dictionary<string, TableSchema> tablesById = new(StringComparer.Ordinal);
+
+        foreach (TableSchema table in schema.Tables.Values)
+        {
+            relations[table.Id] = ("table", table.Name);
+            tablesById[table.Id] = table;
+        }
+
+        foreach (ViewSchema view in schema.Views.Values)
+            relations[view.Id] = ("view", view.Name);
+
+        foreach (SequenceSchema sequence in schema.Sequences.Values)
+            relations[sequence.Id] = ("sequence", sequence.Name);
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedRelation renamed in migration.RenamedRelations)
+        {
+            (string kind, string current) = relations.GetValueOrDefault(renamed.Id, (renamed.Kind.ToString().ToLowerInvariant(), ""));
+
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredName(current))
+                yield return EditionChangeRow($"dropped_{kind}", renamed.PreviousName, renamed.PreviousName, renamed.PreviousName,
+                    "The previous edition still reads it; the completion drops it", "restored");
+            else
+                yield return EditionChangeRow($"renamed_{kind}", current, current, renamed.PreviousName, null, $"renamed back to '{renamed.PreviousName}'");
+        }
+
+        foreach (string id in migration.IntroducedIds)
+        {
+            if (relations.TryGetValue(id, out (string Kind, string Name) created))
+                yield return EditionChangeRow($"created_{created.Kind}", created.Name, created.Name, null,
+                    "The previous edition does not see it", created.Kind == "table" ? "dropped, with its rows" : "dropped");
+        }
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedColumn renamed in migration.RenamedColumns)
+        {
+            if (!tablesById.TryGetValue(renamed.TableId, out TableSchema? table) || FindColumnById(table, renamed.ColumnId) is not { } column)
+                continue;
+
+            string tableName = TableDisplayName(table, migration);
+
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredColumnName(column.Name))
+                yield return EditionChangeRow("dropped_column", tableName, renamed.PreviousName, renamed.PreviousName,
+                    "The previous edition still reads it, and writes keep it; the completion drops it", "restored");
+            else
+                yield return EditionChangeRow("renamed_column", tableName, column.Name, renamed.PreviousName, null, $"renamed back to '{renamed.PreviousName}'");
+        }
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedIndex renamed in migration.RenamedIndexes)
+        {
+            if (!tablesById.TryGetValue(renamed.TableId, out TableSchema? table)
+                || table.Indexes?.Find(i => string.Equals(i.Id, renamed.IndexId, StringComparison.Ordinal)) is not { } index)
+                continue;
+
+            string tableName = TableDisplayName(table, migration);
+
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredIndexName(index.Name))
+                yield return EditionChangeRow("replaced_index", tableName, renamed.PreviousName, renamed.PreviousName,
+                    "A copy over the new column has its name; the previous edition still reads it, and the completion drops it", "restored");
+            else if (CamusDB.Core.Catalogs.Editions.EditionNames.IsReplacementIndexName(renamed.PreviousName))
+                yield return EditionChangeRow("copied_index", tableName, index.Name, null,
+                    "Built over the new column of a type change; the previous edition does not see it", "dropped");
+            else
+                yield return EditionChangeRow("renamed_index", tableName, index.Name, renamed.PreviousName, null, $"renamed back to '{renamed.PreviousName}'");
+        }
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionIntroducedColumn added in migration.IntroducedColumns)
+        {
+            if (!tablesById.TryGetValue(added.TableId, out TableSchema? table) || FindColumnById(table, added.ColumnId) is not { } column)
+                continue;
+
+            yield return EditionChangeRow("added_column", TableDisplayName(table, migration), column.Name, null,
+                "The previous edition does not see it", "dropped, with its values");
+        }
+
+        foreach (TableSchema table in schema.Tables.Values)
+        {
+            if (table.Columns is null)
+                continue;
+
+            // One migration is live at a time, so every column expression belongs to it.
+            foreach (TableColumnSchema column in table.Columns)
+            {
+                if (column.UsingExpression is not { } expression)
+                    continue;
+
+                string keyword = expression.Direction == ColumnUsingDirection.Down ? "DOWN USING" : "USING";
+                yield return EditionChangeRow("column_expression", TableDisplayName(table, migration), expression.ColumnName, null,
+                    $"{keyword} ({ExpressionWithNames(expression.Sql, table, migration)})", "removed");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The stored SQL of a column expression with each column id token (<see cref="StoredColumnRef"/>) in a column
+    /// position replaced by the name of the column: its name in the new edition, or in the previous edition for a
+    /// column that the migration dropped. A string literal that looks like a token stays as it is.
+    /// </summary>
+    private static string ExpressionWithNames(string sql, TableSchema table, CamusDB.Core.Catalogs.Editions.EditionMigration migration)
+    {
+        string? NameOf(string columnId)
+        {
+            if (FindColumnById(table, columnId) is not { } column)
+                return null;
+
+            if (!CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredColumnName(column.Name))
+                return column.Name;
+
+            foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedColumn renamed in migration.RenamedColumns)
+            {
+                if (string.Equals(renamed.ColumnId, column.Id, StringComparison.Ordinal))
+                    return renamed.PreviousName;
+            }
+
+            return column.Name;
+        }
+
+        try
+        {
+            return DDL.IndexExpressionBinder.RenderWithNames(sql, NameOf);
+        }
+        catch (CamusDBException)
+        {
+            // A stored expression always parses; the raw text is still a useful display.
+            return sql;
+        }
+    }
+
+    private static TableColumnSchema? FindColumnById(TableSchema table, string columnId)
+    {
+        foreach (TableColumnSchema column in table.Columns ?? [])
+        {
+            if (string.Equals(column.Id, columnId, StringComparison.Ordinal))
+                return column;
+        }
+
+        return null;
+    }
+
+    /// <summary>The name of a table in the new edition, or in the previous edition when the migration dropped it.</summary>
+    private static string TableDisplayName(TableSchema table, CamusDB.Core.Catalogs.Editions.EditionMigration migration)
+    {
+        if (!CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredName(table.Name))
+            return table.Name;
+
+        foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedRelation renamed in migration.RenamedRelations)
+        {
+            if (string.Equals(renamed.Id, table.Id, StringComparison.Ordinal))
+                return renamed.PreviousName;
+        }
+
+        return table.Name;
+    }
+
+    private static QueryResultRow EditionChangeRow(string kind, string objectName, string name, string? previousName, string? detail, string onRollback)
+    {
+        Dictionary<string, ColumnValue> row = new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "kind",          new ColumnValue(ColumnType.String, kind) },
+            { "object",        new ColumnValue(ColumnType.String, objectName) },
+            { "name",          new ColumnValue(ColumnType.String, name) },
+            { "previous_name", previousName is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, previousName) },
+            { "detail",        detail is null ? ColumnValue.Null : new ColumnValue(ColumnType.String, detail) },
+            { "on_rollback",   new ColumnValue(ColumnType.String, onRollback) },
+        };
+
+        return new QueryResultRow(default, row);
+    }
+
+    private static ColumnValue UseTime(long unixMs) =>
+        unixMs <= 0 ? ColumnValue.Null : new ColumnValue(ColumnType.String, IsoFromUnixMs(unixMs));
 
     /// <summary>
     /// Lists tables in <paramref name="database"/> that were dropped but retained as recoverable

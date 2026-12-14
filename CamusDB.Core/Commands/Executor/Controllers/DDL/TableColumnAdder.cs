@@ -348,6 +348,7 @@ public sealed class TableColumnAdder
             foreach ((ObjectIdValue _, IReadOnlyDictionary<string, ColumnValue> values) in pending)
                 ((Dictionary<string, ColumnValue>)values)[column.Name] = computed.Compute(entry, values);
 
+            Diagnostics.ServerDiagnostics.RecordEditionFillRows(pending.Count);
             return;
         }
 

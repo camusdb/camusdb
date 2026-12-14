@@ -54,6 +54,12 @@ public interface IClusterActivityTransport
     /// </summary>
     Task<NodeIndexUsage> GetIndexUsageAsync(string targetRaftEndpoint, string databaseId, string? tableId, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The counts of schema edition use that <paramref name="targetRaftEndpoint"/> holds for a database. The peer
+    /// answers from memory and must not open the database for this.
+    /// </summary>
+    Task<Catalogs.Editions.NodeEditionUse> GetEditionUseAsync(string targetRaftEndpoint, string databaseId, CancellationToken cancellationToken);
+
     /// <summary>The disk, CPU and memory of <paramref name="targetRaftEndpoint"/>.</summary>
     Task<NodeStats> GetNodeStatsAsync(string targetRaftEndpoint, CancellationToken cancellationToken);
 }

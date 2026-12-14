@@ -199,6 +199,12 @@ public sealed class ServerDiagnosticsTests
             Is.EquivalentTo(new[] { "read", "read_many", "acquire_many", "set_many", "delete_many" }));
         Assert.That(ServerDiagnostics.Tags.AbortDelivery.All,
             Is.EquivalentTo(new[] { "value", "thrown" }));
+        Assert.That(ServerDiagnostics.Tags.EditionRole.All,
+            Is.EquivalentTo(new[] { "previous", "new", "none" }));
+        Assert.That(ServerDiagnostics.Tags.EditionRefusal.All,
+            Is.EquivalentTo(new[] { "deadline", "not_selectable" }));
+        Assert.That(ServerDiagnostics.Tags.ComputeDirection.All,
+            Is.EquivalentTo(new[] { "up", "down" }));
     }
 
     [Test]

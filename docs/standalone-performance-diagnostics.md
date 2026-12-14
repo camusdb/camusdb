@@ -57,6 +57,10 @@ Prometheus exporter lowercases names and replaces `.` with `_`. It also appends 
 | `camus.transaction.active` | `camus_transaction_active` | up-down | transaction_mode |
 | `camus.transaction.commit.duration` | `camus_transaction_commit_duration_milliseconds` | histogram | outcome |
 | `camus.transaction.staged_mutations` | `camus_transaction_staged_mutations` | histogram | — |
+| `camus.edition.requests` | `camus_edition_requests_total` | counter | role (previous/new/none) |
+| `camus.edition.refused` | `camus_edition_refused_total` | counter | reason (deadline/not_selectable) |
+| `camus.edition.computations` | `camus_edition_computations_total` | counter | direction (up/down) |
+| `camus.edition.fill_rows` | `camus_edition_fill_rows_total` | counter | — |
 
 ### Bounded tag vocabulary
 

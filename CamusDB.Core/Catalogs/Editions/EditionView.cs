@@ -48,6 +48,10 @@ namespace CamusDB.Core.Catalogs.Editions;
 /// and an update keeps its value. A column that the migration dropped has a hidden name in the shared schema
 /// and its previous name in the copy, as for a rename.</para>
 ///
+/// <para>An index that the migration renamed has its previous name in the copy. <c>ALTER COLUMN … TYPE</c> gives the
+/// index that it replaces a hidden name and gives its name to a copy over the new column, so in the copy the original
+/// index has its name back and the copy has its hidden build name.</para>
+///
 /// <para>A column of a copied table answers to its previous name only. A new column name on a miss inside a
 /// relation that kept its name is not supported: the copy has one name for each column.</para>
 /// </summary>
@@ -112,12 +116,21 @@ internal sealed class EditionView
             ids.Add(column.ColumnId);
         }
 
+        Dictionary<string, Dictionary<string, string>> previousIndexes = new(StringComparer.Ordinal);
+        foreach (EditionRenamedIndex index in migration.RenamedIndexes)
+        {
+            if (!previousIndexes.TryGetValue(index.TableId, out Dictionary<string, string>? names))
+                previousIndexes[index.TableId] = names = new(StringComparer.Ordinal);
+            names[index.IndexId] = index.PreviousName;
+        }
+
         HashSet<string> introduced = new(migration.IntroducedIds, StringComparer.Ordinal);
 
         Schema view = SchemaReplicator.CloneSchema(shared, (_, table) =>
-            table.Id is { } id && (previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id) || hiddenColumns.ContainsKey(id)));
+            table.Id is { } id && (previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id) || hiddenColumns.ContainsKey(id)
+                || previousIndexes.ContainsKey(id)));
 
-        List<KeyValuePair<string, TableSchema>> tableFallback = RebuildTables(view, previousRelationNames, previousColumns, hiddenColumns, introduced, isImplicit);
+        List<KeyValuePair<string, TableSchema>> tableFallback = RebuildTables(view, previousRelationNames, previousColumns, hiddenColumns, previousIndexes, introduced, isImplicit);
         List<KeyValuePair<string, ViewSchema>> viewFallback = Rebuild(
             view.Views, view => view.Id, (view, name) => view.Name = name, SchemaReplicator.CloneView, previousRelationNames, introduced);
         List<KeyValuePair<string, SequenceSchema>> sequenceFallback = Rebuild(
@@ -155,6 +168,7 @@ internal sealed class EditionView
         Dictionary<string, string> previousNames,
         Dictionary<string, List<EditionRenamedColumn>> previousColumns,
         Dictionary<string, HashSet<string>> hiddenColumns,
+        Dictionary<string, Dictionary<string, string>> previousIndexes,
         HashSet<string> introduced,
         bool isImplicit)
     {
@@ -184,6 +198,11 @@ internal sealed class EditionView
 
             if (columns is not null || hidden is not null)
                 GivePreviousColumnNames(table, columns ?? [], hidden);
+
+            if (previousIndexes.TryGetValue(id, out Dictionary<string, string>? indexNames))
+                table.ReplaceIndexes(
+                    index => index.Id is { } indexId && indexNames.ContainsKey(indexId),
+                    index => index.WithName(indexNames[index.Id!]));
 
             if (renamed)
             {
@@ -257,8 +276,10 @@ internal sealed class EditionView
     /// <summary>
     /// Gives the copied <paramref name="table"/> the column names of the previous edition: each renamed or
     /// dropped column its previous name, and each column in <paramref name="hidden"/> (added by the migration)
-    /// a hidden name. The CHECK constraints follow the renames only. A CHECK cannot name an added column: a block
-    /// adds a column to a table of both editions only with no CHECK, and ADD CHECK on such a table is refused.
+    /// a hidden name. The CHECK constraints follow the renames. A CHECK names an added column only when the column is
+    /// the new column of a type change: the CHECK then reads the old column, under its previous name, in this edition.
+    /// A block adds any other column to a table of both editions only with no CHECK, and ADD CHECK on such a table is
+    /// refused.
     /// </summary>
     private static void GivePreviousColumnNames(TableSchema table, List<EditionRenamedColumn> renamed, HashSet<string>? hidden)
     {
@@ -280,15 +301,33 @@ internal sealed class EditionView
 
         // A CHECK reads its columns by name, and the evaluator reads a name the row does not have as NULL,
         // which passes. The copy's constraints must read the names of the view, or a write through the
-        // previous edition skips them. The current names come from the columns before the change.
+        // previous edition skips them. The current names come from the columns before the change. A condition
+        // over a column with a hidden name holds the id token of the column (CheckConstraintColumnRules).
         Dictionary<string, string> previousByCurrent = new(StringComparer.OrdinalIgnoreCase);
         foreach (TableColumnSchema column in table.Columns)
         {
             foreach (EditionRenamedColumn rename in renamed)
             {
                 if (string.Equals(column.Id, rename.ColumnId, StringComparison.Ordinal))
+                {
                     previousByCurrent[column.Name] = rename.PreviousName;
+                    previousByCurrent[StoredColumnRef.Format(column.Id)] = rename.PreviousName;
+                }
             }
+        }
+
+        // The new column of a type change takes the name of its old column, and the block can rename it again. A
+        // CHECK reads it by its current name; in this edition the CHECK reads the old column.
+        foreach (TableColumnSchema column in table.Columns)
+        {
+            if (hidden?.Contains(column.Id) != true || column.UsingExpression?.ReplacesColumnId is not { } replacedId)
+                continue;
+
+            string? previousName = renamed.Find(r => string.Equals(r.ColumnId, replacedId, StringComparison.Ordinal))?.PreviousName
+                ?? table.Columns.Find(c => string.Equals(c.Id, replacedId, StringComparison.Ordinal))?.Name;
+
+            if (previousName is not null && !EditionNames.IsHidden(previousName) && !EditionNames.IsHidden(column.Name))
+                previousByCurrent[column.Name] = previousName;
         }
 
         if (CheckConstraintColumnRules.WithColumnsRenamed(table.CheckConstraints, previousByCurrent) is { } checks)

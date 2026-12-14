@@ -45,8 +45,27 @@ public sealed class EditionRecord
     /// </summary>
     public HLCTimestamp Deadline { get; set; }
 
+    /// <summary>
+    /// The time at which the previous edition stopped taking requests because <see cref="Deadline"/> passed, or
+    /// <see cref="HLCTimestamp.Zero"/> while it takes them. Set by the schema leader through a delta
+    /// (<c>SchemaOp.RefusePreviousEdition</c>), and cleared by a new deadline. It has an effect only while the
+    /// edition is <see cref="EditionState.Active"/>: a completion retires the previous edition, and a rollback
+    /// gives every request to it again.
+    /// </summary>
+    public HLCTimestamp PreviousRefusedAt { get; set; }
+
+    /// <summary>True while the deadline of this active edition closes the previous edition to requests.</summary>
+    internal bool RefusesPrevious => State == EditionState.Active && !PreviousRefusedAt.IsNull();
+
     /// <summary>The error that stopped the lifecycle job of the edition, or null.</summary>
     public string? LastError { get; set; }
+
+    /// <summary>
+    /// True for a finished edition (<see cref="EditionState.Retired"/> or <see cref="EditionState.RolledBack"/>) that
+    /// the history limit took out of <c>SHOW EDITIONS</c> (<c>SchemaOp.ForgetEditions</c>). The record stays, so its
+    /// name stays reserved: a client that still names the edition is refused, and no new edition takes the name.
+    /// </summary>
+    public bool Forgotten { get; set; }
 
     /// <summary>
     /// What the migration of this edition changed, while the migration is live: from the block that created
@@ -60,7 +79,8 @@ public sealed class EditionRecord
 
     internal EditionRecord With(
         EditionState? state = null, HLCTimestamp? stateChangedAt = null, HLCTimestamp? deadline = null,
-        string? lastError = null, bool clearError = false, EditionMigration? migration = null, bool clearMigration = false) => new()
+        string? lastError = null, bool clearError = false, EditionMigration? migration = null, bool clearMigration = false,
+        HLCTimestamp? previousRefusedAt = null, bool? forgotten = null) => new()
     {
         Number = Number,
         Name = Name,
@@ -69,8 +89,10 @@ public sealed class EditionRecord
         CreatedAt = CreatedAt,
         StateChangedAt = stateChangedAt ?? StateChangedAt,
         Deadline = deadline ?? Deadline,
+        PreviousRefusedAt = previousRefusedAt ?? PreviousRefusedAt,
         LastError = clearError ? null : lastError ?? LastError,
         Migration = clearMigration ? null : migration ?? Migration,
+        Forgotten = forgotten ?? Forgotten,
     };
 }
 
@@ -91,7 +113,8 @@ public enum EditionRelationKind
 /// <item>a relation in <see cref="IntroducedIds"/> does not exist in the previous edition;</item>
 /// <item>a relation in <see cref="RenamedRelations"/> has its previous name there;</item>
 /// <item>a column in <see cref="RenamedColumns"/> has its previous name there;</item>
-/// <item>a column in <see cref="IntroducedColumns"/> is hidden there.</item>
+/// <item>a column in <see cref="IntroducedColumns"/> is hidden there;</item>
+/// <item>an index in <see cref="RenamedIndexes"/> has its previous name there.</item>
 /// </list>
 ///
 /// <para>A relation that the migration dropped is renamed to a hidden name
@@ -129,8 +152,18 @@ public sealed class EditionMigration
     /// </summary>
     public List<EditionIntroducedColumn> IntroducedColumns { get; set; } = [];
 
+    /// <summary>
+    /// The indexes that the migration renamed, with their names in the previous edition. <c>ALTER COLUMN … TYPE</c>
+    /// renames the index that it replaces to a hidden name (<see cref="EditionNames.RetiredIndexName"/>) and its copy
+    /// to the name of that index, so the copy is listed with its build name
+    /// (<see cref="EditionNames.ReplacementIndexName"/>) as its previous name. The completion drops each listed index
+    /// with a retired name, and the rollback drops each listed copy and renames the others back.
+    /// </summary>
+    public List<EditionRenamedIndex> RenamedIndexes { get; set; } = [];
+
     internal bool IsEmpty =>
-        IntroducedIds.Count == 0 && RenamedRelations.Count == 0 && RenamedColumns.Count == 0 && IntroducedColumns.Count == 0;
+        IntroducedIds.Count == 0 && RenamedRelations.Count == 0 && RenamedColumns.Count == 0 && IntroducedColumns.Count == 0
+        && RenamedIndexes.Count == 0;
 }
 
 /// <summary>A relation that a migration renamed or dropped, and its name in the previous edition.</summary>
@@ -149,6 +182,16 @@ public sealed class EditionRenamedColumn
     public string TableId { get; set; } = "";
 
     public string ColumnId { get; set; } = "";
+
+    public string PreviousName { get; set; } = "";
+}
+
+/// <summary>An index that a migration renamed, and its name in the previous edition.</summary>
+public sealed class EditionRenamedIndex
+{
+    public string TableId { get; set; } = "";
+
+    public string IndexId { get; set; } = "";
 
     public string PreviousName { get; set; } = "";
 }

@@ -1141,6 +1141,44 @@ public sealed record CamusDBOptions
     public long EditionMinDeadlineMs { get; init; } = 60_000;
 
     /// <summary>
+    /// How often, in milliseconds, each node checks the deadlines of the active editions of the databases it has
+    /// open (<c>EditionDeadlineWatcher</c>). Only the schema leader of a database acts on a passed deadline, so
+    /// the previous edition closes at most one interval after its deadline on that leader. Zero or less stops
+    /// the checks. Default 5 seconds.
+    ///
+    /// <para>Runtime: the loop reads the current options snapshot at each pass. Node scope: the value sets how
+    /// late the leader acts, and no two nodes act on one deadline.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
+    public int EditionDeadlineCheckIntervalMs { get; init; } = 5_000;
+
+    /// <summary>
+    /// The window, in milliseconds, of recent use of the previous edition of a migration. <c>COMPLETE EDITION</c>
+    /// without <c>FORCE</c> is refused (<see cref="CamusDBErrorCodes.EditionInUse"/>) while a statement named the
+    /// previous edition, or named no edition, inside the window on any node: those clients use the new edition after
+    /// the completion. The deadline watcher logs a warning when it closes a previous edition that had use inside the
+    /// window. Zero or less turns the guard and the warning off. Default 1 minute.
+    ///
+    /// <para>Runtime: the statement reads the current options snapshot of the database. Cluster scope: nodes that
+    /// disagree would complete an edition on one node and refuse it on another.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public long EditionRecentUseMs { get; init; } = 60_000;
+
+    /// <summary>
+    /// The number of finished editions (<c>Retired</c> and <c>RolledBack</c>) that <c>SHOW EDITIONS</c> keeps. After a
+    /// completion or a rollback, the oldest finished editions past this number leave the listing. Each one keeps a
+    /// small record in the catalog, so its name stays reserved and a client that names it is still refused. Zero or
+    /// less keeps every edition in the listing. Default 20.
+    ///
+    /// <para>Runtime: the completion and the rollback read the current options snapshot of the database. Cluster
+    /// scope: the node that runs the statement decides, so nodes that disagree shorten the listing by different
+    /// amounts.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public int EditionHistoryLimit { get; init; } = 20;
+
+    /// <summary>
     /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c>, <c>ROLLBACK</c>,
     /// or working-set close against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is
     /// not known yet; retry the same handle". Once the budget is exhausted the finalize surfaces
