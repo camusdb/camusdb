@@ -274,8 +274,7 @@ internal sealed partial class SchemaDdlService
             if (TestInterceptBeforeDdlCommit is { } beforeCommit)
                 await beforeCommit().ConfigureAwait(false);
 
-            using CancellationTokenSource cts = new(DdlCommitTimeout);
-            await database.Transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
+            await CommitDdlTransactionAsync(database.Transactions, database.Name, tx, DdlCommitTimeout).ConfigureAwait(false);
             postCommitInvalidate?.Invoke();
             return result;
         }
@@ -308,6 +307,32 @@ internal sealed partial class SchemaDdlService
             // Fire after CommitAsync (or RollbackIfNotCompletedAsync on error) so the
             // KV transaction is settled before schema-partition leadership changes.
             await FireDeferredStepDownIfRequestedAsync(database).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Commits the KV transaction of a schema statement within <paramref name="timeout"/>. A commit that does
+    /// not finish in that time, as when the node that coordinates it stopped, throws
+    /// <see cref="CamusDBErrorCodes.TransactionFinalizeUnresolved"/>, the code of a commit with an open outcome.
+    /// The cancellation of the token would reach the client as an internal error, and the callers that record or
+    /// handle the failure of a schema change handle a <see cref="CamusDBException"/>.
+    /// </summary>
+    internal static async Task CommitDdlTransactionAsync(
+        KvTransactionsManager transactions, string databaseName, KvTransaction tx, TimeSpan timeout)
+    {
+        using CancellationTokenSource cts = new(timeout);
+
+        try
+        {
+            await transactions.CommitAsync(tx, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (cts.IsCancellationRequested)
+        {
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionFinalizeUnresolved,
+                $"The commit of a schema change of database '{databaseName}' did not finish within {timeout.TotalSeconds:0.#} s, " +
+                "and its outcome is not known; the change may be in place, so read the schema before you run the statement again",
+                ex);
         }
     }
 
@@ -2351,8 +2376,7 @@ internal sealed partial class SchemaDdlService
 
             deltaCommitted = true;
 
-            using CancellationTokenSource cts = new(DdlCommitTimeout);
-            await database.Transactions.CommitAsync(fenceTx, cts.Token).ConfigureAwait(false);
+            await CommitDdlTransactionAsync(database.Transactions, database.Name, fenceTx, DdlCommitTimeout).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

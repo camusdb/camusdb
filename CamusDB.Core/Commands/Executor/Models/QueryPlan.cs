@@ -7,6 +7,8 @@
  */
 
 using CamusDB.Core.Cache;
+using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries.Spill;
 using CamusDB.Core.CommandsExecutor.Models.Plans;
 using CamusDB.Core.CommandsExecutor.Models.Predicates;
@@ -83,7 +85,15 @@ public sealed class QueryPlan
 
 	public QueryTicket Ticket { get; }
 
-    public int TableSchemaVersion { get; }
+    /// <summary>
+    /// The layout of <see cref="Table"/> that the names of the statement were resolved against. The operators read the
+    /// type of a column from it and decode rows with its version, so a rename that lands while the statement runs does
+    /// not change what a name of the statement means. <c>Table.Schema.Columns</c> is the layout of the moment; only the
+    /// planner reads it, and it refuses the plan when a rename landed meanwhile (<see cref="RequireBoundNames()"/>).
+    /// </summary>
+    internal TableLayout TableLayout { get; } = TableLayout.Empty;
+
+    public int TableSchemaVersion => TableLayout.Version;
 
 	public IAsyncEnumerable<QueryResultRow>? DataCursor { get; set; }
 
@@ -114,7 +124,8 @@ public sealed class QueryPlan
     /// <summary>Per-alias scan column subsets for join plans. A null set means decode all columns.</summary>
     internal Dictionary<string, IReadOnlySet<string>?>? RequiredColumnsByAlias { get; set; }
 
-    internal Dictionary<string, int> TableSchemaVersionByAlias { get; } = new(StringComparer.Ordinal);
+    /// <summary>The layout each base table of a join plan was bound with, by alias (see <see cref="TableLayout"/>).</summary>
+    internal Dictionary<string, TableLayout> TableLayoutByAlias { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Stable query-shape identifier. Derived from the logical query structure with all
@@ -194,8 +205,25 @@ public sealed class QueryPlan
 		Database = database;
 		Table = table;
 		Ticket = ticket;
-        TableSchemaVersion = table.Schema.Version;
+        TableLayout = ticket.BoundLayout ?? table.Schema.Layout;
 	}
+
+    /// <summary>
+    /// Refuses the plan when a column of the table got another name since the statement bound it. The planner reads the
+    /// columns and the indexes of the open table while it runs, so such a plan can mix two sets of names: it finds no
+    /// index for a column, or takes the index of another column that has the name now.
+    ///
+    /// <para>A SELECT plans again (<c>ConsistentSelectCursor</c>). Any other statement returns the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/>, as the commit does for a table that changed.</para>
+    /// </summary>
+    internal void RequireBoundNames() => RequireBoundNames(Table, TableLayout);
+
+    /// <summary><see cref="RequireBoundNames()"/> for one table of a plan that reads more than one.</summary>
+    internal static void RequireBoundNames(TableDescriptor table, TableLayout bound)
+    {
+        if (table.NamesVersion != bound.NamesVersion || table.Schema.Layout.NamesVersion != bound.NamesVersion)
+            throw new ColumnRenamedWhilePlanningException(table.Name);
+    }
 
     private QueryPlan(DatabaseDescriptor database, QueryTicket ticket)
     {

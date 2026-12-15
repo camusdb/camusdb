@@ -631,14 +631,16 @@ public sealed class QueryPlanner
         // the cache off builds neither the list nor a descriptor per table. The shape id and the schema
         // deps above are NOT gated: the query result cache builds its fingerprint from them
         // (QueryExecutor.QueryWithCache) and EXPLAIN renders them, both independently of this flag.
-        List<(string, int)> schemaDeps = [(table.Id, table.Schema.Version)];
+        // They carry the version the statement was bound with, because its rows are decoded with that one: a
+        // result filed under a newer version would lack the columns of it.
+        List<(string, int)> schemaDeps = [(table.Id, plan.TableSchemaVersion)];
         List<PlanCacheDep>? cacheDeps = planCacheEnabled ? [MakeCacheDep(database, table)] : null;
 
         if (ticket.SemiJoinSpecs is { Count: > 0 })
         {
             foreach (SemiJoinSpec spec in ticket.SemiJoinSpecs)
             {
-                schemaDeps.Add((spec.InnerTable.Id, spec.InnerTable.Schema.Version));
+                schemaDeps.Add((spec.InnerTable.Id, spec.InnerLayout.Version));
                 cacheDeps?.Add(MakeCacheDep(database, spec.InnerTable));
             }
         }
@@ -1006,6 +1008,9 @@ public sealed class QueryPlanner
                     JoinAliasOrder: null),
                 extensionStamp);
         }
+
+        plan.RequireBoundNames();
+        JoinQueryPlanner.RequireBoundNamesOfSemiJoins(ticket);
 
         return plan;
     }
@@ -1744,12 +1749,17 @@ public sealed class QueryPlanner
     /// The index a <c>FORCE_INDEX</c> hint names. A name that is not an index of the table, or an
     /// index that is not readable yet (a backfill in progress), is an unknown key to the user, as
     /// it was before the hint could bound a scan.
+    ///
+    /// <para>An index whose key column was renamed since the table was opened looks unreadable too, because the open
+    /// table has the old name. That is a rename during the plan and not an unknown key.</para>
     /// </summary>
     private static TableIndexSchema ResolveForcedIndex(TableDescriptor table, string indexName)
     {
         if (!table.Indexes.TryGetValue(indexName, out TableIndexSchema? index)
             || !SchemaElementStateRules.IsReadableIndex(table.Schema, index))
         {
+            QueryPlan.RequireBoundNames(table, table.Schema.Layout);
+
             throw new CamusDBException(
                 CamusDBErrorCodes.UnknownKey,
                 $"Key '{indexName}' doesn't exist in table '{table.Name}'");

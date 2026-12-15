@@ -31,6 +31,7 @@ public sealed class LargeValueFetch
 {
     private readonly TableSchema? schema;
     private readonly IReadOnlySet<string>? requiredColumns;
+    private readonly int visibilitySchemaVersion;
 
     // Created on the first row that actually points at an out-of-line cell. A fetch is built per
     // read on hot paths, and most rows carry no large value, so an eager dictionary (its bucket
@@ -43,24 +44,27 @@ public sealed class LargeValueFetch
     internal bool IsRaw { get; }
 
     /// <summary>Return stored bytes untouched, with every storage-form mark intact.</summary>
-    public static LargeValueFetch Raw { get; } = new(null, null, raw: true);
+    public static LargeValueFetch Raw { get; } = new(null, null, visibilitySchemaVersion: 0, raw: true);
 
-    private LargeValueFetch(TableSchema? schema, IReadOnlySet<string>? requiredColumns, bool raw)
+    private LargeValueFetch(TableSchema? schema, IReadOnlySet<string>? requiredColumns, int visibilitySchemaVersion, bool raw)
     {
         this.schema = schema;
         this.requiredColumns = requiredColumns;
+        this.visibilitySchemaVersion = visibilitySchemaVersion;
         IsRaw = raw;
     }
 
     /// <summary>
     /// Resolve only the cells of columns named in <paramref name="requiredColumns"/>, matched by
     /// column name exactly as the row decoder matches them. Returns null — resolve everything — when
-    /// <paramref name="requiredColumns"/> is null. The caller must decode with the same set.
+    /// <paramref name="requiredColumns"/> is null. The caller must decode with the same set and the same
+    /// <paramref name="visibilitySchemaVersion"/>: the names of the set are the names of that version, and
+    /// after a rename the current names select other cells than the ones the decoder reads.
     /// </summary>
-    public static LargeValueFetch? Columns(TableSchema schema, IReadOnlySet<string>? requiredColumns)
+    public static LargeValueFetch? Columns(TableSchema schema, IReadOnlySet<string>? requiredColumns, int visibilitySchemaVersion)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        return requiredColumns is null ? null : new LargeValueFetch(schema, requiredColumns, raw: false);
+        return requiredColumns is null ? null : new LargeValueFetch(schema, requiredColumns, visibilitySchemaVersion, raw: false);
     }
 
     /// <summary>
@@ -76,12 +80,14 @@ public sealed class LargeValueFetch
 
         TableSchemaHistory history = await schema!.GetSchemaHistoryAsync(txId, storedVersion).ConfigureAwait(false);
         List<TableColumnSchema> columns = history.Columns ?? [];
+        List<TableColumnSchema>? boundColumns = await RowEncoder.GetVisibilityColumnsAsync(schema, txId, visibilitySchemaVersion).ConfigureAwait(false);
 
         List<bool> required = new(columns.Count);
         foreach (TableColumnSchema column in columns)
         {
+            // A column that the bound version does not have is never decoded.
             if (TableColumnSchema.SupportsStorageStrategy(column.Type))
-                required.Add(requiredColumns!.Contains(column.Name));
+                required.Add(RowEncoder.FindCurrentColumn(column, boundColumns) is { } bound && requiredColumns!.Contains(bound.Name));
         }
 
         bool[] mask = required.ToArray();

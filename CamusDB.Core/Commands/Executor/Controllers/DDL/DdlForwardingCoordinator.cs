@@ -60,11 +60,26 @@ internal sealed class DdlForwardingCoordinator
     /// </summary>
     private readonly Func<DatabaseDescriptor, Task<bool>>? reconcileSchema;
 
+    /// <summary>
+    /// How long a forward looks for a leader that takes the change, from its first failed attempt. A leader that died
+    /// stays the known leader until its followers miss its heartbeats and elect another one, which takes a few
+    /// seconds. Attempts that only count would all go to the dead node within that time.
+    /// </summary>
+    private static readonly TimeSpan DefaultLeaderSearchTime = TimeSpan.FromSeconds(10);
+
+    /// <summary>The pause after every candidate refused or could not be reached.</summary>
+    private static readonly TimeSpan LeaderSearchPause = TimeSpan.FromMilliseconds(200);
+
+    private readonly TimeSpan leaderSearchTime;
+
+    /// <param name="leaderSearchTime">Tests shorten <see cref="DefaultLeaderSearchTime"/> with it.</param>
     internal DdlForwardingCoordinator(
         ISchemaDdlForwarder? schemaDdlForwarder,
         bool isClusterMode,
-        Func<DatabaseDescriptor, Task<bool>>? reconcileSchema = null)
+        Func<DatabaseDescriptor, Task<bool>>? reconcileSchema = null,
+        TimeSpan? leaderSearchTime = null)
     {
+        this.leaderSearchTime = leaderSearchTime ?? DefaultLeaderSearchTime;
         this.schemaDdlForwarder = schemaDdlForwarder;
         this.isClusterMode = isClusterMode;
         this.reconcileSchema = reconcileSchema;
@@ -181,6 +196,20 @@ internal sealed class DdlForwardingCoordinator
     /// Forwards one DDL operation to the schema leader and waits for it to become visible locally.
     /// Returns <c>null</c> when the caller should execute the operation itself: standalone mode, or
     /// this node already being the schema leader.
+    ///
+    /// <para><b>When no leader took the change.</b> A target that does not lead or cannot be reached is tried again
+    /// for <see cref="leaderSearchTime"/>, so a statement that meets the death of the leader runs on the next one. When
+    /// the time ends, the error tells what is known. If no attempt reached a node that could run the change, nothing
+    /// was applied and the code is the retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/>. If an attempt was
+    /// sent and got no answer (<see cref="SchemaForwardUnansweredException"/>), the change may be committed. That keeps
+    /// the internal code, which no client retries by itself, as a proposal with an open outcome does
+    /// (<see cref="SchemaChangePublisher.RefusalCodeFor"/>).</para>
+    ///
+    /// <para>After an attempt with no answer, the next leader can already have the change, or finish it as a job of its
+    /// own. The statement still goes to that leader, which checks the preconditions again. A refusal there keeps its code,
+    /// and its message tells that the earlier attempt may have applied the change.
+    /// <paramref name="wasApplied"/> must not decide that: it only waits for a change that a leader reported as done, and
+    /// it is already true for an index whose build still runs and can fail.</para>
     /// </summary>
     private async Task<bool?> TryForwardDdlAsync(
         DatabaseDescriptor database,
@@ -233,12 +262,35 @@ internal sealed class DdlForwardingCoordinator
         string localEndpoint = database.Kahuna.Raft.GetLocalEndpoint();
         int attempts = Math.Max(3, replicas.Count + 1);
 
-        for (int attempt = 0; attempt < attempts; attempt++)
+        // Set at the first failure, so a long change that the leader runs does not use up the time.
+        long? searchUntil = null;
+        bool unanswered = false;
+
+        for (int attempt = 0; attempt < attempts || Environment.TickCount64 < searchUntil; attempt++)
         {
             string leader = await database.Kahuna.WaitForSchemaLeaderAsync(database.Id, CancellationToken.None).ConfigureAwait(false);
 
+            // This node won the election that followed the loss of the leader.
+            if (attempt > 0
+                && string.Equals(leader, localEndpoint, StringComparison.Ordinal)
+                && await database.Kahuna.AmISchemaLeaderAsync(database.Id, CancellationToken.None).ConfigureAwait(false))
+                return null;
+
             if ((refuted is not null && refuted.Contains(leader)) || string.Equals(leader, localEndpoint, StringComparison.Ordinal))
-                leader = NextUntriedReplica(replicas, refuted, localEndpoint) ?? leader;
+            {
+                string? untried = NextUntriedReplica(replicas, refuted, localEndpoint);
+
+                // Every candidate was tried. One of them can win the election that runs now, so each is a
+                // candidate again after the pause.
+                if (untried is null && refuted is { Count: > 0 })
+                {
+                    refuted.Clear();
+                    await Task.Delay(LeaderSearchPause).ConfigureAwait(false);
+                    leader = await database.Kahuna.WaitForSchemaLeaderAsync(database.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                    leader = untried ?? leader;
+            }
 
             if (string.Equals(leader, localEndpoint, StringComparison.Ordinal))
             {
@@ -252,11 +304,29 @@ internal sealed class DdlForwardingCoordinator
                 if (await database.Kahuna.AmISchemaLeaderAsync(database.Id, CancellationToken.None).ConfigureAwait(false))
                     return null;
 
+                searchUntil ??= Environment.TickCount64 + (long)leaderSearchTime.TotalMilliseconds;
                 await Task.Delay(100).ConfigureAwait(false);
                 continue;
             }
 
-            bool? result = await forward(leader, operationId, CancellationToken.None).ConfigureAwait(false);
+            bool? result = null;
+            try
+            {
+                result = await forward(leader, operationId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (SchemaForwardUnansweredException)
+            {
+                unanswered = true;
+            }
+            catch (CamusDBException refusal) when (unanswered)
+            {
+                throw new CamusDBException(
+                    refusal.Code,
+                    $"{refusal.Message} (an earlier attempt of this statement was sent to a schema leader that was lost before it " +
+                    "answered; that attempt may have applied the change)",
+                    refusal);
+            }
+
             if (result is not null)
             {
                 if (result.Value)
@@ -265,13 +335,18 @@ internal sealed class DdlForwardingCoordinator
                 return result;
             }
 
+            searchUntil ??= Environment.TickCount64 + (long)leaderSearchTime.TotalMilliseconds;
             (refuted ??= new(StringComparer.Ordinal)).Add(leader);
         }
 
-        throw new CamusDBException(
-            CamusDBErrorCodes.InvalidInternalOperation,
-            $"Failed to forward DDL to schema leader for database '{database.Name}'"
-        );
+        throw unanswered
+            ? new CamusDBException(
+                CamusDBErrorCodes.InvalidInternalOperation,
+                $"The schema leader of database '{database.Name}' was lost after the change was sent to it, and no other leader " +
+                "took the change; the change may have been applied, so read the schema before you run the statement again")
+            : new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"No schema leader of database '{database.Name}' could be reached; nothing was applied, retry the statement");
     }
 
     /// <summary>

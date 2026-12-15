@@ -211,6 +211,9 @@ internal sealed class SemiJoinAnalyzer
             return null;
         }
 
+        // Made before any column of the inner table is looked up: it keeps the layout the names are resolved against.
+        BoundTableSource innerSource = new(innerTableSource, innerTable, innerTableSource.Alias ?? innerTableSource.TableName);
+
         // The outer column: its table and alias, or null when it cannot be resolved before the bind.
         OuterColumnBinding? outer = await ResolveOuterColumnAsync(database, outerSource, outerColumn).ConfigureAwait(false);
         if (outer is null)
@@ -249,8 +252,7 @@ internal sealed class SemiJoinAnalyzer
         // qualifies with its own alias (s.c, or t.c when there is no alias) must map to the bare
         // name. The resolver of that one-table scope does the mapping, and it validates every name
         // once here instead of once per row. The same pass yields the columns a probe must decode.
-        string innerAlias = innerTableSource.Alias ?? innerTableSource.TableName;
-        QueryRowNameResolver innerResolver = new([new BoundTableSource(innerTableSource, innerTable, innerAlias)]);
+        QueryRowNameResolver innerResolver = new([innerSource]);
         HashSet<string> innerRequired = new(StringComparer.OrdinalIgnoreCase) { innerColumn };
 
         // The output must be a column of the inner table as well. A name that is not can resolve to the
@@ -315,6 +317,7 @@ internal sealed class SemiJoinAnalyzer
             OuterColumns: [outerKey])
         {
             InnerIndexForced = innerTableSource.ForcedIndexName is not null,
+            InnerLayout = innerSource.Layout,
         };
     }
 

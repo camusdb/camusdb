@@ -1016,7 +1016,7 @@ internal sealed class SchemaQuerier
 
         if (table.Schema.ForeignKeys is { Count: > 0 } foreignKeys)
         {
-            ForeignKeyPlan[] plans = database.Schema.ForeignKeys.ChildPlansOf(table.Id!);
+            ForeignKeyPlan[] plans = database.Schema.ForeignKeysOf(table.Schema).ChildPlansOf(table.Id!);
 
             foreach (ForeignKeySchema foreignKey in foreignKeys)
             {
@@ -1736,6 +1736,10 @@ internal sealed class SchemaQuerier
             if (onlyTable is not null && !string.Equals(table.Key, onlyTable, StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            // A hidden name is not a name that a user gave; the same table is listed under its own name.
+            if (CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(table.Key))
+                continue;
+
             if (MaterializedViewNaming.IsStagingRelation(table.Key) || table.Value.Indexes is not { Count: > 0 } live)
                 continue;
 
@@ -2137,7 +2141,7 @@ internal sealed class SchemaQuerier
             if (tableName is not null && !string.Equals(table.Name, tableName, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (table.Triggers is not { } triggers)
+            if (table.Triggers is not { } triggers || CamusDB.Core.Catalogs.Editions.EditionNames.IsHidden(table.Name))
                 continue;
 
             foreach (TriggerDefinition trigger in triggers)

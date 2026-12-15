@@ -116,7 +116,7 @@ internal sealed class QueryScanner
         // Full table scan: the entire row-bucket range is a dependency (catches phantom inserts).
         deps?.RecordRange(table.Store.RowKeySpace);
         deps?.RecordRange(table.Store.LargeValueKeySpace);
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         // One RowLayout per stored schema version. Most scans touch only one version so this
         // holds one entry; mixed-version scans hold a handful. The layout is identical for all
@@ -147,12 +147,12 @@ internal sealed class QueryScanner
 
         try
         {
-            if (DeferredLargeValueSurvivalColumns(plan, table) is { } survivalColumns)
+            if (DeferredLargeValueSurvivalColumns(plan) is { } survivalColumns)
             {
                 // A large value only the projection reads is fetched for the rows the filter keeps,
                 // not for every scanned row (see DeferredLargeValueSurvivalColumns).
                 RowEncoder.RowDecodeState survivalDecode = new() { SlotBackedDecode = true, BorrowedDecode = false };
-                LargeValueFetch? projectionFetch = LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns);
+                LargeValueFetch? projectionFetch = LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns, visibilityVersion);
                 List<ObjectIdValue> windowIds = new(DeferredWindowInitial);
                 List<ReadOnlyMemory<byte>?> windowRows = new(DeferredWindowInitial);
                 int window = DeferredWindowInitial;
@@ -161,7 +161,7 @@ internal sealed class QueryScanner
 
                 await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
                     plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cancellationToken,
-                    largeValues: LargeValueFetch.Columns(table.Schema, survivalColumns)))
+                    largeValues: LargeValueFetch.Columns(table.Schema, survivalColumns, visibilityVersion)))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     statementDeadline?.ThrowIfExpired();
@@ -273,7 +273,7 @@ internal sealed class QueryScanner
             // name is never fetched. ScanRequiredColumns == null means every column, and so every cell.
             await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
                 plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cancellationToken,
-                largeValues: LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns)))
+                largeValues: LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns, visibilityVersion)))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 statementDeadline?.ThrowIfExpired();
@@ -353,7 +353,7 @@ internal sealed class QueryScanner
     ///   <item>Some column the query needs, outside the filter, can be stored out of line.</item>
     /// </list>
     /// </summary>
-    internal static IReadOnlySet<string>? DeferredLargeValueSurvivalColumns(QueryPlan plan, TableDescriptor table)
+    internal static IReadOnlySet<string>? DeferredLargeValueSurvivalColumns(QueryPlan plan)
     {
         if (plan.ExecutionFilter is not { } filter)
             return null;
@@ -366,7 +366,7 @@ internal sealed class QueryScanner
         if (!TryCollectFilterColumns(filter, out List<string>? identifiers))
             return null;
 
-        List<TableColumnSchema> columns = table.Schema.Columns ?? [];
+        List<TableColumnSchema> columns = plan.TableLayout.Columns ?? [];
         HashSet<string> survival = new(StringComparer.Ordinal);
 
         foreach (string identifier in identifiers)
@@ -599,7 +599,7 @@ internal sealed class QueryScanner
 
                 await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
                     plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cts.Token,
-                    largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns)).ConfigureAwait(false))
+                    largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns, visibilityVersion)).ConfigureAwait(false))
                 {
                     if (data.Length == 0)
                         continue;
@@ -716,7 +716,7 @@ internal sealed class QueryScanner
 
         deps?.RecordRange(table.Store.RowKeySpace);
         deps?.RecordRange(table.Store.LargeValueKeySpace);
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         using System.Diagnostics.Activity? storageSpan =
             Diagnostics.ServerDiagnostics.StartSpan(Diagnostics.ServerDiagnostics.Spans.StorageRead);
@@ -1042,7 +1042,7 @@ internal sealed class QueryScanner
                     cancellationToken: cts.Token,
                     untilRowId: untilRowId,
                     fromRowId: fromRowId,
-                    largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns)).ConfigureAwait(false))
+                    largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns, visibilityVersion)).ConfigureAwait(false))
                 {
                     if (data.Length == 0)
                         continue;
@@ -1094,7 +1094,7 @@ internal sealed class QueryScanner
             );
         }
 
-        if (!SchemaElementStateRules.IsReadableIndex(table.Schema, index))
+        if (!SchemaElementStateRules.IsReadableIndex(plan.TableLayout.Columns, index))
         {
             throw new CamusDBException(
                 CamusDBErrorCodes.UnknownKey,
@@ -1103,7 +1103,7 @@ internal sealed class QueryScanner
         }
 
         HLCTimestamp txId = ticket.TxnState.TransactionId;
-        ColumnType[] keyTypes = GetIndexColumnTypes(table, index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, index, plan.TableLayout);
         bool unique = index.Type == IndexType.Unique;
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
         CamusDB.Core.Diagnostics.StatementProbe? probe = plan.Ticket.Probe;
@@ -1119,7 +1119,7 @@ internal sealed class QueryScanner
 
         // Full index scan: record the index bucket range and the schema version.
         deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         // Focused scan instrumentation for the index-driven scan shape. Recorded once on completion
         // (covering path's yield break and the paged path both flow through finally).
@@ -1138,7 +1138,7 @@ internal sealed class QueryScanner
             // the scan entry — no GetRow call and no RowEncoder.DecodeAsync call.
             // No per-row point dep is recorded because no primary row was read; the range dep
             // above and the schema dep cover snapshot correctness for the index scan.
-            IndexOnlyLayout covered = BuildIndexOnlyLayout(table, plan.ScanRequiredColumns, index);
+            IndexOnlyLayout covered = BuildIndexOnlyLayout(plan.TableLayout, plan.ScanRequiredColumns, index);
 
             await foreach ((CompositeColumnValue decodedKey, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple) in Diagnostics.TableIndexUsage.Count(table.Store.IndexUsage, index.KvId, table.Store.ScanIndex(
                 ticket.TxnState,
@@ -1188,7 +1188,7 @@ internal sealed class QueryScanner
         // The entry keys of the page, positionally, so each fetched row is checked against its entry.
         List<CompositeColumnValue> pageKeys = new(batchSize);
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, visibilityVersion);
 
         // Fetch and decode one buffered page; yields rows in the order they appear in the page.
         async IAsyncEnumerable<QueryResultRow> flushPageAsync(List<ObjectIdValue> page, List<CompositeColumnValue> keys)
@@ -1310,7 +1310,7 @@ internal sealed class QueryScanner
     /// unique-lookup paths.
     /// </summary>
     internal static IndexOnlyLayout BuildIndexOnlyLayout(
-        TableDescriptor table,
+        TableLayout table,
         IReadOnlySet<string>? required,
         TableIndexSchema index)
     {
@@ -1322,9 +1322,9 @@ internal sealed class QueryScanner
         Array.Fill(includeOutputByPosition, -1);
         int maxProjectedIncludePos = -1;
 
-        if (table.Schema.Columns is not null)
+        if (table.Columns is not null)
         {
-            foreach (TableColumnSchema col in table.Schema.Columns)
+            foreach (TableColumnSchema col in table.Columns)
             {
                 if (required is not null && !required.Contains(col.Name))
                     continue;
@@ -1384,12 +1384,12 @@ internal sealed class QueryScanner
     /// Resolves the <see cref="ColumnType"/> of the first <paramref name="count"/> INCLUDE columns of
     /// the index, in include order, so the entry-value tuple can be decoded/skipped position-by-position.
     /// </summary>
-    private static ColumnType[] ResolveIncludeTypes(TableDescriptor table, TableIndexSchema index, int count)
+    private static ColumnType[] ResolveIncludeTypes(TableLayout table, TableIndexSchema index, int count)
     {
         ColumnType[] types = new ColumnType[count];
         for (int i = 0; i < count; i++)
         {
-            TableColumnSchema? col = table.Schema.Columns?.Find(c => string.Equals(c.Name, index.IncludeColumns[i], StringComparison.OrdinalIgnoreCase));
+            TableColumnSchema? col = table.Columns?.Find(c => string.Equals(c.Name, index.IncludeColumns[i], StringComparison.OrdinalIgnoreCase));
             if (col is null)
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInternalOperation,
@@ -1426,18 +1426,6 @@ internal sealed class QueryScanner
             IndexIncludeValueCodec.DecodeTupleInto(layout.IncludeTypes, layout.IncludeOutputByPosition, values, includeTuple);
 
         return values;
-    }
-
-    private static ColumnType[] GetIndexColumnTypes(TableDescriptor table, TableIndexSchema index)
-    {
-        ColumnType[] types = new ColumnType[index.Columns.Length];
-
-        for (int i = 0; i < index.Columns.Length; i++)
-        {
-            types[i] = table.IndexKeyType(index, i) ?? ColumnType.String;
-        }
-
-        return types;
     }
 
 }

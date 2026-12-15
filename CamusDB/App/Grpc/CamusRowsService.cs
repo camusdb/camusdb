@@ -173,7 +173,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
 
             // Open the table once to derive the output schema from its column definitions (correct
             // types, and a full schema even for an empty result — unlike deriving from row values).
-            (DatabaseDescriptor db, TableDescriptor table) = await OpenAsync(request.Database, request.Table).ConfigureAwait(false);
+            (DatabaseDescriptor db, TableDescriptor table) = await OpenAsync(request.Database, request.Table, request.TxnHandle is { TxnIdPt: > 0 } ? statement.Transaction : null).ConfigureAwait(false);
             IReadOnlyList<DerivedColumnSchema> schema = SchemaFromTable(table);
 
             // Explicit transaction.
@@ -235,7 +235,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
             using RunningStatement statement = EnterStatement(request.TxnHandle);
 
             // Open the table once for the output schema (from column definitions, not row values).
-            (DatabaseDescriptor db, TableDescriptor table) = await OpenAsync(request.Database, request.Table).ConfigureAwait(false);
+            (DatabaseDescriptor db, TableDescriptor table) = await OpenAsync(request.Database, request.Table, request.TxnHandle is { TxnIdPt: > 0 } ? statement.Transaction : null).ConfigureAwait(false);
             IReadOnlyList<DerivedColumnSchema> schema = SchemaFromTable(table);
 
             async Task RunQueryById(KvTransaction txnState)
@@ -398,7 +398,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
             // Entered before the table is opened: that open can wait for a schema change.
             using RunningStatement statement = EnterStatement(request.TxnHandle);
 
-            (_, TableDescriptor table) = await OpenAsync(request.Database, request.Table).ConfigureAwait(false);
+            (_, TableDescriptor table) = await OpenAsync(request.Database, request.Table, request.TxnHandle is { TxnIdPt: > 0 } ? statement.Transaction : null).ConfigureAwait(false);
             List<EngineQueryFilter> filters = [PrimaryKeyFilter(table, request.Id)];
 
             // Explicit transaction.
@@ -569,7 +569,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
             // Entered before the table is opened: that open can wait for a schema change.
             using RunningStatement statement = EnterStatement(request.TxnHandle);
 
-            (_, TableDescriptor table) = await OpenAsync(request.Database, request.Table).ConfigureAwait(false);
+            (_, TableDescriptor table) = await OpenAsync(request.Database, request.Table, request.TxnHandle is { TxnIdPt: > 0 } ? statement.Transaction : null).ConfigureAwait(false);
             List<EngineQueryFilter> filters = [PrimaryKeyFilter(table, request.Id)];
 
             // Explicit transaction.
@@ -764,12 +764,20 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
 
     // ─── Schema / primary-key helpers ─────────────────────────────────────────
 
-    /// <summary>Opens the database and table descriptors for metadata (schema, primary-key index).</summary>
-    private async Task<(DatabaseDescriptor db, TableDescriptor table)> OpenAsync(string database, string table)
+    /// <summary>
+    /// Opens the database and table descriptors for metadata (schema, primary-key index). The table is the one that
+    /// the request's own statement reads: a <c>database@edition</c> name, the edition that
+    /// <paramref name="transaction"/> is bound to, and the previous edition for a name with no edition during a
+    /// migration all resolve as in the statement. With the shared schema in their place, the output columns would be
+    /// those of the new edition, and a renamed table would not be found under its previous name.
+    /// </summary>
+    private async Task<(DatabaseDescriptor db, TableDescriptor table)> OpenAsync(string database, string table, KvTransaction? transaction)
     {
-        DatabaseDescriptor db = await executor.OpenDatabase(database).ConfigureAwait(false);
-        TableDescriptor td = await executor.OpenTableWithDescriptor(
-            db, new OpenTableTicket(database, table)).ConfigureAwait(false);
+        string name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(
+            database, executor.Options.MaxIdentifierLength, out _);
+
+        DatabaseDescriptor db = await executor.OpenDatabase(name).ConfigureAwait(false);
+        TableDescriptor td = await executor.OpenTableInEdition(database, table, transaction).ConfigureAwait(false);
         return (db, td);
     }
 

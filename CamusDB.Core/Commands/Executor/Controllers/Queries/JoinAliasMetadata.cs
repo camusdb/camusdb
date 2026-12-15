@@ -81,20 +81,24 @@ internal static class JoinAliasMetadata
         return null;
     }
 
-    internal static int GetTableSchemaVersionForAlias(QueryPlan plan, string alias)
-    {
-        return plan.TableSchemaVersionByAlias.TryGetValue(alias, out int version)
-            ? version
-            : plan.TableSchemaVersion;
-    }
+    internal static int GetTableSchemaVersionForAlias(QueryPlan plan, string alias) =>
+        GetTableLayoutForAlias(plan, alias).Version;
 
-    internal static ColumnType[] GetIndexColumnTypes(TableDescriptor table, TableIndexSchema index)
+    /// <summary>The layout that the table <paramref name="alias"/> of a join plan was bound with (<see cref="QueryPlan.TableLayout"/>).</summary>
+    internal static TableLayout GetTableLayoutForAlias(QueryPlan plan, string alias) =>
+        plan.TableLayoutByAlias.TryGetValue(alias, out TableLayout? layout) ? layout : plan.TableLayout;
+
+    /// <summary>
+    /// The type of each key position of <paramref name="index"/>, by the names of <paramref name="layout"/>: the layout
+    /// the plan was bound with, whose names the index of the plan holds.
+    /// </summary>
+    internal static ColumnType[] GetIndexColumnTypes(TableDescriptor table, TableIndexSchema index, TableLayout layout)
     {
         ColumnType[] types = new ColumnType[index.Columns.Length];
 
         for (int i = 0; i < index.Columns.Length; i++)
         {
-            types[i] = table.IndexKeyType(index, i) ?? ColumnType.String;
+            types[i] = table.IndexKeyType(index, i, layout) ?? ColumnType.String;
         }
 
         return types;

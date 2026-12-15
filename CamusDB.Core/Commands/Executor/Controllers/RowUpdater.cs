@@ -1408,7 +1408,7 @@ public sealed class RowUpdater
         }
 
         if (carryIds is not null)
-            await ResolveSubsetAsync(table, tx, rawRows, carryIds, carryPositions!, LargeValueFetch.Columns(table.Schema, carry.DecodedColumns)).ConfigureAwait(false);
+            await ResolveSubsetAsync(table, tx, rawRows, carryIds, carryPositions!, LargeValueFetch.Columns(table.Schema, carry.DecodedColumns, schemaVersion)).ConfigureAwait(false);
 
         if (fullIds is not null)
             await ResolveSubsetAsync(table, tx, rawRows, fullIds, fullPositions!, null).ConfigureAwait(false);

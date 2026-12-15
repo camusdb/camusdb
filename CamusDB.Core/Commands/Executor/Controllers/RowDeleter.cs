@@ -172,7 +172,14 @@ internal sealed class RowDeleter
         requiredColumns.Add(expirationColumn);
         RowEncoder.DictionaryDecodeState decodeState = new();
 
-        (ReadOnlyMemory<byte>?[] rawRows, List<int>?[] outOfLine) = await ReadRowsForDeleteAsync(table, tx, rowIds, requiredColumns, cancellationToken).ConfigureAwait(false);
+        // Test-only interleaving point; see TestBeforeWriteHook. Read once so a concurrent clear cannot fault it.
+        if (TestBeforeWriteHook is { } beforeWriteHook)
+            await beforeWriteHook().ConfigureAwait(false);
+
+        // One version for the reads and the decodes of the chunk: both select the required columns by name.
+        int schemaVersion = table.Schema.Version;
+
+        (ReadOnlyMemory<byte>?[] rawRows, List<int>?[] outOfLine) = await ReadRowsForDeleteAsync(table, tx, rowIds, requiredColumns, schemaVersion, cancellationToken).ConfigureAwait(false);
 
         List<KvTableStore.RowDelete> batch = new(rowIds.Count);
         int skipped = 0;
@@ -191,7 +198,7 @@ internal sealed class RowDeleter
             Dictionary<string, ColumnValue> writableRow = await RowEncoder.DecodeWritableAsync(
                 table.Schema, tx.TransactionId, rowId, data.Value,
                 requiredColumns: requiredColumns,
-                visibilitySchemaVersion: table.Schema.Version,
+                visibilitySchemaVersion: schemaVersion,
                 decodeState: decodeState
             ).ConfigureAwait(false);
 
@@ -606,7 +613,10 @@ internal sealed class RowDeleter
         if (TestBeforeWriteHook is { } beforeWriteHook)
             await beforeWriteHook().ConfigureAwait(false);
 
-        (ReadOnlyMemory<byte>?[] rawRows, List<int>?[] outOfLine) = await ReadRowsForDeleteAsync(table, tx, chunk, requiredColumns, default).ConfigureAwait(false);
+        // One version for the reads and the decodes of the chunk: both select the required columns by name.
+        int schemaVersion = table.Schema.Version;
+
+        (ReadOnlyMemory<byte>?[] rawRows, List<int>?[] outOfLine) = await ReadRowsForDeleteAsync(table, tx, chunk, requiredColumns, schemaVersion, default).ConfigureAwait(false);
 
         List<KvTableStore.RowDelete> batch = new(chunk.Count);
         List<QueryResultRow>? returnedRows = delete.Returning is not null ? new(chunk.Count) : null;
@@ -634,7 +644,7 @@ internal sealed class RowDeleter
             Dictionary<string, ColumnValue> writableRow = await RowEncoder.DecodeWritableAsync(
                 table.Schema, tx.TransactionId, rowId, data.Value,
                 requiredColumns: requiredColumns,
-                visibilitySchemaVersion: table.Schema.Version,
+                visibilitySchemaVersion: schemaVersion,
                 decodeState: decodeState
            ).ConfigureAwait(false);
 
@@ -686,7 +696,8 @@ internal sealed class RowDeleter
     /// <summary>
     /// Locks rows for deletion and then reads them (<see cref="KvTableStore.LockAndReadRowsForMutationAsync"/>),
     /// and returns, per row, the variable ordinals of its out-of-line values beside bytes in which only
-    /// <paramref name="requiredColumns"/> are resolved (every column when it is null).
+    /// <paramref name="requiredColumns"/> are resolved (every column when it is null). The names are those of
+    /// <paramref name="schemaVersion"/>, which the caller also decodes with.
     ///
     /// <para>The ordinals come from the stored pointers, read before any value is resolved, so the
     /// delete names every key the row points at without fetching a single large value. Only a large
@@ -697,6 +708,7 @@ internal sealed class RowDeleter
         KvTransaction tx,
         IReadOnlyList<ObjectIdValue> rowIds,
         IReadOnlySet<string>? requiredColumns,
+        int schemaVersion,
         CancellationToken cancellationToken)
     {
         ReadOnlyMemory<byte>?[] rows = await table.Store.LockAndReadRowsForMutationAsync(tx, rowIds, cancellationToken, LargeValueFetch.Raw).ConfigureAwait(false);
@@ -715,7 +727,7 @@ internal sealed class RowDeleter
         }
 
         if (anyMarked)
-            await table.Store.ResolveLargeValuesAsync(tx, rowIds, rows, LargeValueFetch.Columns(table.Schema, requiredColumns), cancellationToken, latest: true).ConfigureAwait(false);
+            await table.Store.ResolveLargeValuesAsync(tx, rowIds, rows, LargeValueFetch.Columns(table.Schema, requiredColumns, schemaVersion), cancellationToken, latest: true).ConfigureAwait(false);
 
         return (rows, outOfLine);
     }

@@ -71,6 +71,12 @@ public sealed record SemiJoinSpec(
     public bool InnerIndexForced { get; init; }
 
     /// <summary>
+    /// The layout of <see cref="InnerTable"/> that the names of the subquery were resolved against
+    /// (<see cref="BoundTableSource.Layout"/>). The executor decodes the inner rows with it.
+    /// </summary>
+    internal TableLayout InnerLayout { get; init; } = InnerTable.Schema.Layout;
+
+    /// <summary>
     /// The key of an outer row for each key of the spec: the bare column name in the row of a
     /// single-table query, <c>{alias}.{column}</c> in the row of a join.
     /// </summary>

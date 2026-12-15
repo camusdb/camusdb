@@ -87,6 +87,10 @@ internal static class ColumnDeltaApplier
     /// so a plan built for the new version from a past layout with the old name would keep that name
     /// until the version changes again.</para>
     ///
+    /// <para>A statement that runs across the rename keeps the names it bound. It decodes each row with the
+    /// version it bound, and that layout keeps the names it was published with
+    /// (<see cref="TableSchemaHistory.PublishedColumns"/>).</para>
+    ///
     /// <para>Column names are case-insensitive. A new name that differs from the current one only in
     /// letter case names the same column, and the rename changes only its spelling.</para>
     /// </summary>
@@ -136,9 +140,10 @@ internal static class ColumnDeltaApplier
         if (renamedChecks is not null)
             tableSchema.CheckConstraints = renamedChecks;
 
+        tableSchema.KeepCurrentLayout();
         TakeNameInPastLayouts(tableSchema, current.Id, payload.NewName);
 
-        tableSchema.PublishLayout(tableSchema.Version + 1, columns);
+        tableSchema.PublishLayout(tableSchema.Version + 1, columns, renamed: true);
         tableSchema.AppendSchemaHistory(new() { Version = tableSchema.Version, Columns = columns });
 
         // A lazy load can add a past layout with the old name while this rename runs. The append is a

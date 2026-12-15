@@ -446,6 +446,8 @@ internal sealed class DdlStatementDispatcher
 
         // Schema DDL binds to the newest edition, also when a write forwards it from an edition-bound flow.
         Catalogs.Editions.EditionScope.Suppress();
+        if (ticket.TxnState is { } carried)
+            carried.StatementEnteredNoEdition = false;
 
         NodeAst ast = SQLParserProcessor.Parse(ticket.Sql, sqlParserCache);
         activity?.Describe(ast.nodeType);

@@ -89,6 +89,15 @@ internal sealed class RowCommandService
             context.Validator.Validate(ticket);
             return await InsertCore(ticket).ConfigureAwait(false);
         }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(ticket.TxnState, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(ticket.TxnState, miss);
+        }
+        catch (CamusDBException failure) when (Transactions.KvTransaction.IsFailureOfMovedSchema(ticket.TxnState, failure, out CamusDBException? conflict))
+        {
+            ticket.TxnState.MarkRollbackOnly(conflict);
+            throw conflict;
+        }
         catch (Exception ex)
         {
             ticket.TxnState.MarkRollbackOnly(ex);
@@ -248,6 +257,15 @@ internal sealed class RowCommandService
             context.Validator.Validate(ticket);
             return await UpdateCore(ticket).ConfigureAwait(false);
         }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(ticket.TxnState, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(ticket.TxnState, miss);
+        }
+        catch (CamusDBException failure) when (Transactions.KvTransaction.IsFailureOfMovedSchema(ticket.TxnState, failure, out CamusDBException? conflict))
+        {
+            ticket.TxnState.MarkRollbackOnly(conflict);
+            throw conflict;
+        }
         catch (Exception ex)
         {
             ticket.TxnState.MarkRollbackOnly(ex);
@@ -296,6 +314,15 @@ internal sealed class RowCommandService
             ticket.TxnState.RequireWritable("DELETE");
             context.Validator.Validate(ticket);
             return await DeleteCore(ticket).ConfigureAwait(false);
+        }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(ticket.TxnState, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(ticket.TxnState, miss);
+        }
+        catch (CamusDBException failure) when (Transactions.KvTransaction.IsFailureOfMovedSchema(ticket.TxnState, failure, out CamusDBException? conflict))
+        {
+            ticket.TxnState.MarkRollbackOnly(conflict);
+            throw conflict;
         }
         catch (Exception ex)
         {
@@ -356,6 +383,10 @@ internal sealed class RowCommandService
             RequireOrderColumns(table, ticket.OrderBy);
 
             return (database, ticket.TxnState.AbortOnFailure(queryExecutor.Query(database, table, ticket)));
+        }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(ticket.TxnState, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(ticket.TxnState, miss);
         }
         catch (Exception ex)
         {
@@ -423,6 +454,10 @@ internal sealed class RowCommandService
             SelectStatementExecutor.PinSchemaVersion(database, table, ticket.TxnState);
 
             return ticket.TxnState.AbortOnFailure(queryExecutor.QueryById(database, table, ticket));
+        }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(ticket.TxnState, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(ticket.TxnState, miss);
         }
         catch (Exception ex)
         {

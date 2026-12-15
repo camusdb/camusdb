@@ -36,7 +36,7 @@ internal sealed class NameScope
         {
             aliases.Add(source.Alias);
 
-            foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+            foreach (TableColumnSchema column in source.Layout.Columns ?? [])
                 if (SchemaElementStateRules.IsReadable(column))
                     columns.Add(column.Name);
         }

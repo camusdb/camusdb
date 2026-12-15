@@ -15,6 +15,11 @@ namespace CamusDB.Core.CommandsExecutor;
 /// the original command ticket to the schema leader before opening a local DDL
 /// transaction, preserving command validation and response semantics on the
 /// canonical DDL path.
+///
+/// <para>A forward answers null when the target did not run the change: it does not lead, or the request did not
+/// reach it. When the request was sent and no answer came back, the target may have run the change, and the forward
+/// throws <see cref="SchemaForwardUnansweredException"/>. The caller tries the leader again in both cases, but only
+/// after the first it can tell the client that nothing was applied.</para>
 /// </summary>
 public interface ISchemaDdlForwarder
 {
@@ -64,6 +69,14 @@ public interface ISchemaDdlForwarder
             $"This node cannot forward a '{delta.Op}' schema change to the schema leader '{leader}' of database " +
             $"'{delta.DatabaseName}'; run the statement on the schema leader");
 }
+
+/// <summary>
+/// A schema change was sent to a node, and the connection failed or timed out before the answer. The node may have
+/// committed the change. Raised by an <see cref="ISchemaDdlForwarder"/> and handled by the code that forwards; it
+/// never reaches a client.
+/// </summary>
+public sealed class SchemaForwardUnansweredException(string endpoint, Exception cause)
+    : Exception($"The schema change sent to '{endpoint}' got no answer: {cause.Message}", cause);
 
 /// <summary>
 /// One schema change forwarded to the schema leader, as <see cref="ISchemaDdlForwarder.ForwardSchemaDeltaAsync"/>

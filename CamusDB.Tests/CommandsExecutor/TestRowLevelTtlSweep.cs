@@ -384,6 +384,45 @@ public sealed class TestRowLevelTtlSweep : BaseTest
             $"SELECT * FROM sessions WHERE id = \"{renewedId}\""));
     }
 
+    /// <summary>
+    /// A column of a unique index is renamed after the sweep chose the indexes to maintain and before it decoded the
+    /// rows. The rows then have no value under the old name, which a unique index takes for a NULL that has no entry.
+    /// The sweep must not commit such a delete: the entry that it left behind would refuse a new row with the same
+    /// value for ever.
+    /// </summary>
+    [Test]
+    public async Task ARenameDuringTheSweep_LeavesNoIndexEntryOfADeletedRow()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSessionsTable(EagerTtl);
+
+        async Task InsertAsync(string column, long expiresAt)
+        {
+            KvTransaction tx = await database.Transactions.BeginAsync();
+            await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname,
+                $"INSERT INTO sessions (id, token, expires_at, {column}) VALUES (GEN_ID(), 't', {expiresAt}, 7)", null));
+            await database.Transactions.CommitAsync(tx);
+        }
+
+        await ExecDdlAsync(executor, dbname, "CREATE UNIQUE INDEX other_uq ON sessions (other_at)");
+        await InsertAsync("other_at", EpochMsNow() - 60_000);
+        await ExecDdlAsync(executor, dbname, "ALTER TABLE sessions SET (ttl_expiration_expression = 'expires_at')");
+
+        executor.RowDeleterForTests.TestBeforeWriteHook = async () =>
+        {
+            executor.RowDeleterForTests.TestBeforeWriteHook = null;
+            await ExecDdlAsync(executor, dbname, "ALTER TABLE sessions RENAME COLUMN other_at TO renamed_at");
+        };
+
+        await executor.RunTtlSweepForTestsAsync();
+        Assert.IsNull(executor.RowDeleterForTests.TestBeforeWriteHook, "the rename ran inside the sweep");
+
+        await Task.Delay(50);
+        await executor.RunTtlSweepForTestsAsync();
+        Assert.AreEqual(0, await CountRowsAsync(executor, database, dbname, "SELECT * FROM sessions"));
+
+        Assert.DoesNotThrowAsync(() => InsertAsync("renamed_at", EpochMsNow() + 3_600_000), "the value of the deleted row is free again");
+    }
+
     // ── Spans and resumption ──────────────────────────────────────────────────
 
     [Test]

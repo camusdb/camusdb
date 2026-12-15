@@ -85,6 +85,29 @@ public sealed class TestStatisticsManager : BaseTest
         throw new InvalidOperationException($"Table '{tableName}' not found in '{dbname}'");
     }
 
+    /// <summary>
+    /// DML writes no entry into an index whose column is gone or on its way out, so the statistics count none. The
+    /// key name of an index whose column is gone is null, and a write to the table must still succeed.
+    /// </summary>
+    [Test]
+    public async Task WritesToATableWithAnIndexWhoseColumnIsGone_CountNoEntryForIt()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTableAsync();
+        TableDescriptor table = await executor.OpenTable(new OpenTableTicket(dbname, "robots"));
+        table.MutateIndexes(indexes => indexes["gone"] =
+            new TableIndexSchema("gone", [null!], IndexType.Multi, SchemaElementState.WriteOnly, id: "6b21983a906eca0001698a3f"));
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        string id = ObjectIdGenerator.Generate().ToString();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, $"INSERT INTO robots (id, name, year) VALUES (STR_ID('{id}'), 'a', 2000)", null));
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, "UPDATE robots SET year = 2001 WHERE name = 'a'", null));
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, "DELETE FROM robots WHERE name = 'a'", null));
+        await database.Transactions.CommitAsync(tx);
+
+        Assert.AreSame(table, await executor.OpenTable(new OpenTableTicket(dbname, "robots")), "the statements used this descriptor");
+        Assert.IsNull(executor.Statistics.GetIndexEntryCount(database, table, "gone"));
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Tests
     // ─────────────────────────────────────────────────────────────────────────

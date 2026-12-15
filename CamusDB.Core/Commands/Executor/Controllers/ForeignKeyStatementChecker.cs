@@ -121,7 +121,7 @@ internal sealed class ForeignKeyStatementChecker
         KvTransaction tx)
     {
         // Not async on purpose: the common answer is None, and it must not allocate a state machine.
-        ForeignKeyGraph graph = database.Schema.ForeignKeys;
+        ForeignKeyGraph graph = database.Schema.ForeignKeysOf(child.Schema);
         if (graph.IsEmpty)
             return new ValueTask<ForeignKeyStatementChecker>(None);
 
@@ -172,7 +172,7 @@ internal sealed class ForeignKeyStatementChecker
         KvTransaction tx)
     {
         // Not async on purpose, as in ForChildWritesAsync.
-        ForeignKeyGraph graph = database.Schema.ForeignKeys;
+        ForeignKeyGraph graph = database.Schema.ForeignKeysOf(parent.Schema);
         if (graph.IsEmpty)
             return new ValueTask<ForeignKeyStatementChecker>(None);
 
@@ -238,7 +238,7 @@ internal sealed class ForeignKeyStatementChecker
     {
         // Not async on purpose, as in ForChildWritesAsync. A table that no constraint touches needs no
         // look at the assigned columns either.
-        ForeignKeyGraph graph = database.Schema.ForeignKeys;
+        ForeignKeyGraph graph = database.Schema.ForeignKeysOf(table.Schema);
         if (graph.IsEmpty || (graph.ChildPlansOf(table.Id).Length == 0 && graph.ParentPlansOf(table.Id).Length == 0))
             return new ValueTask<ForeignKeyStatementChecker>(None);
 

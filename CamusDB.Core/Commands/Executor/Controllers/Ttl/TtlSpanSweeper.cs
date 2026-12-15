@@ -362,6 +362,12 @@ internal sealed class TtlSpanSweeper
                     !ForeignKeyStatementChecker.IsReferenced(database, table.Id),
                     $"The TTL sweep reached table '{table.Name}', which a foreign key references");
 
+                // The pins of every other write. The batch chooses the indexes to maintain first and reads the rows
+                // later. When a column is renamed or an index is added between the two, the batch leaves the index
+                // entry of a deleted row behind, and a unique index then refuses that value for ever. The commit
+                // refuses such a batch, and the sweep takes its rows again.
+                Queries.SelectStatementExecutor.PinForWrite(database, table, tx, database.WriteShape.Current);
+
                 (int batchDeleted, int batchSkipped) = await rowDeleter.DeleteExpiredRowsAsync(
                     table, tx, slice, expirationColumn, cutoffEpochMs, ct).ConfigureAwait(false);
 

@@ -444,27 +444,26 @@ public sealed class TestHttpSchemaDdlForwarder
         Assert.That(handler.LastBody, Does.Contain("xpectedTableId\":\"A7\""));
     }
 
-    // ── Transport-failure → null ─────────────────────────────────────────
+    // ── Transport failure: never sent → null, sent with no answer → SchemaForwardUnansweredException ──
 
     [Test]
     public async Task ForwardCreateTable_ReturnsNullOnHttpRequestException()
     {
-        // Connection refused / DNS failure / leader mid-election TCP reset.
-        // The leader never saw the request so returning null is safe — lets
-        // TryForwardDdlAsync elect a fresh leader and retry.
-        ErrorMessageHandler handler = new(new HttpRequestException("Connection refused"));
+        // Connection refused or DNS failure. The leader never saw the request, so the answer is the one of a
+        // node that does not lead, and TryForwardDdlAsync finds a fresh leader.
+        ErrorMessageHandler handler = new(new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused"));
         HttpSchemaDdlForwarder forwarder = BuildForwarder(handler);
 
         CreateTableTicket ticket = new("mydb", "robots", [new ColumnInfo("id", ColumnType.Id)], [], false);
         bool? result = await forwarder.ForwardCreateTableAsync("leader:7070", ticket, StableOperationId, CancellationToken.None);
 
-        Assert.IsNull(result, "HttpRequestException must be converted to null (retry signal)");
+        Assert.IsNull(result, "A failed connection must be converted to null (retry signal)");
     }
 
     [Test]
     public async Task ForwardAlterTable_ReturnsNullOnHttpRequestException()
     {
-        ErrorMessageHandler handler = new(new HttpRequestException("Network unreachable"));
+        ErrorMessageHandler handler = new(new HttpRequestException(HttpRequestError.ConnectionError, "Network unreachable"));
         HttpSchemaDdlForwarder forwarder = BuildForwarder(handler);
 
         AlterTableTicket ticket = new("mydb", "robots", AlterTableOperation.AddColumn, new ColumnInfo("year", ColumnType.Integer64));
@@ -476,7 +475,7 @@ public sealed class TestHttpSchemaDdlForwarder
     [Test]
     public async Task ForwardAlterIndex_ReturnsNullOnHttpRequestException()
     {
-        ErrorMessageHandler handler = new(new HttpRequestException("Network unreachable"));
+        ErrorMessageHandler handler = new(new HttpRequestException(HttpRequestError.ConnectionError, "Network unreachable"));
         HttpSchemaDdlForwarder forwarder = BuildForwarder(handler);
 
         AlterIndexTicket ticket = new("mydb", "robots", "name_idx",
@@ -490,7 +489,7 @@ public sealed class TestHttpSchemaDdlForwarder
     [Test]
     public async Task ForwardDropTable_ReturnsNullOnHttpRequestException()
     {
-        ErrorMessageHandler handler = new(new HttpRequestException("Connection refused"));
+        ErrorMessageHandler handler = new(new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused"));
         HttpSchemaDdlForwarder forwarder = BuildForwarder(handler);
 
         DropTableTicket ticket = new("mydb", "robots", ifExists: false);
@@ -500,16 +499,19 @@ public sealed class TestHttpSchemaDdlForwarder
     }
 
     [Test]
-    public async Task ForwardCreateTable_ReturnsNullOnHttpClientTimeout()
+    public void ForwardCreateTable_SentWithNoAnswer_IsReportedAsUnanswered([Values] bool timeout)
     {
-        // TaskCanceledException with no caller cancellation = HTTP-client timeout.
-        ErrorMessageHandler handler = new(new TaskCanceledException("Request timed out"));
+        // A TaskCanceledException with no cancellation by the caller is the timeout of the HTTP client. The other
+        // one is a connection that closed before the response. The leader may have applied the change in both.
+        ErrorMessageHandler handler = new(timeout
+            ? new TaskCanceledException("Request timed out")
+            : new HttpRequestException(HttpRequestError.ResponseEnded, "The response ended prematurely"));
         HttpSchemaDdlForwarder forwarder = BuildForwarder(handler);
 
         CreateTableTicket ticket = new("mydb", "robots", [], [], false);
-        bool? result = await forwarder.ForwardCreateTableAsync("leader:7070", ticket, StableOperationId, CancellationToken.None);
 
-        Assert.IsNull(result, "HTTP-client timeout must be converted to null (retry signal)");
+        Assert.ThrowsAsync<SchemaForwardUnansweredException>(() =>
+            forwarder.ForwardCreateTableAsync("leader:7070", ticket, StableOperationId, CancellationToken.None));
     }
 
     // ── Schema-ops probe ──────────────────────────────────────────────────────

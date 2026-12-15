@@ -471,6 +471,143 @@ public sealed class TestSchemaDdlForwarding
         }
     }
 
+    /// <summary>
+    /// A leader that died stays the known leader until another node is elected. The forward must go on for longer
+    /// than that election, also when every attempt until then fails at once.
+    /// </summary>
+    [Test]
+    public async Task ForwardToADeadLeader_GoesOnUntilALeaderAnswers()
+    {
+        await using ClusterHarness cluster = await ClusterHarness.StartAsync();
+        long aliveAt = Environment.TickCount64 + 2_000;
+        ScriptedForwarder forwarder = new(_ => Environment.TickCount64 < aliveAt ? null : false);
+
+        (int calls, bool? result) = await ForwardFromAFollowerAsync(cluster, forwarder, TimeSpan.FromSeconds(10));
+
+        Assert.That(result, Is.False, "the answer of the leader that came back");
+        Assert.That(calls, Is.GreaterThan(3));
+        Assert.That(Environment.TickCount64, Is.GreaterThanOrEqualTo(aliveAt));
+        Assert.That(forwarder.OperationIds.Distinct().Count(), Is.EqualTo(1), "one operation id for all attempts");
+    }
+
+    /// <summary>No attempt reached a leader, so nothing was applied and the client can run the statement again.</summary>
+    [Test]
+    public async Task ForwardThatReachesNoLeader_IsRefusedWithTheRetryableCode()
+    {
+        await using ClusterHarness cluster = await ClusterHarness.StartAsync();
+        ScriptedForwarder forwarder = new(_ => null);
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(
+            () => ForwardFromAFollowerAsync(cluster, forwarder, TimeSpan.FromMilliseconds(500)))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, refused.Code);
+    }
+
+    /// <summary>
+    /// One attempt was sent and got no answer. The leader can have applied the change before it died, so the error
+    /// must not have a code that a client retries by itself, although every later attempt reached nobody.
+    /// </summary>
+    [Test]
+    public async Task ForwardWithNoAnswer_IsNotReportedAsRetryable()
+    {
+        await using ClusterHarness cluster = await ClusterHarness.StartAsync();
+        ScriptedForwarder forwarder = new(call =>
+            call == 1 ? throw new SchemaForwardUnansweredException("leader", new TimeoutException("no answer")) : null);
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(
+            () => ForwardFromAFollowerAsync(cluster, forwarder, TimeSpan.FromMilliseconds(500)))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInternalOperation, refused.Code);
+        Assert.That(refused.Message, Does.Contain("may have been applied"));
+    }
+
+    /// <summary>
+    /// The leader was lost before it answered, and this node already has the table. That is no proof that the statement
+    /// is done: an index has its name in the schema long before its build ends, and the build can still fail. The
+    /// statement goes to the next leader. A refusal there keeps its code and tells of the earlier attempt.
+    /// </summary>
+    [Test]
+    public async Task ForwardWithNoAnswer_IsDecidedByTheNextLeader()
+    {
+        await using ClusterHarness cluster = await ClusterHarness.StartAsync();
+        ScriptedForwarder forwarder = new(_ => throw new InvalidOperationException("replaced below"));
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await ForwardFromAFollowerAsync(cluster, forwarder, TimeSpan.FromSeconds(5), database =>
+                forwarder.Answer = call =>
+                {
+                    if (call > 1)
+                        throw new CamusDBException(CamusDBErrorCodes.TableAlreadyExists, "Table 'robots' already exists");
+
+                    long before = database.Schema.SchemaVersion;
+                    SeedRobotsTable(database);
+                    database.Schema.Tables["robots"].Indexes = [new("~pk", ["id"], IndexType.Unique)];
+                    database.Schema.SchemaVersion = before + 1;
+                    throw new SchemaForwardUnansweredException("leader", new TimeoutException("no answer"));
+                }))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TableAlreadyExists, refused.Code);
+        Assert.That(refused.Message, Does.Contain("already exists"));
+        Assert.That(refused.Message, Does.Contain("may have applied the change"));
+        Assert.AreEqual(2, forwarder.OperationIds.Count);
+    }
+
+    private static async Task<(int Calls, bool? Result)> ForwardFromAFollowerAsync(
+        ClusterHarness cluster, ScriptedForwarder forwarder, TimeSpan leaderSearchTime, Action<DatabaseDescriptor>? prepare = null)
+    {
+        string db = cluster.NextSchemaLogDatabaseName();
+
+        CommandExecutor creatorExecutor = cluster.CreateExecutor(cluster.Nodes[0]);
+        DatabaseDescriptor created = await creatorExecutor
+            .CreateDatabase(new CreateDatabaseTicket(db, ifNotExists: false))
+            .WaitAsync(TimeSpan.FromSeconds(15));
+
+        EmbeddedKahuna leader = await cluster.WaitForSchemaLeaderNode(created.Id);
+        CommandExecutor followerExecutor = cluster.CreateExecutor(cluster.Nodes.First(node => node != leader));
+
+        try
+        {
+            DatabaseDescriptor database = await followerExecutor.OpenDatabase(db);
+            prepare?.Invoke(database);
+
+            CamusDB.Core.CommandsExecutor.Controllers.DDL.DdlForwardingCoordinator coordinator =
+                new(forwarder, isClusterMode: true, leaderSearchTime: leaderSearchTime);
+
+            bool? result = await coordinator.TryForwardCreateTableAsync(database, CreateRobotsTableTicket(db, ifNotExists: false))
+                .WaitAsync(TimeSpan.FromSeconds(30));
+
+            return (forwarder.OperationIds.Count, result);
+        }
+        finally
+        {
+            await CleanupDatabaseAsync(db, [followerExecutor, creatorExecutor]);
+        }
+    }
+
+    /// <summary>A forwarder that answers CREATE TABLE as the test says, by the number of the call, from 1.</summary>
+    private sealed class ScriptedForwarder(Func<int, bool?> answer) : ISchemaDdlForwarder
+    {
+        public Func<int, bool?> Answer { get; set; } = answer;
+
+        public List<string> OperationIds { get; } = [];
+
+        public async Task<bool?> ForwardCreateTableAsync(string leader, CreateTableTicket ticket, string operationId, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            OperationIds.Add(operationId);
+            return Answer(OperationIds.Count);
+        }
+
+        public Task<bool?> ForwardAlterTableAsync(string leader, AlterTableTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardAlterIndexAsync(string leader, AlterIndexTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardDropTableAsync(string leader, DropTableTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardRelinkTableAsync(string leader, RelinkTableTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardTruncateTableAsync(string leader, TruncateTableTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardRenameTableAsync(string leader, RenameTableTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardAlterConstraintAsync(string leader, AlterConstraintTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<bool?> ForwardCommentAsync(string leader, CommentTicket ticket, string operationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     private sealed class SimulatedDdlForwarder : ISchemaDdlForwarder
     {
         public int CreateTableCalls { get; private set; }

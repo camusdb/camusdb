@@ -162,6 +162,7 @@ internal static class ExistsSemiJoinLift
             outerColumns)
         {
             InnerIndexForced = forcedIndex is not null,
+            InnerLayout = innerSource.Layout,
         };
     }
 

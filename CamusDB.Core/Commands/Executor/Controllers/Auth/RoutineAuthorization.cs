@@ -82,11 +82,7 @@ internal static class RoutineAuthorization
         if (schema.Extensions.Count == 0 && schema.Functions.Count == 0 && schema.Procedures.Count == 0)
             return ValueTask.CompletedTask;
 
-        if (database.SchemaLease.TryUse())
-            return ValueTask.CompletedTask;
-
-        return new ValueTask(database.SchemaLease.AcquireAsync(
-            ct => catalogs.ReconcileSchemaAfterLeaseLapseAsync(database, ct), CancellationToken.None));
+        return catalogs.RequireSchemaLeaseAsync(database);
     }
 
     /// <summary>

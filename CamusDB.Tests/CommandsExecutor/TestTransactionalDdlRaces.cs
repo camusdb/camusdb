@@ -29,6 +29,7 @@ using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.CommandsExecutor.Models.Results;
@@ -403,6 +404,9 @@ internal sealed class TestTransactionalDdlRaces : BaseTest
         /// <summary>The commit request fails with a domain error, so its outcome is unknown.</summary>
         CommitFailed,
 
+        /// <summary>The commit request gets no outcome, however often it is repeated.</summary>
+        CommitUnresolved,
+
         /// <summary>Closing the working set for the result cache is cancelled, before any commit request.</summary>
         CloseCancelled,
 
@@ -423,6 +427,7 @@ internal sealed class TestTransactionalDdlRaces : BaseTest
             {
                 (false, FinalizeFault.CommitCancelled) => throw new OperationCanceledException("the client went away"),
                 (false, FinalizeFault.CommitFailed) => throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "the request failed on the way"),
+                (false, FinalizeFault.CommitUnresolved) => Task.FromResult(TransactionCommitAnswer.Of(KeyValueResponseType.MustRetry, null)),
                 _ => base.LocateAndCommitTransaction(handle, cancellationToken),
             };
 
@@ -439,6 +444,32 @@ internal sealed class TestTransactionalDdlRaces : BaseTest
                 (false, FinalizeFault.RollbackUnresolved) => Task.FromResult(KeyValueResponseType.MustRetry),
                 _ => base.LocateAndRollbackTransaction(handle, cancellationToken),
             };
+    }
+
+    /// <summary>
+    /// The KV commit of a schema statement has a time limit that is shorter than the retry budget of a commit. A
+    /// commit that meets the limit has an open outcome, and the statement says so with the code of such a commit,
+    /// not with the cancellation of the wait.
+    /// </summary>
+    [Test]
+    public async Task CommitOfASchemaStatement_ThatMeetsItsTimeLimit_AnswersThatTheOutcomeIsOpen()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor _) = await CreateDatabase();
+
+        CutOffFinalizeKahuna kahuna = new(database.Kahuna.Kahuna, FinalizeFault.CommitUnresolved);
+        using KvTransactionsManager transactions = new(kahuna, Options);
+        KvTransaction tx = await transactions.BeginAsync();
+
+        CamusDBException? unresolved = Assert.ThrowsAsync<CamusDBException>(
+            () => SchemaDdlService.CommitDdlTransactionAsync(transactions, dbname, tx, TimeSpan.FromMilliseconds(300)));
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionFinalizeUnresolved, unresolved!.Code);
+        StringAssert.Contains(dbname, unresolved.Message);
+        Assert.AreEqual(KvTransactionStatus.Finalizing, tx.Status, "the commit can still land");
+
+        kahuna.Healthy = true;
+        await transactions.CommitAsync(tx);
+        Assert.AreEqual(KvTransactionStatus.Committed, tx.Status);
     }
 
     /// <summary>

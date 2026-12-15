@@ -31,6 +31,10 @@ namespace CamusDB.Core.Catalogs.Editions;
 /// the new edition, with the new column names; a request with no edition still writes through it as the
 /// previous edition (<see cref="TableSchema.WritesAsPreviousEdition"/>).</para>
 ///
+/// <para>The implicit view therefore holds a changed relation two times under one id, once for each edition. A
+/// lookup by id finds the object of the previous edition, and a reference in the body of a view of the new edition
+/// finds the object of the new edition (<see cref="Schema.MarkNewEdition"/>).</para>
+///
 /// <para>A table that the migration created and that has no name in the view is still in the view, under a
 /// hidden name (<see cref="EditionNames.IntroducedName"/>). No statement can name it. The foreign key graph
 /// of the view and the foreign key checker find it by id, so a delete through the previous edition of a row
@@ -87,9 +91,8 @@ internal sealed class EditionView
     internal string CacheTag => IsImplicit ? "@i" : "@p";
 
     /// <summary>
-    /// Builds the view of the previous edition from <paramref name="shared"/>. The caller holds no lock: the
-    /// shared maps can change while the build reads them, and the caller then sees a newer version and builds
-    /// again.
+    /// Builds the view of the previous edition from <paramref name="shared"/>. The caller holds the schema lock
+    /// (<see cref="DatabaseDescriptor.EditionViewAsync"/>), because the build walks the shared maps.
     /// </summary>
     internal static EditionView Build(Schema shared, SchemaEditions editions, bool isImplicit)
     {
@@ -130,28 +133,15 @@ internal sealed class EditionView
             table.Id is { } id && (previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id) || hiddenColumns.ContainsKey(id)
                 || previousIndexes.ContainsKey(id)));
 
-        List<KeyValuePair<string, TableSchema>> tableFallback = RebuildTables(view, previousRelationNames, previousColumns, hiddenColumns, previousIndexes, introduced, isImplicit);
-        List<KeyValuePair<string, ViewSchema>> viewFallback = Rebuild(
-            view.Views, view => view.Id, (view, name) => view.Name = name, SchemaReplicator.CloneView, previousRelationNames, introduced);
-        List<KeyValuePair<string, SequenceSchema>> sequenceFallback = Rebuild(
-            view.Sequences, sequence => sequence.Id, (sequence, name) => sequence.Name = name, sequence => sequence.Clone(), previousRelationNames, introduced);
+        RebuildTables(view, previousRelationNames, previousColumns, hiddenColumns, previousIndexes, introduced);
+        Rebuild(view.Views, view => view.Id, (view, name) => view.Name = name, previousRelationNames, introduced);
+        Rebuild(view.Sequences, sequence => sequence.Id, (sequence, name) => sequence.Name = name, previousRelationNames, introduced);
 
-        // Tables, views and sequences share one namespace. A new-edition name that the previous edition uses
-        // for a relation of any kind stays with the previous edition, so one name never finds a table in one
-        // map and a view in another.
         if (isImplicit)
-        {
-            AddFallback(view, view.Views, viewFallback);
-            AddFallback(view, view.Sequences, sequenceFallback);
+            AddNewEdition(view, shared, introduced, isChanged: id =>
+                previousRelationNames.ContainsKey(id) || previousColumns.ContainsKey(id) || hiddenColumns.ContainsKey(id) || previousIndexes.ContainsKey(id));
 
-            foreach ((string name, TableSchema table) in tableFallback)
-            {
-                if (!IsUsed(view, name))
-                    view.Tables[name] = table;
-            }
-        }
-
-        KeepIntroducedTablesById(view, tableFallback, introduced);
+        KeepIntroducedTablesById(view, shared, introduced);
 
         view.RebuildRelationNameIndex();
 
@@ -160,38 +150,25 @@ internal sealed class EditionView
 
     /// <summary>
     /// Gives each table of the view its previous name and previous column names, and removes the tables
-    /// that the migration created. Gives back the entries a lookup of the implicit view finds on a miss:
-    /// each created table and, for a renamed table, an object under the new name. The caller adds them.
+    /// that the migration created.
     /// </summary>
-    private static List<KeyValuePair<string, TableSchema>> RebuildTables(
+    private static void RebuildTables(
         Schema view,
         Dictionary<string, string> previousNames,
         Dictionary<string, List<EditionRenamedColumn>> previousColumns,
         Dictionary<string, HashSet<string>> hiddenColumns,
         Dictionary<string, Dictionary<string, string>> previousIndexes,
-        HashSet<string> introduced,
-        bool isImplicit)
+        HashSet<string> introduced)
     {
         List<KeyValuePair<string, TableSchema>> current = [.. view.Tables];
         view.Tables.Clear();
-
-        List<KeyValuePair<string, TableSchema>> fallback = [];
 
         foreach ((string name, TableSchema table) in current)
         {
             string id = table.Id ?? "";
 
             if (introduced.Contains(id))
-            {
-                fallback.Add(new(name, table));
                 continue;
-            }
-
-            bool renamed = previousNames.TryGetValue(id, out string? previous);
-
-            // Taken before the copy gets the previous column names.
-            if (renamed && isImplicit && !EditionNames.IsHidden(name))
-                fallback.Add(new(name, SharedTableOf(table, name)));
 
             previousColumns.TryGetValue(id, out List<EditionRenamedColumn>? columns);
             hiddenColumns.TryGetValue(id, out HashSet<string>? hidden);
@@ -204,30 +181,95 @@ internal sealed class EditionView
                     index => index.Id is { } indexId && indexNames.ContainsKey(indexId),
                     index => index.WithName(indexNames[index.Id!]));
 
-            if (renamed)
+            if (previousNames.TryGetValue(id, out string? previous))
             {
                 table.Name = previous;
-                view.Tables[previous!] = table;
+                view.Tables[previous] = table;
                 continue;
             }
 
             view.Tables[name] = table;
         }
-
-        return fallback;
     }
 
     /// <summary>True when the view holds a table, a view or a sequence under <paramref name="name"/>.</summary>
     private static bool IsUsed(Schema view, string name) =>
         view.Tables.ContainsKey(name) || view.Views.ContainsKey(name) || view.Sequences.ContainsKey(name);
 
-    private static void AddFallback<T>(Schema view, Dictionary<string, T> map, List<KeyValuePair<string, T>> fallback)
+    /// <summary>
+    /// Adds the new edition to the catalog of a request with no edition, after the previous edition is complete in it.
+    ///
+    /// <para><b>By name.</b> Tables, views and sequences share one namespace. A name of the new edition that the
+    /// previous edition does not use for a relation of any kind finds the object of the new edition. A name that both
+    /// use stays with the previous edition, so one name never finds a table in one map and a view in another.</para>
+    ///
+    /// <para><b>By id.</b> The body of a view holds the ids of the relations and columns that it reads. The body of a
+    /// view that the block created or renamed was written for the new edition, so each id in it must find the object
+    /// of the new edition. The view can read a changed table that kept its name, and it can read the new edition
+    /// through a view that both editions have. Such an object has no name of its own here, so it gets a hidden one
+    /// (<see cref="EditionNames.NewEditionName"/>). The body of every other view finds the previous edition
+    /// (<see cref="Schema.MarkNewEdition"/>).</para>
+    ///
+    /// <para>A table that the migration did not change is one object for both editions. Each view gets an object of
+    /// the new edition, because a view that the block did not change can read, at any depth, a table that it did.</para>
+    /// </summary>
+    private static void AddNewEdition(Schema view, Schema shared, HashSet<string> introduced, Func<string, bool> isChanged)
     {
-        foreach ((string name, T value) in fallback)
+        Dictionary<string, string> namesById = new(StringComparer.Ordinal);
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string name, ViewSchema source) in shared.Views)
         {
-            if (!IsUsed(view, name))
-                map[name] = value;
+            if (source.Id is not { } id || EditionNames.IsHidden(name))
+                continue;
+
+            ViewSchema own = SchemaReplicator.CloneView(source);
+            own.Name = IsUsed(view, name) ? EditionNames.NewEditionName(EditionRelationKind.View, id) : name;
+            view.Views[own.Name] = own;
+            namesById[id] = own.Name;
+            names.Add(own.Name);
         }
+
+        foreach ((string name, SequenceSchema source) in shared.Sequences)
+        {
+            if (source.Id is null || EditionNames.IsHidden(name) || IsUsed(view, name))
+                continue;
+
+            view.Sequences[name] = source.Clone();
+            names.Add(name);
+        }
+
+        foreach ((string name, TableSchema source) in shared.Tables)
+        {
+            if (source.Id is not { } id || EditionNames.IsHidden(name))
+                continue;
+
+            string ownName = name;
+
+            if (introduced.Contains(id))
+            {
+                // Under its own name it is the live object: both editions write it in the same way. Otherwise
+                // KeepIntroducedTablesById puts it under this hidden name.
+                if (IsUsed(view, name))
+                    ownName = EditionNames.IntroducedName(id);
+                else
+                    view.Tables[name] = source;
+            }
+            else if (isChanged(id))
+            {
+                if (IsUsed(view, name))
+                    ownName = EditionNames.NewEditionName(EditionRelationKind.Table, id);
+
+                view.Tables[ownName] = SharedTableOf(source, ownName);
+            }
+            else
+                continue;
+
+            namesById[id] = ownName;
+            names.Add(ownName);
+        }
+
+        view.MarkNewEdition(namesById, names);
     }
 
     /// <summary>
@@ -237,12 +279,9 @@ internal sealed class EditionView
     /// created table that references a table of both editions must hold when the previous edition deletes
     /// or changes a referenced row, and the foreign key graph and the checker find the child table by id.
     /// </summary>
-    private static void KeepIntroducedTablesById(
-        Schema view,
-        List<KeyValuePair<string, TableSchema>> tableFallback,
-        HashSet<string> introduced)
+    private static void KeepIntroducedTablesById(Schema view, Schema shared, HashSet<string> introduced)
     {
-        foreach ((string name, TableSchema table) in tableFallback)
+        foreach ((string name, TableSchema table) in shared.Tables)
         {
             if (table.Id is not { } id || !introduced.Contains(id))
                 continue;
@@ -257,20 +296,20 @@ internal sealed class EditionView
     }
 
     /// <summary>
-    /// The object that the implicit view keeps under the new name of a renamed table. The copy in the view
-    /// carries the previous name, so the new name needs an object that carries the new name and the new
-    /// column names. The copy is taken before the view changes it.
+    /// The object of the new edition that the implicit view keeps for a table that the migration changed, under
+    /// <paramref name="newName"/>. The copy of the previous edition carries the previous names, so the new edition
+    /// needs an object of its own, with the new column names.
     ///
     /// <para>A request with no edition writes as the previous edition, through this name too, so the object is
     /// marked <see cref="TableSchema.WritesAsPreviousEdition"/>: a write computes each column that only the new
     /// edition has from its <c>USING</c> expression, and refuses a value for it (<c>ComputedColumns</c>).</para>
     /// </summary>
-    private static TableSchema SharedTableOf(TableSchema copy, string newName)
+    private static TableSchema SharedTableOf(TableSchema source, string newName)
     {
-        TableSchema shared = SchemaReplicator.CloneTable(copy);
-        shared.Name = newName;
-        shared.WritesAsPreviousEdition = true;
-        return shared;
+        TableSchema own = SchemaReplicator.CloneTable(source);
+        own.Name = newName;
+        own.WritesAsPreviousEdition = true;
+        return own;
     }
 
     /// <summary>
@@ -347,38 +386,27 @@ internal sealed class EditionView
     /// <summary>
     /// Gives each view or sequence of the map its previous name and removes the ones the migration
     /// created. The map holds copies (<see cref="SchemaReplicator.CloneSchema"/>), so a rename here does not
-    /// reach the shared schema. Gives back the entries a lookup of the implicit view finds on a miss; the caller adds them.
+    /// reach the shared schema.
     /// </summary>
-    private static List<KeyValuePair<string, T>> Rebuild<T>(
+    private static void Rebuild<T>(
         Dictionary<string, T> map,
         Func<T, string?> idOf,
         Action<T, string> rename,
-        Func<T, T> copy,
         Dictionary<string, string> previousNames,
         HashSet<string> introduced)
     {
         List<KeyValuePair<string, T>> current = [.. map];
         map.Clear();
 
-        List<KeyValuePair<string, T>> fallback = [];
-
         foreach ((string name, T value) in current)
         {
             string id = idOf(value) ?? "";
 
             if (introduced.Contains(id))
-            {
-                fallback.Add(new(name, value));
                 continue;
-            }
 
             if (previousNames.TryGetValue(id, out string? previous))
             {
-                // The entry under the new name is a copy that keeps the new name: the object under the
-                // previous name carries the previous one.
-                if (!EditionNames.IsHidden(name))
-                    fallback.Add(new(name, copy(value)));
-
                 rename(value, previous);
                 map[previous] = value;
                 continue;
@@ -386,7 +414,5 @@ internal sealed class EditionView
 
             map[name] = value;
         }
-
-        return fallback;
     }
 }

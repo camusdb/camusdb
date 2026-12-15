@@ -197,6 +197,51 @@ public class TestGrpcRowsService : BaseTest
             }), Ctx()));
     }
 
+    // ─── Schema editions ──────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The calls that open the table before their statement runs, during a migration that renamed the table and a
+    /// column. A request reads and writes the names of the edition that it selects, and a request with no edition
+    /// those of the previous edition. The fault this test covers: the open took the whole <c>database@edition</c> name
+    /// for a database, and read the new edition for a request with no edition.
+    /// </summary>
+    [Test]
+    public async Task RowCalls_DuringAMigration_UseTheEditionOfTheRequest([Values("", "@base", "@v1")] string edition)
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+        string id = NewId();
+        await rowsService.InsertRow(InsertReq(db, "users", new() { ["id"] = Id(id), ["name"] = Str("Alice"), ["age"] = Int64(30) }), Ctx());
+
+        CamusDB.Core.CommandsExecutor.Models.DatabaseDescriptor database = await serviceExecutor.OpenDatabase(db);
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        tx.MarkSessionOwned();
+        foreach (string sql in new[] { "BEGIN EDITION 'v1'", "ALTER TABLE users RENAME COLUMN name TO label", "ALTER TABLE users RENAME TO people" })
+            await serviceExecutor.ExecuteDDLSQL(new CamusDB.Core.CommandsExecutor.Models.Tickets.ExecuteSQLTicket(tx, db, sql, null));
+        await database.Transactions.CommitAsync(tx);
+
+        (string table, string column) = edition == "@v1" ? ("people", "label") : ("users", "name");
+        string name = db + edition;
+
+        NonQueryReply updated = await rowsService.UpdateById(
+            new UpdateByIdRequest { Database = name, Table = table, Id = id, Values = { [column] = Str("Bob") } }, Ctx());
+        Assert.That(updated.AffectedRows, Is.EqualTo(1));
+
+        (List<QueryStreamMessage> all, _) = await QueryRowsAsync(name, table);
+        (List<QueryStreamMessage> one, _) = await QueryByIdAsync(name, table, id);
+
+        foreach (List<QueryStreamMessage> answer in new[] { all, one })
+        {
+            ResultSchema schema = GrpcAssert.AssertSchemaFirst(answer, expectedRowCount: 1);
+            List<string> names = schema.Columns.Select(c => c.Name).ToList();
+            Assert.That(names, Is.EqualTo(new[] { "id", column, "age", "active" }));
+            Assert.That(answer[1].Row.Values[names.IndexOf(column)].StringValue, Is.EqualTo("Bob"));
+        }
+
+        NonQueryReply deleted = await rowsService.DeleteById(new RowByIdRequest { Database = name, Table = table, Id = id }, Ctx());
+        Assert.That(deleted.AffectedRows, Is.EqualTo(1));
+    }
+
     // ─── Query ────────────────────────────────────────────────────────────────
 
     [Test]

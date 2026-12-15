@@ -317,6 +317,15 @@ internal sealed class NonQueryStatementDispatcher
 
             return result;
         }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(tx, miss))
+        {
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(tx, miss);
+        }
+        catch (CamusDBException failure) when (Transactions.KvTransaction.IsFailureOfMovedSchema(tx, failure, out CamusDBException? conflict))
+        {
+            tx.MarkRollbackOnly(conflict);
+            throw conflict;
+        }
         catch (Exception ex)
         {
             tx?.MarkRollbackOnly(ex);
@@ -339,6 +348,11 @@ internal sealed class NonQueryStatementDispatcher
         // and the SQL of a trigger or a procedure, also come through here.
         ReadOnlyStatementRule.Enforce(ticket.TxnState, ast);
         EditionLifecycleService.RequireNoRowWriteInBlock(ticket.TxnState, ast);
+
+        // A schema statement that this dispatcher runs itself reads the newest catalog, and it can wait here for
+        // the edition block that starts the first migration.
+        if (ticket.TxnState is { StatementEnteredNoEdition: true } carried && Catalogs.Transactional.DdlStatementClasses.ClassOf(ast.nodeType) is not null)
+            carried.StatementEnteredNoEdition = false;
 
         // The subqueries of a plain INSERT, UPDATE or DELETE are planned without view expansion, so
         // the parsed tree is the whole count for them. A source query that reads a view is counted

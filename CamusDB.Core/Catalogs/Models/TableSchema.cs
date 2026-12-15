@@ -37,22 +37,22 @@ public sealed class TableSchema : IWriteShapeSource
     public int Version
     {
         get => layout.Version;
-        set => layout = new(value, layout.Columns);
+        set => layout = new(value, layout.Columns, layout.NamesVersion);
     }
 
     /// <summary>
     /// The layout version and its columns. They are published as one reference, so a statement that
     /// runs without the schema lock reads a version together with the columns of that version.
     /// </summary>
-    private volatile LayoutPair layout = new(0, null);
+    private volatile TableLayout layout = TableLayout.Empty;
 
-    /// <summary>A column-layout version and the column list of that version. Never changed after it is built.</summary>
-    private sealed class LayoutPair(int version, List<TableColumnSchema>? columns)
-    {
-        public readonly int Version = version;
-
-        public readonly List<TableColumnSchema>? Columns = columns;
-    }
+    /// <summary>
+    /// The current layout, as one object that never changes. A statement takes it when it binds the table
+    /// and reads the column names and types of the table from it until its last row: after a schema change,
+    /// <see cref="Columns"/> returns the columns of another layout.
+    /// </summary>
+    [JsonIgnore]
+    internal TableLayout Layout => layout;
 
     /// <summary>
     /// Returns <see cref="Version"/> and the <see cref="Columns"/> of that version, read together. A row
@@ -61,16 +61,44 @@ public sealed class TableSchema : IWriteShapeSource
     /// </summary>
     internal (int Version, List<TableColumnSchema>? Columns) ReadLayout()
     {
-        LayoutPair pair = layout;
-        return (pair.Version, pair.Columns);
+        TableLayout current = layout;
+        return (current.Version, current.Columns);
     }
 
     /// <summary>
     /// Publishes a layout version and its columns in one step. Every schema change that moves both
     /// calls this: setting the two properties one after the other shows readers the new version with
     /// the old columns in between. Called under the schema lock.
+    ///
+    /// <para>The layout that it replaces stays in <see cref="SchemaHistory"/>
+    /// (<see cref="KeepCurrentLayout"/>).</para>
     /// </summary>
-    internal void PublishLayout(int version, List<TableColumnSchema>? columns) => layout = new(version, columns);
+    /// <param name="renamed">True when a column has another name in this layout than in the one before.</param>
+    internal void PublishLayout(int version, List<TableColumnSchema>? columns, bool renamed = false)
+    {
+        KeepCurrentLayout();
+        layout = new(version, columns, renamed ? version : layout.NamesVersion);
+    }
+
+    /// <summary>
+    /// Adds the current layout to <see cref="SchemaHistory"/> when the list does not have it, which is so for a
+    /// table loaded from storage. A running statement that bound this layout asks for it by version until its
+    /// last row and needs the names of now (<see cref="TableSchemaHistory.PublishedColumns"/>). The stored
+    /// record of the layout can have later names: a checkpoint that covers more than one version writes all of
+    /// them with the names of its own time.
+    ///
+    /// <para>Called under the schema lock, before the layout is replaced. A rename calls it before it gives the
+    /// past layouts the new name, so the kept layout takes the new name with the others.</para>
+    /// </summary>
+    internal void KeepCurrentLayout()
+    {
+        TableLayout current = layout;
+
+        if (current.Columns is null || SchemaHistory?.Exists(history => history.Version == current.Version) == true)
+            return;
+
+        AppendSchemaHistory(new() { Version = current.Version, Columns = current.Columns });
+    }
 
     /// <summary>
     /// The name of the table. It can be changed.
@@ -188,7 +216,7 @@ public sealed class TableSchema : IWriteShapeSource
     public List<TableColumnSchema>? Columns
     {
         get => layout.Columns;
-        set => layout = new(layout.Version, value);
+        set => layout = new(layout.Version, value, layout.NamesVersion);
     }
 
     /// <summary>
@@ -555,7 +583,7 @@ public sealed class TableSchema : IWriteShapeSource
     /// </summary>
     private readonly SemaphoreSlim historyLoadSemaphore = new(1, 1);
 
-    private TableSchemaHistory GetCurrentVersionHistory(LayoutPair current)
+    private TableSchemaHistory GetCurrentVersionHistory(TableLayout current)
     {
         TableSchemaHistory? cached = currentVersionHistory;
         if (cached is not null && cached.Version == current.Version && ReferenceEquals(cached.Columns, current.Columns))
@@ -570,7 +598,7 @@ public sealed class TableSchema : IWriteShapeSource
     {
         // One read of the pair: a version taken with the columns of another layout would be handed out,
         // and cached by callers, as the layout of that version.
-        LayoutPair current = layout;
+        TableLayout current = layout;
         if (version == current.Version && current.Columns is not null)
             return GetCurrentVersionHistory(current);
 
@@ -597,9 +625,65 @@ public sealed class TableSchema : IWriteShapeSource
         );
     }
 
+    /// <summary>How long a read waits for a layout that another node already writes rows with.</summary>
+    private const int NewerLayoutWaitMs = 2_000;
+
+    /// <summary>
+    /// Returns the layout <paramref name="version"/>: the current one, a past one in memory, or a past one read from
+    /// storage.
+    ///
+    /// <para><b>A row can be ahead of this node.</b> A node writes rows with a new layout as soon as it applied the
+    /// schema change. Another node can read such a row some milliseconds before it applies the same change, and the
+    /// history key of the layout is written only after the change. So a version above the current one is not a missing
+    /// record: the read asks again until the layout arrives in memory or in storage, for up to
+    /// <see cref="NewerLayoutWaitMs"/>. After that it fails with the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>. <see cref="CamusDBErrorCodes.SchemaCatchingUp"/> would
+    /// be wrong, because the executor runs a statement again inside its transaction for that code, and this read can
+    /// be in the middle of a write.</para>
+    ///
+    /// <para>A version that is not above the current one and has no record is a damaged catalog.</para>
+    /// </summary>
     public async ValueTask<TableSchemaHistory> GetSchemaHistoryAsync(HLCTimestamp txId, int version)
     {
-        LayoutPair current = layout;
+        // The common case, checked here because a write asks for the layout of each row.
+        TableLayout current = layout;
+        if (version == current.Version && current.Columns is not null)
+            return GetCurrentVersionHistory(current);
+
+        if (await FindSchemaHistoryAsync(txId, version).ConfigureAwait(false) is { } found)
+            return found;
+
+        // The view of an edition is a copy that no later change moves, so for it only storage can give the layout.
+        if (version > layout.Version && SchemaHistoryLoader is not null)
+        {
+            long deadline = Environment.TickCount64 + NewerLayoutWaitMs;
+            int delayMs = 5;
+
+            while (Environment.TickCount64 < deadline)
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+                delayMs = Math.Min(delayMs * 2, 100);
+
+                if (await FindSchemaHistoryAsync(txId, version).ConfigureAwait(false) is { } arrived)
+                    return arrived;
+            }
+
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"A row of table '{Name}' was written with schema version {version}, which this node has not applied yet " +
+                $"(it has version {layout.Version}); retry the transaction from BEGIN");
+        }
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.SystemSpaceCorrupt,
+            $"Missing schema history for table '{Name}' version {version}"
+        );
+    }
+
+    /// <summary>One attempt of <see cref="GetSchemaHistoryAsync"/>; null when neither memory nor storage has the layout.</summary>
+    private async ValueTask<TableSchemaHistory?> FindSchemaHistoryAsync(HLCTimestamp txId, int version)
+    {
+        TableLayout current = layout;
         if (version == current.Version && current.Columns is not null)
             return GetCurrentVersionHistory(current);
 
@@ -680,9 +764,6 @@ public sealed class TableSchema : IWriteShapeSource
             historyLoadSemaphore.Release();
         }
 
-        throw new CamusDBException(
-            CamusDBErrorCodes.SystemSpaceCorrupt,
-            $"Missing schema history for table '{Name}' version {version}"
-        );
+        return null;
     }
 }

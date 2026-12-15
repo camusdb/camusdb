@@ -206,7 +206,7 @@ internal static class RequiredColumnAnalyzer
                 foreach (BoundTableSource source in body.Outer.OuterTables)
                 {
                     if (requiredByAlias.TryGetValue(source.Alias, out HashSet<string>? bare)
-                        && source.Table.Schema.Columns?.Exists(c => string.Equals(c.Name, text, StringComparison.OrdinalIgnoreCase)) == true)
+                        && source.Layout.Columns?.Exists(c => string.Equals(c.Name, text, StringComparison.OrdinalIgnoreCase)) == true)
                     {
                         bare.Add(text);
                     }

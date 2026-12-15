@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.SQLParser;
@@ -29,6 +30,7 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <para><b>How an attempt runs.</b> In this order:</para>
 /// <list type="number">
 /// <item>Read <see cref="DatabaseDescriptor.ChangeSetActivity"/>.</item>
+/// <item>Bring the edition of the statement up to the edition records (<see cref="SelectEditionAsync"/>).</item>
 /// <item>Take the snapshot, at or above <see cref="DatabaseDescriptor.SchemaSnapshotFloor"/>: the commit
 /// of the last change set this node published. A snapshot the entry point took earlier is moved up to
 /// it.</item>
@@ -54,6 +56,17 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// name of the tree, a column or an alias too, so it can start a statement again without need and never
 /// misses a relation the tree names.</para>
 ///
+/// <para><b>An edition block.</b> The commit of an edition block is such a change set too, and it gives the
+/// shared schema the names and the columns of the new edition. A statement that selected its edition before the
+/// commit read the shared schema, so an attempt after the commit must select again: it reads the previous edition
+/// when the statement names it, and the previous edition first when the statement names none. The attempt and the
+/// pulls of its rows run with the edition that this class selected, because the flow that pulls can hold none.</para>
+///
+/// <para><b>A rename outside a transaction.</b> <c>RENAME COLUMN</c> is no change set and does not move the counter. The
+/// planner compares the names of the tables with the ones the statement bound and raises
+/// <see cref="ColumnRenamedWhilePlanningException"/>, which also starts an attempt again while no row was returned. A
+/// rename after the plan needs nothing: the plan reads the rest of its rows with the names it bound.</para>
+///
 /// <para><b>Why this is enough.</b> A statement that bound every object before this node applied the
 /// announcement took its snapshot before the KV commit, which follows the announcement on every live
 /// node, and reads the old rows through the old schema. One that starts after the publish takes its
@@ -77,8 +90,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// and <c>AS OF SYSTEM TIME</c>, which reads old rows through the current schema by design. Writes and
 /// schema statements do not either; the schema-version pin judges them at commit.</para>
 ///
-/// <para><b>Cost.</b> With no change set in sight an attempt adds two reads of the counter and one
-/// comparison of timestamps, the statement allocates this one object for it, and the cursor forwards
+/// <para><b>Cost.</b> With no change set in sight an attempt adds two reads of the counter, one
+/// comparison of timestamps and a check of the edition records, the statement allocates this one object for it, and the cursor forwards
 /// each row after the first with no state machine of its own. Only a statement that saw the counter
 /// move walks its tree for names. One instance serves one statement and one enumeration.</para>
 /// </summary>
@@ -100,6 +113,10 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
 
     /// <summary>Drops what the statement keeps across its attempts, before an attempt is made again; or null.</summary>
     private readonly Func<ValueTask>? beforeStartAgain;
+
+    // The edition of the statement. Null while the statement reads the shared schema with no selection: work of the
+    // engine, or a statement that started before the first migration of the process.
+    private EditionSelection? edition;
 
     private long activityAtStart;
 
@@ -130,6 +147,9 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
         this.attempt = attempt;
         this.ownsFixedSnapshot = ownsFixedSnapshot;
         this.beforeStartAgain = beforeStartAgain;
+        edition = EditionScope.Current is { } selection && string.Equals(selection.DatabaseId, database.Id, StringComparison.Ordinal)
+            ? selection
+            : null;
     }
 
     // The views the current attempt expanded; null until it expands one.
@@ -223,6 +243,36 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
         }
     }
 
+    /// <summary>
+    /// True when the statement still reads the shared schema as it selected it before a migration, and the migration
+    /// is live now: the attempt could have bound the names of the new edition. The publish installs the schema before
+    /// it moves the counter, so this is checked beside <see cref="BoundAcrossChangeSet"/>.
+    /// </summary>
+    private bool EditionIsBehind() =>
+        EditionScope.AnyMigration
+        && database.SharedSchema.Editions?.Migration is not null
+        && (edition is null ? tx.StatementEnteredNoEdition : edition.SelectedWithNoMigration);
+
+    /// <summary>True when the current attempt met a change that can have mixed two schemas in it.</summary>
+    private bool MustStartAgain() => BoundAcrossChangeSet() || EditionIsBehind();
+
+    /// <summary>
+    /// Brings the edition of the statement up to the edition records before an attempt, and returns it. The caller puts
+    /// it into its own flow: an attempt that the pull of the first row makes again runs in a flow that has no edition.
+    /// </summary>
+    private async ValueTask<EditionSelection?> SelectEditionAsync()
+    {
+        if (edition is not null)
+            await edition.RefreshAsync(database).ConfigureAwait(false);
+        else if (EditionIsBehind())
+        {
+            edition = await EditionSelection.SelectLateAsync(database, tx).ConfigureAwait(false);
+            tx.StatementEnteredNoEdition = false;
+        }
+
+        return edition;
+    }
+
     /// <summary>Makes attempts until one binds and plans with no change set applied meanwhile.</summary>
     private async ValueTask PlanAsync()
     {
@@ -230,6 +280,9 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
         {
             activityAtStart = database.ChangeSetActivity;
             pinGroup = tx.BeginSchemaPinGroup();
+
+            if (edition is not null || EditionScope.AnyMigration)
+                EditionScope.Swap(await SelectEditionAsync().ConfigureAwait(false));
 
             TakeSnapshot();
 
@@ -249,7 +302,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
                     continue;
                 }
             }
-            catch (Exception failure) when (failure is not OperationCanceledException && BoundAcrossChangeSet())
+            catch (Exception failure) when (failure is ColumnRenamedWhilePlanningException || (failure is not OperationCanceledException && MustStartAgain()))
             {
                 // The statement bound across a change set, so the failure can come from the mix: a name
                 // between two renames, a column that only one side has.
@@ -257,7 +310,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
                 continue;
             }
 
-            if (BoundAcrossChangeSet())
+            if (MustStartAgain())
             {
                 await StartAgainAsync(failure: null).ConfigureAwait(false);
                 continue;
@@ -364,7 +417,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
     {
         while (true)
         {
-            rows = planned!.GetAsyncEnumerator(cancellationToken);
+            rows = InEdition(planned!).GetAsyncEnumerator(cancellationToken);
 
             bool more;
 
@@ -372,7 +425,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
             {
                 more = await rows.MoveNextAsync().ConfigureAwait(false);
             }
-            catch (Exception failure) when (failure is not OperationCanceledException && BoundAcrossChangeSet())
+            catch (Exception failure) when (failure is ColumnRenamedWhilePlanningException || (failure is not OperationCanceledException && MustStartAgain()))
             {
                 await DropRowsAsync().ConfigureAwait(false);
                 await StartAgainAsync(failure).ConfigureAwait(false);
@@ -380,7 +433,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
                 continue;
             }
 
-            if (!BoundAcrossChangeSet())
+            if (!MustStartAgain())
             {
                 firstRowRead = true;
                 planned = null;
@@ -392,6 +445,16 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
             await PlanAsync().ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Binds the rows of an attempt to the edition that the attempt used, when the flow that pulls them does not hold
+    /// it. The entry point binds the cursor of a statement that read the view of an edition when the statement
+    /// returned; it cannot know an edition that this class selected later.
+    /// </summary>
+    private IAsyncEnumerable<QueryResultRow> InEdition(IAsyncEnumerable<QueryResultRow> rowsOfAttempt) =>
+        edition is null || ReferenceEquals(EditionScope.Current, edition)
+            ? rowsOfAttempt
+            : EditionScopedCursor.Bind(rowsOfAttempt, edition);
 
     private async ValueTask DropRowsAsync()
     {

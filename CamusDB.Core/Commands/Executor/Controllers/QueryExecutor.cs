@@ -780,7 +780,7 @@ internal sealed class QueryExecutor
             cancellationToken: cancellationToken,
             untilRowId: untilRowId,
             fromRowId: fromRowId,
-            largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns)).ConfigureAwait(false))
+            largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns, schemaVersion)).ConfigureAwait(false))
         {
             if (data.Length == 0)
                 continue;
@@ -920,7 +920,7 @@ internal sealed class QueryExecutor
             cancellationToken: cancellationToken,
             untilRowId: untilRowId,
             fromRowId: fromRowId,
-            largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns)).ConfigureAwait(false))
+            largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns, schemaVersion)).ConfigureAwait(false))
         {
             if (data.Length == 0)
                 continue;
@@ -1271,7 +1271,7 @@ internal sealed class QueryExecutor
         QueryDependencyCollector? deps = plan.DepCollector;
 
         deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         // One index read per lookup, whether the row id then comes from the index or from the
         // remembered-row-id cache: the plan chose this index either way.
@@ -1292,7 +1292,7 @@ internal sealed class QueryExecutor
 
             usage?.AddEntriesRead(1);
 
-            QueryScanner.IndexOnlyLayout coveredLayout = QueryScanner.BuildIndexOnlyLayout(table, plan.ScanRequiredColumns, index);
+            QueryScanner.IndexOnlyLayout coveredLayout = QueryScanner.BuildIndexOnlyLayout(plan.TableLayout, plan.ScanRequiredColumns, index);
             ColumnValue[] values = QueryScanner.SynthesizeCoveredValues(coveredLayout, lookupKey, covering.Value.includeTuple.Span);
             QueryRow coveredRow = new(covering.Value.rowId, coveredLayout.Layout, values);
             if (await queryFilterer.MeetPlanFilterAsync(plan, coveredRow).ConfigureAwait(false))
@@ -1302,7 +1302,7 @@ internal sealed class QueryExecutor
 
         CancellationToken cancellationToken = ticket.CancellationToken;
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, plan.TableSchemaVersion);
 
         // A primary-key lookup may remember the row id the key resolved to last time and read the row
         // directly. Only the primary key qualifies: its value cannot change for the life of the row and
@@ -1446,7 +1446,7 @@ internal sealed class QueryExecutor
         TableDescriptor table = plan.Table;
         QueryTicket ticket = plan.Ticket;
         HLCTimestamp txId = ticket.TxnState.TransactionId;
-        ColumnType[] keyTypes = GetIndexColumnTypes(table, index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, index, plan.TableLayout);
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
         CamusDB.Core.Diagnostics.StatementProbe? probe = plan.Ticket.Probe;
         QueryDependencyCollector? deps = plan.DepCollector;
@@ -1455,7 +1455,7 @@ internal sealed class QueryExecutor
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
         deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         // Acquire a range lock scoped to [fromBound, toBound]. Shared for SELECT; Exclusive for
         // UPDATE/DELETE so concurrent Serializable+RW readers cannot enter the mutated sub-range.
@@ -1470,7 +1470,7 @@ internal sealed class QueryExecutor
         {
             // Covering path: every needed column is present in the decoded index key or is the
             // primary-key column. Synthesize rows directly from the scan entry; no GetRow call.
-            QueryScanner.IndexOnlyLayout covered = QueryScanner.BuildIndexOnlyLayout(table, plan.ScanRequiredColumns, index);
+            QueryScanner.IndexOnlyLayout covered = QueryScanner.BuildIndexOnlyLayout(plan.TableLayout, plan.ScanRequiredColumns, index);
 
             await foreach ((CompositeColumnValue decodedKey, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple) in CamusDB.Core.Diagnostics.TableIndexUsage.Count(table.Store.IndexUsage, index.KvId, table.Store.ScanIndex(
                 ticket.TxnState,
@@ -1518,7 +1518,7 @@ internal sealed class QueryExecutor
         // The entry keys of the page, positionally, so each fetched row is checked against its entry.
         List<CompositeColumnValue> pageKeys = new(batchSize);
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, plan.TableSchemaVersion);
 
         async IAsyncEnumerable<QueryResultRow> flushPageAsync(List<ObjectIdValue> page, List<CompositeColumnValue> keys)
         {
@@ -1603,14 +1603,14 @@ internal sealed class QueryExecutor
         // a point lookup of a partial key finds nothing.
         bool isUnique = inListNode.IsPointLookup;
         bool uniqueEntries = index.Type == IndexType.Unique;
-        ColumnType[] keyTypes = GetIndexColumnTypes(table, index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, index, plan.TableLayout);
         QueryDependencyCollector? deps = plan.DepCollector;
         CancellationToken cancellationToken = ticket.CancellationToken;
         // A write never observes the token at its deadline; it stops here instead (statement_timeout_ms).
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
         deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         HashSet<ObjectIdValue> seen = new();
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
@@ -1629,7 +1629,7 @@ internal sealed class QueryExecutor
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, plan.TableSchemaVersion);
 
         // Predicate locks. A point lookup locks its own key in LookupUnique, present or absent. A
         // range seek locks the range of each value, or one span over all the values when the list
@@ -1774,7 +1774,7 @@ internal sealed class QueryExecutor
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
         deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, table.Schema.Version, table.Schema.ContentsGeneration);
+        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
 
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
         CamusDB.Core.Diagnostics.IndexUsageCounters? usage = table.Store.IndexUsage?.BeginRead(index.KvId);
@@ -1869,7 +1869,7 @@ internal sealed class QueryExecutor
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, plan.TableSchemaVersion);
         int batchSize = Math.Max(1, options.IndexScanFetchBatchSize);
 
         for (int start = 0; start < rowIds.Length; start += batchSize)
@@ -1942,18 +1942,6 @@ internal sealed class QueryExecutor
             rowId.Value,
             data.Value,
             visibilitySchemaVersion: table.Schema.Version).ConfigureAwait(false);
-    }
-
-    private static ColumnType[] GetIndexColumnTypes(TableDescriptor table, TableIndexSchema index)
-    {
-        ColumnType[] types = new ColumnType[index.Columns.Length];
-
-        for (int i = 0; i < index.Columns.Length; i++)
-        {
-            types[i] = table.IndexKeyType(index, i) ?? ColumnType.String;
-        }
-
-        return types;
     }
 
     /// <summary>

@@ -192,7 +192,7 @@ internal sealed class JoinLeafRowPage
         TableDescriptor table = source.Table;
 
         return table.Store.GetRowsBatchLockedForMutation(
-            plan.Ticket.TxnState, ids, cancellationToken, decode.FetchFor(table.Schema, required));
+            plan.Ticket.TxnState, ids, cancellationToken, decode.FetchFor(table.Schema, required, schemaVersion));
     }
 
     /// <summary>
@@ -273,11 +273,11 @@ internal sealed class RightDecodeState
     /// One state serves one join node, so the schema and the required set never change. A fetch per
     /// row was the largest allocation of a unique probe, paid by rows that hold no large value.
     /// </summary>
-    internal LargeValueFetch? FetchFor(TableSchema schema, IReadOnlySet<string>? required)
+    internal LargeValueFetch? FetchFor(TableSchema schema, IReadOnlySet<string>? required, int schemaVersion)
     {
         if (!fetchBuilt)
         {
-            fetch = LargeValueFetch.Columns(schema, required);
+            fetch = LargeValueFetch.Columns(schema, required, schemaVersion);
             fetchBuilt = true;
         }
 

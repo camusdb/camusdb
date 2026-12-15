@@ -897,7 +897,7 @@ public sealed class TestClusterPartialPlacement
             InProcessSchemaCluster.Node follower = hosting.First(node => node.Index != leader.Index);
 
             RefusingForwarder forwarder = new();
-            DdlForwardingCoordinator coordinator = new(forwarder, isClusterMode: true);
+            DdlForwardingCoordinator coordinator = new(forwarder, isClusterMode: true, leaderSearchTime: TimeSpan.FromSeconds(1));
 
             CreateTableTicket ticket = new(
                 databaseName: db,
@@ -910,7 +910,8 @@ public sealed class TestClusterPartialPlacement
             CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(() =>
                 coordinator.TryForwardCreateTableAsync(follower.Database!, ticket).WaitAsync(TimeSpan.FromSeconds(30)));
 
-            Assert.AreEqual(CamusDBErrorCodes.InvalidInternalOperation, refused!.Code);
+            // Every target said that it does not lead, so nothing was applied.
+            Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, refused!.Code);
 
             string self = follower.Kahuna.Raft.GetLocalEndpoint();
             Assert.That(forwarder.Targets, Does.Not.Contain(self), "A node must never forward a ticket to itself");

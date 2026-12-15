@@ -42,6 +42,8 @@ internal static class EditionNames
 
     private const string IntroducedPrefix = "#new_t";
 
+    private const string NewEditionPrefix = "#next_";
+
     private const string RetiredColumnPrefix = "#retired_c";
 
     private const string IntroducedColumnPrefix = "#new_c";
@@ -71,6 +73,14 @@ internal static class EditionNames
     /// <see cref="EditionView"/>. The name exists in the view only, never in the shared schema.
     /// </summary>
     internal static string IntroducedName(string id) => IntroducedPrefix + id;
+
+    /// <summary>
+    /// The name under which the catalog of a request with no edition holds the new edition's object of a relation when
+    /// the new edition's own name finds the object of the previous edition. No statement can name it. The body of a
+    /// view of the new edition resolves to it; see <see cref="EditionView"/>. The name exists in the view only, never
+    /// in the shared schema.
+    /// </summary>
+    internal static string NewEditionName(EditionRelationKind kind, string id) => NewEditionPrefix + KindLetter(kind) + id;
 
     /// <summary>
     /// The catalog name of a column that a migration dropped from a table that the previous edition also uses.

@@ -85,7 +85,7 @@ internal sealed class OuterJoinPadding
                 .GetSchemaHistoryAsync(plan.Ticket.TxnState.TransactionId, version)
                 .ConfigureAwait(false);
 
-            foreach (TableColumnSchema column in history.Columns ?? [])
+            foreach (TableColumnSchema column in history.PublishedColumns ?? [])
             {
                 if (!SchemaElementStateRules.IsReadable(column))
                     continue;

@@ -801,7 +801,7 @@ internal static class DerivedTableSchemaBuilder
 
         foreach (BoundTableSource source in innerBound.Sources)
         {
-            foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+            foreach (TableColumnSchema column in source.Layout.Columns ?? [])
             {
                 if (!SchemaElementStateRules.IsReadable(column))
                     continue;
@@ -879,7 +879,7 @@ internal static class DerivedTableSchemaBuilder
         {
             if (source is BoundTableSource table)
             {
-                foreach (TableColumnSchema col in table.Table.Schema.Columns ?? [])
+                foreach (TableColumnSchema col in table.Layout.Columns ?? [])
                 {
                     if (!SchemaElementStateRules.IsReadable(col))
                         continue;
@@ -1460,7 +1460,7 @@ internal static class DerivedTableSchemaBuilder
 
             foreach (BoundTableSource source in innerBound.Sources)
             {
-                foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+                foreach (TableColumnSchema column in source.Layout.Columns ?? [])
                 {
                     if (column.Type == ColumnType.Array
                         && SchemaElementStateRules.IsReadable(column)
@@ -1736,7 +1736,7 @@ internal static class DerivedTableSchemaBuilder
     {
         foreach (BoundTableSource source in innerBound.Sources)
         {
-            foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+            foreach (TableColumnSchema column in source.Layout.Columns ?? [])
             {
                 if (!SchemaElementStateRules.IsReadable(column))
                     continue;

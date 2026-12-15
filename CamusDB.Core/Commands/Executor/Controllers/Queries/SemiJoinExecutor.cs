@@ -118,7 +118,7 @@ internal sealed class SemiJoinExecutor
         if (node.InnerIndex is not null)
             deps.RecordRange(inner.Store.IndexKeySpace(node.InnerIndex.KvId));
 
-        deps.RecordSchema(inner.Id, inner.Schema.Version, inner.Schema.ContentsGeneration);
+        deps.RecordSchema(inner.Id, node.Spec.InnerLayout.Version, inner.Schema.ContentsGeneration);
     }
 
     // ── hash ─────────────────────────────────────────────────────────────
@@ -876,7 +876,7 @@ internal sealed class SemiJoinExecutor
         ColumnValue[] probeKey = new ColumnValue[node.OuterKeys.Count];
 
         // One fetch for the whole run: it caches which out-of-line cells each stored layout needs.
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(node.InnerTable.Schema, node.Spec.InnerRequiredColumns);
+        LargeValueFetch? largeValues = LargeValueFetch.Columns(node.InnerTable.Schema, node.Spec.InnerRequiredColumns, node.Spec.InnerLayout.Version);
 
         await foreach (QueryResultRow outerRow in outerCursor.WithCancellation(token).ConfigureAwait(false))
         {
@@ -927,7 +927,7 @@ internal sealed class SemiJoinExecutor
         if (index.Type == IndexType.Unique)
             return false;
 
-        return !IndexOnlyProbeTypes.Contains(node.InnerTable.IndexKeyType(index, 0) ?? ColumnType.String);
+        return !IndexOnlyProbeTypes.Contains(node.InnerTable.IndexKeyType(index, 0, node.Spec.InnerLayout) ?? ColumnType.String);
     }
 
     /// <summary>
@@ -976,14 +976,14 @@ internal sealed class SemiJoinExecutor
             CountRowRead(stats, ticket);
 
             Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
-                inner.Schema, txId, rowId.Value, data.Value, required, inner.Schema.Version).ConfigureAwait(false);
+                inner.Schema, txId, rowId.Value, data.Value, required, node.Spec.InnerLayout.Version).ConfigureAwait(false);
 
             return InnerRowMatches(node, innerRow, outerRow, ticket.Parameters);
         }
 
         // Non-unique: an equality range scan over the probe value, with the same direction-aware
         // bounds as every other single-value index seek.
-        ColumnType keyType = inner.IndexKeyType(index, 0) ?? ColumnType.String;
+        ColumnType keyType = inner.IndexKeyType(index, 0, node.Spec.InnerLayout) ?? ColumnType.String;
         (CompositeColumnValue upperBound, bool toInclusive) = IndexScanSelector.EqualitySeekUpperBound(inner, index, key);
 
         // The predicate lock of the probed value under Serializable read-write: an entry another
@@ -1016,7 +1016,7 @@ internal sealed class SemiJoinExecutor
             CountRowRead(stats, ticket);
 
             Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
-                inner.Schema, txId, rowId, data.Value, required, inner.Schema.Version).ConfigureAwait(false);
+                inner.Schema, txId, rowId, data.Value, required, node.Spec.InnerLayout.Version).ConfigureAwait(false);
 
             // The decoded-key filter already trims the scan to the probe value; the comparison here
             // is a second guard that keeps the existence answer exact.
@@ -1066,7 +1066,7 @@ internal sealed class SemiJoinExecutor
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in inner.Store.ScanRows(
             ticket.TxnState, maxRows: null, cancellationToken: token,
-            largeValues: LargeValueFetch.Columns(inner.Schema, spec.InnerRequiredColumns)).ConfigureAwait(false))
+            largeValues: LargeValueFetch.Columns(inner.Schema, spec.InnerRequiredColumns, spec.InnerLayout.Version)).ConfigureAwait(false))
         {
             if (stats is not null)
                 stats.KvScanEntries++;
@@ -1077,7 +1077,7 @@ internal sealed class SemiJoinExecutor
             CountRowRead(stats, ticket);
 
             Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
-                inner.Schema, txId, rowId, data, spec.InnerRequiredColumns, inner.Schema.Version).ConfigureAwait(false);
+                inner.Schema, txId, rowId, data, spec.InnerRequiredColumns, spec.InnerLayout.Version).ConfigureAwait(false);
 
             if (spec.InnerFilter is not null && !FilterHolds(spec, innerRow, ticket.Parameters))
                 continue;

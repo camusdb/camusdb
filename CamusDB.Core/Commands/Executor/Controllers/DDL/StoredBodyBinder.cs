@@ -358,7 +358,7 @@ internal static class StoredBodyBinder
         new(NodeType.Identifier, null, null, null, null, null, null, null, name);
 
     private static string RequireName(Schema schema, string relationId, string viewName)
-        => schema.TryGetRelationNameById(relationId, out string? name) && name is not null
+        => schema.TryGetRelationNameById(relationId, viewName, out string? name)
             ? name
             : throw new CamusDBException(
                 CamusDBErrorCodes.SystemSpaceCorrupt,

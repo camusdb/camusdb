@@ -916,8 +916,8 @@ public sealed class SchemaChangeCoordinator
     /// Removes every element whose job record names <paramref name="changeSetId"/> as its owner, one at a
     /// time with <see cref="RemoveOwnedElementAsync"/>. The owner's rollback calls it. A foreign key goes
     /// first, so its backing index is free when its own record comes; then the CHECK and NOT NULL
-    /// constraints, the columns and the indexes. Never throws: a removal that fails leaves its record for
-    /// the resume, which finds the owner gone and removes the element.
+    /// constraints, the indexes and the columns (<see cref="RemovalOrder"/>). Never throws: a removal that
+    /// fails leaves its record for the resume, which finds the owner gone and removes the element.
     ///
     /// <para><b>Only under the DDL lock.</b> A removal names its element by table and name. The lock keeps
     /// every other remover out and keeps another transaction from staging an element of the same name
@@ -978,12 +978,19 @@ public sealed class SchemaChangeCoordinator
         }
     }
 
+    /// <summary>
+    /// The order in which the staged elements of one owner leave the schema: an element goes before what it
+    /// reads. The type change of a column in an edition block stages a copy of the column and a copy of each index
+    /// that reads it. Each removal is a schema change of its own that every node applies while statements run, so
+    /// a column that left first would leave an index over a column that no longer exists: its key name cannot be
+    /// resolved, and a table with an index over an expression of that column cannot be opened.
+    /// </summary>
     private static int RemovalOrder(SchemaElementKind kind) => kind switch
     {
         SchemaElementKind.ForeignKey => 0,
         SchemaElementKind.Check or SchemaElementKind.NotNull => 1,
-        SchemaElementKind.Column => 2,
-        _ => 3,
+        SchemaElementKind.Column => 3,
+        _ => 2,
     };
 
     /// <summary>
@@ -2480,7 +2487,9 @@ public sealed class SchemaChangeCoordinator
         long term = ReadLeaderTerm(database);
         LeaderTerm = term;
 
-        foreach (PersistedCoordinatorJob persisted in jobs)
+        // The staged elements of an owner that ended are removed below, one job at a time, so they come in the
+        // order of their removal. The sort is stable: every other job keeps its place.
+        foreach (PersistedCoordinatorJob persisted in jobs.OrderBy(static job => job.OwnerChangeSetId is null ? 0 : RemovalOrder(job.ElementKind)))
         {
             cancellationToken.ThrowIfCancellationRequested();
 

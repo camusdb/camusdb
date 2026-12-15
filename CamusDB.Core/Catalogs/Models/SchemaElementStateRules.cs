@@ -47,12 +47,17 @@ public static class SchemaElementStateRules
         index.State is SchemaElementState.WriteOnly or SchemaElementState.Public;
 
     /// <summary>True when the index and <i>every</i> column it covers are readable.</summary>
-    public static bool IsReadableIndex(TableSchema table, TableIndexSchema index)
+    public static bool IsReadableIndex(TableSchema table, TableIndexSchema index) => IsReadableIndex(table.Columns, index);
+
+    /// <summary>
+    /// <see cref="IsReadableIndex(TableSchema, TableIndexSchema)"/> for a plan that runs: it passes the columns it
+    /// bound, whose names the index of the plan holds. The columns of the table can have other names by then.
+    /// </summary>
+    internal static bool IsReadableIndex(List<TableColumnSchema>? columns, TableIndexSchema index)
     {
         if (!IsReadable(index))
             return false;
 
-        List<TableColumnSchema>? columns = table.Columns;
         if (columns is null)
             return false;
 

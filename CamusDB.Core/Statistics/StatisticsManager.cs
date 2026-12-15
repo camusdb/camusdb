@@ -1244,19 +1244,16 @@ public sealed class StatisticsManager
         Interlocked.Add(ref entry.MutationsSinceAnalyze, count);
     }
 
-    private static IReadOnlyList<TableIndexSchema> GetWritableIndexes(TableDescriptor table)
-    {
-        if (table.Indexes is not { Count: > 0 })
-            return [];
-
-        var result = new List<TableIndexSchema>(table.Indexes.Count);
-        foreach (KeyValuePair<string, TableIndexSchema> kv in table.Indexes)
-        {
-            if (SchemaElementStateRules.IsWritable(kv.Value))
-                result.Add(kv.Value);
-        }
-        return result;
-    }
+    /// <summary>
+    /// The indexes whose entries DML writes, by the rule DML uses
+    /// (<see cref="SchemaElementStateRules.CollectWritableIndexes"/>): the index and each column it reads are
+    /// writable. The state of the index alone is not enough. An index over a column that is on its way out gets
+    /// no entries, so it has none to count, and the name of a column that is gone cannot be resolved.
+    /// </summary>
+    private static IReadOnlyList<TableIndexSchema> GetWritableIndexes(TableDescriptor table) =>
+        table.Indexes is { Count: > 0 } indexes
+            ? SchemaElementStateRules.CollectWritableIndexes(table.Schema, indexes)
+            : [];
 
     private static void ApplyInsertStats(
         Entry entry,

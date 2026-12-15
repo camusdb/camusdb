@@ -65,8 +65,9 @@ internal static class SchemaFreshnessReconciler
         DatabaseDescriptor database, long cooldownMs, ILogger<ICamusDB> logger,
         CancellationToken cancellationToken = default, bool waitForTurn = false)
     {
-        // The reload replaces the shared schema. A statement of a transaction with a private schema can
-        // reach this after a name miss, and the reload must not land on that private copy.
+        // The reload replaces the shared schema. A statement of a transaction with a private schema, or a
+        // statement that reads the view of an edition, can reach this after a name miss or a lapsed lease.
+        // The reload must compare and replace the shared schema, not the private copy or the view.
         Transactional.TransactionSchemaScope.Suppress();
 
         while (!database.TryEnterSchemaFreshnessCheck(cooldownMs))

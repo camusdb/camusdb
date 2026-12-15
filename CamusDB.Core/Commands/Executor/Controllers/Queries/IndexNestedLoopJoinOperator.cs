@@ -197,7 +197,8 @@ internal sealed class IndexNestedLoopJoinOperator
         // index key. A probe asks for the store's default page: the store stops a bounded scan at
         // the key, so a page costs the entries of the key only, and the largest page is the fewest
         // round trips for a key with many entries.
-        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(joinNode.RightSource.Table, joinNode.Index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(
+            joinNode.RightSource.Table, joinNode.Index, JoinAliasMetadata.GetTableLayoutForAlias(plan, joinNode.RightSource.Alias));
         int probePageSize = KvStoreConstants.DefaultPageSize;
 
         int memoCapacity = services.Statistics?.IndexProbeMemoCapacityForTesting ?? ProbeMemoMaxRows;

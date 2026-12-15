@@ -298,6 +298,11 @@ internal sealed class SelectStatementExecutor
             cursor = tx.AbortOnFailure(cursor);
             return (database, killWatch is null ? cursor : tx.StopOnKill(cursor, killWatch, request));
         }
+        catch (CamusDBException miss) when (Catalogs.Editions.EditionScope.IsMissAcrossMigrationStart(tx, miss))
+        {
+            killWatch?.Dispose();
+            throw Catalogs.Editions.EditionScope.RetryAfterMigrationStart(tx, miss);
+        }
         catch (Exception ex)
         {
             tx?.MarkRollbackOnly(ex);
@@ -1111,7 +1116,7 @@ internal sealed class SelectStatementExecutor
                     if (schemaOut is not null)
                         schemaOut.Schema = DerivedTableSchemaBuilder.ShowCreateViewSchema;
 
-                    return (database, schemaQuerier.ShowCreateView(database.Schema, showViewName, shownView));
+                    return (database, schemaQuerier.ShowCreateView(SchemaForBodyOf(database, showViewName), showViewName, shownView));
                 }
 
             case NodeType.ShowCreateMaterializedView:
@@ -1128,7 +1133,7 @@ internal sealed class SelectStatementExecutor
                     if (schemaOut is not null)
                         schemaOut.Schema = DerivedTableSchemaBuilder.ShowCreateMaterializedViewSchema;
 
-                    return (database, schemaQuerier.ShowCreateMaterializedView(database.Schema, shownMatView));
+                    return (database, schemaQuerier.ShowCreateMaterializedView(SchemaForBodyOf(database, shownMatView.Name ?? ""), shownMatView));
                 }
 
             case NodeType.ShowEditions:
@@ -1459,17 +1464,37 @@ internal sealed class SelectStatementExecutor
             // checked against the view object here or nowhere. Select regardless of the statement's own
             // requirement: reading through a view is a read of the view, whatever the outer statement
             // goes on to do with the rows.
-            (viewName, view) => ViewAuthorization.Require(database, viewName, view, Privilege.Select),
+            (viewName, view) => ViewAuthorization.Require(database, SharedNameOf(database, viewName, view), view, Privilege.Select),
             options.MaxViewExpandedNodes,
             options.MaxViewExpandedRelations,
             (viewName, view) =>
             {
-                expanded?.NoteExpandedView(viewName);
+                expanded?.NoteExpandedView(SharedNameOf(database, viewName, view));
 
                 if (tx is not null)
                     PinViewDefinition(database, view, tx);
             });
     }
+
+    /// <summary>
+    /// The name of a view that the shared schema knows, for a message and for the comparison with the views of a
+    /// pending change set. It differs from <paramref name="viewName"/> for an object that the catalog of a request with
+    /// no edition holds under a hidden name (<see cref="Catalogs.Editions.EditionNames.NewEditionName"/>).
+    /// </summary>
+    private static string SharedNameOf(DatabaseDescriptor database, string viewName, ViewSchema view) =>
+        Catalogs.Editions.EditionNames.IsHidden(viewName)
+        && view.Id is { } id
+        && database.SharedSchema.TryGetRelationNameById(id, out string? shared)
+            ? shared
+            : viewName;
+
+    /// <summary>
+    /// The schema that gives the names for the text of the view <paramref name="viewName"/>. The catalog of a request
+    /// with no edition resolves the body of a view of the new edition to objects that can have a hidden name. The shared
+    /// schema is the new edition while such a view exists, and it has the names that a user can write.
+    /// </summary>
+    private static Schema SchemaForBodyOf(DatabaseDescriptor database, string viewName) =>
+        database.Schema.IsOfTheNewEdition(viewName) ? database.SharedSchema : database.Schema;
 
     /// <summary>What every attempt of one SELECT starts from: the parsed statement before its views are expanded, and its ticket.</summary>
     internal readonly record struct SelectAttempt(
@@ -2437,6 +2462,7 @@ internal sealed class SelectStatementExecutor
 
     internal static void PinSchemaVersion(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx)
     {
+        Catalogs.Editions.EditionScope.RequireEditionOfStatement(database, table, tx);
         RequireSnapshotAtOrAfterFork(database, table, tx);
         RequireSnapshotWithinContentsGeneration(table, tx);
 

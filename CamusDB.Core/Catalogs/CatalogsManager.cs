@@ -213,8 +213,31 @@ public sealed class CatalogsManager
     /// the node runs a statement (<see cref="Storage.Kv.NodeSchemaLease"/>). Unlike
     /// <see cref="ReconcileSchemaFreshnessAsync"/> it never skips its probe because another one runs.
     /// </summary>
-    internal async Task ReconcileSchemaAfterLeaseLapseAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
+    private async Task ReconcileSchemaAfterLeaseLapseAsync(DatabaseDescriptor database, CancellationToken cancellationToken)
         => await SchemaFreshnessReconciler.TryReconcileAsync(database, 0, logger, cancellationToken, waitForTurn: true).ConfigureAwait(false);
+
+    /// <summary>
+    /// Makes sure that this node holds its schema lease before a statement reads the catalog
+    /// (<see cref="Storage.Kv.NodeSchemaLease"/>). A node that could not be reached may have been skipped by the
+    /// schema leader, and nothing on the node can tell: the fence of the table open knows only of entries that
+    /// were delivered. So a node whose lease ran out takes it again and reloads the schema first.
+    ///
+    /// <para>The reload replaces the shared schema. A statement that reads the view of an edition then refreshes
+    /// the view (<see cref="Editions.EditionScope.RefreshAsync"/>); without that it would go on with the catalog
+    /// from before the lease ran out, and write rows that lack what the missed changes added.</para>
+    ///
+    /// <para>Costs one read of a tick counter while the lease is valid.</para>
+    /// </summary>
+    internal ValueTask RequireSchemaLeaseAsync(DatabaseDescriptor database) =>
+        database.SchemaLease.TryUse() ? ValueTask.CompletedTask : TakeSchemaLeaseAsync(database);
+
+    private async ValueTask TakeSchemaLeaseAsync(DatabaseDescriptor database)
+    {
+        await database.SchemaLease.AcquireAsync(
+            ct => ReconcileSchemaAfterLeaseLapseAsync(database, ct), CancellationToken.None).ConfigureAwait(false);
+
+        await Editions.EditionScope.RefreshAsync(database).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Copies the source database's metadata namespace into the branch's namespace, as-of

@@ -50,7 +50,8 @@ internal static class QueryTicketAdapter
             bound.Query, ticket, bound.RowNames, existsSubqueries, semiJoinSpecs,
             exclusivePredicateLocks, suppressCacheHint, requiredColumnsMemo,
             SetOperationColumns(bound),
-            QueryBinder.ResolveOrderByPositions(bound));
+            QueryBinder.ResolveOrderByPositions(bound),
+            bound.IsMultiSource ? null : bound.Sources[0].Layout);
 
     /// <summary>
     /// The output columns of the set operation that is the whole FROM of <paramref name="bound"/>, or
@@ -72,7 +73,8 @@ internal static class QueryTicketAdapter
         bool suppressCacheHint = false,
         SingleTableRequiredColumnsMemo? requiredColumnsMemo = null,
         IReadOnlyList<DerivedColumnSchema>? setOperationColumns = null,
-        IReadOnlyList<OrderByItem>? resolvedOrderBy = null)
+        IReadOnlyList<OrderByItem>? resolvedOrderBy = null,
+        TableLayout? boundLayout = null)
     {
         TableSource tableSource = GetPrimaryTableSource(query.Source);
 
@@ -120,7 +122,10 @@ internal static class QueryTicketAdapter
             // The single place the transport's request token crosses from the SQL ticket into the
             // query ticket. Every SELECT reaches its plan through here, so one copy covers the
             // whole SQL path.
-            cancellationToken: ticket.CancellationToken);
+            cancellationToken: ticket.CancellationToken)
+        {
+            BoundLayout = boundLayout,
+        };
     }
 
     private static IReadOnlyDictionary<NodeAst, PreparedInSet>? BuildPreparedInSets(PredicateAnalysis analysis)

@@ -196,7 +196,7 @@ internal static class PlanTimeLeafLookup
 
             QueryRow row = await RowEncoder.DecodeToQueryRowAsync(
                 table.Schema, txId, rowId, data, options,
-                requiredColumns: null, visibilitySchemaVersion: table.Schema.Version, decodeState).ConfigureAwait(false);
+                requiredColumns: null, visibilitySchemaVersion: source.Layout.Version, decodeState).ConfigureAwait(false);
 
             ticket.Probe?.AddRowRead();
 

@@ -174,7 +174,7 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
                 txId,
                 rowId,
                 data,
-                visibilitySchemaVersion: innerTable.Schema.Version).ConfigureAwait(false);
+                visibilitySchemaVersion: innerSource.Layout.Version).ConfigureAwait(false);
 
             Dictionary<string, ColumnValue> evalRow = CorrelatedRowMerger.MergeForEvaluation(
                 innerRow,
@@ -296,7 +296,7 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
                 txId,
                 rowId,
                 data.Value,
-                visibilitySchemaVersion: innerTable.Schema.Version).ConfigureAwait(false);
+                visibilitySchemaVersion: innerSource.Layout.Version).ConfigureAwait(false);
 
             Dictionary<string, ColumnValue> evalRow = CorrelatedRowMerger.MergeForEvaluation(
                 innerRow,

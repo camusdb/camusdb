@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Transactions;
 
@@ -45,6 +46,11 @@ internal sealed record EditionBinding(string? Requested, long Number);
 /// <para><b>Selected again once.</b> A statement that waits for a pending change set resolves its names again after
 /// the publish. When the publish started a migration, a selection made before it read the shared schema of no
 /// migration, and the statement selects again (<see cref="ReselectAfterMigrationStartAsync"/>).</para>
+///
+/// <para><b>Refreshed after a reload.</b> A statement keeps one view until its end. When the node finds during the
+/// statement that it missed schema changes and reloads the shared schema, the view is older than the reload, and the
+/// names that the statement looks for can be in the reload only. The caller then refreshes the view
+/// (<see cref="RefreshAsync"/>).</para>
 ///
 /// <para><b>Who is outside the scope.</b> Schema DDL binds to the newest edition and suppresses the scope
 /// (<see cref="Suppress"/>). Background work (the schema-log apply, a coordinator job, TTL expiry, a
@@ -95,6 +101,12 @@ internal static class EditionScope
     }
 
     /// <summary>
+    /// Test-only: makes the process forget that it saw a migration, so the next request enters no selection, as it
+    /// does before the first migration of a process. The next schema that installs a live migration sets it again.
+    /// </summary>
+    internal static void TestForgetMigrations() => Interlocked.Exchange(ref anyMigration, 0);
+
+    /// <summary>
     /// Splits <c>database@edition</c> with the rules of <see cref="EditionNames.Split"/>: one separator, a
     /// non-empty database name, and a valid edition name of at most <paramref name="maxLength"/> characters.
     /// Returns the database name, and the edition name in <paramref name="edition"/>, or null when the name has
@@ -116,10 +128,15 @@ internal static class EditionScope
     /// </summary>
     internal static void EnterFrame(string databaseName, string? requested, KvTransaction? tx, EditionUseRegistry? use = null)
     {
+        NoteEntered();
+        current.Value = new EditionSelection(databaseName, requested, tx, use);
+    }
+
+    /// <summary>Called before a selection is put into a flow, so the lookups read the async-local value.</summary>
+    internal static void NoteEntered()
+    {
         if (Volatile.Read(ref entered) == 0)
             Interlocked.Exchange(ref entered, 1);
-
-        current.Value = new EditionSelection(databaseName, requested, tx, use);
     }
 
     /// <summary>
@@ -151,7 +168,108 @@ internal static class EditionScope
             ? selection.ReselectAfterMigrationStartAsync(database)
             : new ValueTask<bool>(false);
 
-    /// <summary>Clears the scope for the rest of the calling async frame: the flow reads the shared schema.</summary>
+    /// <summary>
+    /// Brings the catalog that the current statement reads up to the shared schema of <paramref name="database"/>.
+    /// Called by a statement after something showed that its catalog can be too old: a reload of the shared schema
+    /// (the node took its schema lease again), a version behind the fence, or a name that the catalog does not have.
+    /// Returns true when the statement reads another catalog now, so a lookup that failed can succeed.
+    ///
+    /// <para>The edition of the statement does not change. When the editions of the database moved and the edition
+    /// that the statement selected is no longer served, the statement is refused with the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>; a retry selects again and gets the answer of the new
+    /// state. Returns false when the flow holds no selection of the database: it reads the shared schema.</para>
+    /// </summary>
+    internal static ValueTask<bool> RefreshAsync(DatabaseDescriptor database) =>
+        Volatile.Read(ref entered) != 0
+        && current.Value is { } selection
+        && string.Equals(selection.DatabaseId, database.Id, StringComparison.Ordinal)
+            ? selection.RefreshAsync(database)
+            : new ValueTask<bool>(false);
+
+    /// <summary>
+    /// Refuses a statement that started before a migration of <paramref name="database"/> and opened
+    /// <paramref name="table"/> after it. Such a statement read the shared schema of the current edition. The commit
+    /// of the edition block gives the shared schema the names and the columns of the new edition, so the statement
+    /// would read, or write, as an edition that it did not select. Called for each table that a statement binds
+    /// (<c>SelectStatementExecutor.PinSchemaVersion</c>).
+    ///
+    /// <para>Two kinds of statement start before a migration: one that selected its edition while the database had no
+    /// migration, and one that entered no selection because the process had seen none
+    /// (<see cref="KvTransaction.StatementEnteredNoEdition"/>). Only a table that the migration changed is refused, and
+    /// only when the statement holds the object that the migration put into the shared schema: a statement that bound
+    /// the earlier object goes on, and the schema-version pin judges it at the commit. The refusal is the retryable
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>; a retry selects its edition from the start.</para>
+    ///
+    /// <para>Costs one static read until the process sees its first migration.</para>
+    /// </summary>
+    internal static void RequireEditionOfStatement(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx)
+    {
+        if (!AnyMigration)
+            return;
+
+        if (!tx.StatementEnteredNoEdition
+            && !(Current is { SelectedWithNoMigration: true } selection && string.Equals(selection.DatabaseId, database.Id, StringComparison.Ordinal)))
+            return;
+
+        SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
+
+        if (editions.Migration is null)
+        {
+            // The migration started and completed while the statement ran.
+            if (tx.EditionBinding is { } bound && bound.Number != editions.Current.Number)
+                throw StartedBeforeMigration(database.Name, null);
+
+            return;
+        }
+
+        if (!editions.Touches(table.Id) || editions.IsIntroduced(table.Id))
+            return;
+
+        if (table.Schema.Name is { } name
+            && database.SharedSchema.Tables.TryGetValue(name, out TableSchema? shared)
+            && ReferenceEquals(shared, table.Schema))
+            throw StartedBeforeMigration(database.Name, null);
+    }
+
+    /// <summary>
+    /// True when a statement of <paramref name="tx"/> failed on a name, and the catalog that it reads moved to another
+    /// edition while it ran: the first migration of the process committed after the statement started, or the statement
+    /// selected its edition again. The name can belong to the edition that the statement selected at its start, so the
+    /// error says nothing about the request. The statement boundary turns it into a retryable one
+    /// (<see cref="RetryAfterMigrationStart"/>).
+    /// </summary>
+    internal static bool IsMissAcrossMigrationStart(KvTransaction? tx, CamusDBException failure) =>
+        tx is not null
+        && AnyMigration
+        && failure.Code is CamusDBErrorCodes.TableDoesntExist or CamusDBErrorCodes.ViewDoesntExist or CamusDBErrorCodes.SequenceDoesntExist
+            or CamusDBErrorCodes.IndexDoesntExist or CamusDBErrorCodes.UnknownColumn or CamusDBErrorCodes.UnknownKey
+        && (tx.StatementEnteredNoEdition || Current is { SelectedAgain: true });
+
+    /// <summary>
+    /// The error of a statement for which <see cref="IsMissAcrossMigrationStart"/> is true. It marks
+    /// <paramref name="tx"/> rollback-only, as the statement boundary does for each failed statement.
+    /// </summary>
+    internal static CamusDBException RetryAfterMigrationStart(KvTransaction? tx, CamusDBException miss)
+    {
+        CamusDBException retry = StartedBeforeMigration(databaseName: null, miss);
+        tx?.MarkRollbackOnly(retry);
+        return retry;
+    }
+
+    private static CamusDBException StartedBeforeMigration(string? databaseName, CamusDBException? cause)
+    {
+        string message = $"A migration of {(databaseName is null ? "the database" : $"database '{databaseName}'")} started while the statement ran, " +
+            "and the statement would read the new edition, which it did not select; retry the transaction from BEGIN";
+
+        return cause is null
+            ? new CamusDBException(CamusDBErrorCodes.TransactionMustRetry, message)
+            : new CamusDBException(CamusDBErrorCodes.TransactionMustRetry, $"{message} ({cause.Message})", cause);
+    }
+
+    /// <summary>
+    /// Clears the scope for the rest of the calling async frame: the flow reads the shared schema.
+    /// <see cref="Transactional.TransactionSchemaScope.Suppress"/> calls it too.
+    /// </summary>
     internal static void Suppress()
     {
         if (Volatile.Read(ref entered) != 0 && current.Value is not null)
@@ -335,8 +453,9 @@ internal static class EditionScope
 /// <summary>
 /// The edition of one statement on one database. The entry point creates it with the database name, the
 /// requested edition and the transaction; the statement's first open of that database resolves it and sets
-/// <see cref="DatabaseId"/> and <see cref="View"/> once. The object is shared by the whole flow of the
-/// statement, including the flow that pulls its cursor later, so the write at the open reaches them.
+/// <see cref="DatabaseId"/> and <see cref="View"/>. The object is shared by the whole flow of the
+/// statement, including the flow that pulls its cursor later, so the write at the open reaches them, and so does a
+/// later change (<see cref="ReselectAfterMigrationStartAsync"/>, <see cref="RefreshAsync"/>).
 ///
 /// <para><b>It keeps no transaction after the open.</b> A flow forked from the statement, such as a cursor or a
 /// task that a background loop started, can keep the selection after the statement ends. A transaction can
@@ -367,6 +486,9 @@ internal sealed class EditionSelection
     // that ReselectAfterMigrationStartAsync makes again.
     private bool selectedWithNoMigration;
 
+    // The number of the edition that the last selection chose.
+    private long selectedNumber;
+
     // The binding that the open left on the transaction of the statement, and the id of that transaction, for
     // the selection again. Null binding: the statement has no transaction.
     private EditionBinding? boundAtOpen;
@@ -390,6 +512,34 @@ internal sealed class EditionSelection
 
     /// <summary>The view the statement reads, or null for the shared schema.</summary>
     internal EditionView? View => Volatile.Read(ref view);
+
+    /// <summary>True when the last selection chose the shared schema while the database had no live migration.</summary>
+    internal bool SelectedWithNoMigration => selectedWithNoMigration;
+
+    /// <summary>True when the statement got another catalog after its first selection.</summary>
+    internal bool SelectedAgain { get; private set; }
+
+    /// <summary>
+    /// Selects the edition of a statement that entered no selection, after a migration of <paramref name="database"/>
+    /// started (<see cref="KvTransaction.StatementEnteredNoEdition"/>). The statement named no edition, because a name
+    /// with an edition always enters a selection. It reads the edition that <paramref name="tx"/> is bound to. The
+    /// caller puts the selection into the flow that plans the statement and into the flow that pulls its rows.
+    /// </summary>
+    internal static async ValueTask<EditionSelection> SelectLateAsync(DatabaseDescriptor database, KvTransaction tx)
+    {
+        EditionScope.NoteEntered();
+
+        EditionSelection selection = new(database.Name, requested: null, transaction: null)
+        {
+            resolving = 1,
+            boundAtOpen = tx.EditionBinding,
+            transactionIdAtOpen = tx.UniqueId,
+            SelectedAgain = true,
+        };
+
+        await selection.ResolveAsync(database, tx: null, selection.boundAtOpen).ConfigureAwait(false);
+        return selection;
+    }
 
     /// <summary>
     /// A note for the response of a statement that used the previous edition while the new edition has a deadline:
@@ -535,6 +685,7 @@ internal sealed class EditionSelection
                         EditionScope.BindAtFirstStatement(database, tx);
 
                     selectedWithNoMigration = true;
+                    selectedNumber = editions.Current.Number;
                     Volatile.Write(ref databaseId, database.Id);
                     return;
                 }
@@ -555,6 +706,7 @@ internal sealed class EditionSelection
             {
                 Accept(database, editions, kind, number);
                 selectedWithNoMigration = editions.Migration is null;
+                selectedNumber = number;
                 Volatile.Write(ref databaseId, database.Id);
                 return;
             }
@@ -566,6 +718,7 @@ internal sealed class EditionSelection
                 Accept(database, editions, kind, number);
                 EditionScope.NoteView();
                 selectedWithNoMigration = false;
+                selectedNumber = number;
                 Volatile.Write(ref view, selected);
                 Volatile.Write(ref databaseId, database.Id);
                 return;
@@ -600,7 +753,66 @@ internal sealed class EditionSelection
             return true;
 
         Volatile.Write(ref databaseId, null);
+        SelectedAgain = true;
         await ResolveAsync(database, tx: null, boundAtOpen).ConfigureAwait(false);
         return true;
     }
+
+    /// <summary>
+    /// See <see cref="EditionScope.RefreshAsync"/>. A statement that reads a view gets the view of the same edition
+    /// built from the shared schema as it is now. A statement that reads the shared schema sees a reload already, so
+    /// only its edition is checked; when it selected before a migration started, it selects again.
+    ///
+    /// <para>A deadline that passed does not refuse here: the statement was accepted before the deadline, and an
+    /// accepted statement runs to its end.</para>
+    /// </summary>
+    internal async ValueTask<bool> RefreshAsync(DatabaseDescriptor database)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            SchemaEditions editions = database.SharedSchema.Editions ?? SchemaEditions.Baseline;
+            EditionView? held = View;
+
+            if (held is null && selectedWithNoMigration && editions.Migration is not null)
+                return await ReselectAfterMigrationStartAsync(database).ConfigureAwait(false);
+
+            if (!IsStillServed(editions, held))
+                throw EditionsMoved(database);
+
+            if (held is null || (held.BuiltAtVersion == database.SharedSchema.SchemaVersion && ReferenceEquals(held.BuiltFrom, editions)))
+                return false;
+
+            // Null when a lifecycle step changed the edition records meanwhile: read them again.
+            if (await database.EditionViewAsync(held.IsImplicit, editions).ConfigureAwait(false) is { } rebuilt)
+            {
+                SelectedAgain = true;
+                Volatile.Write(ref view, rebuilt);
+                return true;
+            }
+        }
+
+        throw EditionsMoved(database);
+    }
+
+    /// <summary>
+    /// True when <paramref name="editions"/> still serve the edition of this statement in the form that the statement
+    /// reads: the view <paramref name="held"/>, or the shared schema for null. The view of a request with no edition
+    /// answers a miss from the new edition, which a rollback in progress no longer serves.
+    /// </summary>
+    private bool IsStillServed(SchemaEditions editions, EditionView? held)
+    {
+        if (held is null)
+            return editions.Migrating is { } migrating
+                ? migrating.Number == selectedNumber && migrating.State is (EditionState.Active or EditionState.Completing)
+                : editions.Current.Number == selectedNumber;
+
+        return editions.Migrating is { } live
+            && live.Number == held.BuiltFrom.Migrating?.Number
+            && (live.State == EditionState.Active || (live.State == EditionState.RollingBack && !held.IsImplicit));
+    }
+
+    private static CamusDBException EditionsMoved(DatabaseDescriptor database) => new(
+        CamusDBErrorCodes.TransactionMustRetry,
+        $"The editions of database '{database.Name}' changed while the statement ran, and the edition that it selected " +
+        "is no longer served in the same form; retry the transaction from BEGIN");
 }

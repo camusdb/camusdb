@@ -359,7 +359,7 @@ internal static class ConditionalResultTypes
 
             foreach (BoundTableSource source in bound.Sources)
             {
-                foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+                foreach (TableColumnSchema column in source.Layout.Columns ?? [])
                 {
                     if (!SchemaElementStateRules.IsReadable(column))
                         continue;

@@ -72,8 +72,8 @@ public static class RowEncoder
     /// <para>
     /// Invalidation: two DDL paths mutate a <see cref="TableSchema"/> instance in ways a
     /// version-keyed entry alone would not survive — a column rename gives every <b>history</b>
-    /// layout a new column list with the new name (so an old stored version's decoded names change
-    /// retroactively), and a
+    /// layout a new column list with the new name (so the decoded names of a caller that passes no
+    /// visibility version change retroactively; one that passes it gets the names of that version), and a
     /// materialized-view refresh swaps the whole column set while reusing version numbers. Both bump
     /// <see cref="TableSchema.Version"/> or <see cref="TableSchema.ContentsGeneration"/>, so the
     /// cache holder records the (version, generation) pair it was built under and
@@ -649,12 +649,12 @@ public static class RowEncoder
         {
             TableColumnSchema column = columns[i];
 
-            if (!IsVisible(column, visibilityColumns, ColumnVisibility.Writable))
+            if (VisibleName(column, visibilityColumns, ColumnVisibility.Writable) is not { } name)
                 continue;
 
-            if (decodeAll || requiredColumns!.Contains(column.Name))
+            if (decodeAll || requiredColumns!.Contains(name))
             {
-                decodeNames[i] = column.Name;
+                decodeNames[i] = name;
                 outputCount++;
             }
         }
@@ -673,10 +673,10 @@ public static class RowEncoder
                     // Same comparer as the output dictionary, mirroring the plan-less path's
                     // result.ContainsKey guard against a name already claimed by a decoded column.
                     retainedNames = new(outputCount, StringComparer.OrdinalIgnoreCase);
-                    foreach (string? name in decodeNames)
+                    foreach (string? retained in decodeNames)
                     {
-                        if (name is not null)
-                            retainedNames.Add(name);
+                        if (retained is not null)
+                            retainedNames.Add(retained);
                     }
                 }
 
@@ -845,10 +845,10 @@ public static class RowEncoder
         {
             TableColumnSchema column = columns[i];
             int ord = -1;
-            if (IsVisible(column, currentColumns, visibility) &&
-                (decodeAll || requiredColumns!.Contains(column.Name)))
+            if (VisibleName(column, currentColumns, visibility) is { } name &&
+                (decodeAll || requiredColumns!.Contains(name)))
             {
-                int candidate = layout.IndexOf(column.Name);
+                int candidate = layout.IndexOf(name);
                 if (candidate >= 0)
                 {
                     ord = candidate;
@@ -995,9 +995,9 @@ public static class RowEncoder
         for (int i = 0; i < columns.Count; i++)
         {
             TableColumnSchema column = columns[i];
-            if (IsVisible(column, currentColumns, visibility) &&
-                (decodeAll || requiredColumns!.Contains(column.Name)))
-                outputNames.Add(column.Name);
+            if (VisibleName(column, currentColumns, visibility) is { } name &&
+                (decodeAll || requiredColumns!.Contains(name)))
+                outputNames.Add(name);
         }
 
         if (injectMissingCurrentColumns && currentColumns is not null)
@@ -1026,7 +1026,12 @@ public static class RowEncoder
         return RowLayout.ForColumns(outputNames);
     }
 
-    private static async ValueTask<List<TableColumnSchema>?> GetVisibilityColumnsAsync(
+    /// <summary>
+    /// The columns of the layout that the caller bound, with the names they had then
+    /// (<see cref="TableSchemaHistory.PublishedColumns"/>). They decide which stored columns a decoded row shows, and
+    /// under which names.
+    /// </summary>
+    internal static async ValueTask<List<TableColumnSchema>?> GetVisibilityColumnsAsync(
         TableSchema schema,
         HLCTimestamp txId,
         long visibilitySchemaVersion
@@ -1038,7 +1043,7 @@ public static class RowEncoder
                 $"Invalid table schema visibility version {visibilitySchemaVersion}"
             );
 
-        return (await schema.GetSchemaHistoryAsync(txId, (int)visibilitySchemaVersion).ConfigureAwait(false)).Columns;
+        return (await schema.GetSchemaHistoryAsync(txId, (int)visibilitySchemaVersion).ConfigureAwait(false)).PublishedColumns;
     }
 
     private static Dictionary<string, ColumnValue> DecodeColumns(
@@ -1062,11 +1067,11 @@ public static class RowEncoder
 
             // Positional decode: a not-visible or projected-out column is simply not read — there is no
             // byte-stream cursor to advance past it.
-            if (!IsVisible(column, currentColumns, visibility))
+            if (VisibleName(column, currentColumns, visibility) is not { } name)
                 continue;
 
-            if (decodeAll || requiredColumns!.Contains(column.Name))
-                result.Add(column.Name, codec.GetSlot(data, i).ToColumnValue());
+            if (decodeAll || requiredColumns!.Contains(name))
+                result.Add(name, codec.GetSlot(data, i).ToColumnValue());
         }
 
         // Columns added after this row was written are absent from the byte stream.
@@ -1101,7 +1106,15 @@ public static class RowEncoder
         return result;
     }
 
-    private static bool IsVisible(
+    /// <summary>
+    /// The name under which a decoded row holds the stored column <paramref name="column"/>: the name that the same
+    /// column has in <paramref name="currentColumns"/>, or null when that layout does not have it or does not show it.
+    ///
+    /// <para>The name comes from the layout the caller bound, and never from the layout the row is stored in. A
+    /// rename gives the stored layouts the new name at once, and a statement that is still reading its rows looks for
+    /// the name of its own text.</para>
+    /// </summary>
+    private static string? VisibleName(
         TableColumnSchema column,
         List<TableColumnSchema>? currentColumns,
         ColumnVisibility visibility
@@ -1109,14 +1122,16 @@ public static class RowEncoder
     {
         TableColumnSchema? current = FindCurrentColumn(column, currentColumns);
         if (current is null)
-            return false;
+            return null;
 
-        return visibility switch
+        bool visible = visibility switch
         {
             ColumnVisibility.PublicOnly => SchemaElementStateRules.IsReadable(current),
             ColumnVisibility.Writable => SchemaElementStateRules.IsWritable(current),
             _ => false
         };
+
+        return visible ? current.Name : null;
     }
 
     /// <summary>
@@ -1128,7 +1143,7 @@ public static class RowEncoder
     private static ColumnValue MissingColumnValue(TableColumnSchema column) =>
         column.UsingExpression is { Direction: ColumnUsingDirection.Up } ? ColumnValue.Null : column.DefaultValue ?? ColumnValue.Null;
 
-    private static TableColumnSchema? FindCurrentColumn(TableColumnSchema historyColumn, List<TableColumnSchema>? currentColumns)
+    internal static TableColumnSchema? FindCurrentColumn(TableColumnSchema historyColumn, List<TableColumnSchema>? currentColumns)
     {
         if (currentColumns is null)
             return null;

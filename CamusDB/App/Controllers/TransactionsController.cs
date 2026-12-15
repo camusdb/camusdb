@@ -105,7 +105,12 @@ public sealed class TransactionsController : CommandsController
 
             KvTransaction txnState = transactions.GetState(request.TxnIdPT, request.TxnIdCounter);
 
-            DatabaseDescriptor database = await executor.OpenDatabase(request.DatabaseName).ConfigureAwait(false);
+            // The transaction belongs to the database, as at the begin. A client that works in one schema edition
+            // sends the same database@edition name with each request, and the statements selected the edition.
+            string databaseName = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(
+                request.DatabaseName, executor.Options.MaxIdentifierLength, out _);
+
+            DatabaseDescriptor database = await executor.OpenDatabase(databaseName).ConfigureAwait(false);
 
             HLCTimestamp causalToken = await transactions.CommitAsync(database, txnState).ConfigureAwait(false);
 

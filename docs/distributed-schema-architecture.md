@@ -382,6 +382,13 @@ matter:
   through its own gate. `TryForwardDdlAsync` used to hold the follower's semaphore for the length of
   the leader's answer, so a forwarded `CREATE INDEX` made every DDL sent through that follower wait
   for the build as well.
+- **A forward outlasts an election.** A leader that died stays the known leader until another node is
+  elected, which takes a few seconds. `TryForwardDdlAsync` looks for a leader that takes the change for
+  10 seconds from its first failed attempt. When none does, the error tells what is known. If no attempt
+  reached a node that could run the change, the code is the retryable `CADB0504`. If an attempt was sent
+  and got no answer (`SchemaForwardUnansweredException`), the change may be committed, and the code is
+  the generic `CADB0099`. When a later leader refuses the statement, the refusal keeps its
+  code, and the message tells that the earlier attempt may have applied the change.
 - **The resume takes the gate too.** `ResumeJobsAsync` on a new leader drives each job the same way:
   the gate for each delta, the table hold for the job, the semaphore released for the backfill. A job
   whose table is already held on this node — the statement that started it is still running here —
@@ -1270,6 +1277,27 @@ Therefore:
   - `DecodeWritableAsync` → `Writable` (update/delete internals also see `WriteOnly`,
     so those values are preserved on rewrite and writable indexes stay maintained).
 
+**The names of a decoded row.** A decoded row holds each value under the name that the column has in the
+layout the statement **bound**, and never under the name in the layout the row is stored in. A rename gives
+the past layouts the new name at once, while a running statement still looks for the name of its own text.
+Three rules keep the two apart:
+
+- `TableSchemaHistory.PublishedColumns` keeps the names that a layout was published with. The decoder takes
+  its names from there, by the version that the statement passes.
+- `TableSchema.Layout` is one immutable object (`TableLayout`: version, columns, version of the last column
+  rename). A SELECT takes it at the bind (`BoundTableSource.Layout`), and every name lookup of a running plan
+  reads it: the key types of an index, the `INCLUDE` columns, the large values to fetch.
+- The planner reads the open table, whose index names are resolved once at the load. It compares the rename
+  version of the bound layout, of the open table and of the schema, and refuses the plan when they differ
+  (`QueryPlan.RequireBoundNames`). A SELECT then binds and plans again before its first row; another statement
+  gets the retryable `CADB0502`.
+
+**A row ahead of the node.** A node writes rows with a new layout as soon as it applied the schema change, so
+another node can read such a row some milliseconds before it applies the same change. The history key of the
+layout is written after the change, so storage may not have it either. The decoder then asks again until the
+layout arrives, for up to 2 s, and after that fails with the retryable `CADB0504`. A version that is not above
+the version of the node and has no record stays `CADB0014`: the catalog is damaged.
+
 The `Id`-first / legacy-only-name-fallback rule prevents a dropped-then-re-added same-name
 column from resurrecting stale bytes (the re-added column has a different `Id`, so old rows
 correctly read it as absent).
@@ -1898,7 +1926,8 @@ with the private schema out of the flow. The coordinator job carries the change 
    transaction did not commit.
 5. A rollback or an abort removes every element the transaction owns, while the transaction still holds
    the DDL lock (`SchemaChangeCoordinator.RemoveOwnedElementsOfAsync`): foreign keys first, then CHECK
-   and NOT NULL constraints, columns and indexes. A column goes down its states and releases its owned
+   and NOT NULL constraints, indexes and columns. An index goes before the column it reads, so no node
+   has an index over a column that no longer exists. A column goes down its states and releases its owned
    sequence, and an index leaves the schema before its key space is purged. An index that a live foreign
    key still uses stays for a later run. A transaction that lost the lock follows the rule below.
 
@@ -2856,7 +2885,7 @@ on an older layout decode with their own version and read `age` with current vis
   for each snapshot, and never edits a list that a statement can hold: statements iterate these
   lists without the schema lock. The snapshots in memory take the new name before the new
   version is published, so a decode plan built for the new version from one of them has the new
-  name. Every change of `TableSchema.Indexes` (add, drop, rename, state step, comment, foreign-key
+  name. A statement that runs across the rename keeps the old name until its last row (§7.4). Every change of `TableSchema.Indexes` (add, drop, rename, state step, comment, foreign-key
   ownership) likewise publishes a new list by compare-and-swap and never edits a published one.
   All three syntaxes are exposed exclusively through SQL via
   the `/execute-sql-ddl` route; no typed REST endpoints are added. Forwarding and cluster

@@ -173,6 +173,10 @@ Other rules:
   expression is then refused with `CADB0857`.
 - A table that kept its name has the column names of the previous edition only. A column name that only
   the new edition has is unknown.
+- A view reads the edition that it belongs to. A view that both editions have reads the previous edition,
+  also when the block renamed or changed a table under it. A view that the block created, or the new name of a
+  view that it renamed, reads the new edition. A write through a view still writes as the previous edition.
+- A foreign key holds for a write through each name of a renamed table.
 - `SHOW TABLES` lists the names of both editions. A renamed table appears two times.
 - The statement does not use the query result cache.
 
@@ -484,13 +488,21 @@ The new column has no statistics until the next `ANALYZE`.
 ## Open transactions
 
 - A transaction that read through an old name before the `COMMIT` of the block commits after it.
+- A `SELECT` that runs across the `COMMIT` of the block reads the edition that it named. With no edition, it
+  reads the previous edition. It starts again when it had read no row yet.
+- A statement that names no edition and starts just before the first migration of the node can get the retryable
+  `CADB0504` when it reads a table that the block changed. Run the transaction again.
+- A write that is running when a schema change removes a column that an index reads gets the retryable
+  `CADB0502`. A completion and a rollback remove columns.
 - A transaction that wrote a table that the block changed, and commits after the `COMMIT` of the block, gets
   the retryable `CADB0502`. Run the transaction again.
 - A step of a new column (`ADD COLUMN`, a type change) fails an open transaction that writes that table with
   `CADB0502`, as an `ADD COLUMN` outside a block does.
 - After the step to `Completing`, the next statement of a transaction of the previous edition is refused with
-  `CADB0853`. As after any failed statement, the transaction can then only roll back. A cursor that is open
-  continues to read its edition until its end.
+  `CADB0853`. As after any failed statement, the transaction can then only roll back.
+- A cursor that returned its first row continues to read its edition until its end, also after the end of the
+  migration: each row has the column names and the types of that edition. A cursor that returned no row yet can
+  start again, and it is refused when its edition is gone.
 - After the deadline, the next statement of a transaction of the previous edition is refused with
   `CADB0858`. A transaction that runs no other statement can still commit.
 
@@ -581,6 +593,7 @@ it. The log line of a statement with no edition gives the client address.
 | `CADB0859` | 409 | `FAILED_PRECONDITION` | `COMPLETE EDITION` found recent use of the previous edition. |
 | `CADB0538` | 400 | `FAILED_PRECONDITION` | A statement that an edition block does not accept. |
 | `CADB0502` | 409 | `ABORTED` | An open transaction that wrote a table that the block changed. Retry the transaction. |
+| `CADB0504` | 409 | `ABORTED` | A migration started, or the served edition changed, while the statement ran. Retry the transaction. |
 
 ## Limits
 

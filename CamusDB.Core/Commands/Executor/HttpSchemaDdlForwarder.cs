@@ -384,7 +384,8 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
     /// <summary>
     /// Posts one forward and returns the leader's "ok" answer, or null when the target does not lead
     /// or could not be reached, so the caller tries the leader again. A "failed" answer is raised with
-    /// the leader's error code.
+    /// the leader's error code. A request that was sent and got no answer is raised as
+    /// <see cref="SchemaForwardUnansweredException"/>, because the leader may have committed the change.
     /// </summary>
     private async Task<SchemaDdlForwardResponse?> PostForResponseAsync<TRequest>(string leader, string operation, TRequest request, CancellationToken cancellationToken)
     {
@@ -393,15 +394,13 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
 
         Log.LogForwardingDdl(logger, operation, endpoint);
 
-        // Transport failures at any point — connection refused, DNS failure,
-        // mid-election TCP reset, HTTP-client timeout, or a connection drop
-        // while reading the response body — are safe to treat as "not-leader":
-        // returning null lets TryForwardDdlAsync elect a fresh leader and retry.
+        // A failure before the connection exists (connection refused, DNS failure) answers null, as a
+        // "not-leader" does: the leader never saw the change, and TryForwardDdlAsync finds a fresh leader.
         //
-        // When the leader already applied the DDL before the connection dropped,
-        // the retry carries the same stable operationId.  The leader's
-        // DdlOperationIdCache catches the duplicate and replays the cached
-        // response, making the operation idempotent end-to-end.
+        // A reset, a timeout, or a connection drop while the response body is read can follow a change that
+        // the leader applied. The retry carries the same stable operationId, so the DdlOperationIdCache of
+        // the same leader replays the cached response. Another leader does not have that cache, so the
+        // caller is told that the outcome is open.
         HttpResponseMessage? response = null;
         try
         {
@@ -423,16 +422,25 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
                 _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, $"Unexpected status '{body.Status}' from {endpoint}"),
             };
         }
+        catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.ConnectionError
+                                                  or HttpRequestError.NameResolutionError
+                                                  or HttpRequestError.SecureConnectionError
+                                                  or HttpRequestError.ProxyTunnelError)
+        {
+            // The message alone: a leader that died refuses every attempt until another node is elected.
+            logger.LogWarning("DDL forward could not connect to {Endpoint}: {Message}; will retry with new leader", endpoint, ex.Message);
+            return null;
+        }
         catch (HttpRequestException ex)
         {
             logger.LogWarning(ex, "DDL forward to {Endpoint} failed with transport error; will retry with new leader", endpoint);
-            return null;
+            throw new SchemaForwardUnansweredException(leader, ex);
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             // HTTP-client timeout (not caller-requested cancellation).
             logger.LogWarning(ex, "DDL forward to {Endpoint} timed out; will retry with new leader", endpoint);
-            return null;
+            throw new SchemaForwardUnansweredException(leader, ex);
         }
         finally
         {

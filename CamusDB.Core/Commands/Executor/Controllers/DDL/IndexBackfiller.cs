@@ -147,7 +147,6 @@ internal static class IndexBackfiller
                 requiredColumns.Add(columnName);
         }
 
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns);
         string element = $"index '{target.IndexName}' of table '{table.Name}'";
 
         int totalRows = 0;
@@ -162,7 +161,7 @@ internal static class IndexBackfiller
 
             totalRows += await BackfillBatchRunner.RunAsync(
                 rowIds,
-                (ids, ct) => WriteEntriesAsync(database, table, target, keyShape, requiredColumns, largeValues, ids, priority, options, ct),
+                (ids, ct) => WriteEntriesAsync(database, table, target, keyShape, requiredColumns, ids, priority, options, ct),
                 logger,
                 element,
                 cancellationToken).ConfigureAwait(false);
@@ -193,7 +192,6 @@ internal static class IndexBackfiller
         Target target,
         TableIndexSchema keyShape,
         HashSet<string> requiredColumns,
-        LargeValueFetch? largeValues,
         IReadOnlyList<ObjectIdValue> rowIds,
         TransactionPriority? priority,
         CamusDBOptions options,
@@ -215,13 +213,17 @@ internal static class IndexBackfiller
 
         try
         {
+            // The visibility version is read from the live schema for each batch. The fetch of the large values and the
+            // decode below take the same one, because both select the columns by name.
+            int visibilityVersion = table.Schema.Version;
+            LargeValueFetch? largeValues = LargeValueFetch.Columns(table.Schema, requiredColumns, visibilityVersion);
+
             ReadOnlyMemory<byte>?[] current = await table.Store.LockAndReadRowsForMutationAsync(tx, rowIds, cancellationToken, largeValues).ConfigureAwait(false);
 
             if (TestInterceptAfterBatchRead is { } afterRead)
                 await afterRead().ConfigureAwait(false);
 
-            // Per-batch decode-plan cache; the visibility version is re-read from the live schema
-            // for each batch.
+            // Per-batch decode-plan cache.
             RowEncoder.DictionaryDecodeState decodeState = new();
             List<KvTableStore.IndexEntryWrite> entries = new(rowIds.Count);
             int present = 0;
@@ -238,7 +240,7 @@ internal static class IndexBackfiller
                 Dictionary<string, ColumnValue> row = await RowEncoder.DecodeWritableAsync(
                     table.Schema, tx.TransactionId, rowId, data,
                     requiredColumns: requiredColumns,
-                    visibilitySchemaVersion: table.Schema.Version,
+                    visibilitySchemaVersion: visibilityVersion,
                     decodeState: decodeState).ConfigureAwait(false);
 
                 AddRowEntries(entries, target, keyShape, rowId, row, tx.MutationLimit, options);

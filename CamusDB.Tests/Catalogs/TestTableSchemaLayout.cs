@@ -266,10 +266,53 @@ public sealed class TestTableSchemaLayout
         Assert.That(table.Version, Is.EqualTo(3));
 
         List<int> versions = table.SchemaHistory!.ConvertAll(history => history.Version);
-        Assert.That(versions, Is.EqualTo(startsWithAList ? new[] { 0, 2, 3 } : new[] { 0, 3 }));
+        Assert.That(versions, Is.EqualTo(new[] { 0, 2, 3 }), "the change keeps the layout it replaces, also when no list was loaded");
 
         Assert.That(await table.GetSchemaHistoryAsync(default, 0), Is.SameAs(loaded));
         Assert.That(loads, Is.EqualTo(1));
+    }
+
+    /// <summary>
+    /// Another node applied a rename and wrote a row with the new layout, and this node reads the row before it applies
+    /// the rename. The read gets the layout when the change arrives here, or when its record arrives in storage.
+    /// </summary>
+    [Test]
+    public async Task ALayoutThatThisNodeHasNotAppliedYetIsWaitedFor([Values] bool arrivesInStorage)
+    {
+        Schema schema = SchemaWithTable();
+        TableSchema table = schema.Tables[Table];
+        List<TableColumnSchema> renamed = [table.Columns![0], table.Columns[1].WithName("label")];
+
+        int loads = 0;
+        table.SchemaHistoryLoader = (_, version) =>
+            new(arrivesInStorage && Interlocked.Increment(ref loads) > 3 ? new TableSchemaHistory { Version = version, Columns = renamed } : null);
+
+        Task<TableSchemaHistory> read = table.GetSchemaHistoryAsync(default, 1).AsTask();
+        Assert.That(read.IsCompleted, Is.False);
+
+        if (!arrivesInStorage)
+            ColumnDeltaApplier.ApplyRenameColumn(schema, Rename("name", "label"));
+
+        TableSchemaHistory layout = await read.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.That(layout.Version, Is.EqualTo(1));
+        Assert.That(Names(layout.PublishedColumns!), Is.EqualTo(new[] { "id", "label" }));
+    }
+
+    [Test]
+    public void ALayoutThatNeverArrivesIsARetryableError_AndAPastOneWithNoRecordIsNot()
+    {
+        Schema schema = SchemaWithTable();
+        TableSchema table = schema.Tables[Table];
+        ColumnDeltaApplier.ApplyAlterColumn(schema, Column("age"), SchemaOp.AddColumn);
+        table.SchemaHistory = null;
+        table.SchemaHistoryLoader = (_, _) => new((TableSchemaHistory?)null);
+
+        CamusDBException ahead = Assert.ThrowsAsync<CamusDBException>(async () => await table.GetSchemaHistoryAsync(default, 2))!;
+        Assert.That(ahead.Code, Is.EqualTo(CamusDBErrorCodes.TransactionMustRetry));
+
+        CamusDBException missing = Assert.ThrowsAsync<CamusDBException>(async () => await table.GetSchemaHistoryAsync(default, 0))!;
+        Assert.That(missing.Code, Is.EqualTo(CamusDBErrorCodes.SystemSpaceCorrupt));
     }
 
     /// <summary>

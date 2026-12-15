@@ -67,12 +67,7 @@ internal sealed class TableOpener
         if (string.IsNullOrEmpty(tableName))
             throw new CamusDBException(CamusDBErrorCodes.TableDoesntExist, "Invalid or empty table name");
 
-        // The schema lease. A node that could not be reached may have been skipped by the schema leader,
-        // and nothing below can tell: the fence that follows knows only of entries that were delivered.
-        // So a node whose lease ran out takes it again and reloads the schema before it binds a table.
-        if (!database.SchemaLease.TryUse())
-            await database.SchemaLease.AcquireAsync(
-                ct => catalogs.ReconcileSchemaAfterLeaseLapseAsync(database, ct), CancellationToken.None).ConfigureAwait(false);
+        await catalogs.RequireSchemaLeaseAsync(database).ConfigureAwait(false);
 
         // Fence: if HeadSchemaVersion − SchemaVersion > 1, at least two committed schema
         // deltas are in the apply pipeline but not yet materialised on this node. DML using a
@@ -83,6 +78,14 @@ internal sealed class TableOpener
         // schema distance to ≤1 version.
         long head = database.HeadSchemaVersion;
         long applied = database.Schema.SchemaVersion;
+
+        // A statement that reads the view of an edition keeps one view, and the version above is the one the
+        // view was built from. The shared schema can be at the head already. The statement takes the view of
+        // the same edition at the current version; a retry of the statement keeps its selection, so without
+        // this each retry would meet the same gap.
+        if (head - applied > 1 && await Catalogs.Editions.EditionScope.RefreshAsync(database).ConfigureAwait(false))
+            applied = database.Schema.SchemaVersion;
+
         if (head - applied > 1)
         {
             // Inside a transaction that changed the schema, the version read above is the one of its private
@@ -173,7 +176,17 @@ internal sealed class TableOpener
                 descriptorKey,
                 (_) => new(() => LoadTable(database, tableSchema))
             );
-        return await openTableLazy;
+
+        TableDescriptor table = await openTableLazy;
+
+        if (table.NamesVersion == table.Schema.Layout.NamesVersion)
+            return table;
+
+        // A column was renamed while this statement waited for the load, so the indexes of the descriptor
+        // have the old names. The rename takes the descriptor out of the map, but a moment after it
+        // publishes the name, so this removes the same entry and opens the table again.
+        database.TableDescriptors.TryRemove(new KeyValuePair<string, AsyncLazy<TableDescriptor>>(descriptorKey, openTableLazy));
+        return await Open(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -217,6 +230,10 @@ internal sealed class TableOpener
     /// checkpoint; when it is ahead of memory the schema is reloaded and the lookup retried once.
     /// The probe is single-flight and cooldown-limited per database, so lookups of genuinely
     /// nonexistent tables cost at most one extra KV read per cooldown window.
+    ///
+    /// <para>The lookup is also retried when the statement read the view of an edition and the view was older than
+    /// the shared schema (<see cref="Catalogs.Editions.EditionScope.RefreshAsync"/>). That covers a reload that
+    /// another statement made while this one held its view, when the cooldown skips the probe here.</para>
     /// </summary>
     private async ValueTask<TableSchema> GetTableSchemaWithFreshnessRetry(DatabaseDescriptor database, string tableName)
     {
@@ -243,7 +260,9 @@ internal sealed class TableOpener
                     tableName, database.Name);
             }
 
-            if (!reconciled)
+            bool refreshed = await Catalogs.Editions.EditionScope.RefreshAsync(database).ConfigureAwait(false);
+
+            if (!reconciled && !refreshed)
                 throw;
 
             return catalogs.GetTableSchema(database, tableName);

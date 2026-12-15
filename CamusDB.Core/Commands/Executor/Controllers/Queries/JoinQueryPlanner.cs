@@ -126,6 +126,19 @@ internal sealed class JoinQueryPlanner
         return root;
     }
 
+    /// <summary>
+    /// <see cref="QueryPlan.RequireBoundNames()"/> for the inner table of each semi or anti join of the statement: it is
+    /// no source of the bound query.
+    /// </summary>
+    internal static void RequireBoundNamesOfSemiJoins(QueryTicket ticket)
+    {
+        if (ticket.SemiJoinSpecs is not { Count: > 0 } specs)
+            return;
+
+        foreach (SemiJoinSpec spec in specs)
+            QueryPlan.RequireBoundNames(spec.InnerTable, spec.InnerLayout);
+    }
+
     public QueryPlan GetPlan(DatabaseDescriptor database, BoundSelectQuery bound, QueryTicket ticket, IReadOnlyDictionary<string, PlanTimeLeafKeys>? leafKeys = null)
     {
         if (!bound.IsMultiSource)
@@ -171,7 +184,7 @@ internal sealed class JoinQueryPlanner
         {
             foreach (SemiJoinSpec spec in semiJoinSpecs)
             {
-                schemaDeps.Add((spec.InnerTable.Id, spec.InnerTable.Schema.Version));
+                schemaDeps.Add((spec.InnerTable.Id, spec.InnerLayout.Version));
                 cacheDeps?.Add(new PlanCacheDep(
                     spec.InnerTable.Id,
                     spec.InnerTable.Schema.Version,
@@ -248,7 +261,7 @@ internal sealed class JoinQueryPlanner
             choice.CostedJoinSteps);
 
         foreach (BoundTableSource source in bound.Sources)
-            plan.TableSchemaVersionByAlias[source.Alias] = source.Table.Schema.Version;
+            plan.TableLayoutByAlias[source.Alias] = source.Layout;
 
         QueryPlanStepAdapter.PopulateLinearSteps(plan);
         ProjectionPushdownPlanner.Apply(plan);
@@ -262,6 +275,12 @@ internal sealed class JoinQueryPlanner
         // Record the plan's query-shape ID and schema-version dependencies.
         plan.QueryShapeId = shapeId;
         plan.SchemaDeps = schemaDeps;
+
+        // Before the order is cached and before any row is read: every name above came from the open tables.
+        foreach (BoundTableSource source in bound.Sources)
+            QueryPlan.RequireBoundNames(source.Table, source.Layout);
+
+        RequireBoundNamesOfSemiJoins(ticket);
 
         // On a cache miss, store the optimized alias ordering (not the source AST) so that
         // subsequent queries with the same shape re-apply the order to their own source tree,
@@ -382,7 +401,7 @@ internal sealed class JoinQueryPlanner
         List<(string TableId, int SchemaVersion)> deps)
     {
         foreach (BoundTableSource s in bound.Sources)
-            deps.Add((s.Table.Id, s.Table.Schema.Version));
+            deps.Add((s.Table.Id, s.Layout.Version));
 
         foreach (BoundDerivedTableSource d in bound.DerivedSources)
         {

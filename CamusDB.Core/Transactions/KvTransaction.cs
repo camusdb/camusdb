@@ -461,6 +461,16 @@ public sealed class KvTransaction
     internal Catalogs.Editions.EditionBinding? EditionBinding { get; set; }
 
     /// <summary>
+    /// True while the statement that runs on this transaction entered no edition selection, because no database of
+    /// the process had a live migration when the statement started. Such a statement reads the shared schema. When
+    /// the first migration commits while it runs, the shared schema gets the names of the new edition, and nothing in
+    /// the flow of the statement says that the statement started before it; this field does
+    /// (<see cref="Catalogs.Editions.EditionScope.RequireEditionOfStatement"/>). Each request entry point sets it. It
+    /// is false for a schema statement and for engine work, which read the newest catalog.
+    /// </summary>
+    internal bool StatementEnteredNoEdition { get; set; }
+
+    /// <summary>
     /// Removes the schema pins of one table resource: <paramref name="tableResource"/> itself and every
     /// pin named <c>{tableResource}#…</c>, such as its contents pin. Called when this transaction's own
     /// DDL changes a table it pinned: the pin described the layout before the change, and keeping it
@@ -2193,6 +2203,42 @@ public sealed class KvTransaction
             return false;
         }
 
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="failure"/> is an internal failure of a statement of <paramref name="tx"/>, and a table
+    /// that the transaction planned against has another layout now. <paramref name="conflict"/> is then the error to
+    /// raise: the retryable <see cref="CamusDBErrorCodes.TransactionConflict"/>, which the commit would answer.
+    ///
+    /// <para>A write chooses the indexes to maintain when it plans, and decodes the rows after it locked and read
+    /// them. A schema change that lands between the two can remove a column that an index of the list reads, and the
+    /// write then finds no value for the key. The transaction cannot commit any more
+    /// (<see cref="TryValidateSchemaPins"/>), and a replay plans against the new layout, so the client must see the
+    /// conflict and not the internal error, which no client retries. An internal failure with every pin in place is
+    /// a fault of the engine and keeps its code.</para>
+    /// </summary>
+    internal static bool IsFailureOfMovedSchema(
+        [NotNullWhen(true)] KvTransaction? tx, CamusDBException failure, [NotNullWhen(true)] out CamusDBException? conflict)
+    {
+        conflict = null;
+
+        if (tx is null || failure.Code != CamusDBErrorCodes.InvalidInternalOperation)
+            return false;
+
+        string? refusal;
+        bool pinsHold = tx.SchemaChanges is { } changes
+            ? changes.TryValidateSchemaPins(tx, out refusal)
+            : tx.TryValidateSchemaPins(out refusal);
+
+        if (pinsHold)
+            return false;
+
+        conflict = new CamusDBException(
+            CamusDBErrorCodes.TransactionConflict,
+            $"A schema change landed while a statement of transaction {tx.UniqueId} ran: {refusal}; retry the transaction from BEGIN " +
+            $"({failure.Message})",
+            failure);
         return true;
     }
 

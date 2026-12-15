@@ -498,12 +498,23 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// selection, the first request after a restart reads the shared schema of a live migration in place of the
     /// previous edition.</para>
     ///
+    /// <para><b>The first migration.</b> A migration can commit right after this answered false. The answer is
+    /// recorded in <paramref name="tx"/> (<see cref="KvTransaction.StatementEnteredNoEdition"/>), so the statement is
+    /// not run on the names of an edition that it did not select.</para>
+    ///
     /// <para><b>Cost.</b> Before the first migration of the process, a request on an open database costs two
-    /// dictionary reads here and resolves nothing.</para>
+    /// dictionary reads and a field write here, and resolves nothing.</para>
     /// </summary>
-    private bool NeedsEdition(string? databaseName) =>
-        CamusDB.Core.Catalogs.Editions.EditionScope.AnyMigration
-        || (databaseName is { } name && (name.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator) || !IsLoaded(name)));
+    private bool NeedsEdition(string? databaseName, KvTransaction? tx)
+    {
+        bool needed = CamusDB.Core.Catalogs.Editions.EditionScope.AnyMigration
+            || (databaseName is { } name && (name.Contains(CamusDB.Core.Catalogs.Editions.EditionScope.Separator) || !IsLoaded(name)));
+
+        if (tx is not null)
+            tx.StatementEnteredNoEdition = !needed;
+
+        return needed;
+    }
 
     /// <summary>
     /// True when this engine holds the loaded descriptor of the database <paramref name="name"/>, so its edition
@@ -1141,6 +1152,8 @@ public sealed class CommandExecutor : IAsyncDisposable
 
         try
         {
+            Controllers.Queries.SelectStatementExecutor.PinForWrite(database, table, tx, database.WriteShape.Current);
+
             (int deleted, int skipped) = await rowDeleter.DeleteExpiredRowsAsync(
                 table, tx, rowIds, expirationColumn, cutoffEpochMs).ConfigureAwait(false);
 
@@ -1412,7 +1425,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     public async Task<ExecuteNonSQLResult> ExecuteNonSQLQuery(ExecuteSQLTicket ticket)
     {
         // A write reads the catalog of the edition its request names, in this frame and below.
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             ticket = EnterEdition(ticket);
 
         EnterStatementExtensionScope(ticket);
@@ -1856,23 +1869,24 @@ public sealed class CommandExecutor : IAsyncDisposable
         => schemaDdl.OpenTableWithDescriptor(descriptor, ticket);
 
     /// <summary>
-    /// Opens the table <paramref name="tableName"/> for an operator call that names the database and the table as a
-    /// SQL statement does. A <c>database@edition</c> name selects that edition, and a name with no edition during a
+    /// Opens the table <paramref name="tableName"/> for a call that names the database and the table as a SQL
+    /// statement does: an operator call, or a row request that needs the table before its statement runs. A <c>database@edition</c> name selects that edition, and a name with no edition during a
     /// migration reads the previous edition first. The table that it returns has the table, column and index names of
     /// that edition, so an index name in the call resolves as a <c>FORCE_INDEX</c> hint of the same request does.
     ///
     /// <para>The call does not count as a use of the edition (<c>SHOW EDITIONS</c>): the counters show the clients
-    /// that still need an edition, and an operator call is not one. The edition rules still apply: a refused edition,
-    /// or a previous edition after its deadline, refuses the open.</para>
+    /// that still need an edition. An operator call is not one, and the statement of a row request counts itself. The
+    /// edition rules still apply: a refused edition, or a previous edition after its deadline, refuses the open.</para>
     /// </summary>
-    public async Task<TableDescriptor> OpenTableInEdition(string databaseName, string tableName)
+    /// <param name="transaction">The explicit transaction of the request, whose edition then decides; or null.</param>
+    public async Task<TableDescriptor> OpenTableInEdition(string databaseName, string tableName, KvTransaction? transaction = null)
     {
         string name = databaseName;
 
-        if (NeedsEdition(databaseName))
+        if (NeedsEdition(databaseName, transaction))
         {
             name = CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(databaseName, options.MaxIdentifierLength, out string? edition);
-            CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, tx: null, use: null);
+            CamusDB.Core.Catalogs.Editions.EditionScope.EnterFrame(name, edition, transaction, use: null);
         }
 
         DatabaseDescriptor database = await OpenDatabase(name).ConfigureAwait(false);
@@ -2174,7 +2188,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Inserts a row from a typed ticket.</summary>
     public Task<InsertResult> Insert(InsertTicket ticket)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return InsertInEditionAsync(ticket);
 
         return InsertCore(ticket);
@@ -2206,7 +2220,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Updates rows specifying filters and sorts.</summary>
     public Task<UpdateResult> Update(UpdateTicket ticket)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return UpdateInEditionAsync(ticket);
 
         return UpdateCore(ticket);
@@ -2237,7 +2251,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Deletes rows specifying a filter criteria.</summary>
     public Task<DeleteResult> Delete(DeleteTicket ticket)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return DeleteInEditionAsync(ticket);
 
         return DeleteCore(ticket);
@@ -2268,7 +2282,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Queries table data specifying filters and sorts.</summary>
     public Task<(DatabaseDescriptor, IAsyncEnumerable<QueryResultRow>)> Query(QueryTicket ticket)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return QueryInEditionAsync(ticket);
 
         return QueryCore(ticket);
@@ -2320,7 +2334,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// <summary>Queries a table by the row's id.</summary>
     public Task<IAsyncEnumerable<Dictionary<string, ColumnValue>>> QueryById(QueryByIdTicket ticket)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return QueryByIdInEditionAsync(ticket);
 
         return QueryByIdCore(ticket);
@@ -2418,7 +2432,7 @@ public sealed class CommandExecutor : IAsyncDisposable
     public Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSQLQuery(
         ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut = null, QuerySchemaHolder? schemaOut = null)
     {
-        if (NeedsEdition(ticket.DatabaseName))
+        if (NeedsEdition(ticket.DatabaseName, ticket.TxnState))
             return ExecuteSQLQueryInEditionAsync(ticket, metaOut, schemaOut);
 
         return ExecuteSQLQueryCore(ticket, metaOut, schemaOut);

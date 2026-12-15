@@ -15,9 +15,11 @@ using NUnit.Framework;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Editions;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Catalogs.Transactional;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Transactions;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -206,6 +208,73 @@ internal abstract partial class SchemaEditionScenarios
         TableSchema tags = database.SharedSchema.Tables["tags"];
         Assert.That(tags.Indexes!.Select(i => i.Name), Is.EquivalentTo(new[] { "tags_label", "~pk" }));
         Assert.That(tags.Columns!.Select(c => c.Name), Is.EquivalentTo(new[] { "id", "label" }));
+    }
+
+    /// <summary>
+    /// A block that ends without a commit takes the copies of its type change out of the shared schema one at a time,
+    /// and statements run between two of these changes. No state in between holds an index over a column that is
+    /// gone: such an index has no name for its key, and a table with an index over an expression of the column cannot
+    /// be opened. The copies are removed by the rollback of the block, or by the resume of the coordinator when the
+    /// block lost the DDL lock and nothing rolled it back.
+    /// </summary>
+    [Test]
+    public async Task TypeChange_OfABlockThatEndsWithNoCommit_RemovesEachIndexCopyBeforeItsColumn([Values] bool byTheResume)
+    {
+        (_, DatabaseDescriptor database, CommandExecutor executor) = await CreateSeededAsync();
+
+        await Ddl(executor, database, "CREATE TABLE tags (id int64 PRIMARY KEY, label string(8) NULL)");
+        await Ddl(executor, database, "CREATE INDEX tags_label ON tags (label)");
+        await Ddl(executor, database, "CREATE INDEX tags_lower ON tags ((lower(label)))");
+        await Write(executor, database, "INSERT INTO tags (id, label) VALUES (1, 'Ab'), (2, 'Cd')");
+
+        KvTransaction block = await OpenBlock(executor, database, "v1",
+            "ALTER TABLE tags ALTER COLUMN label TYPE string(16) USING (label) DOWN USING (label)");
+
+        TableSchema Tags() => database.SharedSchema.Tables["tags"];
+        Assert.AreEqual(3, Tags().Columns!.Count, "the copy of the column is staged");
+        Assert.AreEqual(5, Tags().Indexes!.Count, "and the copies of both indexes");
+
+        int changes = 0;
+        List<string> broken = [];
+
+        executor.Catalogs.TestFailCheckpointOf = entry =>
+        {
+            changes++;
+            HashSet<string> columns = [IndexKeyExpression.ColumnIdMarker, .. Tags().Columns!.Select(c => c.Id)];
+
+            foreach (TableIndexSchema index in Tags().Indexes!)
+            {
+                IEnumerable<string> read = (index.ColumnIds ?? []).Concat((index.KeyExpressions ?? []).SelectMany(e => e.ColumnIds));
+                if (read.Any(id => !columns.Contains(id)))
+                    broken.Add($"{index.Name} after {entry.Op} {entry.FromVersion}->{entry.ToVersion}");
+            }
+
+            return false;
+        };
+
+        try
+        {
+            if (byTheResume)
+            {
+                await ((TransactionSchemaOverlay)block.SchemaChanges!).ReleaseDdlLockForTestsAsync();
+                await executor.ResumeCoordinatorForTests.ResumeJobsAsync(database);
+            }
+            else
+                await database.Transactions.RollbackAsync(block);
+        }
+        finally
+        {
+            executor.Catalogs.TestFailCheckpointOf = null;
+        }
+
+        Assert.Greater(changes, 2, "each copy left by a change of its own");
+        CollectionAssert.IsEmpty(broken);
+        Assert.AreEqual(2, Tags().Columns!.Count);
+        Assert.AreEqual(3, Tags().Indexes!.Count);
+
+        await database.Transactions.RollbackIfNotCompletedAsync(block);
+        await Write(executor, database, "INSERT INTO tags (id, label) VALUES (3, 'Ef')");
+        Assert.AreEqual(3, (await Query(executor, database, "SELECT id FROM tags")).Count);
     }
 
     /// <summary>An expression index is copied with its expression typed again for the new column.</summary>

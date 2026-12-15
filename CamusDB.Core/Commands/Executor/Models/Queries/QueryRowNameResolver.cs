@@ -118,7 +118,7 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
             if (!nestedAliases.Contains(source.Alias) && !aliasToSource.TryAdd(source.Alias, source))
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"Duplicate alias '{source.Alias}'");
 
-            foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+            foreach (TableColumnSchema column in source.Layout.Columns ?? [])
                 if (SchemaElementStateRules.IsReadable(column) && !nestedNames.Contains(column.Name))
                     RegisterColumnAlias(column.Name, source.Alias);
         }
@@ -145,7 +145,7 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
                     $"Duplicate alias '{source.Alias}'");
             }
 
-            foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+            foreach (TableColumnSchema column in source.Layout.Columns ?? [])
             {
                 if (!SchemaElementStateRules.IsReadable(column))
                     continue;
@@ -376,7 +376,7 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
 
     private static bool SourceHasColumn(BoundTableSource source, string columnName)
     {
-        foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+        foreach (TableColumnSchema column in source.Layout.Columns ?? [])
         {
             if (string.Equals(column.Name, columnName, StringComparison.OrdinalIgnoreCase) && SchemaElementStateRules.IsReadable(column))
                 return true;

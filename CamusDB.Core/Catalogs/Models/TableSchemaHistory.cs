@@ -23,6 +23,11 @@ namespace CamusDB.Core.Catalogs.Models;
 /// <see cref="TableSchema.Columns"/> returned until that change. A new name goes into a new list
 /// (<see cref="TakeName"/>, <see cref="TakeCurrentNames"/>), so a statement keeps the list it read,
 /// with the names it read.</para>
+///
+/// <para><b>A running statement uses the names it bound.</b> A statement that bound this version reads
+/// rows of other layouts after a rename too, and it must find each value under the name of its own
+/// text. <see cref="PublishedColumns"/> keeps the names of the time when this version was the current
+/// one, and the decoder of a statement that passes its schema version takes the names from there.</para>
 /// </summary>
 public sealed class TableSchemaHistory
 {
@@ -32,10 +37,33 @@ public sealed class TableSchemaHistory
     public List<TableColumnSchema>? Columns
     {
         get => Volatile.Read(ref columns);
-        set => Volatile.Write(ref columns, value);
+        set
+        {
+            publishedColumns = value;
+            Volatile.Write(ref columns, value);
+        }
     }
 
     private List<TableColumnSchema>? columns;
+
+    /// <summary>
+    /// The columns of this layout with the names they had while this version was the current one. A
+    /// rename gives <see cref="Columns"/> new names and leaves this list. Not persisted: a layout read
+    /// back from storage starts with its recorded names. A statement needs this list only for the
+    /// version that it bound, and <see cref="TableSchema.PublishLayout"/> keeps that layout in memory
+    /// when a newer one replaces it.
+    /// </summary>
+    internal List<TableColumnSchema>? PublishedColumns => publishedColumns;
+
+    private List<TableColumnSchema>? publishedColumns;
+
+    /// <summary>A copy for a schema object of its own, with both sets of names.</summary>
+    internal TableSchemaHistory Clone() => new()
+    {
+        Version = Version,
+        publishedColumns = publishedColumns is null ? null : [.. publishedColumns],
+        columns = Columns is { } current ? [.. current] : null
+    };
 
     /// <summary>
     /// Gives the column with id <paramref name="columnId"/> the name <paramref name="name"/> in a new

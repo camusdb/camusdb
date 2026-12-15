@@ -152,7 +152,7 @@ internal sealed class JoinLeafScanner
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
             plan.Ticket.TxnState, cancellationToken: plan.Ticket.CancellationToken,
-            largeValues: LargeValueFetch.Columns(table.Schema, required)).ConfigureAwait(false))
+            largeValues: LargeValueFetch.Columns(table.Schema, required, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias))).ConfigureAwait(false))
         {
             if (data.Length == 0)
                 continue;
@@ -205,7 +205,7 @@ internal sealed class JoinLeafScanner
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         TableDescriptor table = source.Table;
-        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, index, JoinAliasMetadata.GetTableLayoutForAlias(plan, source.Alias));
         QueryDependencyCollector? deps = plan.DepCollector;
 
         bool unique = index.Type == IndexType.Unique;
@@ -269,7 +269,7 @@ internal sealed class JoinLeafScanner
     {
         BoundTableSource source = rangeNode.BoundSource!;
         TableDescriptor table = source.Table;
-        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, rangeNode.Index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, rangeNode.Index, JoinAliasMetadata.GetTableLayoutForAlias(plan, source.Alias));
         QueryDependencyCollector? deps = plan.DepCollector;
 
         bool unique = rangeNode.Index.Type == IndexType.Unique;
@@ -350,7 +350,7 @@ internal sealed class JoinLeafScanner
     {
         BoundTableSource source = inListNode.BoundSource!;
         TableDescriptor table = source.Table;
-        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, inListNode.Index);
+        ColumnType[] keyTypes = JoinAliasMetadata.GetIndexColumnTypes(table, inListNode.Index, JoinAliasMetadata.GetTableLayoutForAlias(plan, source.Alias));
         // isUnique selects the point-lookup arm: the seek key (prefix, value) is the whole key of a
         // unique index. A unique index with key columns after the list column takes the range arm:
         // a point lookup of a partial key finds nothing.

@@ -173,6 +173,14 @@ public sealed class QueryTicket
     /// </summary>
     internal Storage.Kv.RowLockWaitPolicy? RowLocking { get; set; }
 
+    /// <summary>
+    /// The layout that the one table of a bound SELECT had when its names were resolved
+    /// (<see cref="Queries.BoundTableSource.Layout"/>). The plan decodes with it. Null for a join, whose plan takes the
+    /// layout of each source from the bound query, and for a ticket made without the binder, whose plan takes the
+    /// layout at plan time.
+    /// </summary>
+    internal Catalogs.Models.TableLayout? BoundLayout { get; init; }
+
     public QueryTicket(
         KvTransaction txnState,
         string databaseName,
@@ -242,5 +250,6 @@ public sealed class QueryTicket
         RetryableAborts)
     {
         RowLocking = RowLocking,
+        BoundLayout = BoundLayout,
     };
 }

@@ -35,8 +35,9 @@ namespace CamusDB.Core.Catalogs.Transactional;
 /// closed and every lookup falls back to the shared schema. The check costs one volatile read while no
 /// overlay is open anywhere in the process.</para>
 ///
-/// <para><b>Schema-log apply and the commit of a change set run with the scope cleared</b>
-/// (<see cref="Suppress"/>): they change the shared schema and must never see a private one.</para>
+/// <para><b>Schema-log apply, the commit of a change set and a reload of the schema run with the scope
+/// cleared</b> (<see cref="Suppress"/>): they change the shared schema and must never see a private one, or
+/// the view of an edition.</para>
 /// </summary>
 internal static class TransactionSchemaScope
 {
@@ -77,13 +78,19 @@ internal static class TransactionSchemaScope
     internal static void Enter(KvTransaction tx) => current.Value = tx;
 
     /// <summary>
-    /// Clears the name for the current flow. Same placement rule as <see cref="EnterStatement"/>: call it
-    /// at the top of an async method, which restores the caller's value when it returns.
+    /// Clears the name for the current flow, and the edition of its statement (<see cref="Editions.EditionScope"/>),
+    /// so <see cref="DatabaseDescriptor.Schema"/> and the caches next to it answer from the shared schema. Work on the
+    /// shared schema can run in the flow of a statement that reads another catalog: a lookup that misses reloads the
+    /// shared schema. With one of the two scopes left in place, the reload would compare and replace the catalog of
+    /// the statement, and the shared schema would stay as it was. Same placement rule as <see cref="EnterStatement"/>:
+    /// call it at the top of an async method, which restores the caller's value when it returns.
     /// </summary>
     internal static void Suppress()
     {
         if (current.Value is not null)
             current.Value = null;
+
+        Editions.EditionScope.Suppress();
     }
 
     /// <summary>The transaction named for the current flow, or null.</summary>

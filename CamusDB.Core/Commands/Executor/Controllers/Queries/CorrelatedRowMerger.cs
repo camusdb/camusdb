@@ -128,7 +128,7 @@ internal static class CorrelatedRowMerger
 
     private static IEnumerable<string> GetTableColumnNames(BoundTableSource outerSource)
     {
-        foreach (TableColumnSchema column in outerSource.Table.Schema.Columns ?? [])
+        foreach (TableColumnSchema column in outerSource.Layout.Columns ?? [])
         {
             if (!SchemaElementStateRules.IsReadable(column))
                 continue;

@@ -245,9 +245,10 @@ public sealed class Schema : IDisposable
     {
         Dictionary<string, SequenceSchema> index = new(Sequences.Count, StringComparer.Ordinal);
 
-        foreach (SequenceSchema sequence in Sequences.Values)
+        foreach ((string name, SequenceSchema sequence) in Sequences)
         {
-            if (sequence.Id is { Length: > 0 } id)
+            // See newEditionNames: the sequence under its previous name answers for the id.
+            if (sequence.Id is { Length: > 0 } id && (!index.ContainsKey(id) || !IsOfTheNewEdition(name)))
                 index[id] = sequence;
         }
 
@@ -603,6 +604,50 @@ public sealed class Schema : IDisposable
         return index.TryGetValue(relationId, out name!);
     }
 
+    // The names that belong to the new edition, in the catalog of a request with no edition while a migration is
+    // active (Catalogs.Editions.EditionView); null in every other catalog. That catalog holds a relation that the
+    // migration changed two times under one id: the object of the previous edition, and an object of the new
+    // edition under a name of this set. Everything that finds a relation by id must say which of the two it wants.
+    // The previous edition answers, unless the reference belongs to an object of the new edition.
+    private IReadOnlySet<string>? newEditionNames;
+
+    // For each id that has an object of the new edition, the name of that object. Null as newEditionNames is.
+    private Dictionary<string, string>? newEditionNamesById;
+
+    // The foreign key graph of each table object of the new edition, by table id; see ForeignKeysOf.
+    private System.Collections.Concurrent.ConcurrentDictionary<string, ForeignKeyGraph>? newEditionForeignKeys;
+
+    /// <summary>
+    /// Marks the entries of this catalog that belong to the new edition: <paramref name="namesById"/> gives, for a
+    /// relation id, the name of the object that the new edition has under that id. Called once, by the build of the
+    /// catalog of a request with no edition, after the maps are complete and before the indexes are built.
+    /// </summary>
+    internal void MarkNewEdition(Dictionary<string, string> namesById, IReadOnlySet<string> names)
+    {
+        newEditionNamesById = namesById;
+        newEditionNames = names;
+        newEditionForeignKeys = new(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> is a name of the new edition in the catalog of a request with no edition. A
+    /// stored body under such a name reads the new edition. False in every other catalog.
+    /// </summary>
+    internal bool IsOfTheNewEdition(string name) => newEditionNames is not null && newEditionNames.Contains(name);
+
+    /// <summary>
+    /// <see cref="TryGetRelationNameById(string, out string)"/> for a reference in the stored body of the view
+    /// <paramref name="readerName"/>. The body of a view of the new edition was written for the relations and the
+    /// columns of the new edition, so its references resolve to the objects of that edition.
+    /// </summary>
+    internal bool TryGetRelationNameById(string relationId, string readerName, [MaybeNullWhen(false)] out string name)
+    {
+        if (newEditionNamesById is { } ofTheNewEdition && IsOfTheNewEdition(readerName) && ofTheNewEdition.TryGetValue(relationId, out name))
+            return true;
+
+        return TryGetRelationNameById(relationId, out name);
+    }
+
     /// <summary>
     /// Re-indexes relation ids to names. Must be called while holding <see cref="Semaphore"/>, with
     /// the schema's dictionaries in their final post-mutation state.
@@ -622,13 +667,15 @@ public sealed class Schema : IDisposable
         // collision would mean the sequence handed the same id out twice.
         foreach (TableSchema table in Tables.Values)
         {
-            if (table.Id is { Length: > 0 } id && table.Name is { Length: > 0 } tableName)
+            if (table.Id is { Length: > 0 } id && table.Name is { Length: > 0 } tableName
+                && (!names.ContainsKey(id) || !IsOfTheNewEdition(tableName)))
                 names[id] = tableName;
         }
 
         foreach (ViewSchema view in Views.Values)
         {
-            if (view.Id is { Length: > 0 } id && view.Name is { Length: > 0 } viewName)
+            if (view.Id is { Length: > 0 } id && view.Name is { Length: > 0 } viewName
+                && (!names.ContainsKey(id) || !IsOfTheNewEdition(viewName)))
                 names[id] = viewName;
         }
 
@@ -680,6 +727,51 @@ public sealed class Schema : IDisposable
     }
 
     /// <summary>
+    /// The foreign key graph for a statement that writes <paramref name="table"/>. It is <see cref="ForeignKeys"/>,
+    /// except for an object of the new edition in the catalog of a request with no edition
+    /// (<see cref="TableSchema.WritesAsPreviousEdition"/>). A plan holds the column names that the checker reads from
+    /// a written row. The rows of such a statement carry the names of the new edition, and a plan with the previous
+    /// names would find no value in them and check nothing. The graph that this returns has the new names on the side
+    /// of <paramref name="table"/> and the previous names on the side of the other table, which the checker opens by id.
+    /// </summary>
+    internal ForeignKeyGraph ForeignKeysOf(TableSchema table)
+    {
+        ForeignKeyGraph graph = ForeignKeys;
+
+        if (graph.IsEmpty || !table.WritesAsPreviousEdition || newEditionForeignKeys is not { } ofTheNewEdition || table.Id is not { } id)
+            return graph;
+
+        // Built once for each table object: this catalog does not change after its build.
+        return ofTheNewEdition.TryGetValue(id, out ForeignKeyGraph? own)
+            ? own
+            : ofTheNewEdition.GetOrAdd(id, ForeignKeyGraph.Build(OneTableForEachId(table)));
+    }
+
+    /// <summary>
+    /// The tables of this catalog with one object for each id, for the foreign key graph: a second object under the
+    /// same id would give each constraint of the table a second plan. The object of the previous edition stands for
+    /// its id, except that <paramref name="written"/> stands for its own.
+    /// </summary>
+    private ICollection<TableSchema> OneTableForEachId(TableSchema? written = null)
+    {
+        if (newEditionNames is null)
+            return Tables.Values;
+
+        Dictionary<string, TableSchema> byId = new(Tables.Count, StringComparer.Ordinal);
+
+        foreach ((string name, TableSchema table) in Tables)
+        {
+            if (table.Id is { Length: > 0 } id && (!byId.ContainsKey(id) || !IsOfTheNewEdition(name)))
+                byId[id] = table;
+        }
+
+        if (written?.Id is { Length: > 0 } writtenId)
+            byId[writtenId] = written;
+
+        return byId.Values;
+    }
+
+    /// <summary>
     /// Rebuilds <see cref="ForeignKeys"/>. Same contract as <see cref="RebuildRelationNameIndex"/>: hold
     /// <see cref="Semaphore"/>, call it with <see cref="Tables"/> in its final post-mutation state, and
     /// call it before <see cref="SchemaVersion"/> advances. Cheap when no table has a foreign key: the
@@ -687,7 +779,7 @@ public sealed class Schema : IDisposable
     /// </summary>
     public ForeignKeyGraph RebuildForeignKeyGraph()
     {
-        ForeignKeyGraph graph = ForeignKeyGraph.Build(Tables.Values);
+        ForeignKeyGraph graph = ForeignKeyGraph.Build(OneTableForEachId());
         foreignKeys = graph;
         return graph;
     }

@@ -214,7 +214,7 @@ internal static class JoinPredicatePushdown
 
     private static bool SourceHasColumn(BoundTableSource source, string columnName)
     {
-        foreach (TableColumnSchema column in source.Table.Schema.Columns ?? [])
+        foreach (TableColumnSchema column in source.Layout.Columns ?? [])
         {
             if (string.Equals(column.Name, columnName, StringComparison.OrdinalIgnoreCase) && SchemaElementStateRules.IsReadable(column))
                 return true;

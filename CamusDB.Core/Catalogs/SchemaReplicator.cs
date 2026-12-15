@@ -1077,7 +1077,7 @@ public sealed class SchemaReplicator
             Comment = table.Comment,
             SchemaHistory = table.SchemaHistory is null
                 ? null
-                : table.SchemaHistory.Select(CloneHistory).ToList(),
+                : table.SchemaHistory.ConvertAll(static layout => layout.Clone()),
             SchemaHistoryLoader = table.SchemaHistoryLoader,
             // Whether a relation is a materialized view, and what query defines it, must survive the
             // clone for the same reason its indexes must: this clone is what schema deltas are
@@ -1091,15 +1091,6 @@ public sealed class SchemaReplicator
             IsPopulated = table.IsPopulated,
             RefreshedAt = table.RefreshedAt,
             ContentsValidFrom = table.ContentsValidFrom
-        };
-    }
-
-    private static TableSchemaHistory CloneHistory(TableSchemaHistory history)
-    {
-        return new()
-        {
-            Version = history.Version,
-            Columns = history.Columns is null ? null : [.. history.Columns]
         };
     }
 }

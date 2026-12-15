@@ -36,6 +36,14 @@ public sealed class TableDescriptor
     public TableSchema Schema { get; }
 
     /// <summary>
+    /// The <see cref="TableLayout.NamesVersion"/> of the schema when this descriptor was made. The column names in
+    /// <see cref="Indexes"/> are resolved once, after that, so they fit the columns of the table only while the schema
+    /// still has this value. A rename takes the descriptor out of the map of open tables, but a statement that waited
+    /// for its load gets it all the same; <c>TableOpener.Open</c> compares the two values and opens the table again.
+    /// </summary>
+    internal int NamesVersion { get; }
+
+    /// <summary>
     /// KV-backed store for row and index data
     /// </summary>
     public KvTableStore Store { get; }
@@ -136,13 +144,20 @@ public sealed class TableDescriptor
     /// a scan decodes the keys of the index its plan captured with that index's types, whatever DDL
     /// changed the table's current indexes since.
     /// </summary>
-    public ColumnType? IndexKeyType(TableIndexSchema index, int position)
+    public ColumnType? IndexKeyType(TableIndexSchema index, int position) => IndexKeyType(index, position, Schema.Layout);
+
+    /// <summary>
+    /// <see cref="IndexKeyType(TableIndexSchema, int)"/> for an operator of a running plan, which passes the layout the
+    /// plan was bound with. The plan's index holds column names of that layout. After a rename the current columns have
+    /// no column of that name, or another column has it, and the key would be decoded as the wrong type.
+    /// </summary>
+    internal ColumnType? IndexKeyType(TableIndexSchema index, int position, TableLayout layout)
     {
         if (index.ExpressionAt(position) is { } expression)
             return expression.Type;
 
         string name = index.Columns[position];
-        List<TableColumnSchema>? columns = Schema.Columns;
+        List<TableColumnSchema>? columns = layout.Columns;
         if (columns is not null)
         {
             for (int i = 0; i < columns.Count; i++)
@@ -246,6 +261,7 @@ public sealed class TableDescriptor
         Id = id;
         Name = name;
         Schema = schema;
+        NamesVersion = schema.Layout.NamesVersion;
         Store = store;
     }
 
