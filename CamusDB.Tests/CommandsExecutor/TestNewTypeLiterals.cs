@@ -179,7 +179,7 @@ internal sealed class TestNewTypeLiterals : SharedNodeBaseTest
             await ExecInsert(executor, db, $"INSERT INTO t (id, ts) VALUES (\"{OID}\", 'June 25 2026')"));
 
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex!.Code);
-        StringAssert.Contains("ISO-8601", ex.Message);
+        StringAssert.Contains("yyyy-MM-dd HH:mm[:ss[.fffffff]]", ex.Message);
     }
 
     // ── bytes ─────────────────────────────────────────────────────────────────

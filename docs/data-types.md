@@ -500,29 +500,54 @@ How a value is written depends on the path. **The SQL literal form and the JSON 
 | `bool` | `true` / `false` | `true` |
 | `oid` | quoted ObjectId string | `'652b...'` |
 | `date` | quoted `yyyy-MM-dd`, or `DATE '…'` | `'2026-03-15'`, `DATE '2026-03-15'` |
-| `datetime` | quoted ISO-8601 UTC, or `TIMESTAMP '…'` / `DATETIME '…'` | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15T12:00:00Z'` |
+| `datetime` | quoted [datetime text](#datetime-text), or `TIMESTAMP '…'` / `DATETIME '…'` | `'2026-03-15T12:00:00Z'`, `TIMESTAMP '2026-03-15 12:00:00'` |
 | `bytes` | **`X'…'` hex string** | `X'DEADBEEF'` |
 | `array(T)` | `ARRAY[…]` | `ARRAY[1, 2, 3]` |
 
 Numeric literals are parsed with the invariant culture (`.` is always the decimal separator,
-independent of server locale). Date/datetime strings are parsed as UTC. If a value does not include a timezone,
-it is assumed to be UTC. A value with an offset in the form `+hh:mm` or `+hhmm`, such as `-05:00`, is converted
-to UTC. An hour-only offset, such as `+00` (the form that pg_dump writes), raises `InvalidInput`. Fractional
-seconds (up to seven digits) are accepted only before `Z`. A `datetime` string can also be a bare date,
-`'2026-03-15'`, which is midnight UTC of that day. Unparseable date/datetime/bytes literals raise `InvalidInput`. When date or datetime
-text contains a character outside ASCII, the error names the first one, its code point and its position.
-For a character that stands for an ASCII one, such as an en dash (U+2013) in place of `-`, the error
-also names the ASCII character to type. Text copied from a word processor or a web page often has
-such characters.
+independent of server locale). Unparseable date/datetime/bytes literals raise `InvalidInput`. When date
+or datetime text contains a character outside ASCII, the error names the first one, its code point and
+its position. For a character that stands for an ASCII one, such as an en dash (U+2013) in place of `-`,
+the error also names the ASCII character to type. Text copied from a word processor or a web page often
+has such characters.
 
 The typed literals `DATE '…'`, `TIMESTAMP '…'` and `DATETIME '…'` are the same as
-`CAST('…' AS date)` and `CAST('…' AS datetime)`. They take the text forms above. This means that
-`TIMESTAMP '2026-03-15 12:00:00'`, with a space in place of the `T`, raises `InvalidInput`. A typed
+`CAST('…' AS date)` and `CAST('…' AS datetime)`. They take the same text forms. A typed
 literal gives the value its type where an untyped string cannot take a column type, for example
 `SELECT DATE '2026-03-15' + 1`. In a column default, write it in parentheses:
 `DEFAULT(DATE '2026-03-15')`. A decimal number
 can group its digits with underscores, `200_000`; see
 [PostgreSQL expression syntax](sql-expression-syntax.md#digit-separators).
+
+#### Datetime text
+
+A `datetime` string has a date, an optional time and an optional zone. `INSERT`, `UPDATE`, `CAST`, the
+typed literals, column defaults and comparisons accept the same forms.
+
+| Part | Forms |
+|------|-------|
+| Date | `yyyy-MM-dd`. A date with no time is midnight UTC of that day |
+| Separator | `T` or one space |
+| Time | `HH:mm`, `HH:mm:ss`, or `HH:mm:ss.f` with one to seven fraction digits |
+| Zone | none (UTC), `Z`, or an offset from `-14:00` to `+14:00` as `+hh`, `+hhmm` or `+hh:mm` |
+
+A value with an offset is converted to UTC. These forms include the text that PostgreSQL prints for a
+`timestamp` and the `+00` offset that pg_dump writes for a `timestamptz`. All of these are the same value:
+
+```sql
+SELECT TIMESTAMP '2026-03-15T12:00:00Z',
+       TIMESTAMP '2026-03-15 12:00:00',
+       TIMESTAMP '2026-03-15 12:00',
+       TIMESTAMP '2026-03-15 12:00:00+00',
+       TIMESTAMP '2026-03-15 07:00:00.000-05';
+```
+
+A `date` string takes only the `yyyy-MM-dd` form. PostgreSQL drops the time from text such as
+`DATE '2026-03-15 12:00:00'`. CamusDB raises `InvalidInput`.
+
+The date functions, such as `DATE_TRUNC` and `DATE_ADD`, have a stricter rule for a string argument: the
+text must be a bare date, or have a `T`, seconds, and `Z` or an offset with minutes. To use another form,
+write a typed literal: `DATE_TRUNC('day', TIMESTAMP '2026-03-15 12:00')`.
 
 #### Comparing dates, datetimes and strings
 
