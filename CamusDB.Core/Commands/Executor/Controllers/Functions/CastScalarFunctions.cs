@@ -19,28 +19,6 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 
 internal static class CastScalarFunctions
 {
-    // Date formats accepted by CamusDB for date literals (yyyy-MM-dd).
-    private const string DateFormat = "yyyy-MM-dd";
-
-    // DateTime formats accepted by CamusDB for datetime literals (UTC only). The seven-digit form is
-    // the text form a datetime casts to (ScalarTextForm), so a datetime round-trips through text. A
-    // bare date is midnight UTC of that day, as in PostgreSQL, so `created >= '2026-01-01'` compares a
-    // datetime column with the start of the day. It is last because it is the least common form.
-    private static readonly string[] DateTimeFormats =
-    [
-        "yyyy-MM-ddTHH:mm:ssZ",
-        "yyyy-MM-ddTHH:mm:ss.fffffffZ",
-        "yyyy-MM-ddTHH:mm:ss.ffffffZ",
-        "yyyy-MM-ddTHH:mm:ss.fffffZ",
-        "yyyy-MM-ddTHH:mm:ss.ffffZ",
-        "yyyy-MM-ddTHH:mm:ss.fffZ",
-        "yyyy-MM-ddTHH:mm:ss.ffZ",
-        "yyyy-MM-ddTHH:mm:ss.fZ",
-        "yyyy-MM-ddTHH:mm:sszzz",
-        "yyyy-MM-ddTHH:mm:ss",
-        "yyyy-MM-dd",
-    ];
-
     public static void Register(ScalarFunctionRegistry registry)
     {
         RegisterUnaryCast(registry, "to_string",   ColumnType.String);
@@ -626,40 +604,39 @@ internal static class CastScalarFunctions
     /// <summary>
     /// Parses the text form of a <see cref="ColumnType.Date"/> or <see cref="ColumnType.DateTime"/>
     /// value, the one parse that CAST, assignment and comparison share (see
-    /// <see cref="TemporalComparison"/>). Returns false, without an exception, when the text is not a
-    /// valid value of <paramref name="target"/>. A date keeps the UTC day of the text.
+    /// <see cref="TemporalComparison"/>). <see cref="TemporalTextFields"/> defines the accepted forms.
+    /// Returns false, without an exception, when the text is not a valid value of
+    /// <paramref name="target"/>. A date takes only the date form: text with a time is refused, so the
+    /// time is never dropped without notice. A datetime also takes a bare date, which is midnight UTC
+    /// of that day, as in PostgreSQL. This lets <c>created &gt;= '2026-01-01'</c> compare a datetime
+    /// column with the start of the day. The text a datetime casts to (<see cref="ScalarTextForm"/>) is
+    /// one of the accepted forms, so a datetime round-trips through text.
     /// </summary>
     internal static bool TryParseTemporalText(string text, ColumnType target, out ColumnValue value)
     {
-        value = ColumnValue.Null;
-
-        if (target == ColumnType.Date)
+        if (!TryReadTemporalFields(text, target, out TemporalTextFields fields) || !fields.TryGetUtcTicks(out long ticks))
         {
-            if (!DateTimeOffset.TryParseExact(text, DateFormat, CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal, out DateTimeOffset date))
-                return false;
-
-            value = new ColumnValue(ColumnType.Date, TruncateToMidnight(date.UtcDateTime.Ticks));
-            return true;
+            value = ColumnValue.Null;
+            return false;
         }
 
-        if (!DateTimeOffset.TryParseExact(text, DateTimeFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out DateTimeOffset instant)
-            || HasHour24(text))
-            return false;
-
-        value = new ColumnValue(ColumnType.DateTime, instant.UtcTicks);
+        value = new ColumnValue(target, ticks);
         return true;
     }
 
+    /// <summary>Reads text that has the form <paramref name="target"/> takes. Its fields can be out of range.</summary>
+    private static bool TryReadTemporalFields(string text, ColumnType target, out TemporalTextFields fields)
+        => TemporalTextFields.TryRead(text, out fields) && !(fields.HasTime && target == ColumnType.Date);
+
     /// <summary>
-    /// True when <paramref name="text"/> holds a time with hour 24, as in '2019-01-01T24:00:00Z'. From
+    /// True when <paramref name="text"/> holds a time with hour 24, as in '2019-01-01 24:00:00Z'. From
     /// .NET 11 the date and time parse of the framework reads that time as midnight of the next day
     /// (the end of day of ISO 8601), and .NET 10 refuses it. CamusDB refuses it on every runtime, so a
-    /// value does not depend on the runtime of the node that parses it, and the error names the hour
-    /// (see <see cref="TemporalFieldOutOfRange"/>). Call it only on text that a parse accepted: there,
-    /// '24:' that does not come after a digit, ':', '.', '+' or '-' can only be the hour.
-    /// <see cref="DateTimeScalarFunctions"/> and the <c>AS OF SYSTEM TIME</c> resolver use it too.
+    /// value does not depend on the runtime of the node that parses it. The callers are the two parses
+    /// that use the framework: <see cref="DateTimeScalarFunctions"/> and the <c>AS OF SYSTEM TIME</c>
+    /// resolver. <see cref="TemporalTextFields"/> checks the hour itself. Call it only on text that a
+    /// parse accepted: there, '24:' that does not come after a digit, ':', '.', '+' or '-' can only be
+    /// the hour.
     /// </summary>
     internal static bool HasHour24(string text)
     {
@@ -676,23 +653,23 @@ internal static class CastScalarFunctions
     /// <summary>The text form <see cref="TryParseTemporalText"/> expects, for an error message.</summary>
     internal static string TemporalTextForm(ColumnType target) => target == ColumnType.Date
         ? "yyyy-MM-dd"
-        : "ISO-8601 UTC format, e.g. 2026-01-01T12:00:00Z or 2026-01-01";
+        : "yyyy-MM-dd or yyyy-MM-dd HH:mm[:ss[.fffffff]], with a space or 'T' before the time and Z, " +
+          "an offset such as +00 or -05:30, or no zone (UTC) after it, e.g. 2026-01-01T12:00:00Z";
 
     /// <summary>
     /// The end of an error message for text that <see cref="TryParseTemporalText"/> refuses. When the
     /// text has the expected form and a field is out of range, as in '2026-02-30', the message names
-    /// that field (see <see cref="TemporalFieldOutOfRange"/>), because "expected yyyy-MM-dd" would send
-    /// the user looking for a format fault that is not there. Otherwise it is the expected form, plus
-    /// the first character outside ASCII when the text has one. Text copied from a word processor or a
-    /// web page often holds an en dash (U+2013) or a similar character in place of '-', and the two look
-    /// the same in a terminal, so the message names the character, its position and the ASCII character
-    /// to type in its place. Every parse failure of date or datetime text uses this, so CAST, typed
-    /// literals, assignment and comparison give the same message.
+    /// that field (see <see cref="TemporalTextFields.OutOfRangeReason"/>), because "expected yyyy-MM-dd"
+    /// would send the user looking for a format fault that is not there. Otherwise it is the expected
+    /// form, plus the first character outside ASCII when the text has one. Text copied from a word
+    /// processor or a web page often holds an en dash (U+2013) or a similar character in place of '-',
+    /// and the two look the same in a terminal, so the message names the character, its position and the
+    /// ASCII character to type in its place. Every parse failure of date or datetime text uses this, so
+    /// CAST, typed literals, assignment and comparison give the same message.
     /// </summary>
     internal static string TemporalParseFailure(string text, ColumnType target)
     {
-        string? outOfRange = TemporalFieldOutOfRange(text, target);
-        if (outOfRange is not null)
+        if (TryReadTemporalFields(text, target, out TemporalTextFields fields) && fields.OutOfRangeReason() is { } outOfRange)
             return outOfRange;
 
         string expected = "expected " + TemporalTextForm(target);
@@ -715,92 +692,6 @@ internal static class CastScalarFunctions
         }
 
         return expected;
-    }
-
-    /// <summary>
-    /// Names the first out-of-range field of date or datetime text that has the form
-    /// <see cref="TryParseTemporalText"/> expects: the year, month or day of 'yyyy-MM-dd', and for a
-    /// datetime the hour, minute or second of a 'THH:mm:ss' part after it. Returns null when the form
-    /// itself is wrong, so the caller reports the expected form instead. To test the form, it puts an
-    /// in-range value in each of those fields and parses again, so it accepts exactly the forms the
-    /// parse accepts and cannot drift from the format list. Runs only on the error path.
-    /// </summary>
-    private static string? TemporalFieldOutOfRange(string text, ColumnType target)
-    {
-        if (text.Length < 10 || !IsAsciiDigits(text, 0, 4) || text[4] != '-' || !IsAsciiDigits(text, 5, 2)
-            || text[7] != '-' || !IsAsciiDigits(text, 8, 2))
-            return null;
-
-        bool hasTime = target == ColumnType.DateTime && text.Length >= 19 && text[10] == 'T'
-                       && IsAsciiDigits(text, 11, 2) && text[13] == ':' && IsAsciiDigits(text, 14, 2)
-                       && text[16] == ':' && IsAsciiDigits(text, 17, 2);
-
-        char[] inRange = text.ToCharArray();
-        "2000-01-01".CopyTo(0, inRange, 0, 10);
-        if (hasTime)
-            "00:00:00".CopyTo(0, inRange, 11, 8);
-
-        if (!TryParseTemporalText(new string(inRange), target, out _))
-            return null;
-
-        int year = ParseAsciiDigits(text, 0, 4);
-        int month = ParseAsciiDigits(text, 5, 2);
-        int day = ParseAsciiDigits(text, 8, 2);
-
-        if (year < 1)
-            return string.Create(CultureInfo.InvariantCulture, $"year {year} is outside the years 1-9999");
-
-        if (month is < 1 or > 12)
-            return string.Create(CultureInfo.InvariantCulture, $"month {month} is out of range (1-12)");
-
-        int daysInMonth = DateTime.DaysInMonth(year, month);
-        if (day < 1 || day > daysInMonth)
-        {
-            string monthName = CultureInfo.InvariantCulture.DateTimeFormat.GetMonthName(month);
-            return string.Create(CultureInfo.InvariantCulture,
-                $"day {day} is out of range for {monthName} {year}, which has {daysInMonth} days");
-        }
-
-        if (hasTime)
-        {
-            int hour = ParseAsciiDigits(text, 11, 2);
-            int minute = ParseAsciiDigits(text, 14, 2);
-            int second = ParseAsciiDigits(text, 17, 2);
-
-            if (hour > 23)
-                return string.Create(CultureInfo.InvariantCulture, $"hour {hour} is out of range (0-23)");
-
-            if (minute > 59)
-                return string.Create(CultureInfo.InvariantCulture, $"minute {minute} is out of range (0-59)");
-
-            if (second > 59)
-                return string.Create(CultureInfo.InvariantCulture, $"second {second} is out of range (0-59)");
-        }
-
-        // Every field is in range and the in-range copy parses, so the time zone offset is what moves
-        // the instant outside the range a datetime can hold.
-        return "the time zone offset moves the value outside the years 1-9999 in UTC";
-    }
-
-    private static bool IsAsciiDigits(string text, int start, int length)
-    {
-        for (int i = start; i < start + length; i++)
-        {
-            if (!char.IsAsciiDigit(text[i]))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static int ParseAsciiDigits(string text, int start, int length)
-    {
-        int value = 0;
-
-        for (int i = start; i < start + length; i++)
-            value = value * 10 + (text[i] - '0');
-
-        return value;
     }
 
     /// <summary>

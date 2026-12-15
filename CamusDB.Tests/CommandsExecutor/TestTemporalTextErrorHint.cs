@@ -139,6 +139,10 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
             Does.Contain("'−' (U+2212) at position 5, type '-' in its place"));
         Assert.That(await QueryError(executor, database, dbname, "SELECT TIMESTAMP '2019-01-01T10：00:00Z'"),
             Does.Contain("'：' (U+FF1A) at position 14, type ':' in its place"));
+
+        // U+00A0 no-break space between the date and the time, common in text copied from a web page.
+        Assert.That(await QueryError(executor, database, dbname, "SELECT TIMESTAMP '2019-01-01\u00A010:00:00'"),
+            Does.Contain("(U+00A0) at position 11, type ' ' in its place"));
     }
 
     [Test]
@@ -163,6 +167,10 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
         Assert.That(message, Does.Not.Contain("non-ASCII"));
     }
 
+    private const string DateTimeForm =
+        "expected yyyy-MM-dd or yyyy-MM-dd HH:mm[:ss[.fffffff]], with a space or 'T' before the time and Z, " +
+        "an offset such as +00 or -05:30, or no zone (UTC) after it";
+
     private const string February30 = "day 30 is out of range for February 2026, which has 28 days";
 
     [TestCase("SELECT DATE '2026-02-30'", February30)]
@@ -177,7 +185,12 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
     [TestCase("SELECT TIMESTAMP '2026-02-30T00:00:00.123Z'", February30)]
     [TestCase("SELECT TIMESTAMP '2026-02-30T00:00:00+02:00'", February30)]
     [TestCase("SELECT CAST('2026-02-30' AS datetime)", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-02-30T00:00'", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-02-30 00:00:00'", February30)]
+    [TestCase("SELECT TIMESTAMP '2026-02-30 00:00:00.25+00'", February30)]
     [TestCase("SELECT TIMESTAMP '2026-01-01T25:00:00Z'", "hour 25 is out of range (0-23)")]
+    [TestCase("SELECT TIMESTAMP '2026-01-01 25:00'", "hour 25 is out of range (0-23)")]
+    [TestCase("SELECT TIMESTAMP '2026-01-01 10:60'", "minute 60 is out of range (0-59)")]
     [TestCase("SELECT TIMESTAMP '2026-01-01T10:60:00Z'", "minute 60 is out of range (0-59)")]
     [TestCase("SELECT TIMESTAMP '2026-01-01T10:00:60'", "second 60 is out of range (0-59)")]
     [TestCase("SELECT TIMESTAMP '0001-01-01T00:00:00+01:00'", "the time zone offset moves the value outside the years 1-9999 in UTC")]
@@ -194,8 +207,9 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
     [TestCase("SELECT DATE '2026/02/03'", "expected yyyy-MM-dd")]
     [TestCase("SELECT DATE '2026-2-03'", "expected yyyy-MM-dd")]
     [TestCase("SELECT DATE '2026-02-30T00:00:00Z'", "expected yyyy-MM-dd")]
-    [TestCase("SELECT TIMESTAMP '2026-02-30T00:00'", "expected ISO-8601 UTC format")]
-    [TestCase("SELECT TIMESTAMP '2026-01-01T10:00:00+15:00'", "expected ISO-8601 UTC format")]
+    [TestCase("SELECT TIMESTAMP '2026-02-30T00'", DateTimeForm)]
+    [TestCase("SELECT TIMESTAMP '2026-01-01  10:00'", DateTimeForm)]
+    [TestCase("SELECT TIMESTAMP '2026-01-01T10:00:00+15:00'", DateTimeForm)]
     public async Task MalformedText_NamesTheExpectedForm(string sql, string reason)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
@@ -231,7 +245,8 @@ public sealed class TestTemporalTextErrorHint : SharedNodeBaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateEmployees();
 
-        foreach (string text in new[] { "2019-01-01T24:00:00Z", "2019-01-01T24:00:00.000Z", "2019-01-01T24:00:00+02:00", "2019-01-01T24:00:00" })
+        foreach (string text in new[] { "2019-01-01T24:00:00Z", "2019-01-01T24:00:00.000Z", "2019-01-01T24:00:00+02:00", "2019-01-01T24:00:00",
+                     "2019-01-01 24:00:00", "2019-01-01 24:00" })
         {
             string message = await QueryError(executor, database, dbname, $"SELECT CAST('{text}' AS datetime)");
             Assert.That(message, Does.Contain("hour 24 is out of range (0-23)"), text);
