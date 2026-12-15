@@ -132,7 +132,7 @@
          version here makes the net11.0 restore fail with a package downgrade (NU1605). -->
     <PackageReference Include="System.IO.Hashing" Version="10.0.15" Condition="'$(CamusDBNet11OrLater)' != 'true'" />
     <PackageReference Include="System.IO.Hashing" Version="11.0.0" Condition="'$(CamusDBNet11OrLater)' == 'true'" />
-    <PackageReference Include="System.Formats.Cbor" Version="10.0.15" />
+    <PackageReference Include="System.Formats.Cbor" Version="10.0.16" />
     <!-- Build-time tools: Gppg.Modern generates the SQL parser and adds its runtime
          (ShiftReduceParserCode.cs) to the build; YaccLexTools.Gplex generates the scanner. -->
     <PackageReference Include="Gppg.Modern" Version="1.6.0" PrivateAssets="all" />
