@@ -206,15 +206,17 @@ internal sealed class PlanQualityEngine : IAsyncDisposable
     }
 
     /// <summary>Runs a read statement on the engine under test, in a read-only transaction, and returns every row.</summary>
-    public Task<List<QueryResultRow>> QueryAsync(string sql, CancellationToken cancellationToken) =>
-        QueryAsync(Executor, DatabaseName, sql, cancellationToken);
+    public Task<List<QueryResultRow>> QueryAsync(
+        string sql, CancellationToken cancellationToken, Dictionary<string, ColumnValue>? parameters = null) =>
+        QueryAsync(Executor, DatabaseName, sql, cancellationToken, parameters);
 
     /// <summary>Runs a read statement on <paramref name="executor"/>, in a read-only transaction, and returns every row.</summary>
     public static async Task<List<QueryResultRow>> QueryAsync(
-        CommandExecutor executor, string databaseName, string sql, CancellationToken cancellationToken)
+        CommandExecutor executor, string databaseName, string sql, CancellationToken cancellationToken,
+        Dictionary<string, ColumnValue>? parameters = null)
     {
         (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-            new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), databaseName, sql, null, cancellationToken: cancellationToken))
+            new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), databaseName, sql, parameters, cancellationToken: cancellationToken))
             .ConfigureAwait(false);
 
         List<QueryResultRow> rows = new();

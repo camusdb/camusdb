@@ -254,10 +254,10 @@ internal sealed class JoinQueryPlanner
         ProjectionPushdownPlanner.Apply(plan);
 
         // Annotate the join plan tree with cardinality and cost estimates.
-        CostEstimator.AnnotatePlan(plan.Root, database, table: null, _stats, _options, _traceEstimates);
+        CostEstimator.AnnotatePlan(plan.Root, database, table: null, _stats, _options, ticket.Parameters, _traceEstimates);
 
         // The method of each semi or anti join reads the estimate of the join tree under it.
-        SemiJoinMethodChooser.Choose(plan.Root, database, _stats);
+        SemiJoinMethodChooser.Choose(plan.Root, ticket.Parameters, database, _stats);
 
         // Record the plan's query-shape ID and schema-version dependencies.
         plan.QueryShapeId = shapeId;
@@ -496,7 +496,7 @@ internal sealed class JoinQueryPlanner
                     ? found
                     : null;
 
-                PhysicalPlanNode joinNode = BuildJoinNode(joinSource, left, step, bound, pushdown, database, stats);
+                PhysicalPlanNode joinNode = BuildJoinNode(joinSource, left, step, bound, pushdown, database, stats, leafParameters);
                 AttachRightAccessPath(joinNode, database, stats, leafParameters, keepBoundedLeaves);
 
                 // Kept beside the annotated estimate, not in place of it: EXPLAIN (ANALYZE) prints both,
@@ -561,7 +561,8 @@ internal sealed class JoinQueryPlanner
         BoundSelectQuery bound,
         JoinPredicatePushdown.Result pushdown,
         DatabaseDescriptor database,
-        StatisticsManager? stats)
+        StatisticsManager? stats,
+        Dictionary<string, ColumnValue>? leafParameters)
     {
         BoundJoinRightSource right = BoundSourceCatalog.FindJoinRightSource(bound, joinSource.Right);
         pushdown.ScanFiltersByAlias.TryGetValue(right.Alias, out NodeAst? rightFilter);
@@ -591,7 +592,7 @@ internal sealed class JoinQueryPlanner
                 { RightExecutionFilter = rightFilter, Kind = kind };
 
         if (hasEquiKeys && stats?.ForceHashJoinForTesting == true)
-            return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, kind, step);
+            return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, leafParameters, kind, step);
 
         // A merge join orders both inputs by the key names, so an expression key has no merge join.
         bool expressionKeys = hasEquiKeys && HasExpressionKey(equiKeys!);
@@ -615,13 +616,13 @@ internal sealed class JoinQueryPlanner
             //   INLJ   — outer side small (few point lookups; default when stats absent).
             if (hasEquiKeys && stats is not null && !stats.ForceIndexNestedLoopForTesting)
             {
-                double leftRows = step?.LeftRows ?? EstimatePhysicalNodeRows(left, database, stats);
+                double leftRows = step?.LeftRows ?? EstimatePhysicalNodeRows(left, database, stats, leafParameters);
 
                 if (leftFree && rightFree && leftRows > MergeJoinPreferenceThreshold)
                     return BuildMergeJoinNode(left, right, joinSource.OnPredicate!, equiKeys!, rightFilter, kind);
 
-                if (ShouldPreferHashOverIndexNestedLoop(left, right, indexMatch!, database, stats, rightFilter, step))
-                    return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, kind, step);
+                if (ShouldPreferHashOverIndexNestedLoop(left, right, indexMatch!, database, stats, leafParameters, rightFilter, step))
+                    return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, leafParameters, kind, step);
             }
 
             return new IndexNestedLoopJoinNode(
@@ -645,12 +646,12 @@ internal sealed class JoinQueryPlanner
         {
             if (leftFree && rightFree && stats is not null)
             {
-                double leftRows = step?.LeftRows ?? EstimatePhysicalNodeRows(left, database, stats);
+                double leftRows = step?.LeftRows ?? EstimatePhysicalNodeRows(left, database, stats, leafParameters);
                 if (leftRows > MergeJoinPreferenceThreshold)
                     return BuildMergeJoinNode(left, right, joinSource.OnPredicate!, equiKeys!, rightFilter, kind);
             }
 
-            return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, kind, step);
+            return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, leafParameters, kind, step);
         }
 
         // No equality key. A closed range on the leading column of a right-side index, bounded by
@@ -946,6 +947,7 @@ internal sealed class JoinQueryPlanner
         NodeAst? rightFilter,
         DatabaseDescriptor database,
         StatisticsManager? stats,
+        Dictionary<string, ColumnValue>? leafParameters,
         JoinKind kind = JoinKind.Inner,
         JoinStepEstimate? step = null)
     {
@@ -986,7 +988,7 @@ internal sealed class JoinQueryPlanner
             : step is { } estimate
                 // The enumerator costed the hash table on the smaller input; build that one.
                 ? estimate.LeftRows < estimate.RightRows ? HashJoinBuildSide.Left : HashJoinBuildSide.Right
-                : ChooseBuildSide(left, right, database, stats, rightFilter);
+                : ChooseBuildSide(left, right, database, stats, leafParameters, rightFilter);
 
         return new HashJoinNode(left, right, onPredicate, probeKeyColumns, buildKeyColumns)
         {
@@ -1052,6 +1054,7 @@ internal sealed class JoinQueryPlanner
         JoinEquiJoinIndexMatch indexMatch,
         DatabaseDescriptor database,
         StatisticsManager stats,
+        Dictionary<string, ColumnValue>? leafParameters,
         NodeAst? rightScanFilter = null,
         JoinStepEstimate? step = null)
     {
@@ -1060,8 +1063,8 @@ internal sealed class JoinQueryPlanner
         if (step is { } estimate)
             return CostEstimator.PrefersHashOverIndexLookup(estimate.LeftRows, estimate.RightRows, estimate.RightScanCost, probe);
 
-        long leftRows  = EstimatePhysicalNodeRows(leftNode, database, stats);
-        long rightRows = EstimateRightRows(rightSource, database, stats, rightScanFilter);
+        long leftRows  = EstimatePhysicalNodeRows(leftNode, database, stats, leafParameters);
+        long rightRows = EstimateRightRows(rightSource, database, stats, leafParameters, rightScanFilter);
 
         return CostEstimator.PrefersHashOverIndexLookup(leftRows, rightRows, rightScanCost: rightRows, probe);
     }
@@ -1112,6 +1115,7 @@ internal sealed class JoinQueryPlanner
         BoundJoinRightSource rightSource,
         DatabaseDescriptor database,
         StatisticsManager? stats,
+        Dictionary<string, ColumnValue>? leafParameters,
         NodeAst? rightScanFilter = null)
     {
         if (stats is null || rightSource.Table is null)
@@ -1121,8 +1125,8 @@ internal sealed class JoinQueryPlanner
             || !LeafEstimateGrounded(leftNode, database, stats))
             return HashJoinBuildSide.Right;
 
-        long rightRows = EstimateRightRows(rightSource, database, stats, rightScanFilter);
-        long leftRows  = EstimatePhysicalNodeRows(leftNode, database, stats);
+        long rightRows = EstimateRightRows(rightSource, database, stats, leafParameters, rightScanFilter);
+        long leftRows  = EstimatePhysicalNodeRows(leftNode, database, stats, leafParameters);
 
         return leftRows < rightRows ? HashJoinBuildSide.Left : HashJoinBuildSide.Right;
     }
@@ -1155,6 +1159,7 @@ internal sealed class JoinQueryPlanner
         BoundJoinRightSource rightSource,
         DatabaseDescriptor database,
         StatisticsManager stats,
+        Dictionary<string, ColumnValue>? leafParameters,
         NodeAst? rightScanFilter)
     {
         // A derived table: the estimate of its plan (DerivedTableRowEstimator). Its filter runs in its own
@@ -1170,6 +1175,7 @@ internal sealed class JoinQueryPlanner
         {
             double sel = CardinalityEstimator.EstimateFilterSelectivity(
                 rightScanFilter,
+                leafParameters,
                 database,
                 rightSource.Table.Table,
                 stats
@@ -1194,7 +1200,8 @@ internal sealed class JoinQueryPlanner
     internal long EstimatePhysicalNodeRows(
         PhysicalPlanNode node,
         DatabaseDescriptor database,
-        StatisticsManager? stats)
+        StatisticsManager? stats,
+        Dictionary<string, ColumnValue>? leafParameters)
     {
         switch (node)
         {
@@ -1207,6 +1214,7 @@ internal sealed class JoinQueryPlanner
                 {
                     double sel = CardinalityEstimator.EstimateFilterSelectivity(
                         tsn.ExecutionFilter,
+                        leafParameters,
                         database,
                         boundSource.Table,
                         stats
@@ -1232,7 +1240,7 @@ internal sealed class JoinQueryPlanner
                 if (rsn.ExecutionFilter is not null && stats is not null)
                 {
                     double sel = CardinalityEstimator.EstimateFilterSelectivity(
-                        rsn.ExecutionFilter, database, rangeBound.Table, stats);
+                        rsn.ExecutionFilter, leafParameters, database, rangeBound.Table, stats);
                     rangeRows = Math.Max(1L, (long)(rangeRows * sel));
                 }
                 return rangeRows;

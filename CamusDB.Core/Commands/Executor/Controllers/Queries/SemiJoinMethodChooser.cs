@@ -28,25 +28,25 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// </summary>
 internal static class SemiJoinMethodChooser
 {
-    public static void Choose(PhysicalPlanNode? root, DatabaseDescriptor database, StatisticsManager? stats)
+    public static void Choose(PhysicalPlanNode? root, Dictionary<string, ColumnValue>? parameters, DatabaseDescriptor database, StatisticsManager? stats)
     {
         for (PhysicalPlanNode? node = root; node is not null; node = node.Input)
         {
             if (node is not SemiJoinNode semiJoin)
                 continue;
 
-            SemiJoinMethod method = ChooseMethod(semiJoin, database, stats);
+            SemiJoinMethod method = ChooseMethod(semiJoin, parameters, database, stats);
             if (method == semiJoin.Method)
                 continue;
 
             semiJoin.Method = method;
 
             long outerRows = CostEstimator.SemiJoinOuterRows(semiJoin, semiJoin.Input?.EstimatedCardinality ?? CostEstimator.DefaultTableRowCount);
-            semiJoin.Cost = CostEstimator.SemiJoinCost(semiJoin, outerRows, semiJoin.EstimatedCardinality ?? outerRows, database, stats);
+            semiJoin.Cost = CostEstimator.SemiJoinCost(semiJoin, outerRows, semiJoin.EstimatedCardinality ?? outerRows, parameters, database, stats);
         }
     }
 
-    private static SemiJoinMethod ChooseMethod(SemiJoinNode node, DatabaseDescriptor database, StatisticsManager? stats)
+    private static SemiJoinMethod ChooseMethod(SemiJoinNode node, Dictionary<string, ColumnValue>? parameters, DatabaseDescriptor database, StatisticsManager? stats)
     {
         if (node.InnerIndex is null)
             return SemiJoinMethod.Hash;
@@ -61,10 +61,10 @@ internal static class SemiJoinMethodChooser
         SemiJoinMethod current = node.Method;
 
         node.Method = SemiJoinMethod.IndexLookup;
-        double index = CostEstimator.SemiJoinCost(node, outerRows, outerRows, database, stats).Total;
+        double index = CostEstimator.SemiJoinCost(node, outerRows, outerRows, parameters, database, stats).Total;
 
         node.Method = SemiJoinMethod.Hash;
-        double hash = CostEstimator.SemiJoinCost(node, outerRows, outerRows, database, stats).Total;
+        double hash = CostEstimator.SemiJoinCost(node, outerRows, outerRows, parameters, database, stats).Total;
 
         node.Method = current;
 

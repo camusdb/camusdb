@@ -58,8 +58,8 @@ first values, to tune after the harness has run for some weeks.
 
 | Tier | Data | Corpus | Schedule |
 |---|---|---|---|
-| Small | Retail data set, scale 1 (about 42,000 rows) | `Corpus/small/*.sql`, 99 queries | Each pull request and each push to `main` (`Plan-Quality` job in `run-tests.yml`) |
-| Small, scale 4 | Retail data set, scale 4 | The same 99 queries | Nightly (`plan-quality-nightly.yml`) |
+| Small | Retail data set, scale 1 (about 42,000 rows) | `Corpus/small/*.sql`, 105 queries | Each pull request and each push to `main` (`Plan-Quality` job in `run-tests.yml`) |
+| Small, scale 4 | Retail data set, scale 4 | The same 105 queries | Nightly (`plan-quality-nightly.yml`) |
 | JOB | Synthetic IMDB data from `scripts/plan-quality/job/gen_job.py`, scale 0.003 (about 225,000 rows) | The 113 Join Order Benchmark queries | Nightly |
 
 The **retail data set** (`Data/RetailDataSet.cs`) has 19 tables. Its data has features that cause
@@ -160,6 +160,9 @@ SELECT ... ;
   `join:cycle`, `join:clique`, `join:snowflake`, `tables:N`, `comma-join`, `outer-join`,
   `subquery`, and so on). The report then groups the query with similar ones.
 - End each `ORDER BY ... LIMIT` with a unique column. The kept rows then have one right answer.
+- A query can have placeholders. Give their values on a `-- params:` line above the SQL, for example
+  `-- params: @status = 'pending', @day = 200`. A quoted value is a string, a whole number is an `int64`, and
+  a number with a decimal point is a `float64`. Tag such a query `parameters`.
 - Keep each query under about 1 s. The small tier as a whole must be short.
 
 Then run the baseline update, and commit the new entry with the query.

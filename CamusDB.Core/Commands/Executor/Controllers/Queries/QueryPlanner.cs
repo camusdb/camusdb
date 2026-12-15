@@ -978,10 +978,10 @@ public sealed class QueryPlanner
         TryMarkIndexOnly(plan, table);
 
         // Annotate every node with EstimatedCardinality and PlanCost.
-        CostEstimator.AnnotatePlan(plan.Root, database, table, _stats, _options, _traceEstimates);
+        CostEstimator.AnnotatePlan(plan.Root, database, table, _stats, _options, ticket.Parameters, _traceEstimates);
 
         // The method of each semi or anti join reads the estimate of its outer input.
-        SemiJoinMethodChooser.Choose(plan.Root, database, _stats);
+        SemiJoinMethodChooser.Choose(plan.Root, ticket.Parameters, database, _stats);
 
         // On a cache miss, store the access-path decision so the next identical-shape query
         // can skip the expensive cost enumeration.  In-list scans are excluded: they have no
@@ -1000,7 +1000,7 @@ public sealed class QueryPlanner
                     SingleTable: new SingleTableDecision(
                         s0.Index?.Name,
                         ClassifyDecision(s0),
-                        guarded ? TryEstimateSelectivityForCache(database, table, analysis) : null,
+                        guarded ? TryEstimateSelectivityForCache(database, table, ticket, analysis) : null,
                         guarded ? TryComputeRowDemand(ticket) : null,
                         guarded ? _stats?.GetRowCountEstimate(database, table) : null),
                     JoinAliasOrder: null),
@@ -1134,7 +1134,7 @@ public sealed class QueryPlanner
         bool hasOrderBy = ticket.OrderBy is { Count: > 0 };
         IReadOnlySet<string>? constantColumns = hasOrderBy ? IndexScanSelector.ConstantColumns(analysis) : null;
         long? rowDemand = hasOrderBy ? TryComputeRowDemand(ticket) : null;
-        double selectivity = hasOrderBy ? EstimateWhereSelectivity(database, table, analysis) : 1.0;
+        double selectivity = hasOrderBy ? EstimateWhereSelectivity(database, table, ticket, analysis) : 1.0;
         double sortCost = hasOrderBy ? SortCost(tableRowCount * selectivity, rowDemand) : 0.0;
 
         PhysicalPlanNode fullScanNode = WithDistribution(new TableScanNode(TableScanSource.PrimaryRows), table);
@@ -1322,12 +1322,12 @@ public sealed class QueryPlanner
     /// The WHERE selectivity a cached decision is guarded with, or null when the table has no
     /// analyzed statistics: then the estimate is a fixed default for every literal and cannot move.
     /// </summary>
-    private double? TryEstimateSelectivityForCache(DatabaseDescriptor database, TableDescriptor table, PredicateAnalysis analysis)
+    private double? TryEstimateSelectivityForCache(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket, PredicateAnalysis analysis)
     {
         if (_stats is null || !_stats.HasAnalyzedStatistics(database, table))
             return null;
 
-        return EstimateWhereSelectivity(database, table, analysis);
+        return EstimateWhereSelectivity(database, table, ticket, analysis);
     }
 
     /// <summary>
@@ -1347,7 +1347,7 @@ public sealed class QueryPlanner
         bool moved = false;
 
         if (decision.Selectivity is { } cachedSelectivity
-            && TryEstimateSelectivityForCache(database, table, analysis) is { } currentSelectivity)
+            && TryEstimateSelectivityForCache(database, table, ticket, analysis) is { } currentSelectivity)
         {
             moved = MovedByFactor(cachedSelectivity, currentSelectivity);
         }
@@ -1404,13 +1404,13 @@ public sealed class QueryPlanner
     /// selectivity, which can only make an early-stopping ordered scan look more expensive, never
     /// cheaper.
     /// </summary>
-    private double EstimateWhereSelectivity(DatabaseDescriptor database, TableDescriptor table, PredicateAnalysis analysis)
+    private double EstimateWhereSelectivity(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket, PredicateAnalysis analysis)
     {
         double selectivity = CardinalityEstimator.EstimatePredicateSelectivity(
             analysis.IndexableComparisons, analysis.InListComparisons, database, table, _stats!);
 
         selectivity *= CardinalityEstimator.PatternConjunctsSelectivity(
-            analysis.ResidualConjuncts, database, table, _stats!, out int unrecognized);
+            analysis.ResidualConjuncts, ticket.Parameters, database, table, _stats!, out int unrecognized);
 
         for (int i = 0; i < unrecognized + analysis.ColumnComparisons.Count; i++)
             selectivity *= CardinalityEstimator.FallbackSelectivity;
@@ -1677,7 +1677,7 @@ public sealed class QueryPlanner
                     && TryComputeRowDemand(ticket) is { } demand
                     && IndexScanSelector.ScanSatisfiesOrderBy(table, step, ticket.OrderBy, IndexScanSelector.ConstantColumns(analysis)))
                 {
-                    double share = LimitReadShare(entries, trc * EstimateWhereSelectivity(database, table, analysis), demand);
+                    double share = LimitReadShare(entries, trc * EstimateWhereSelectivity(database, table, ticket, analysis), demand);
                     entries = (long)Math.Ceiling(entries * share);
                 }
 
@@ -1897,7 +1897,7 @@ public sealed class QueryPlanner
                     {
                         long? rowDemand = TryComputeRowDemand(ticket);
                         if (rowDemand is { } demand)
-                            rangeCost *= LimitReadShare(rangeRows, trc * EstimateWhereSelectivity(database, table, analysis), demand);
+                            rangeCost *= LimitReadShare(rangeRows, trc * EstimateWhereSelectivity(database, table, ticket, analysis), demand);
 
                         inListCost += SortCost(inListRows, rowDemand);
                     }

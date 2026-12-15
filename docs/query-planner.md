@@ -1165,7 +1165,9 @@ index can look up `KeyNdv["a,b"]`.
 an estimated row fraction/count. When no stat is available, the fixed constants above are used.
 
 **Filter selectivity** (`EstimateFilterSelectivity` → per-predicate) is estimated from the predicate
-shape, as the following table shows.
+shape, as the following table shows. The constant can be a literal, a bound parameter, or a statement-clock
+call such as `now()`: each one is estimated from its value for this execution, so `col = @p` gets the estimate
+of the literal. A placeholder with no value has no estimate of its own, and the filter takes the fixed fallback.
 
 | Predicate | Estimate |
 |-----------|----------|
@@ -1781,9 +1783,10 @@ counts these. The estimates come from the statistics only (no storage read), and
 not guarded, because its cost does not depend on the literal.
 
 Limits: the guard sees what the estimator sees. On a table with no `ANALYZE` every literal gets the same
-default estimate, so nothing moves. An equality uses `1 / NDV`, the same for every value, so a skewed
-column (`status = 'rare'` against `status = 'all'`) does not move the estimate either; the planner's own
-fresh choice cannot tell those literals apart, so the replayed decision is the one it would make.
+default estimate, so nothing moves. On an analyzed table an equality on a skewed column moves the estimate,
+because the statistics hold the share of each common value (`status = 'all'` against `status = 'rare'`).
+The entry of a join keeps its table order for every value: a replay estimates the steps of that order again
+for the current values, and does not search for a better order.
 Schema changes (DDL), index changes, and `ANALYZE` all invalidate cached decisions.
 
 **Recovery.** To force a cache flush without a schema change: restart the process, or set

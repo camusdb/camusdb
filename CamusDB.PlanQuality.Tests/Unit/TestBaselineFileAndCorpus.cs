@@ -7,6 +7,7 @@
 
 using NUnit.Framework;
 
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.PlanQuality.Tests.Baselines;
 using CamusDB.PlanQuality.Tests.Corpus;
 using CamusDB.PlanQuality.Tests.Harness;
@@ -84,9 +85,36 @@ public sealed class TestBaselineFileAndCorpus
         Assert.AreEqual("x.sql:2", queries[0].Source);
     }
 
+    [Test]
+    public void Corpus_ParsesTheParametersOfAQuery()
+    {
+        const string text = """
+            -- query: one
+            -- tags: join
+            -- params: @status = 'in transit', @day = -5
+            -- params: @rate = 0.5
+            SELECT a FROM t WHERE s = @status AND d > @day AND r < @rate;
+
+            -- query: two
+            -- tags: join
+            SELECT b FROM t;
+            """;
+
+        List<CorpusQuery> queries = CorpusReader.Parse(text, "x.sql");
+
+        Dictionary<string, ColumnValue> parameters = queries[0].Parameters!;
+        Assert.AreEqual(3, parameters.Count);
+        Assert.AreEqual("in transit", parameters["@status"].StrValue);
+        Assert.AreEqual(-5, parameters["@day"].LongValue);
+        Assert.AreEqual(0.5, parameters["@rate"].FloatValue);
+        Assert.IsNull(queries[1].Parameters, "the values of one query do not reach the next");
+    }
+
     [TestCase("SELECT 1;\n-- query: a\n-- tags: t\nSELECT 2", "before the first")]
     [TestCase("-- query: a\nSELECT 2", "no '-- tags:' line")]
     [TestCase("-- query: a\n-- tags: t\n", "has no SQL")]
+    [TestCase("-- query: a\n-- tags: t\n-- params: status = 'x'\nSELECT 1", "malformed parameter")]
+    [TestCase("-- query: a\n-- tags: t\n-- params: @s = x\nSELECT 1", "malformed parameter")]
     public void Corpus_RejectsMalformedFiles(string text, string message)
     {
         InvalidDataException ex = Assert.Throws<InvalidDataException>(() => CorpusReader.Parse(text, "bad.sql"))!;
@@ -106,7 +134,7 @@ public sealed class TestBaselineFileAndCorpus
                      "distinct", "descending-index", "join:chain", "join:star", "join:cycle", "join:clique",
                      "join:snowflake", "comma-join", "over-dp-limit", "left-join", "right-join", "cross-join",
                      "exists", "not-exists", "in-subquery", "not-in", "derived-table", "view", "correlated",
-                     "tables:17",
+                     "tables:17", "parameters",
                  })
         {
             Assert.That(tags, Does.Contain(required), $"no query has the tag '{required}'");

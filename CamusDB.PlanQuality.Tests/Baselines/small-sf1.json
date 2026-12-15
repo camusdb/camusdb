@@ -561,6 +561,143 @@
       ]
     },
     {
+      "id": "jp-3-method-common",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:3",
+        "parameters"
+      ],
+      "rows": 1,
+      "resultHash": "fa161da891425b1e",
+      "work": 32478,
+      "statementRowsRead": 16239,
+      "qErrorMedian": 1,
+      "qErrorMax": 1.01,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 6,
+      "plan": [
+        "hash-join(on=o.customer_id=customer_id, build=r, build-filter=r.stars < @stars)",
+        "hash-join(on=p.order_id=id, build=p)",
+        "table-scan(table=payments)"
+      ]
+    },
+    {
+      "id": "jp-3-status-common",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:3",
+        "parameters"
+      ],
+      "rows": 5,
+      "resultHash": "869f93375ae6f1e5",
+      "work": 44734,
+      "statementRowsRead": 22367,
+      "qErrorMedian": 1,
+      "qErrorMax": 1.01,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 6,
+      "plan": [
+        "hash-join(on=o.id=order_id, build=i)",
+        "hash-join(on=c.id=customer_id, build=c, probe-filter=o.status = @status)",
+        "table-scan(table=customers)"
+      ]
+    },
+    {
+      "id": "jp-3-status-rare",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:3",
+        "parameters"
+      ],
+      "rows": 5,
+      "resultHash": "1691c4d1d1746d6a",
+      "work": 2460,
+      "statementRowsRead": 1230,
+      "qErrorMedian": 1.02,
+      "qErrorMax": 1.03,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 6,
+      "plan": [
+        "index-nested-loop-join(on=i.order_id = o.id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=5)",
+        "index-nested-loop-join(on=c.id = o.customer_id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=135, probe-batches=6)",
+        "index-range-scan(index=orders_status_total_idx, from>='cancelled', to<='cancelled')"
+      ]
+    },
+    {
+      "id": "jp-3-two-sides",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:3",
+        "parameters",
+        "range"
+      ],
+      "rows": 1,
+      "resultHash": "65baa529e3323a4c",
+      "work": 43734,
+      "statementRowsRead": 21867,
+      "qErrorMedian": 1,
+      "qErrorMax": 1,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 6,
+      "plan": [
+        "hash-join(on=i.order_id=id, build=o, build-filter=o.day_id >= @day)",
+        "hash-join(on=p.id=product_id, build=p)",
+        "table-scan(table=products)"
+      ]
+    },
+    {
+      "id": "jp-4-in-list",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:4",
+        "parameters",
+        "in-list"
+      ],
+      "rows": 49,
+      "resultHash": "9c934895ef905055",
+      "work": 25344,
+      "statementRowsRead": 12929,
+      "qErrorMedian": 1.47,
+      "qErrorMax": 1.58,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 12,
+      "plan": [
+        "hash-join(on=o.id=order_id, build=p)",
+        "hash-join(on=c.id=customer_id, build=o, probe-filter=o.status IN (...))",
+        "index-nested-loop-join(on=c.city_id = ci.id, index=customers_city_idx, left=ci.id, right=city_id, probe-batches=2)",
+        "index-range-scan(index=cities_country_idx, from>=1, to<2)"
+      ]
+    },
+    {
+      "id": "jp-4-like",
+      "tags": [
+        "join",
+        "join:chain",
+        "tables:4",
+        "parameters",
+        "like"
+      ],
+      "rows": 1,
+      "resultHash": "4feabfeb0b411c9f",
+      "work": 47734,
+      "statementRowsRead": 23867,
+      "qErrorMedian": 1.11,
+      "qErrorMax": 1.11,
+      "joinOrder": "cost-based",
+      "joinStepsCosted": 12,
+      "plan": [
+        "hash-join(on=i.product_id=id, build=p)",
+        "hash-join(on=o.id=order_id, build=i)",
+        "hash-join(on=c.id=customer_id, build=c, probe-filter=o.status LIKE @pattern)",
+        "table-scan(table=customers)"
+      ]
+    },
+    {
       "id": "jq-3-clique",
       "tags": [
         "join",

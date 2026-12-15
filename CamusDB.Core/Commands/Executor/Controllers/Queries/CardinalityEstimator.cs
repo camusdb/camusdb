@@ -29,8 +29,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 ///   3. Multiply per-column selectivities (column independence assumption).
 ///   4. Fall back to <see cref="FallbackSelectivity"/> (0.10) when no stats are available.
 ///
-/// NDV takes priority over histogram for equality predicates: NDV gives a tighter 1/NDV estimate
-/// without needing a histogram bucket lookup. For range predicates the histogram is always used.
+/// An equality reads the share of its value when the statistics list the value as a common one, and
+/// the distinct count for the other values. For range predicates the histogram is always used.
 ///
 /// <para><b>Tracing.</b> Every entry point takes an optional <see cref="EstimateTrace"/>. When it
 /// is given, each factor the estimate multiplied is recorded as an <see cref="EstimateFactor"/>
@@ -48,18 +48,22 @@ internal static class CardinalityEstimator
     /// (<see cref="EstimatePredicateSelectivity"/>) times each pattern predicate among the residual
     /// conjuncts (<see cref="PatternSelectivity"/>). Any other residual conjunct is not priced.
     /// Falls back to <see cref="FallbackSelectivity"/> when nothing in the predicate can be priced.
+    ///
+    /// <para><paramref name="parameters"/> are the values of the statement's placeholders and of its
+    /// clock calls. The argument is required, so that no caller drops them by accident: a placeholder
+    /// with no value is not a constant, and the whole filter then falls back to a tenth of the table,
+    /// for a value that holds most of the rows and for one that holds none. Pass null only where no
+    /// statement exists.</para>
     /// </summary>
     public static double EstimateFilterSelectivity(
         NodeAst predicate,
+        Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
         TableDescriptor table,
         StatisticsManager stats,
         EstimateTrace? trace = null)
     {
-        // parameters: null — parameterized predicates (WHERE year > @p) leave the constant
-        // unresolved; TryGetBound returns null and range operators fall back to FallbackSelectivity.
-        // Acceptable for cost estimation: over-estimated selectivity is conservative (safe).
-        PredicateAnalysis analysis = PredicateAnalyzer.Analyze(predicate, parameters: null);
+        PredicateAnalysis analysis = PredicateAnalyzer.Analyze(predicate, parameters);
         // Estimate over constants in the column's own type, so a Float64 literal on an Integer64
         // column is compared against the histogram in the histogram's domain.
         analysis = PredicateAnalyzer.CoerceConstantsForColumns(analysis, table);
@@ -76,7 +80,7 @@ internal static class CardinalityEstimator
             priced = true;
         }
 
-        sel *= PatternConjunctsSelectivity(analysis.ResidualConjuncts, database, table, stats, out int unrecognized, trace);
+        sel *= PatternConjunctsSelectivity(analysis.ResidualConjuncts, parameters, database, table, stats, out int unrecognized, trace);
         if (unrecognized < analysis.ResidualConjuncts.Count)
             priced = true;
 
@@ -106,6 +110,7 @@ internal static class CardinalityEstimator
     /// </summary>
     internal static double PatternConjunctsSelectivity(
         IReadOnlyList<NodeAst> residual,
+        Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
         TableDescriptor table,
         StatisticsManager stats,
@@ -117,7 +122,7 @@ internal static class CardinalityEstimator
 
         foreach (NodeAst conjunct in residual)
         {
-            if (!PredicateAnalyzer.TryAnalyzePattern(conjunct, parameters: null, out AnalyzedPattern? pattern))
+            if (!PredicateAnalyzer.TryAnalyzePattern(conjunct, parameters, out AnalyzedPattern? pattern))
             {
                 unrecognized++;
                 continue;

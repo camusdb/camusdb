@@ -106,6 +106,10 @@ internal static class CostEstimator
     /// <see cref="PhysicalPlanNode.EstimateTrace"/> yet gets one that records how its estimate was
     /// made; a join the join-order search estimated keeps the search's trace. Only the
     /// <c>EXPLAIN (ANALYZE)</c> path asks for traces.</para>
+    ///
+    /// <para><paramref name="parameters"/> are the parameter values of the statement, which the
+    /// filters of the plan are estimated with (see
+    /// <see cref="CardinalityEstimator.EstimateFilterSelectivity"/>).</para>
     /// </summary>
     public static void AnnotatePlan(
         PhysicalPlanNode root,
@@ -113,6 +117,7 @@ internal static class CostEstimator
         TableDescriptor? table,
         StatisticsManager? stats,
         CamusDBOptions options,
+        Dictionary<string, ColumnValue>? parameters,
         bool traceEstimates = false)
     {
         // Pre-resolve the single-table row count; null for join plans (resolved per-node below).
@@ -120,7 +125,7 @@ internal static class CostEstimator
             ? stats?.GetRowCountEstimate(database, table)
             : null;
 
-        AnnotateNode(root, database, stats, singleTableRowCount, options, table, traceEstimates);
+        AnnotateNode(root, database, stats, singleTableRowCount, options, parameters, table, traceEstimates);
     }
 
     /// <summary>
@@ -169,6 +174,7 @@ internal static class CostEstimator
             database: database,
             stats: stats,
             options: options,
+            parameters: null, // a candidate leaf carries no filter yet
             primaryTable: table,
             resolvedTable: table);
 
@@ -222,6 +228,7 @@ internal static class CostEstimator
         StatisticsManager? stats,
         long? rowCountHint,
         CamusDBOptions options,
+        Dictionary<string, ColumnValue>? parameters,
         TableDescriptor? primaryTable = null,
         bool traceEstimates = false)
     {
@@ -230,14 +237,14 @@ internal static class CostEstimator
         long? effectiveRowCount = ResolveNodeRowCount(node, database, stats, rowCountHint);
 
         long inputCardinality = node.Input is not null
-            ? AnnotateNode(node.Input, database, stats, rowCountHint, options, primaryTable, traceEstimates)
+            ? AnnotateNode(node.Input, database, stats, rowCountHint, options, parameters, primaryTable, traceEstimates)
             : effectiveRowCount ?? DefaultTableRowCount;
 
         TableDescriptor? resolvedTable = ResolveNodeTable(node, primaryTable);
         // A join the join-order search estimated already carries the search's trace; the
         // annotation's own estimate of it is a second model and is not recorded over it.
         EstimateTrace? trace = traceEstimates && node.EstimateTrace is null ? new EstimateTrace() : null;
-        (long cardinality, PlanCost cost) = EstimateNodeCost(node, inputCardinality, effectiveRowCount, database, stats, options, primaryTable, resolvedTable, trace);
+        (long cardinality, PlanCost cost) = EstimateNodeCost(node, inputCardinality, effectiveRowCount, database, stats, options, parameters, primaryTable, resolvedTable, trace);
 
         node.EstimatedCardinality = cardinality;
         node.Cost = cost;
@@ -348,6 +355,7 @@ internal static class CostEstimator
         DatabaseDescriptor database,
         StatisticsManager? stats,
         CamusDBOptions options,
+        Dictionary<string, ColumnValue>? parameters,
         TableDescriptor? primaryTable = null,
         TableDescriptor? resolvedTable = null,
         EstimateTrace? trace = null)
@@ -429,7 +437,7 @@ internal static class CostEstimator
                 if (tsn.ExecutionFilter is not null && stats is not null && resolvedTable is not null)
                 {
                     double sel = CardinalityEstimator.EstimateFilterSelectivity(
-                        tsn.ExecutionFilter, database, resolvedTable, stats, trace);
+                        tsn.ExecutionFilter, parameters, database, resolvedTable, stats, trace);
                     outputCard = Math.Max(1L, (long)(rows * sel));
                     trace?.Complete(EstimateFormula.Product, rows, outputCard);
                 }
@@ -452,7 +460,7 @@ internal static class CostEstimator
                 double filterSel;
                 if (stats is not null && primaryTable is not null)
                 {
-                    filterSel = CardinalityEstimator.EstimateFilterSelectivity(filterNode.Predicate, database, primaryTable, stats, trace);
+                    filterSel = CardinalityEstimator.EstimateFilterSelectivity(filterNode.Predicate, parameters, database, primaryTable, stats, trace);
                 }
                 else
                 {
@@ -698,12 +706,12 @@ internal static class CostEstimator
                 // Without them, a semi join prices like a generic filter and an anti join keeps the
                 // rest.
                 long outerRows = SemiJoinOuterRows(semiJoin, inputCardinality);
-                double matchShare = SemiJoinMatchShare(semiJoin, database, stats) ?? FilterSelectivity;
+                double matchShare = SemiJoinMatchShare(semiJoin, parameters, database, stats) ?? FilterSelectivity;
                 double sel = semiJoin.Mode == SemiJoinMode.Semi ? matchShare : 1.0 - matchShare;
                 sel = TracedConstant(trace, EstimateRule.SemiJoin, sel);
                 long rows = Math.Max(1, (long)(outerRows * sel));
                 trace?.Complete(EstimateFormula.Product, outerRows, rows);
-                return (rows, SemiJoinCost(semiJoin, outerRows, rows, database, stats));
+                return (rows, SemiJoinCost(semiJoin, outerRows, rows, parameters, database, stats));
             }
 
             default:
@@ -727,6 +735,7 @@ internal static class CostEstimator
         SemiJoinNode node,
         bool unique,
         long innerRows,
+        Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
         StatisticsManager? stats)
     {
@@ -743,7 +752,7 @@ internal static class CostEstimator
 
         double rowsPerKey = unique ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
         double pass = node.Spec.InnerFilter is { } filter
-            ? CardinalityEstimator.EstimateFilterSelectivity(filter, database, node.InnerTable, stats)
+            ? CardinalityEstimator.EstimateFilterSelectivity(filter, parameters, database, node.InnerTable, stats)
             : 1.0;
 
         double read = pass >= 1.0 ? 1.0
@@ -778,7 +787,7 @@ internal static class CostEstimator
     /// rows counts by its own share, matched or not, where the distinct-count ratio gives every value the
     /// same weight. Otherwise it is the containment rule <c>min(1, ndv(inner) / ndv(outer))</c>.</para>
     /// </summary>
-    private static double? SemiJoinMatchShare(SemiJoinNode node, DatabaseDescriptor database, StatisticsManager? stats)
+    private static double? SemiJoinMatchShare(SemiJoinNode node, Dictionary<string, ColumnValue>? parameters, DatabaseDescriptor database, StatisticsManager? stats)
     {
         if (stats is null || node.Spec.Keys.Count != 1)
             return null;
@@ -796,7 +805,7 @@ internal static class CostEstimator
 
         if (node.Spec.InnerFilter is { } filter && innerRows > 0)
         {
-            innerKeep = CardinalityEstimator.EstimateFilterSelectivity(filter, database, node.InnerTable, stats);
+            innerKeep = CardinalityEstimator.EstimateFilterSelectivity(filter, parameters, database, node.InnerTable, stats);
             innerDistinct = ExpectedDistinctKeys(innerRows * innerKeep, innerNdv.Value, innerRows);
         }
 
@@ -821,6 +830,7 @@ internal static class CostEstimator
         SemiJoinNode node,
         long outerRows,
         long outputRows,
+        Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
         StatisticsManager? stats)
     {
@@ -831,7 +841,7 @@ internal static class CostEstimator
             bool unique = index.Type == IndexType.Unique;
             bool readsRow = SemiJoinExecutor.ProbeReadsRow(node);
             long rowsRead = readsRow
-                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, unique, innerRows, database, stats))
+                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, unique, innerRows, parameters, database, stats))
                 : 0;
 
             // NOT IN over a nullable inner column first reads the inner side for a NULL key.

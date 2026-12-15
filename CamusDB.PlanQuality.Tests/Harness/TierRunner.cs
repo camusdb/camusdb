@@ -63,8 +63,8 @@ internal static class TierRunner
         using CancellationTokenSource cts = new(timeout);
         try
         {
-            List<QueryResultRow> analyze = await engine.QueryAsync("EXPLAIN (ANALYZE) " + query.Sql, cts.Token).ConfigureAwait(false);
-            List<QueryResultRow> result = await engine.QueryAsync(query.Sql, cts.Token).ConfigureAwait(false);
+            List<QueryResultRow> analyze = await engine.QueryAsync("EXPLAIN (ANALYZE) " + query.Sql, cts.Token, query.Parameters).ConfigureAwait(false);
+            List<QueryResultRow> result = await engine.QueryAsync(query.Sql, cts.Token, query.Parameters).ConfigureAwait(false);
             long? statementRowsRead = await engine.StatementRowsReadAsync(query.Sql, cts.Token).ConfigureAwait(false);
             if (statementRowsRead is null)
                 return QueryMeasurement.Failed(query.Id, query.Tags, $"the slow query log has no entry for the query ({query.Source})");
@@ -108,7 +108,7 @@ internal static class TierRunner
             using CancellationTokenSource cts = new(settings.QueryTimeout * 4);
             try
             {
-                List<QueryResultRow> rows = await PlanQualityEngine.QueryAsync(reference, engine.DatabaseName, query.Sql, cts.Token)
+                List<QueryResultRow> rows = await PlanQualityEngine.QueryAsync(reference, engine.DatabaseName, query.Sql, cts.Token, query.Parameters)
                     .ConfigureAwait(false);
                 (string hash, long count) = PlanMeasures.ResultHash(rows);
 

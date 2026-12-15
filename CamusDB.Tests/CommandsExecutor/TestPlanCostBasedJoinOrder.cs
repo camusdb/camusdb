@@ -1057,11 +1057,11 @@ public sealed class TestPlanCostBasedJoinOrder : BaseTest
             Assert.IsNotNull(rangeLeaf, "Expected an IndexRangeScanNode for the orders leaf with CostBasedAccessPathEnabled=true");
 
             // AnnotatePlan fills EstimatedCardinality.
-            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning);
+            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning, parameters: null);
             long annotated = rangeLeaf!.EstimatedCardinality ?? 0L;
 
             // EstimatePhysicalNodeRows is the reference — it passes the table correctly.
-            long reference = new JoinQueryPlanner(planning).EstimatePhysicalNodeRows(rangeLeaf, database, executor.Statistics);
+            long reference = new JoinQueryPlanner(planning).EstimatePhysicalNodeRows(rangeLeaf, database, executor.Statistics, leafParameters: null);
 
             Assert.AreEqual(reference, annotated,
                 "AnnotatePlan leaf cardinality must equal EstimatePhysicalNodeRows for an IndexRangeScanNode join leaf.");
@@ -1091,7 +1091,7 @@ public sealed class TestPlanCostBasedJoinOrder : BaseTest
             IndexRangeScanNode? rangeLeaf = FindIndexRangeLeaf(plan.Root, "o");
             Assert.IsNotNull(rangeLeaf);
 
-            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning);
+            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning, parameters: null);
 
             Assert.AreNotEqual(1_000L, rangeLeaf!.EstimatedCardinality,
                 "Annotated leaf cardinality must not equal the 10% heuristic fallback when NDV stats are seeded.");
@@ -1209,7 +1209,7 @@ public sealed class TestPlanCostBasedJoinOrder : BaseTest
             Assert.IsNotNull(FindIndexRangeLeaf(plan.Root, "o"),
                 "Precondition: orders left leaf must be an IndexRangeScanNode (CostBasedAccessPathEnabled + selective status index).");
 
-            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning);
+            CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning, parameters: null);
 
             // The left key (o.id) is unique → unique-left-key formula → join cardinality = rightRows.
             long joinCard = plan.Root.EstimatedCardinality ?? 0L;

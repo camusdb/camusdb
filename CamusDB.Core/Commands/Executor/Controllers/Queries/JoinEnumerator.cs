@@ -1553,7 +1553,7 @@ internal static class JoinEnumerator
             }
         }
 
-        double selectivity = CardinalityEstimator.EstimateFilterSelectivity(filter, database, table, stats, trace);
+        double selectivity = CardinalityEstimator.EstimateFilterSelectivity(filter, leafParameters, database, table, stats, trace);
         long estimatedRows = Math.Max(1L, (long)(tableRows * selectivity));
         trace?.Complete(EstimateFormula.Product, tableRows, estimatedRows);
 
