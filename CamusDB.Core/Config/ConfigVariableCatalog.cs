@@ -60,14 +60,21 @@ public static class ConfigVariableCatalog
     internal const string RedactedValue = "********";
 
     /// <summary>
-    /// Settings whose value is key material and must never be printed. Membership is explicit rather
-    /// than inferred from the name: a heuristic on "key"/"secret"/"password" would both miss
-    /// (<c>node_secret</c> is caught, but a future <c>signing_material</c> would not be) and
-    /// over-match (<c>backup_mac_key_file</c> and the certificate settings are file <em>paths</em>,
-    /// which an operator needs to see to debug a misconfigured deployment).
+    /// Settings whose value must never be printed: the key material, and the name of the bootstrap
+    /// superuser. Membership is explicit rather than inferred from the name: a heuristic on
+    /// "key"/"secret"/"password" would both miss (<c>node_secret</c> is caught, but a future
+    /// <c>signing_material</c> would not be) and over-match (<c>backup_mac_key_file</c> and the
+    /// certificate settings are file <em>paths</em>, which an operator needs to see to debug a
+    /// misconfigured deployment).
+    ///
+    /// <para><c>bootstrap_superuser</c> is listed because <c>SHOW VARIABLES</c> admits MONITOR, and the
+    /// name is half of the one superuser credential every node with authentication has. The statements
+    /// that list accounts, <c>SHOW USERS</c> and <c>SHOW GRANTS FOR</c> another user, need a superuser,
+    /// and a superuser reads the name there.</para>
     /// </summary>
     internal static readonly HashSet<string> RedactedVariables = new(StringComparer.OrdinalIgnoreCase)
     {
+        "bootstrap_superuser",
         "bootstrap_superuser_password",
         "access_token_server_key",
         "node_secret",

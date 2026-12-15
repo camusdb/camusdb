@@ -116,11 +116,15 @@ The pattern can use any of the three string literal forms: `'ttl_%'`, `"ttl_%"`,
 
 **Secrets are masked.** Whether a node *has* a secret configured is an operational question. This
 means that the secret settings are listed, but their value renders as `********` when set and is empty
-when not. Three settings are masked.
+when not. Four settings are masked.
 
+- `bootstrap_superuser`
 - `bootstrap_superuser_password`
 - `access_token_server_key`
 - `node_secret`
+
+The bootstrap superuser's name is masked because `SHOW VARIABLES` is open to MONITOR, and the name is
+half of a superuser credential. A superuser reads it with `SHOW USERS`.
 
 Certificate and key-file settings, such as `https_certificate`, `raft_certificate` and
 `kahuna.backup_mac_key_file`, hold **paths** to key material. These paths are shown in full, because an

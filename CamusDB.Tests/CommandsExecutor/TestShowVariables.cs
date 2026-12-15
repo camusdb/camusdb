@@ -321,17 +321,20 @@ internal sealed class TestShowVariables : BaseTest
     // ── redaction ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The three settings that hold key material are listed — whether a node has a secret configured
-    /// is an operational question — but never with their value. The assertion sweeps the whole result
-    /// set rather than just the three rows, so a secret leaking through some other column fails too.
+    /// The three settings that hold key material, and the bootstrap superuser's name, are listed —
+    /// whether a node has a secret configured is an operational question — but never with their value.
+    /// The assertion sweeps the whole result set rather than just those rows, so a secret leaking
+    /// through some other column fails too.
     /// </summary>
     [Test]
     public async Task ShowVariables_MasksSecretsButStillListsThem()
     {
         const string secret = "correct-horse-battery-staple-and-then-some";
+        const string bootstrapName = "root_admin_name";
 
         (string db, DatabaseDescriptor _, CommandExecutor executor) = await CreateDatabase(Options with
         {
+            BootstrapSuperuser = bootstrapName,
             BootstrapSuperuserPassword = secret,
             AccessTokenServerKey = secret,
             NodeSecret = secret,
@@ -339,8 +342,11 @@ internal sealed class TestShowVariables : BaseTest
 
         List<QueryResultRow> rows = await QueryAsync(executor, db, "SHOW VARIABLES");
 
-        foreach (string name in new[] { "bootstrap_superuser_password", "access_token_server_key", "node_secret" })
+        foreach (string name in new[] { "bootstrap_superuser", "bootstrap_superuser_password", "access_token_server_key", "node_secret" })
             Assert.AreEqual("********", Cell(Single(rows, name), "value"), name);
+
+        foreach (QueryResultRow row in rows)
+            Assert.AreNotEqual(bootstrapName, Cell(row, "value"), $"{Cell(row, "variable")} leaked the bootstrap superuser's name");
 
         foreach (QueryResultRow row in rows)
             foreach (string column in new[] { "variable", "value", "type", "default", "source" })

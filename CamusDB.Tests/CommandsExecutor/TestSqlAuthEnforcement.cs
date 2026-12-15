@@ -586,6 +586,66 @@ internal sealed class TestSqlAuthEnforcement : BaseTest
     }
 
     /// <summary>
+    /// An account name longer than any account can have is refused before the login reads the catalog
+    /// or counts the attempt. The limiter keys on the name, so counting it would keep a copy of whatever
+    /// size the caller sent for as long as the limiter map stays below its ceiling.
+    ///
+    /// <para>The per-source ceiling here is 3. Ten oversized names leave it untouched, so the valid
+    /// login from the same source afterwards succeeds; had they been counted, it would be refused.</para>
+    /// </summary>
+    [Test]
+    public async Task AnOversizedAccountName_IsRefusedBeforeItIsCounted()
+    {
+        (_, CommandExecutor executor, Principal root) = await SetupWithSuperuser(
+            Options with { LoginMaxAttemptsPerSourcePerMinute = 3 });
+
+        await RunDdl(executor, "", "CREATE USER sized IDENTIFIED BY 'sized-pw-1234'", root);
+
+        string huge = new('a', 1_000_000);
+
+        for (int i = 0; i < 10; i++)
+        {
+            CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await executor.LoginAsync(huge + i, "wrong", source: "10.0.0.7"))!;
+
+            Assert.AreEqual(CamusDBErrorCodes.InvalidInput, refused.Code);
+            StringAssert.Contains(CamusDBConstants.MaxAccountNameLength.ToString(), refused.Message);
+            StringAssert.DoesNotContain("aaaa", refused.Message, "the refusal does not echo the name");
+        }
+
+        // A name at the ceiling is still an ordinary failed login.
+        CamusDBException atCeiling = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await executor.LoginAsync(new string('b', CamusDBConstants.MaxAccountNameLength), "wrong", source: "10.0.0.8"))!;
+        Assert.AreEqual(CamusDBErrorCodes.AuthenticationFailed, atCeiling.Code);
+
+        LoginResult ok = await executor.LoginAsync("sized", "sized-pw-1234", source: "10.0.0.7");
+        Assert.IsNotEmpty(ok.Token);
+    }
+
+    /// <summary>
+    /// No account can have a name the login refuses. <c>CREATE USER</c> holds the same ceiling even
+    /// when the identifier limit is turned off, and the identifier limit can only make it lower.
+    /// </summary>
+    [Test]
+    public async Task CreateUser_RefusesANameLongerThanALoginAccepts()
+    {
+        (_, CommandExecutor executor, Principal root) = await SetupWithSuperuser(
+            Options with { MaxIdentifierLength = 0 });
+
+        string tooLong = new('u', CamusDBConstants.MaxAccountNameLength + 1);
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(async () =>
+            await RunDdl(executor, "", $"CREATE USER {tooLong} IDENTIFIED BY 'long-pw-1234'", root))!;
+        Assert.AreEqual(CamusDBErrorCodes.SchemaLimitExceeded, refused.Code);
+
+        string longest = new('v', CamusDBConstants.MaxAccountNameLength);
+        await RunDdl(executor, "", $"CREATE USER {longest} IDENTIFIED BY 'long-pw-1234'", root);
+
+        LoginResult ok = await executor.LoginAsync(longest, "long-pw-1234", source: "10.0.0.6");
+        Assert.IsNotEmpty(ok.Token);
+    }
+
+    /// <summary>
     /// The per-source ceiling has to actually stop a flood, not merely avoid blaming bystanders for
     /// it. A limiter that never refuses the attacker would trade one failure for another.
     /// </summary>

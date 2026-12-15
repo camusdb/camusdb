@@ -290,6 +290,79 @@ public class TestDashboardEndpoints : BaseTest
     }
 
     /// <summary>
+    /// A branch names its parent only to a caller who may see the parent. A caller with a grant on the
+    /// branch alone gets no parent, as <c>SHOW DATABASES</c> does not list it and <c>SHOW ANCESTORS</c>
+    /// returns no row for it: the name of a database is often the most descriptive thing about it.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task DatabasesNamesAParentOnlyToACallerWhoCanSeeIt()
+    {
+        CommandExecutor executor = CreateCommandExecutor(Options);
+
+        string parentName = "db_" + System.Guid.NewGuid().ToString("n");
+        DatabaseDescriptor parent = await executor.CreateDatabase(new CreateDatabaseTicket(parentName, ifNotExists: false));
+        TrackDatabase(parentName, executor);
+
+        string childName = "db_" + System.Guid.NewGuid().ToString("n");
+        DatabaseDescriptor child = (await executor.ExecuteDDLSQL(new ExecuteSQLTicket(
+            txnState: null!, database: parentName, sql: $"CREATE DATABASE {childName} BRANCH FROM {parentName}", parameters: null))).Database!;
+        TrackDatabase(childName, executor);
+
+        static GrantRecord SelectOn(string user, string databaseId) => new()
+        {
+            User = user,
+            Scope = new GrantScope { Kind = GrantScopeKind.Database, DatabaseId = databaseId },
+            Privileges = Privilege.Select,
+        };
+
+        CamusDBOptions guarded = Options with { AuthenticationEnabled = true };
+
+        async Task<DashboardDatabasesResponse> ListAs(Principal? principal, CamusDBOptions options)
+        {
+            DashboardController controller = CreateController(executor, options);
+            if (principal is not null)
+                controller.HttpContext.Items["camus.principal"] = principal;
+            return Payload<DashboardDatabasesResponse>(await controller.GetDatabases());
+        }
+
+        Principal childOnly = new("appx", isSuperuser: false, grants: [SelectOn("appx", child.Id)]);
+        DashboardDatabasesResponse narrow = await ListAs(childOnly, guarded);
+
+        Assert.IsNull(narrow.Databases.Find(d => d.Name == parentName), "the parent is not listed");
+        DashboardDatabaseRow? narrowChild = narrow.Databases.Find(d => d.Name == childName);
+        Assert.IsNotNull(narrowChild);
+        Assert.IsNull(narrowChild!.BranchedFrom, "nor named as the branch's parent");
+
+        Principal both = new("appy", isSuperuser: false, grants: [SelectOn("appy", child.Id), SelectOn("appy", parent.Id)]);
+        Assert.AreEqual(parentName, (await ListAs(both, guarded)).Databases.Find(d => d.Name == childName)!.BranchedFrom);
+
+        // With authentication off there is no principal, and the list is served to loopback only.
+        Assert.AreEqual(parentName, (await ListAs(null, Options)).Databases.Find(d => d.Name == childName)!.BranchedFrom);
+    }
+
+    /// <summary>
+    /// The slow-query, statement and activity views cut SQL text to a fixed length. A cut between the
+    /// two halves of a surrogate pair would put half a character in the JSON, which the page shows as
+    /// U+FFFD, so the cut keeps one character less there.
+    /// </summary>
+    [Test]
+    public void CutTextNeverSplitsASurrogatePair()
+    {
+        string acrossTheCut = new string('a', 299) + "\U0001F600" + "b";
+        string cut = DashboardController.CutText(acrossTheCut, 300);
+
+        Assert.AreEqual(299, cut.Length);
+        Assert.IsFalse(cut.Any(char.IsSurrogate), cut);
+
+        string beforeTheCut = new string('a', 298) + "\U0001F600" + "b";
+        Assert.AreEqual(300, DashboardController.CutText(beforeTheCut, 300).Length, "a whole pair before the cut is kept");
+
+        Assert.AreEqual(300, DashboardController.CutText(new string('a', 400), 300).Length);
+        Assert.AreEqual("short", DashboardController.CutText("short", 300));
+    }
+
+    /// <summary>
     /// The drill-down is the one endpoint that opens a descriptor. It is called on an explicit
     /// selection, never on the timer — this test pins what it returns, and the test above pins that
     /// the timer-driven listing does not do the same thing.

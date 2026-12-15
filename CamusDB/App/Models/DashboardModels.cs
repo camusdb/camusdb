@@ -35,15 +35,20 @@ public sealed class DashboardSummaryResponse
     public string Status { get; set; } = "ok";
 
     // ── Identity ────────────────────────────────────────────────────────────
-    public string LocalEndpoint { get; set; } = "";
+    //
+    // The fields that describe the node itself are null for a caller that is not a superuser and holds
+    // no MONITOR (CanReadPrivileged false). The readiness bits, the caller's own identity and the page's
+    // settings are set for every caller.
 
-    public string LocalRole { get; set; } = "";
+    public string? LocalEndpoint { get; set; }
+
+    public string? LocalRole { get; set; }
 
     public bool Initialized { get; set; }
 
     public bool Ready { get; set; }
 
-    public int HostedPartitions { get; set; }
+    public int? HostedPartitions { get; set; }
 
     /// <summary>
     /// True while this node leads a partition with an open backfill-refusal episode or a failing
@@ -52,30 +57,30 @@ public sealed class DashboardSummaryResponse
     /// </summary>
     public bool CommitStalled { get; set; }
 
-    public bool ClusterMode { get; set; }
+    public bool? ClusterMode { get; set; }
 
     public bool AuthenticationEnabled { get; set; }
 
     /// <summary>The signed-in user the top bar names, or null with authentication off.</summary>
     public string? SignedInAs { get; set; }
 
-    public string DataDirectory { get; set; } = "";
+    public string? DataDirectory { get; set; }
 
-    public string Version { get; set; } = "";
+    public string? Version { get; set; }
 
-    public long UptimeSeconds { get; set; }
+    public long? UptimeSeconds { get; set; }
 
     // ── Load ────────────────────────────────────────────────────────────────
 
     /// <summary>Foreground data requests executing right now, from <c>ForegroundRequestGauge</c>.</summary>
-    public int InFlightRequests { get; set; }
+    public int? InFlightRequests { get; set; }
 
     /// <summary>Explicit HTTP transactions currently open on this node.</summary>
-    public int ActiveTransactions { get; set; }
+    public int? ActiveTransactions { get; set; }
 
-    public int PreparedStatements { get; set; }
+    public int? PreparedStatements { get; set; }
 
-    public long PreparedStatementBytes { get; set; }
+    public long? PreparedStatementBytes { get; set; }
 
     /// <summary>
     /// The poll interval the page should use for this panel, from
@@ -85,9 +90,10 @@ public sealed class DashboardSummaryResponse
     public int RefreshSeconds { get; set; }
 
     /// <summary>
-    /// True when the caller is a superuser or holds MONITOR, or when authentication is off. The two
-    /// privileged panels, metrics and slow queries, answer such a caller. The page can use it to skip
-    /// requesting them rather than provoking a 403 it already knows is coming.
+    /// True when the caller is a superuser or holds MONITOR, or when authentication is off. The node's
+    /// own fields of this summary are set only then, and the slow-query and node-resource panels answer
+    /// only such a caller. The page can use it to skip requesting them rather than provoking a 403 it
+    /// already knows is coming.
     /// </summary>
     public bool CanReadPrivileged { get; set; }
 }

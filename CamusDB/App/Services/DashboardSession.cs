@@ -50,6 +50,9 @@ public static class DashboardSession
     /// </summary>
     public static readonly IReadOnlyList<string> ActionRoutes = [CancelQueryRoute, KillTransactionRoute];
 
+    /// <summary>The sign-in endpoint. It exchanges a user and password for the session cookie.</summary>
+    public const string SignInRoute = "/v1/dashboard/login";
+
     /// <summary>
     /// Whether <paramref name="path"/> is one of <see cref="ActionRoutes"/>. It matches as the
     /// router does: case-insensitive, with or without one trailing slash. A narrower match would let
@@ -57,17 +60,33 @@ public static class DashboardSession
     /// </summary>
     public static bool IsDashboardActionRoute(string path)
     {
-        ReadOnlySpan<char> trimmed = path.AsSpan();
-        if (trimmed.Length > 1 && trimmed[^1] == '/')
-            trimmed = trimmed[..^1];
-
         foreach (string route in ActionRoutes)
         {
-            if (trimmed.Equals(route, StringComparison.OrdinalIgnoreCase))
+            if (MatchesRoute(path, route))
                 return true;
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is <see cref="SignInRoute"/>, matched as
+    /// <see cref="IsDashboardActionRoute"/> matches.
+    ///
+    /// <para>The sign-in route is held to <see cref="RefuseForgedAction"/> as well. It needs no cookie,
+    /// but it sets one: a form on another site could otherwise sign the operator's browser in to an
+    /// account that site controls, and the operator would then act under that account's name.</para>
+    /// </summary>
+    public static bool IsDashboardSignInRoute(string path) => MatchesRoute(path, SignInRoute);
+
+    /// <summary>Case-insensitive equality with <paramref name="route"/>, ignoring one trailing slash.</summary>
+    private static bool MatchesRoute(string path, string route)
+    {
+        ReadOnlySpan<char> trimmed = path.AsSpan();
+        if (trimmed.Length > 1 && trimmed[^1] == '/')
+            trimmed = trimmed[..^1];
+
+        return trimmed.Equals(route, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Why <see cref="RefuseForgedAction"/> refused a request: the status and a short message.</summary>
@@ -93,10 +112,8 @@ public static class DashboardSession
     /// rule to every dashboard route; it is repeated here so this check stands on its own.</item>
     /// </list>
     ///
-    /// <para>The origin is compared by host and port, not by scheme. Behind a proxy that ends TLS the
-    /// request arrives over plain HTTP while the browser's origin is <c>https://</c>; the host and
-    /// port still match when the proxy passes the <c>Host</c> header through. A page that shares this
-    /// host and port is served by this node.</para>
+    /// <para>The origin is compared by host and port; see <see cref="ForgedRequestGuard.OriginMatchesHost"/>.
+    /// <c>Sec-Fetch-Site</c> is compared exactly, since browsers send its values in lower case.</para>
     ///
     /// <para>It applies with or without a cookie or a bearer token. A script that ends a transaction
     /// runs <c>KILL TRANSACTION</c> over the SQL endpoints.</para>
@@ -106,17 +123,17 @@ public static class DashboardSession
         if (!HttpMethods.IsPost(request.Method))
             return new ActionRefusal(StatusCodes.Status405MethodNotAllowed, "This route accepts POST only");
 
-        if (!IsJsonContentType(request.ContentType))
+        if (!ForgedRequestGuard.IsJsonContentType(request.ContentType))
             return new ActionRefusal(StatusCodes.Status415UnsupportedMediaType, "This route accepts application/json only");
 
         string secFetchSite = request.Headers["Sec-Fetch-Site"].ToString();
-        if (secFetchSite.Length > 0 && !string.Equals(secFetchSite, "same-origin", StringComparison.OrdinalIgnoreCase))
+        if (secFetchSite.Length > 0 && !string.Equals(secFetchSite, "same-origin", StringComparison.Ordinal))
             return new ActionRefusal(StatusCodes.Status403Forbidden, ForeignOriginMessage);
 
         string origin = request.Headers.Origin.ToString();
         if (origin.Length > 0)
         {
-            if (!OriginMatchesHost(origin, request.Host))
+            if (!ForgedRequestGuard.OriginMatchesHost(origin, request.Host))
                 return new ActionRefusal(StatusCodes.Status403Forbidden, ForeignOriginMessage);
         }
         else if (secFetchSite.Length == 0)
@@ -124,7 +141,7 @@ public static class DashboardSession
             return new ActionRefusal(StatusCodes.Status403Forbidden, ForeignOriginMessage);
         }
 
-        if (!authenticationEnabled && !IsLoopbackHost(request.Host))
+        if (!authenticationEnabled && !ForgedRequestGuard.IsLoopbackHost(request.Host))
             return new ActionRefusal(StatusCodes.Status403Forbidden, HostRefusalMessage);
 
         return null;
@@ -132,52 +149,6 @@ public static class DashboardSession
 
     /// <summary>The message of a same-origin refusal. It names no configuration value.</summary>
     private const string ForeignOriginMessage = "This route accepts requests from the dashboard's own page only";
-
-    private static bool IsJsonContentType(string? contentType)
-    {
-        if (string.IsNullOrEmpty(contentType) ||
-            !Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out Microsoft.Net.Http.Headers.MediaTypeHeaderValue? parsed))
-            return false;
-
-        return parsed.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// True when <paramref name="origin"/> names the host and port of <paramref name="host"/>. A
-    /// <c>Host</c> header with no port carries the default port of the scheme the browser used, which
-    /// is the origin's scheme. <c>Origin: null</c>, sent by a sandboxed frame or a local file, never
-    /// matches.
-    /// </summary>
-    private static bool OriginMatchesHost(string origin, HostString host)
-    {
-        if (!host.HasValue ||
-            !Uri.TryCreate(origin, UriKind.Absolute, out Uri? parsed) ||
-            (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) ||
-            parsed.AbsolutePath != "/" || parsed.Query.Length > 0)
-            return false;
-
-        if (!string.Equals(parsed.Host, host.Host, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        int requestPort = host.Port ?? (parsed.Scheme == Uri.UriSchemeHttps ? 443 : 80);
-        return parsed.Port == requestPort;
-    }
-
-    /// <summary>True when the <c>Host</c> header names <c>localhost</c> or a loopback address, on any port.</summary>
-    private static bool IsLoopbackHost(HostString host)
-    {
-        if (!host.HasValue)
-            return false;
-
-        string name = host.Host;
-        if (string.Equals(name, "localhost", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (name.Length > 2 && name[0] == '[' && name[^1] == ']')
-            name = name[1..^1];
-
-        return IPAddress.TryParse(name, out IPAddress? address) && IPAddress.IsLoopback(address);
-    }
 
     /// <summary>
     /// Name of the browser session cookie. It carries the same opaque token <c>/login</c> issues.
@@ -264,7 +235,7 @@ public static class DashboardSession
         if (remote is null || !IPAddress.IsLoopback(remote))
             return NetworkRefusalMessage;
 
-        return IsLoopbackHost(host) ? null : HostRefusalMessage;
+        return ForgedRequestGuard.IsLoopbackHost(host) ? null : HostRefusalMessage;
     }
 
     /// <summary><see cref="RefusalFor(CamusDBOptions, IPAddress?, HostString)"/> for the request in <paramref name="context"/>.</summary>
@@ -290,7 +261,7 @@ public static class DashboardSession
     /// </summary>
     public static bool IsAnonymousDashboardRoute(string path) =>
         string.Equals(path, SignInPage, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(path, "/v1/dashboard/login", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(path, SignInRoute, StringComparison.OrdinalIgnoreCase)
         || string.Equals(path, "/v1/dashboard/logout", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>

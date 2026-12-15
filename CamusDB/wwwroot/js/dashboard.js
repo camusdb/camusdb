@@ -1201,15 +1201,18 @@
     if (body.localRole) head.appendChild(element('span', 'pill', body.localRole));
     head.appendChild(statusOf(body));
 
+    // An account that is not a superuser and holds no MONITOR gets the node's own fields as null:
+    // those are left out of the band rather than shown as "off" or zero.
     var meta = document.getElementById('band-meta');
     meta.innerHTML = '';
     [
-      ['Cluster mode', body.clusterMode ? 'on' : 'off'],
+      ['Cluster mode', body.clusterMode == null ? null : (body.clusterMode ? 'on' : 'off')],
       ['Authentication', body.authenticationEnabled ? 'on' : 'off'],
-      ['Version', body.version || 'unknown'],
-      ['Uptime', uptime(body.uptimeSeconds || 0)],
-      ['Data directory', body.dataDirectory || 'unset'],
+      ['Version', body.canReadPrivileged ? (body.version || 'unknown') : null],
+      ['Uptime', body.uptimeSeconds == null ? null : uptime(body.uptimeSeconds)],
+      ['Data directory', body.canReadPrivileged ? (body.dataDirectory || 'unset') : null],
     ].forEach(function (pair) {
+      if (pair[1] === null) return;
       var item = element('span');
       item.appendChild(document.createTextNode(pair[0] + ' '));
       item.appendChild(element('b', null, pair[1]));
@@ -1218,6 +1221,7 @@
 
     var strip = document.getElementById('band-strip');
     strip.innerHTML = '';
+    if (!body.canReadPrivileged) return;
     [
       ['In-flight requests', number(body.inFlightRequests), 'Foreground data requests now executing'],
       ['Open transactions', number(body.activeTransactions), 'Explicit sessions on this node'],
@@ -1237,7 +1241,8 @@
     var note = document.getElementById('tile-cluster-note');
     value.innerHTML = '';
     value.appendChild(statusOf(body));
-    note.textContent = body.clusterMode
+    if (body.clusterMode == null) note.textContent = '';
+    else note.textContent = body.clusterMode
       ? (body.localRole || 'Member') + ' · ' + number(body.hostedPartitions) + ' hosted partitions'
       : 'Single node';
   }

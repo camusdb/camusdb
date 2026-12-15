@@ -24,8 +24,10 @@ namespace CamusDB.App.Controllers;
 /// valid bearer token (this route is deliberately not on its anonymous list beside <c>/ping</c> and
 /// <c>/health</c>: the answer names filesystem paths and capacity). The caller must then be a
 /// superuser or hold MONITOR on <c>*.*</c>; anyone else gets <c>403</c> with
-/// <see cref="CamusDBErrorCodes.InsufficientPrivilege"/>. With authentication off, anyone may read it,
-/// as with the dashboard.</para>
+/// <see cref="CamusDBErrorCodes.InsufficientPrivilege"/>. With authentication off, any client that reaches
+/// the port may read it, as it may run any statement. A caller on this machine must address the node as
+/// localhost or a loopback address, so a DNS-rebinding page in a local browser cannot read it (see
+/// <see cref="ForgedRequestGuard"/>).</para>
 ///
 /// <para>The route does not start with <c>/execute</c>, so a monitor's poll is not counted as
 /// foreground load (see <see cref="ForegroundRequestGaugeMiddleware"/>).</para>

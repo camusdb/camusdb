@@ -18,7 +18,7 @@ namespace CamusDB.App.Middleware;
 /// <summary>
 /// Transport-wide authentication and coarse authorization for every HTTP route, so authentication is a
 /// single boundary rather than a per-controller opt-in. When <see cref="CamusDBOptions.AuthenticationEnabled"/>
-/// is off it is a pass-through.
+/// is off it applies only the request-forgery rules described below and the dashboard's loopback rule.
 ///
 /// <para>When on, it rejects any request to a data / DDL / transaction route that lacks a valid bearer
 /// token (401), closing the legacy-JSON-API bypass where <c>/query</c>, <c>/insert</c>,
@@ -29,6 +29,11 @@ namespace CamusDB.App.Middleware;
 /// <see cref="AsyncLocal{T}"/> value flows down through the endpoint into the executor. The SQL routes
 /// (<c>/execute-sql-*</c>) additionally run their own statement-level gate, which overwrites the ambient
 /// with the exact per-statement privilege.</para>
+///
+/// <para>Before the authentication switch, every route except the node-to-node gRPC services passes
+/// <see cref="ForgedRequestGuard"/>: a request body must be JSON, and with authentication off a request
+/// another site's page sent through a browser is refused. Without it, a form on any web page could run
+/// SQL on a node that has authentication off.</para>
 ///
 /// <para>Node-to-node cluster forwarding (<c>/internal/*</c>) is authenticated by a shared
 /// <see cref="CamusDBOptions.NodeSecret"/> header, not a public user token; with auth on and no node
@@ -116,10 +121,11 @@ public sealed class AuthenticationMiddleware
         }
 
         // Before the authentication switch and before any credential is read: the dashboard's action
-        // routes accept the session cookie, which a browser sends by itself, so a request another
-        // site's page could have sent is refused here whether or not authentication is on. With the
-        // dashboard off the routes do not exist, and the controller answers 404.
-        if (options.DashboardEnabled && DashboardSession.IsDashboardActionRoute(path))
+        // routes accept the session cookie, which a browser sends by itself, and the sign-in route sets
+        // it, so a request another site's page could have sent is refused here whether or not
+        // authentication is on. With the dashboard off the routes do not exist, and the controller
+        // answers 404.
+        if (options.DashboardEnabled && (DashboardSession.IsDashboardActionRoute(path) || DashboardSession.IsDashboardSignInRoute(path)))
         {
             DashboardSession.ActionRefusal? refusal = DashboardSession.RefuseForgedAction(context.Request, options.AuthenticationEnabled);
             if (refusal is { } refused)
@@ -148,6 +154,16 @@ public sealed class AuthenticationMiddleware
                 await WriteErrorAsync(context, CamusDBErrorCodes.InsufficientPrivilege, notServed).ConfigureAwait(false);
                 return;
             }
+        }
+
+        // Every other route: a body must be JSON, and with authentication off a request another site's
+        // page sent, or a DNS-rebinding page's read, is refused. The dashboard's routes passed stricter
+        // rules above. See ForgedRequestGuard.
+        DashboardSession.ActionRefusal? forged = ForgedRequestGuard.Refuse(context, options.AuthenticationEnabled);
+        if (forged is { } refusedRequest)
+        {
+            await WriteRefusalAsync(context, refusedRequest).ConfigureAwait(false);
+            return;
         }
 
         if (!options.AuthenticationEnabled)
@@ -315,9 +331,10 @@ public sealed class AuthenticationMiddleware
     }
 
     /// <summary>
-    /// Answers a refused dashboard action. The status is the guard's (405, 415 or 403); the code is
-    /// the house code of a refused privilege for 403 and of invalid input otherwise, so the page's
-    /// error path reads it like any other failure.
+    /// Answers a request refused by <see cref="DashboardSession.RefuseForgedAction"/> or
+    /// <see cref="ForgedRequestGuard"/>. The status is the guard's (405, 415 or 403); the code is the
+    /// house code of a refused privilege for 403 and of invalid input otherwise, so a client reads it
+    /// like any other failure.
     /// </summary>
     private static async Task WriteRefusalAsync(HttpContext context, DashboardSession.ActionRefusal refusal)
     {

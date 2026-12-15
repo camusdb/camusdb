@@ -732,6 +732,11 @@ if (!app.Environment.IsDevelopment())
 
 if (!config.IsClusterMode && !string.IsNullOrEmpty(config.HttpsCertificate))
     app.UseHttpsRedirection();
+
+// Before the static files, so the dashboard's script and stylesheet carry nosniff as well. It sets the
+// page policy (CSP and framing) on the dashboard's pages and no-store on every dashboard route.
+app.UseMiddleware<CamusDB.App.Middleware.SecurityHeadersMiddleware>();
+
 app.UseStaticFiles();
 
 // Track in-flight data requests so auto-analyze can back off when the node is busy with foreground
@@ -744,7 +749,7 @@ app.UseMiddleware<CamusDB.App.Middleware.ClientActivityMiddleware>();
 
 // Transport-wide authentication: rejects unauthenticated requests to every data/DDL/transaction route
 // (not just /execute-sql-*) when auth is enabled, and publishes the principal for per-table enforcement.
-app.UseMiddleware<CamusDB.App.Middleware.SecurityHeadersMiddleware>();
+// Before that, it refuses requests another site's page sent through a browser (ForgedRequestGuard).
 app.UseMiddleware<CamusDB.App.Middleware.AuthenticationMiddleware>();
 
 app.MapControllers();

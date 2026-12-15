@@ -132,6 +132,7 @@ public class TestDashboardActionGuard
     [TestCase("null")]
     [TestCase("file://")]
     [TestCase("https://db.example.test/path")]
+    [TestCase("https://attacker.example@db.example.test")]
     public void AForeignOrOpaqueOrigin_IsRefused(string origin)
     {
         Assert.AreEqual(403, Refused(SameOrigin(origin: origin)));
@@ -149,6 +150,7 @@ public class TestDashboardActionGuard
     [TestCase("cross-site")]
     [TestCase("same-site")]
     [TestCase("none")]
+    [TestCase("SAME-ORIGIN")]
     public void FetchMetadataOtherThanSameOrigin_IsRefused(string site)
     {
         DefaultHttpContext withOrigin = SameOrigin();
@@ -306,18 +308,24 @@ public class TestDashboardActionGuard
         StringAssert.Contains("authentication_enabled", BodyOf(remote));
     }
 
-    /// <summary>Routes outside the dashboard keep their own rules; the host check is the dashboard's.</summary>
+    /// <summary>
+    /// Outside the dashboard, <see cref="ForgedRequestGuard"/> holds a rebinding host name to its own
+    /// rule, which leaves the liveness routes open. With the dashboard off, its routes do not exist: a
+    /// request addressed to localhost passes on and the page or endpoint answers 404, as it always has.
+    /// </summary>
     [Test]
-    public async Task Middleware_HostCheckIsLimitedToTheDashboard()
+    public async Task Middleware_LivenessStaysOpen_AndADisabledDashboardPassesOn()
     {
         CamusDBOptions off = CamusDBOptions.Default with { AuthenticationEnabled = false, DashboardEnabled = true };
         (bool reached, _) = await ThroughMiddlewareAsync(Get("/ping", "attacker.example:8081"), off);
         Assert.IsTrue(reached);
 
-        // With the dashboard off, its routes do not exist: the request passes on and the page or
-        // endpoint answers 404, as it always has.
         CamusDBOptions dashboardOff = off with { DashboardEnabled = false };
-        (reached, _) = await ThroughMiddlewareAsync(Get("/v1/dashboard/config", "attacker.example:8081"), dashboardOff);
+        (reached, _) = await ThroughMiddlewareAsync(Get("/v1/dashboard/config", "localhost:8081"), dashboardOff);
         Assert.IsTrue(reached);
+
+        DefaultHttpContext rebound = Get("/v1/dashboard/config", "attacker.example:8081");
+        Assert.AreEqual((false, 403), await ThroughMiddlewareAsync(rebound, dashboardOff));
+        StringAssert.Contains(ForgedRequestGuard.LoopbackHostMessage, BodyOf(rebound));
     }
 }
