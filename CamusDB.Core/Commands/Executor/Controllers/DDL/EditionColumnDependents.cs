@@ -106,6 +106,7 @@ internal sealed record ColumnDependent(ColumnDependentKind Kind, string Name, Co
 internal static class EditionColumnDependents
 {
     /// <summary>The rule for each kind of dependent. A new kind without a rule fails to compile.</summary>
+#pragma warning disable CS8524 // A named member without an arm must stay a compile error, so the unnamed values are left out.
     internal static ColumnDependentRule RuleOf(ColumnDependentKind kind) => kind switch
     {
         ColumnDependentKind.PrimaryKey => ColumnDependentRule.Refuse,
@@ -120,6 +121,7 @@ internal static class EditionColumnDependents
         ColumnDependentKind.RowTtl => ColumnDependentRule.Refuse,
         ColumnDependentKind.ColumnExpression => ColumnDependentRule.Refuse,
     };
+#pragma warning restore CS8524
 
     /// <summary>
     /// The dependents of <paramref name="column"/> of <paramref name="table"/> for a type change to

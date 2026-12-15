@@ -196,7 +196,7 @@ public sealed class TestClusterLostSchemaCheckpoint
 
         int gapsClosed = await CheckpointOnTheNextLeaderAndReopenAsync(setup, setup.Leader, setup.Next, setup.Reader, "ALTER TABLE base ADD COLUMN extra string");
 
-        TableColumnSchema year = setup.Reader.Database!.Schema.Tables["base"].Columns.Single(c => c.Name == "year");
+        TableColumnSchema year = setup.Reader.Database!.Schema.Tables["base"].Columns!.Single(c => c.Name == "year");
         Assert.AreEqual(SchemaElementState.Public, year.State, "the column is public in the checkpoint");
 
         List<Dictionary<string, ColumnValue>> rows = await QueryAsync(setup.Reader, setup.Db, "SELECT id, year FROM base WHERE id = 1");

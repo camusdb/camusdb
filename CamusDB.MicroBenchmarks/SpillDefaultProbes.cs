@@ -168,7 +168,7 @@ internal static class SpillDefaultProbes
                 engines[armName] = new Engine(armName, executor, db);
 
                 // Statistics are cached per engine, so each engine collects its own.
-                foreach (string table in new[] { needBig ? "big" : null, needMid ? "mid" : null, needWide ? "wide" : null })
+                foreach (string? table in new string?[] { needBig ? "big" : null, needMid ? "mid" : null, needWide ? "wide" : null })
                 {
                     if (table is not null)
                         await RunAsync(engines[armName], "ANALYZE " + table);

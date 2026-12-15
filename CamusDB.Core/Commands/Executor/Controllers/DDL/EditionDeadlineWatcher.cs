@@ -139,7 +139,9 @@ internal sealed class EditionDeadlineWatcher : IAsyncDisposable
                     continue;
 
                 refused++;
-                logger.LogInformation(
+
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(
                     "The deadline of edition {Edition} of database {Database} passed; edition {Previous} and requests with no edition now get CADB0858",
                     record.Name, database.Name, database.SharedSchema.Editions?.Previous?.Name);
 

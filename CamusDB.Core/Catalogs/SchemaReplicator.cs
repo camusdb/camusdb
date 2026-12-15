@@ -366,15 +366,22 @@ public sealed class SchemaReplicator
             Editions.EditionRecord? old = before?.Find(record.Number);
 
             if (old is null || old.State != record.State)
-                Log.LogEditionStateChanged(logger, database.Name, record.Name, record.State.ToString());
+            {
+                string state = record.State.ToString();
+                Log.LogEditionStateChanged(logger, database.Name, record.Name, state);
+            }
 
             if (old is not null && old.Deadline != record.Deadline)
-                Log.LogEditionDeadlineChanged(
-                    logger, database.Name, record.Name, record.Deadline.IsNull() ? "none" : IsoFromUnixMs(record.Deadline.L));
+            {
+                string deadline = record.Deadline.IsNull() ? "none" : IsoFromUnixMs(record.Deadline.L);
+                Log.LogEditionDeadlineChanged(logger, database.Name, record.Name, deadline);
+            }
 
             if (record.RefusesPrevious && old is not { RefusesPrevious: true })
-                Log.LogEditionStateChanged(
-                    logger, database.Name, (after.Previous ?? after.Current).Name, $"closed to requests by the deadline of edition {record.Name}");
+            {
+                string closed = $"closed to requests by the deadline of edition {record.Name}";
+                Log.LogEditionStateChanged(logger, database.Name, (after.Previous ?? after.Current).Name, closed);
+            }
         }
     }
 

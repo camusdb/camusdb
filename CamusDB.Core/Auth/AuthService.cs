@@ -834,7 +834,7 @@ public sealed class AuthService
     /// </summary>
     private async Task<bool> TryEnterKdfAsync()
     {
-        if (kdfConcurrency.Wait(0))
+        if (await kdfConcurrency.WaitAsync(0).ConfigureAwait(false))
             return true;
 
         if (Interlocked.Increment(ref kdfWaiters) > maxKdfWaiters)

@@ -887,7 +887,7 @@ public sealed class TestClusterTransactionalDdl
             return Task.CompletedTask;
         });
 
-        string tableId = leader.Database!.Schema.Tables["base"].Id;
+        string tableId = leader.Database!.Schema.Tables["base"].Id!;
         string storageId = leader.Database!.Schema.Tables["base"].EffectiveStorageId;
         string indexSpace;
 

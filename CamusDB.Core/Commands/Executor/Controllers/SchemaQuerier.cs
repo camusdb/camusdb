@@ -2327,15 +2327,15 @@ internal sealed class SchemaQuerier
 
         foreach (TableSchema table in schema.Tables.Values)
         {
-            relations[table.Id] = ("table", table.Name);
-            tablesById[table.Id] = table;
+            relations[table.Id!] = ("table", table.Name ?? "");
+            tablesById[table.Id!] = table;
         }
 
         foreach (ViewSchema view in schema.Views.Values)
-            relations[view.Id] = ("view", view.Name);
+            relations[view.Id!] = ("view", view.Name ?? "");
 
         foreach (SequenceSchema sequence in schema.Sequences.Values)
-            relations[sequence.Id] = ("sequence", sequence.Name);
+            relations[sequence.Id!] = ("sequence", sequence.Name ?? "");
 
         foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedRelation renamed in migration.RenamedRelations)
         {
@@ -2464,7 +2464,7 @@ internal sealed class SchemaQuerier
     private static string TableDisplayName(TableSchema table, CamusDB.Core.Catalogs.Editions.EditionMigration migration)
     {
         if (!CamusDB.Core.Catalogs.Editions.EditionNames.IsRetiredName(table.Name))
-            return table.Name;
+            return table.Name ?? "";
 
         foreach (CamusDB.Core.Catalogs.Editions.EditionRenamedRelation renamed in migration.RenamedRelations)
         {
@@ -2472,7 +2472,7 @@ internal sealed class SchemaQuerier
                 return renamed.PreviousName;
         }
 
-        return table.Name;
+        return table.Name ?? "";
     }
 
     private static QueryResultRow EditionChangeRow(string kind, string objectName, string name, string? previousName, string? detail, string onRollback)
