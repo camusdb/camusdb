@@ -1198,35 +1198,44 @@ internal sealed class EditionLifecycleService
 
         EditionRecord record = Require(database, name);
 
-        switch (record.State)
+        while (true)
         {
-            case EditionState.Active:
-                bool force = string.Equals(ast.yytext, "force", StringComparison.Ordinal);
-                if (!force)
-                    await RequireNoRecentPreviousUseAsync(database, record, ticket.CancellationToken).ConfigureAwait(false);
+            switch (record.State)
+            {
+                case EditionState.Active:
+                    bool force = string.Equals(ast.yytext, "force", StringComparison.Ordinal);
+                    if (!force)
+                        await RequireNoRecentPreviousUseAsync(database, record, ticket.CancellationToken).ConfigureAwait(false);
 
-                await StepAsync(database, "complete:start", new SchemaEditionStatePayload
-                {
-                    Number = record.Number,
-                    ExpectedState = EditionState.Active,
-                    State = EditionState.Completing,
-                    ParentState = EditionState.Retired,
-                }).ConfigureAwait(false);
+                    if (!await TryStartAsync(database, name, "complete:start", new SchemaEditionStatePayload
+                    {
+                        Number = record.Number,
+                        ExpectedState = EditionState.Active,
+                        State = EditionState.Completing,
+                        ParentState = EditionState.Retired,
+                    }).ConfigureAwait(false))
+                    {
+                        record = Require(database, name);
+                        continue;
+                    }
 
-                if (!force)
-                    await RequireNoUseBeforeCloseAsync(database, record).ConfigureAwait(false);
-                break;
+                    if (!force)
+                        await RequireNoUseBeforeCloseAsync(database, record).ConfigureAwait(false);
+                    break;
 
-            case EditionState.Completing:
-                break;
+                case EditionState.Completing:
+                    break;
 
-            case EditionState.Current when record.ParentNumber is not null:
-                return;
+                case EditionState.Current when record.ParentNumber is not null:
+                    return;
 
-            default:
-                throw new CamusDBException(
-                    CamusDBErrorCodes.EditionMigrationActive,
-                    $"Edition '{record.Name}' is {record.State}; only an active edition can be completed");
+                default:
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.EditionMigrationActive,
+                        $"Edition '{record.Name}' is {record.State}; only an active edition can be completed");
+            }
+
+            break;
         }
 
         await RunRecordingErrorAsync(database, record.Number, EditionState.Completing, async () =>
@@ -1238,16 +1247,20 @@ internal sealed class EditionLifecycleService
             await DropRetiredRelationsAsync(database).ConfigureAwait(false);
 
             // Before the expressions go: the pairs of a type change are found by the UP expressions.
+            await AtStepAsync("complete:views").ConfigureAwait(false);
             await MoveViewsToNewColumnsAsync(database, ticket.Principal).ConfigureAwait(false);
 
             // The previous edition takes no more requests, so no write computes a column that the new edition
             // reads. A hidden column keeps its expression until its drop: the new edition still writes it.
+            await AtStepAsync("complete:expressions").ConfigureAwait(false);
             await ClearColumnExpressionsAsync(database, static (_, column) => !EditionNames.IsRetiredColumnName(column.Name)).ConfigureAwait(false);
 
             // Before the column drops: a drop refuses a column that an index reads.
+            await AtStepAsync("complete:indexes").ConfigureAwait(false);
             if (database.SharedSchema.Editions?.Find(record.Number)?.Migration is { } migration)
                 await DropRetiredIndexesAsync(database, migration).ConfigureAwait(false);
 
+            await AtStepAsync("complete:columns").ConfigureAwait(false);
             await DropColumnsAsync(database, static (_, column) => EditionNames.IsRetiredColumnName(column.Name), dropped: null).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
@@ -1375,32 +1388,41 @@ internal sealed class EditionLifecycleService
 
         EditionRecord record = Require(database, name);
 
-        // Checked before the first step, while the edition is still Active and nothing changed, and again on a run
-        // that finds the edition RollingBack, before its drops.
-        if (record.State is EditionState.Active or EditionState.RollingBack && record.Migration is { } toDrop)
-            RequireRollbackCanDrop(database.SharedSchema, record, toDrop);
-
-        switch (record.State)
+        while (true)
         {
-            case EditionState.Active:
-                await StepAsync(database, "rollback:start", new SchemaEditionStatePayload
-                {
-                    Number = record.Number,
-                    ExpectedState = EditionState.Active,
-                    State = EditionState.RollingBack,
-                }).ConfigureAwait(false);
-                break;
+            // Checked before the first step, while the edition is still Active and nothing changed, and again on a run
+            // that finds the edition RollingBack, before its drops.
+            if (record.State is EditionState.Active or EditionState.RollingBack && record.Migration is { } toDrop)
+                RequireRollbackCanDrop(database.SharedSchema, record, toDrop);
 
-            case EditionState.RollingBack:
-                break;
+            switch (record.State)
+            {
+                case EditionState.Active:
+                    if (!await TryStartAsync(database, name, "rollback:start", new SchemaEditionStatePayload
+                    {
+                        Number = record.Number,
+                        ExpectedState = EditionState.Active,
+                        State = EditionState.RollingBack,
+                    }).ConfigureAwait(false))
+                    {
+                        record = Require(database, name);
+                        continue;
+                    }
+                    break;
 
-            case EditionState.RolledBack:
-                return null;
+                case EditionState.RollingBack:
+                    break;
 
-            default:
-                throw new CamusDBException(
-                    CamusDBErrorCodes.EditionMigrationActive,
-                    $"Edition '{record.Name}' is {record.State}; only an active edition can be rolled back, and not after its completion started");
+                case EditionState.RolledBack:
+                    return null;
+
+                default:
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.EditionMigrationActive,
+                        $"Edition '{record.Name}' is {record.State}; only an active edition can be rolled back, and not after its completion started");
+            }
+
+            break;
         }
 
         List<string> dropped = [];
@@ -1412,18 +1434,23 @@ internal sealed class EditionLifecycleService
                     CamusDBErrorCodes.InvalidInternalOperation,
                     $"Edition '{record.Name}' is rolling back and holds no migration data");
 
+            // Before the first rename of this run, while the objects still have the names of the new edition.
+            RollbackLossNames names = RollbackLossNames.Capture(database.SharedSchema, migration);
+
             await AtStepAsync("rollback:move").ConfigureAwait(false);
 
             // Before the added columns go: the seals are found by the UP expressions.
             await PendingUsingOutcome.DeleteSealsAsync(database).ConfigureAwait(false);
 
             // Before the column drops: a drop refuses a column that an index reads.
+            await AtStepAsync("rollback:indexes").ConfigureAwait(false);
             await RestoreIndexesAsync(database, migration).ConfigureAwait(false);
 
+            await AtStepAsync("rollback:hide").ConfigureAwait(false);
             await RenameTouchedAsync(database, migration, toMovingNames: true).ConfigureAwait(false);
 
             await AtStepAsync("rollback:drop").ConfigureAwait(false);
-            await DropIntroducedAsync(database, migration, dropped).ConfigureAwait(false);
+            await DropIntroducedAsync(database, migration, (kind, id, relationName) => dropped.Add($"{kind} {names.Relation(id, relationName)}")).ConfigureAwait(false);
 
             HashSet<(string, string)> added = [];
             foreach (EditionIntroducedColumn column in migration.IntroducedColumns)
@@ -1431,8 +1458,10 @@ internal sealed class EditionLifecycleService
 
             // The new edition takes no more requests, so no write computes a column that the previous edition
             // reads. An added column keeps its expression until its drop: the previous edition still writes it.
+            await AtStepAsync("rollback:expressions").ConfigureAwait(false);
             await ClearColumnExpressionsAsync(database, (table, column) => !added.Contains((table.Id!, column.Id))).ConfigureAwait(false);
-            await DropColumnsAsync(database, (table, column) => added.Contains((table.Id!, column.Id)), dropped).ConfigureAwait(false);
+            await AtStepAsync("rollback:columns").ConfigureAwait(false);
+            await DropColumnsAsync(database, (table, column) => added.Contains((table.Id!, column.Id)), (table, column) => dropped.Add(names.Column(table, column))).ConfigureAwait(false);
 
             await AtStepAsync("rollback:restore").ConfigureAwait(false);
             await RenameTouchedAsync(database, migration, toMovingNames: false).ConfigureAwait(false);
@@ -1714,6 +1743,32 @@ internal sealed class EditionLifecycleService
             await hook(step).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Proposes the first step of a completion or a rollback, and returns false when the schema log refused it
+    /// because another lifecycle statement moved the edition out of <see cref="EditionState.Active"/> first. The
+    /// caller then reads the edition again and answers from its new state: a second run of the same statement
+    /// continues the job or finds it finished, and the other statement is refused with
+    /// <see cref="CamusDBErrorCodes.EditionMigrationActive"/>.
+    ///
+    /// <para>Lifecycle statements share the DDL lock with every schema statement outside a transaction
+    /// (<see cref="StatementDdlLock"/>), so two of them can run at once, on one node or on two. Each later step reads
+    /// the shared schema and the edition record again and changes only what is still left, so a second run of the
+    /// same statement beside the first finishes the same job.</para>
+    /// </summary>
+    private async Task<bool> TryStartAsync(DatabaseDescriptor database, string name, string step, SchemaEditionStatePayload payload)
+    {
+        try
+        {
+            await StepAsync(database, step, payload).ConfigureAwait(false);
+            return true;
+        }
+        catch (CamusDBException e) when (e.Code == CamusDBErrorCodes.ConcurrentSchemaChange
+            && Require(database, name).State != EditionState.Active)
+        {
+            return false;
+        }
+    }
+
     private async Task StepAsync(DatabaseDescriptor database, string step, SchemaEditionStatePayload payload)
     {
         await AtStepAsync(step).ConfigureAwait(false);
@@ -1764,7 +1819,8 @@ internal sealed class EditionLifecycleService
 
     /// <summary>
     /// Drops the views and tables that <paramref name="selects"/> picks, then the sequences it picks, and
-    /// names each dropped relation in <paramref name="dropped"/>.
+    /// reports each dropped relation to <paramref name="dropped"/> with its kind (<c>table</c>, <c>materialized view</c>,
+    /// <c>view</c> or <c>sequence</c>), its id and the name it had at the drop.
     ///
     /// <para>A relation is dropped only when no other picked relation depends on it: a view or a
     /// materialized view that reads it, or a table whose foreign key references it. An ordinary drop refuses
@@ -1773,7 +1829,7 @@ internal sealed class EditionLifecycleService
     /// itself through other views, and the engine refuses a foreign key that closes a cycle. Sequences go
     /// last, because a column default of a picked table can draw from one.</para>
     /// </summary>
-    private async Task DropRelationsAsync(DatabaseDescriptor database, Func<string, string, bool> selects, List<string>? dropped)
+    private async Task DropRelationsAsync(DatabaseDescriptor database, Func<string, string, bool> selects, Action<string, string, string>? dropped)
     {
         while (true)
         {
@@ -1800,12 +1856,21 @@ internal sealed class EditionLifecycleService
 
             (bool nextIsView, string nextName) = pending[next];
 
-            if (nextIsView)
-                await catalogs.DropViewAsync(database, nextName, expectedViewId: next).ConfigureAwait(false);
-            else
-                await DropTableAsync(database, shared.Tables[nextName]).ConfigureAwait(false);
+            string kind;
 
-            dropped?.Add(DisplayName(nextName));
+            if (nextIsView)
+            {
+                await catalogs.DropViewAsync(database, nextName, expectedViewId: next).ConfigureAwait(false);
+                kind = "view";
+            }
+            else
+            {
+                TableSchema table = shared.Tables[nextName];
+                await DropTableAsync(database, table).ConfigureAwait(false);
+                kind = table.IsMaterializedView ? "materialized view" : "table";
+            }
+
+            dropped?.Invoke(kind, next, nextName);
         }
 
         foreach (SequenceSchema sequence in database.SharedSchema.Sequences.Values.ToArray())
@@ -1813,7 +1878,7 @@ internal sealed class EditionLifecycleService
             if (sequence.Id is { } id && sequence.Name is { } name && selects(id, name))
             {
                 await sequenceDdl.DropByNameAsync(database, name).ConfigureAwait(false);
-                dropped?.Add(DisplayName(name));
+                dropped?.Invoke("sequence", id, name);
             }
         }
     }
@@ -1870,15 +1935,15 @@ internal sealed class EditionLifecycleService
 
     /// <summary>
     /// Drops each column that <paramref name="selects"/> picks, with the rules of an ordinary column drop, and
-    /// names each one in <paramref name="dropped"/>. The completion drops the columns that the migration hid;
+    /// reports each one to <paramref name="dropped"/> with the table it had at the drop. The completion drops the columns that the migration hid;
     /// the rollback drops the columns that the migration added. Each drop changes the schema only
     /// (<see cref="AlterTableTicket.KeepsStoredRows"/>), so K columns cost K schema changes and no row rewrite. A
     /// column that is gone already is skipped, so a second run drops the rest. Runs after the relation drops, so a view that the migration created and that
     /// reads an added column is gone first.
     /// </summary>
-    private async Task DropColumnsAsync(DatabaseDescriptor database, Func<TableSchema, TableColumnSchema, bool> selects, List<string>? dropped)
+    private async Task DropColumnsAsync(DatabaseDescriptor database, Func<TableSchema, TableColumnSchema, bool> selects, Action<TableSchema, TableColumnSchema>? dropped)
     {
-        List<(string Table, TableColumnSchema Column)> picked = [];
+        List<(TableSchema Table, TableColumnSchema Column)> picked = [];
 
         foreach (TableSchema table in database.SharedSchema.Tables.Values.ToArray())
         {
@@ -1888,12 +1953,13 @@ internal sealed class EditionLifecycleService
             foreach (TableColumnSchema column in table.Columns)
             {
                 if (selects(table, column))
-                    picked.Add((table.Name, column));
+                    picked.Add((table, column));
             }
         }
 
-        foreach ((string tableName, TableColumnSchema column) in picked)
+        foreach ((TableSchema table, TableColumnSchema column) in picked)
         {
+            string tableName = table.Name!;
             TableDescriptor descriptor = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
 
             // Changes the schema only: the rows keep the cell, and no reader decodes it by the dropped id.
@@ -1903,7 +1969,7 @@ internal sealed class EditionLifecycleService
                 KeepsStoredRows = true,
             }).ConfigureAwait(false);
 
-            dropped?.Add($"column {tableName}.{column.Name}");
+            dropped?.Invoke(table, column);
         }
     }
 
@@ -2127,17 +2193,21 @@ internal sealed class EditionLifecycleService
 
     /// <summary>
     /// Drops the index <paramref name="indexName"/> of <paramref name="tableName"/> with the staged drop of
-    /// <c>DROP INDEX</c>: the index leaves the schema of every node, and its entries are purged in the background.
+    /// <c>DROP INDEX IF EXISTS</c>: the index leaves the schema of every node, and its entries are purged in the
+    /// background.
+    ///
+    /// <para><b>The schema leader drives the drop.</b> On a follower the drop is sent to the leader, as a
+    /// <c>DROP INDEX</c> statement on a follower is (<see cref="SchemaDdlService.AlterIndex"/>). The staged drop
+    /// records a coordinator job, and the job sweep of the leader resumes every recorded job on a table that the
+    /// leader does not hold. A drop that a follower drove would be such a job: when it lasted longer than one sweep
+    /// tick, for example while it waited for the acknowledgement of a node that just died, the sweep would drive it a
+    /// second time, and the slower driver would fail on an index that the other removed. On the leader, the drop
+    /// holds the table and the sweep leaves it alone. When the leadership moves during the drop, the next leader
+    /// takes the job over and the call is answered from its outcome.</para>
     /// </summary>
-    private async Task DropIndexAsync(DatabaseDescriptor database, string tableName, string indexName)
-    {
-        TableDescriptor descriptor = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
-
-        await schemaDdl.ExecuteIndexDdlAsync(
-            database, descriptor,
-            new AlterIndexTicket(database.Name, tableName, indexName, [], AlterIndexOperation.DropIndex, ifExists: true),
-            static _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "An index drop runs no local work")).ConfigureAwait(false);
-    }
+    private async Task DropIndexAsync(DatabaseDescriptor database, string tableName, string indexName) =>
+        await schemaDdl.AlterIndex(
+            new AlterIndexTicket(database.Name, tableName, indexName, [], AlterIndexOperation.DropIndex, ifExists: true)).ConfigureAwait(false);
 
     private async Task DropTableAsync(DatabaseDescriptor database, TableSchema table)
     {
@@ -2149,10 +2219,10 @@ internal sealed class EditionLifecycleService
     }
 
     /// <summary>
-    /// Drops what the migration created and the new edition still has, and names each one in
+    /// Drops what the migration created and the new edition still has, and reports each one to
     /// <paramref name="dropped"/>, in the order of <see cref="DropRelationsAsync"/>.
     /// </summary>
-    private Task DropIntroducedAsync(DatabaseDescriptor database, EditionMigration migration, List<string> dropped)
+    private Task DropIntroducedAsync(DatabaseDescriptor database, EditionMigration migration, Action<string, string, string> dropped)
     {
         HashSet<string> introduced = new(migration.IntroducedIds, StringComparer.Ordinal);
         return DropRelationsAsync(database, (id, _) => introduced.Contains(id), dropped);
@@ -2160,6 +2230,114 @@ internal sealed class EditionLifecycleService
 
     private static string DisplayName(string? name) =>
         EditionNames.IsHidden(name) ? $"{name} (dropped in the edition)" : name ?? "";
+
+    /// <summary>
+    /// The names that the warning of <c>ROLLBACK EDITION</c> gives the objects that it drops: the names of the new
+    /// edition, which the application of that edition used. The new column of a type change is named as the new type
+    /// of the column it replaces. The rollback moves each renamed relation and column, and the new column of a type
+    /// change, to a hidden name before its drops, so the names are read from the shared schema before the first rename
+    /// (<see cref="Capture"/>). A second run of a rollback that stopped after a rename finds hidden names. Such a name
+    /// falls back to the name that the rollback gives the object back, from the migration data, so the warning never
+    /// shows a hidden name.
+    /// </summary>
+    private sealed class RollbackLossNames
+    {
+        private readonly Dictionary<string, string> relations;
+
+        private readonly Dictionary<(string TableId, string ColumnId), string> columns;
+
+        private readonly EditionMigration migration;
+
+        private RollbackLossNames(
+            Dictionary<string, string> relations, Dictionary<(string TableId, string ColumnId), string> columns, EditionMigration migration)
+        {
+            this.relations = relations;
+            this.columns = columns;
+            this.migration = migration;
+        }
+
+        /// <summary>Reads the names of every relation and column of <paramref name="shared"/> that has no hidden name.</summary>
+        internal static RollbackLossNames Capture(Schema shared, EditionMigration migration)
+        {
+            Dictionary<string, string> relations = new(StringComparer.Ordinal);
+            Dictionary<(string TableId, string ColumnId), string> columns = [];
+
+            foreach (TableSchema table in shared.Tables.Values)
+            {
+                if (table.Id is not { } tableId || table.Name is not { } tableName)
+                    continue;
+
+                if (!EditionNames.IsHidden(tableName))
+                    relations[tableId] = tableName;
+
+                if (table.Columns is null)
+                    continue;
+
+                foreach (TableColumnSchema column in table.Columns)
+                {
+                    if (!EditionNames.IsHidden(column.Name))
+                        columns[(tableId, column.Id)] = column.Name;
+                }
+            }
+
+            foreach (ViewSchema view in shared.Views.Values)
+            {
+                if (view.Id is { } id && view.Name is { } name && !EditionNames.IsHidden(name))
+                    relations[id] = name;
+            }
+
+            foreach (SequenceSchema sequence in shared.Sequences.Values)
+            {
+                if (sequence.Id is { } id && sequence.Name is { } name && !EditionNames.IsHidden(name))
+                    relations[id] = name;
+            }
+
+            return new RollbackLossNames(relations, columns, migration);
+        }
+
+        /// <summary>The name of relation <paramref name="id"/>, which had <paramref name="nameAtDrop"/> when it was dropped.</summary>
+        internal string Relation(string id, string nameAtDrop)
+        {
+            if (relations.TryGetValue(id, out string? name))
+                return name;
+
+            if (!EditionNames.IsHidden(nameAtDrop))
+                return nameAtDrop;
+
+            foreach (EditionRenamedRelation renamed in migration.RenamedRelations)
+            {
+                if (string.Equals(renamed.Id, id, StringComparison.Ordinal))
+                    return renamed.PreviousName;
+            }
+
+            return nameAtDrop;
+        }
+
+        /// <summary>The warning text of a dropped column: <c>column t.c</c>, or <c>the new type of column t.c</c>.</summary>
+        internal string Column(TableSchema table, TableColumnSchema column)
+        {
+            string tableName = Relation(table.Id!, table.Name!);
+            string? name = columns.TryGetValue((table.Id!, column.Id), out string? captured) ? captured : null;
+
+            if (column.UsingExpression?.ReplacesColumnId is { } replaced)
+                return $"the new type of column {tableName}.{name ?? PreviousColumnName(table.Id!, replaced) ?? column.Name}";
+
+            return $"column {tableName}.{name ?? PreviousColumnName(table.Id!, column.Id) ?? column.Name}";
+        }
+
+        private string? PreviousColumnName(string tableId, string columnId)
+        {
+            foreach (EditionRenamedColumn renamed in migration.RenamedColumns)
+            {
+                if (string.Equals(renamed.TableId, tableId, StringComparison.Ordinal)
+                    && string.Equals(renamed.ColumnId, columnId, StringComparison.Ordinal)
+                    && !EditionNames.IsHidden(renamed.PreviousName))
+                    return renamed.PreviousName;
+            }
+
+            return null;
+        }
+    }
 
     /// <summary>
     /// One pass of the rollback renames. With <paramref name="toMovingNames"/> each relation and column that the

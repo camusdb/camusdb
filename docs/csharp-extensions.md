@@ -425,10 +425,10 @@ one trigger fires for the writes of both editions. These rules apply:
 - The fill of a new column does not fire triggers.
 - In the edition block, a rename or a drop of a column that a typed trigger maps, or that the body of an
   inline trigger names, is refused with `CADB0530`. A type change of such a column is refused too.
-- During the migration, a write that names an edition (`shop@v2` or `shop@base`) fails with `CADB0400`
-  when a trigger of the table runs SQL through `Sql` or `context.Sql`. The SQL of the trigger has no
-  edition, and the transaction of the write refuses a statement for another edition. A write with no
-  edition is not affected, and the fault stops at the completion or the rollback of the edition.
+- The SQL that a trigger runs through `Sql` or `context.Sql` uses the edition of the write: a write of
+  `shop@v2` runs it in edition `v2`, a write of `shop@base` in edition `base`, and a write with no
+  edition with the rule for a request with no edition. A table that only one edition has is found only
+  from that edition. The SQL of a procedure uses the edition of its `CALL` in the same way.
 
 ### Typed trigger rows
 

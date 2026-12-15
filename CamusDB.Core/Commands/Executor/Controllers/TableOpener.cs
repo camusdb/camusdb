@@ -119,7 +119,13 @@ internal sealed class TableOpener
             if (!waitForPendingChangeSet)
                 throw Catalogs.Transactional.PendingChangeSetWait.Refusal(database, pending, tableName);
 
+            bool migrationBefore = database.SharedSchema.Editions?.Migration is not null;
+
             await Catalogs.Transactional.PendingChangeSetWait.WaitForEndAsync(database, pending, tableName).ConfigureAwait(false);
+
+            if (!migrationBefore && database.SharedSchema.Editions?.Migration is not null)
+                return await OpenAfterMigrationStartAsync(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
+
             return await Open(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
         }
 
@@ -168,6 +174,35 @@ internal sealed class TableOpener
                 (_) => new(() => LoadTable(database, tableSchema))
             );
         return await openTableLazy;
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="tableName"/> again after the change set that the statement waited for published an
+    /// edition block. The statement selected its edition before the migration existed, and the name it holds is a
+    /// name of the previous edition, which the shared schema no longer has after a rename. The statement selects its
+    /// edition again (<see cref="Catalogs.Editions.EditionScope.ReselectAfterMigrationStartAsync"/>), so the name
+    /// resolves in the edition that the statement names, or in the previous-first view for a request with no edition.
+    /// A flow with no selection cannot change the catalog it reads; a miss there is refused with
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>, since the statement wrote nothing and a retry selects
+    /// the edition from the start.
+    /// </summary>
+    private async ValueTask<TableDescriptor> OpenAfterMigrationStartAsync(DatabaseDescriptor database, string tableName, bool waitForPendingChangeSet)
+    {
+        if (await Catalogs.Editions.EditionScope.ReselectAfterMigrationStartAsync(database).ConfigureAwait(false))
+            return await Open(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
+
+        try
+        {
+            return await Open(database, tableName, waitForPendingChangeSet).ConfigureAwait(false);
+        }
+        catch (CamusDBException missing) when (missing.Code == CamusDBErrorCodes.TableDoesntExist)
+        {
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"A migration of database '{database.Name}' started while the statement waited for it, and table " +
+                $"'{tableName}' has another name in the new edition; retry the transaction from BEGIN",
+                missing);
+        }
     }
 
     public ValueTask<TableDescriptor> Open(DatabaseDescriptor database, TableSource tableSource) =>

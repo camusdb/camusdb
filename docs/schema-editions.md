@@ -35,6 +35,7 @@ schema used.
 - [COMPLETE EDITION](#complete-edition)
 - [ROLLBACK EDITION](#rollback-edition)
 - [ALTER EDITION](#alter-edition)
+- [Privileges](#privileges)
 - [SHOW EDITIONS and SHOW EDITION](#show-editions-and-show-edition)
 - [USING and DOWN USING](#using-and-down-using)
 - [Dependents of a changed column](#dependents-of-a-changed-column)
@@ -132,6 +133,12 @@ statement of the transaction that names another edition is refused with `CADB040
 A schema statement always applies to the newest catalog. The `@edition` part of its database name has no
 effect.
 
+The SQL that a trigger or a procedure runs (`Sql` in an inline body, `context.Sql` in a DLL) runs in the
+transaction of the statement that fired or called it, and in the edition of that transaction. For a write
+of the previous edition, the SQL of its trigger sees the tables and columns of the previous edition; for a
+write of the new edition, those of the new edition; for a request with no edition, the previous names
+first, then the new names. See [csharp-extensions.md](csharp-extensions.md#triggers).
+
 Which edition a request gets:
 
 | Phase | Request names the previous edition | Request names the new edition | Request with no edition |
@@ -185,7 +192,8 @@ BEGIN EDITION 'name' [WITH (DEADLINE = 'duration')]
 
 `BEGIN EDITION` must be the first schema statement of an explicit transaction. The rules:
 
-- It needs `transactional_ddl_enabled` (on by default) and a superuser.
+- It needs `transactional_ddl_enabled` (on by default) and the `ALTER` privilege on the database. See
+  [Privileges](#privileges).
 - It takes the DDL lock of the database. Other schema statements of the database wait until the block
   commits or rolls back.
 - It is refused with `CADB0855` while another migration of the database is live. A database has one
@@ -264,7 +272,8 @@ with `CADB0857`, and its message gives the failure. Correct the rows, then run t
 ALTER DATABASE shop COMPLETE EDITION 'v2' [FORCE]
 ```
 
-The statement needs a superuser. It runs these steps, and it returns after the last step:
+The statement needs the `ALTER` and `DROP` privileges on the database. It runs these steps, and it returns
+after the last step:
 
 1. It checks the recent use of the previous edition on every node. It refuses the completion with
    `CADB0859` when a statement named the previous edition, or named no edition, in the last
@@ -291,7 +300,7 @@ relation that the migration did not change, and `ALTER TABLE … DROP CONSTRAINT
 ALTER DATABASE shop ROLLBACK EDITION 'v2'
 ```
 
-The statement needs a superuser. It runs these steps:
+The statement needs the `ALTER` and `DROP` privileges on the database. It runs these steps:
 
 1. The new edition goes to `RollingBack`. From then, no request can select it.
 2. The database drops each relation, column and index copy that the new edition added.
@@ -324,8 +333,39 @@ ALTER DATABASE shop ALTER EDITION 'v2' SET (DEADLINE = 'none')
 ```
 
 The new deadline counts from the time of the statement. `'none'` removes the deadline. Both forms open the
-previous edition again when the old deadline closed it. The statement needs a superuser, and the edition
-must be `Active`.
+previous edition again when the old deadline closed it. The statement needs the `ALTER` privilege on the
+database, and the edition must be `Active`.
+
+## Privileges
+
+With authentication on, each edition statement needs privileges on the whole database: a grant on
+`shop.*`, or a global grant on `*.*`. A grant on one table does not satisfy them, because an edition acts on
+every table of the database. The block holds the DDL lock of the database, the deadline refuses the requests
+of the previous edition on every table, and the completion and the rollback drop relations and columns.
+
+| Statement | Privileges on the database |
+| --- | --- |
+| `BEGIN EDITION` | `ALTER` |
+| `ALTER DATABASE … ALTER EDITION … SET` | `ALTER` |
+| `ALTER DATABASE … COMPLETE EDITION` | `ALTER` and `DROP` |
+| `ALTER DATABASE … ROLLBACK EDITION` | `ALTER` and `DROP` |
+| `SHOW EDITIONS`, `SHOW EDITION` | `SELECT` |
+
+Other rules:
+
+- The statements in a block keep their own checks. `CREATE TABLE` in a block needs `CREATE TABLE`, a rename
+  needs `ALTER` and a drop needs `DROP`, as outside a block.
+- `COMPLETE`, `ROLLBACK` and `ALTER EDITION` check the database that they name, whatever the database of the
+  connection is. A caller with no grant on that database gets `CADB0010`, the answer for a database that does
+  not exist.
+- `ALTER` and `DROP` can come from two `GRANT` statements.
+- A superuser can run every edition statement.
+
+A deploy account needs these grants for a migration from `BEGIN EDITION` to `COMPLETE`:
+
+```sql
+GRANT ALTER, DROP, CREATE TABLE ON shop.* TO deployer;
+```
 
 ## SHOW EDITIONS and SHOW EDITION
 
@@ -558,9 +598,6 @@ it. The log line of a statement with no edition gives the client address.
 - The completion does not wait for the open transactions of the previous edition. Their next statement is
   refused.
 - Functions, triggers, extensions and users have no edition. One of each serves both editions.
-- During a migration, a write that names an edition fails with `CADB0400` when a trigger of the table runs
-  SQL. A write with no edition is not affected. See
-  [csharp-extensions.md](csharp-extensions.md#triggers).
 - A database rename is not part of an edition, because the database registry is outside the schema. Use
   `RENAME DATABASE … WITH (ALIAS = true)`; see [databases.md](databases.md#rename-with-an-alias).
 - A logical dump does not hold editions. See

@@ -369,4 +369,40 @@ internal abstract partial class SchemaEditionScenarios
         Assert.IsFalse(database.SharedSchema.Tables["items"].Columns!.Any(c => EditionNames.IsHidden(c.Name) || c.UsingExpression is not null));
         Assert.That(database.SharedSchema.Tables["items"].Columns!.Select(c => c.Name), Is.EquivalentTo(new[] { "id", "name", "legacy", "code" }));
     }
+
+    /// <summary>
+    /// A type change whose expressions lose information: <c>down(up(x))</c> differs from <c>x</c>. A write of either
+    /// edition that does not set the changed column keeps both stored values, so neither edition reads a value that
+    /// went through both expressions. A write of the changed column sets the other side through its expression.
+    /// </summary>
+    [Test]
+    public async Task LossyTypeChange_AnUpdateOfAnotherColumn_KeepsTheValueOfEachEdition()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateItemsAsync();
+
+        await Ddl(executor, database, "CREATE TABLE prices (id int64 PRIMARY KEY, amount float64 NOT NULL, note string NULL)");
+        await Write(executor, database, "INSERT INTO prices (id, amount, note) VALUES (1, 10.75, 'a')");
+
+        await Block(executor, database, "v1",
+            "ALTER TABLE prices ALTER COLUMN amount TYPE int64 USING (CAST(amount AS int64)) DOWN USING (CAST(amount AS float64))");
+
+        long converted = (await QueryAs(executor, database, db + "@v1", "SELECT amount FROM prices WHERE id = 1")).Single()["amount"].LongValue;
+        Assert.AreNotEqual(10.75, (double)converted, "precondition: the conversion loses the fraction");
+
+        async Task<(double Previous, long New)> Amounts()
+        {
+            double previous = (await QueryAs(executor, database, db + "@base", "SELECT amount FROM prices WHERE id = 1")).Single()["amount"].FloatValue;
+            long next = (await QueryAs(executor, database, db + "@v1", "SELECT amount FROM prices WHERE id = 1")).Single()["amount"].LongValue;
+            return (previous, next);
+        }
+
+        await WriteAs(executor, database, db + "@v1", "UPDATE prices SET note = 'b' WHERE id = 1");
+        Assert.AreEqual((10.75, converted), await Amounts(), "a new-edition update of another column keeps the previous value");
+
+        await WriteAs(executor, database, db + "@base", "UPDATE prices SET note = 'c' WHERE id = 1");
+        Assert.AreEqual((10.75, converted), await Amounts(), "a previous-edition update of another column keeps the new value");
+
+        await WriteAs(executor, database, db + "@v1", "UPDATE prices SET amount = 12 WHERE id = 1");
+        Assert.AreEqual((12.0, 12L), await Amounts(), "a write of the column sets the other side through its expression");
+    }
 }

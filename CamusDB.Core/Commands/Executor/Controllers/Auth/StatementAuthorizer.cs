@@ -71,6 +71,8 @@ internal sealed class StatementAuthorizer
     ///   <item>a statement that runs in its context database is refused with <c>CADB0010</c>, as if the
     ///     database did not exist, when the caller holds no grant on that database;</item>
     ///   <item>user/grant administration and database lifecycle DDL require the superuser attribute;</item>
+    ///   <item>the schema edition statements require <c>ALTER</c> at the scope of their database, and
+    ///     <c>COMPLETE</c> and <c>ROLLBACK</c> require <c>DROP</c> too;</item>
     ///   <item>server-level <c>SHOW</c> statements are allowed to any authenticated caller — the
     ///     catalog listings are not rejected but <em>filtered</em>, see <see cref="VisibilityPrincipal"/>;</item>
     ///   <item>an in-database statement requires its mapped privilege at the context database's scope
@@ -173,17 +175,43 @@ internal sealed class StatementAuthorizer
         }
 
         // Database lifecycle DDL: superuser only (finer database-create privileges are future work).
-        // The edition statements join it: an edition changes which relations and columns every client
-        // of the database resolves, as a database rename changes the name they connect with. The DDL
-        // statements inside a BEGIN EDITION block keep their own checks.
         if (ast.nodeType is NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists
             or NodeType.CreateDatabaseBranch or NodeType.CreateDatabaseBranchIfNotExists
             or NodeType.CreateDatabaseRelink or NodeType.DropDatabase or NodeType.DropDatabaseIfExists
-            or NodeType.RenameDatabase or NodeType.DropDatabaseAlias or NodeType.CommentOnDatabase
-            or NodeType.BeginEdition or NodeType.CompleteEdition or NodeType.RollbackEdition or NodeType.AlterEditionSet)
+            or NodeType.RenameDatabase or NodeType.DropDatabaseAlias or NodeType.CommentOnDatabase)
         {
             if (!principal.IsSuperuser)
                 throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "Database administration requires a superuser");
+            return;
+        }
+
+        // A schema edition acts on the whole database. The block holds the DDL lock of the database until it
+        // commits, the deadline refuses the requests of the previous edition on every table, and the completion and
+        // the rollback drop relations and columns with their rows. So each edition statement needs its privilege at
+        // database scope, and a grant on one table does not satisfy it. The edition renames, drops and creates what
+        // a user with ALTER, DROP and CREATE TABLE on the database can already change one statement at a time, so
+        // those privileges are the bar. The DDL statements inside a BEGIN EDITION block keep their own checks.
+        if (ast.nodeType is NodeType.BeginEdition)
+        {
+            await RequireDatabasePrivilegeAsync(ticket, principal, Privilege.Alter, "schema edition", contextDatabaseId).ConfigureAwait(false);
+            return;
+        }
+
+        // COMPLETE, ROLLBACK and ALTER EDITION name their database in the SQL and run on it whatever the context
+        // database is. COMPLETE and ROLLBACK drop relations and columns, so they need DROP as well as ALTER.
+        if (ast.nodeType is NodeType.CompleteEdition or NodeType.RollbackEdition or NodeType.AlterEditionSet)
+        {
+            await RequireNamedDatabasePrivilegesAsync(
+                principal,
+                ast.leftAst?.yytext ?? "",
+                ast.nodeType switch
+                {
+                    NodeType.CompleteEdition => "COMPLETE EDITION",
+                    NodeType.RollbackEdition => "ROLLBACK EDITION",
+                    _ => "ALTER EDITION",
+                },
+                Privilege.Alter,
+                ast.nodeType is NodeType.AlterEditionSet ? Privilege.None : Privilege.Drop).ConfigureAwait(false);
             return;
         }
 
@@ -533,6 +561,43 @@ internal sealed class StatementAuthorizer
     }
 
     /// <summary>
+    /// Requires <paramref name="first"/>, and <paramref name="second"/> unless it is <see cref="Privilege.None"/>, at
+    /// the scope of <paramref name="databaseName"/>: the database that the statement names in its SQL, which can
+    /// differ from the context database. A grant on one table of it does not satisfy the check.
+    /// </summary>
+    /// <remarks>
+    /// The two privileges are checked one at a time. A privilege test asks whether one grant record holds the whole
+    /// mask, so a combined mask would refuse a user who holds the two through separate <c>GRANT</c> statements.
+    /// A database that the caller may not see, or a name that is not registered, is refused as non-existent, with
+    /// the error of the visibility gate, so the statement cannot probe for a database.
+    /// </remarks>
+    private async Task RequireNamedDatabasePrivilegesAsync(
+        Principal principal, string databaseName, string statement, Privilege first, Privilege second)
+    {
+        if (principal.IsSuperuser)
+            return;
+
+        DatabaseRegistry registry = await context.Registry.ConfigureAwait(false);
+        DatabaseRegistryEntry? entry = await registry.TryResolveEntryAsync(databaseName).ConfigureAwait(false);
+
+        if (entry is null || DatabaseVisibility.IsHiddenFrom(principal, entry.Id))
+            throw DatabaseVisibility.DoesNotExist(databaseName);
+
+        RequireOnDatabase(principal, entry.Id, databaseName, statement, first);
+
+        if (second != Privilege.None)
+            RequireOnDatabase(principal, entry.Id, databaseName, statement, second);
+    }
+
+    private static void RequireOnDatabase(Principal principal, string databaseId, string databaseName, string statement, Privilege privilege)
+    {
+        if (!principal.HasPrivilege(privilege, databaseId, tableId: null))
+            throw new CamusDBException(
+                CamusDBErrorCodes.InsufficientPrivilege,
+                $"Missing {privilege} privilege on database '{databaseName}' for {statement}");
+    }
+
+    /// <summary>
     /// Resolves the statement's context database and refuses it as non-existent when
     /// <paramref name="principal"/> may not see it (see <see cref="DatabaseVisibility"/>). Returns the
     /// database id, or null when the ticket names no database.
@@ -826,6 +891,11 @@ internal sealed class StatementAuthorizer
             or NodeType.CommentOnTable or NodeType.CommentOnColumn or NodeType.CommentOnIndex
             // A trigger changes what every write to the table does, which is the ALTER TABLE bar.
             or NodeType.CreateTrigger or NodeType.DropTrigger => Privilege.Alter,
+        // The job of COMPLETE and ROLLBACK opens the relations that it renames and drops, hidden names included.
+        // The statement check already required ALTER and DROP at the scope of the database, so the per-table
+        // check of each open passes for the same caller. BEGIN EDITION and ALTER EDITION open no relation.
+        NodeType.CompleteEdition or NodeType.RollbackEdition => Privilege.Drop,
+        NodeType.BeginEdition or NodeType.AlterEditionSet => Privilege.Alter,
         NodeType.ShowTables or NodeType.ShowTablesFrom or NodeType.ShowColumns or NodeType.ShowIndexes or NodeType.ShowCreateTable
             or NodeType.ShowDatabase or NodeType.ShowOrphanTables or NodeType.ShowEditions or NodeType.ShowEdition => Privilege.Select,
         // Statistics report bounds drawn from real column values, so reading them is a read of the

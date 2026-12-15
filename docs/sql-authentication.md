@@ -560,6 +560,10 @@ With auth enabled, each statement is checked before it is executed.
   change the owner of one, a user must be its owner or a superuser. `ALTER PROCEDURE … OWNER TO` another user
   needs a superuser. Any user can call an inline function, until `EXECUTE` is revoked from `PUBLIC`. Only the
   owner, superusers and users with `EXECUTE` can `CALL` an inline procedure. The SQL of an inline trigger or procedure is checked with the privileges of its owner.
+- **Schema editions** — `BEGIN EDITION` and `ALTER EDITION … SET` need `ALTER` on the database.
+  `COMPLETE EDITION` and `ROLLBACK EDITION` need `ALTER` and `DROP` on the database. A grant on one table does
+  not satisfy them, because an edition acts on the whole database. The statements inside a block keep their
+  own checks. For more information, see [schema-editions.md](schema-editions.md#privileges).
 - **User / database administration** — `CREATE/ALTER/DROP USER`, `GRANT`/`REVOKE`, and database
   lifecycle DDL require superuser. One exception: the owner of an inline function or procedure can grant and
   revoke `EXECUTE` on it. So do the HTTP routes `/create-db`, `/drop-db` and `/close-db`.

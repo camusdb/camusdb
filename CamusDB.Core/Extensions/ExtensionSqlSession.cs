@@ -53,6 +53,14 @@ namespace CamusDB.Core.Extensions;
 /// at the limits of a buffered response (<see cref="BufferedResultCap"/>). The budget of an inline body does
 /// not count this memory, because it stands still while a statement runs.</para>
 ///
+/// <para><b>The edition of the transaction.</b> During a schema migration the transaction of the calling statement is
+/// bound to an edition (<see cref="KvTransaction.EditionBinding"/>), and a later statement for another edition is
+/// refused. A statement of this session therefore names the edition of that binding
+/// (<see cref="StatementDatabaseName"/>), so it resolves tables and columns as the calling statement does, and a
+/// statement of the previous edition does not see a table that only the new edition has. A transaction with no
+/// binding, or one bound with no edition named, runs the statement with the plain database name. The statement
+/// counts in the use of that edition (<c>SHOW EDITIONS</c>), as the statement that called the extension does.</para>
+///
 /// <para><b>Schema fence.</b> The outer statement retries <see cref="CamusDBErrorCodes.SchemaCatchingUp"/>
 /// in the same transaction, which is safe only because the fence fires before the outer statement's
 /// first write. A nested statement opens its tables after the outer one wrote, so its fence error is
@@ -138,7 +146,7 @@ internal sealed class ExtensionSqlSession : ISqlSession
                     throw Refused(sql, "ExecuteAsync runs INSERT, UPDATE or DELETE");
 
                 ExecuteNonSQLResult result = await executor.ExecuteNonSQLQuery(
-                    new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
+                    new ExecuteSQLTicket(transaction, StatementDatabaseName(), sql, ToParameters(parameters), principal)).ConfigureAwait(false);
 
                 Interlocked.Add(ref affectedRows, result.ModifiedRows);
                 return result.ModifiedRows;
@@ -169,7 +177,7 @@ internal sealed class ExtensionSqlSession : ISqlSession
                     throw Refused(sql, "QueryAsync runs SELECT");
 
                 (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-                    new ExecuteSQLTicket(transaction, databaseName, sql, ToParameters(parameters), principal)).ConfigureAwait(false);
+                    new ExecuteSQLTicket(transaction, StatementDatabaseName(), sql, ToParameters(parameters), principal)).ConfigureAwait(false);
 
                 BufferedResultCap cap = new(executor.Options, "the result of one query of a C# extension", "Read fewer rows: add a WHERE clause or LIMIT.");
                 List<IRow> rows = [];
@@ -243,6 +251,17 @@ internal sealed class ExtensionSqlSession : ISqlSession
         Interlocked.CompareExchange(ref failure, refusal, null);
         throw new CamusDBException(refusalCode, refusal);
     }
+
+    /// <summary>
+    /// The database name of a statement of this session: <c>database@edition</c> when the transaction is bound to an
+    /// edition that its request named, else the plain name. Read at each statement, because the calling statement
+    /// binds the transaction when it opens the database, which can be after this session was made. See the class
+    /// summary.
+    /// </summary>
+    private string StatementDatabaseName() =>
+        transaction.EditionBinding is { Requested: { } edition }
+            ? string.Concat(databaseName, CamusDB.Core.Catalogs.Editions.EditionScope.Separator.ToString(), edition)
+            : databaseName;
 
     private NodeType Classify(string sql)
     {
