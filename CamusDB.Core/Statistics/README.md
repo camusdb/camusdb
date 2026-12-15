@@ -14,11 +14,13 @@ never relies on them for correctness — and are persisted to Kahuna under `{dbI
 - **DML tracking.** `TrackInsert` / `TrackUpdate` / `TrackDelete` keep row count, index entry counts,
   and min/max live as rows change (called from both the ticket-based and SQL DML paths), and
   accumulate the `MutationsSinceAnalyze` counter that drives staleness.
-- **`ANALYZE TABLE`** (`TableAnalyzer`) rebuilds histograms and NDV from a scan. It counts exactly.
+- **`ANALYZE TABLE`** (`TableAnalyzer`) rebuilds histograms and NDV from a scan of the whole table. It
+  is exact up to `stats_analyze_sample_rows` values per column, and bounded by a sample and a sketch past that.
 - **Automatic background ANALYZE** refreshes stale tables on their own via `TableAnalyzer.AnalyzeBackgroundAsync`
   and `AutoAnalyzeScheduler`, using bounded sketches so peak memory doesn't scale with table size:
   - `HyperLogLog.cs` — dependency-free approximate distinct-count sketch (NDV).
   - `ReservoirSampler.cs` — fixed-capacity uniform sample (histogram input).
+  - `DistinctCounter.cs` — exact distinct count up to a limit, then a sketch (manual `ANALYZE`).
   See [`docs/automatic-analyze.md`](../../docs/automatic-analyze.md) for the full design (staleness
   triggers, throttling, lock-free reads, atomic delta-safe publish, cluster ownership/fence, config).
 

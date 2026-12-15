@@ -261,7 +261,7 @@ public sealed class TestAutoAnalyze : BaseTest
         // Publish the scan's snapshot view (it saw 10 rows; baseline was 10).
         await executor.Statistics.PublishAsync(
             database, table,
-            scannedRowCount: 10, scanComplete: true,
+            scannedRowCount: 10,
             scannedMinMax: new Dictionary<string, ColumnMinMax>(),
             scannedIndexCounts: new Dictionary<string, long> { { "year_idx", 10 } },
             histograms: new Dictionary<string, ColumnHistogram>(),

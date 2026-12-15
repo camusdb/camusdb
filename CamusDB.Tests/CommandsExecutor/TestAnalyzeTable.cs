@@ -471,34 +471,147 @@ public sealed class TestAnalyzeTable : BaseTest
     }
 
     /// <summary>
-    /// ANALYZE on a table larger than StatsAnalyzeSampleRows must report isSampled=true in
-    /// its status string and must report exactly StatsAnalyzeSampleRows rows — not the total
-    /// table size. Before the fix, ScanRows was capped at the limit so the sentinel row was
-    /// never delivered and isSampled stayed false; the status incorrectly said "analyzed N rows"
-    /// and the row count was taken as the absolute table size.
+    /// A table larger than the sample limit is still read to its end. Rows are stored in insert order,
+    /// so a scan that stops at the limit would miss the last values of <c>seen</c> and every row of the
+    /// status that only the newest rows have.
     /// </summary>
     [Test]
-    public async Task AnalyzeDetectsSamplingWhenTableExceedsSampleLimit()
+    public async Task AnalyzeAboveTheSampleLimitCoversTheNewestRows()
     {
-        // A very small sample limit, so the table can exceed it without a large insert loop.
-        const int sampleLimit = 10;
+        const int limit = 400;
+        const int rows = 2000;
 
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor)
-            = await SetupRobotsTable(Options with { StatsAnalyzeSampleRows = sampleLimit });
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEventsTable(limit, rows);
 
-        // Insert more rows than the sample limit.
-        await InsertRobotsAsync(executor, database, dbname, count: sampleLimit + 5);
+        QueryResultRow result = await RunAnalyzeAsync(executor, database, dbname, "events");
+        Assert.AreEqual(rows, result.Row["rows"].LongValue, "every row is counted");
+        Assert.AreEqual($"analyzed {rows} rows (histograms from a sample of {limit} values per column)", result.Row["status"].StrValue);
 
-        QueryResultRow resultRow = await RunAnalyzeAsync(executor, database, dbname, "robots");
+        TableDescriptor table = await OpenTableAsync(database, "events");
+        Assert.AreEqual(rows, executor.Statistics.GetRowCountEstimate(database, table));
+        Assert.AreEqual(rows, executor.Statistics.GetIndexEntryCount(database, table, "events_seen_idx"), "index entries are counted, not sampled");
 
-        // Status must say "sampled", not "analyzed".
-        string status = resultRow.Row["status"].StrValue!;
-        StringAssert.Contains("sampled", status,
-            "ANALYZE status must report 'sampled' when the table exceeds the sample limit");
+        // The bounds come from every row.
+        ColumnMinMax? bounds = executor.Statistics.GetColumnMinMax(database, table, "seen");
+        Assert.AreEqual(0L, bounds!.Min!.LongValue);
+        Assert.AreEqual(rows - 1L, bounds.Max!.LongValue);
 
-        // Reported row count must equal the sample limit, not the total inserted count.
-        Assert.AreEqual(sampleLimit, resultRow.Row["rows"].LongValue,
-            "ANALYZE rows must equal the sample limit when the table is larger");
+        // The histogram is bounded by the limit and reaches the newest values.
+        ColumnHistogram seen = executor.Statistics.GetColumnHistogram(database, table, "seen")!;
+        Assert.AreEqual(limit, seen.TotalRows);
+        Assert.That(seen.Buckets[^1].UpperBound!.LongValue, Is.GreaterThan(rows * 0.95));
+
+        // 'late' is on the last quarter of the rows. Its share in a sample of 400 is within 0.1 at five
+        // standard deviations.
+        ColumnHistogram status = executor.Statistics.GetColumnHistogram(database, table, "status")!;
+        ColumnTopValue? late = status.TopValues!.Find(v => v.Value!.StrValue == "late");
+        Assert.IsNotNull(late, "a value that only the newest rows have");
+        Assert.That((double)late!.Rows / status.TotalRows, Is.EqualTo(0.25).Within(0.1));
+
+        // Few distinct values stay exact on a table of any size; many become an estimate.
+        Assert.AreEqual(2, executor.Statistics.GetColumnNdv(database, table, "status"));
+        Assert.That(executor.Statistics.GetColumnNdv(database, table, "seen"), Is.InRange((long)(rows * 0.95), rows));
+    }
+
+    /// <summary>Two runs on the same rows sample the same values, so a repeated ANALYZE does not move a plan.</summary>
+    [Test]
+    public async Task AnalyzeAboveTheSampleLimitGivesTheSameStatisticsAgain()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEventsTable(100, 1000);
+        TableDescriptor table = await OpenTableAsync(database, "events");
+
+        await RunAnalyzeAsync(executor, database, dbname, "events");
+        string first = System.Text.Json.JsonSerializer.Serialize(executor.Statistics.GetColumnHistogram(database, table, "seen"));
+        await RunAnalyzeAsync(executor, database, dbname, "events");
+        string second = System.Text.Json.JsonSerializer.Serialize(executor.Statistics.GetColumnHistogram(database, table, "seen"));
+
+        Assert.AreEqual(first, second);
+    }
+
+    /// <summary>
+    /// A table with exactly as many rows as the limit gets the statistics of an unlimited run: exact
+    /// counts and the histogram of every value.
+    /// </summary>
+    [Test]
+    public async Task AnalyzeAtTheSampleLimitIsExact()
+    {
+        const int rows = 500;
+
+        (string limitedName, DatabaseDescriptor limitedDb, CommandExecutor limited) = await SetupEventsTable(rows, rows);
+        (string fullName, DatabaseDescriptor fullDb, CommandExecutor full) = await SetupEventsTable(0, rows);
+
+        QueryResultRow limitedResult = await RunAnalyzeAsync(limited, limitedDb, limitedName, "events");
+        QueryResultRow fullResult = await RunAnalyzeAsync(full, fullDb, fullName, "events");
+        Assert.AreEqual($"analyzed {rows} rows", limitedResult.Row["status"].StrValue);
+        Assert.AreEqual($"analyzed {rows} rows", fullResult.Row["status"].StrValue);
+
+        TableDescriptor limitedTable = await OpenTableAsync(limitedDb, "events");
+        TableDescriptor fullTable = await OpenTableAsync(fullDb, "events");
+
+        foreach (string column in new[] { "status", "seen" })
+        {
+            Assert.AreEqual(
+                System.Text.Json.JsonSerializer.Serialize(full.Statistics.GetColumnHistogram(fullDb, fullTable, column)),
+                System.Text.Json.JsonSerializer.Serialize(limited.Statistics.GetColumnHistogram(limitedDb, limitedTable, column)),
+                column);
+            Assert.AreEqual(full.Statistics.GetColumnNdv(fullDb, fullTable, column), limited.Statistics.GetColumnNdv(limitedDb, limitedTable, column), column);
+        }
+
+        Assert.AreEqual(rows, limited.Statistics.GetColumnNdv(limitedDb, limitedTable, "seen"));
+        Assert.AreEqual(rows, limited.Statistics.GetColumnHistogram(limitedDb, limitedTable, "seen")!.TotalRows);
+    }
+
+    /// <summary>A cancelled ANALYZE publishes nothing: the statistics of the last run stay.</summary>
+    [Test]
+    public async Task AnalyzeStopsWhenItsStatementIsCancelled()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupEventsTable(400, 500);
+
+        using System.Threading.CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        Assert.CatchAsync<OperationCanceledException>(async () => await executor.ExecuteSQLQuery(new ExecuteSQLTicket(
+            txnState: txn, database: dbname, sql: "ANALYZE events", parameters: null, cancellationToken: cancelled.Token)));
+        await database.Transactions.RollbackAsync(txn);
+
+        TableDescriptor table = await OpenTableAsync(database, "events");
+        Assert.IsNull(executor.Statistics.GetColumnHistogram(database, table, "seen"));
+    }
+
+    /// <summary>
+    /// A table "events" with <paramref name="rows"/> rows in insert order: <c>seen</c> (indexed) is the
+    /// row number, and <c>status</c> is <c>late</c> on the last quarter of the rows and <c>early</c> before.
+    /// </summary>
+    private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupEventsTable(int sampleLimit, int rows)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
+            await CreateDatabase(Options with { StatsAnalyzeSampleRows = sampleLimit });
+
+        foreach (string ddl in new[]
+        {
+            "CREATE TABLE events (id int64 primary key, status string, seen int64)",
+            "CREATE INDEX events_seen_idx ON events (seen)",
+        })
+        {
+            KvTransaction txn = await database.Transactions.BeginAsync();
+            await executor.ExecuteDDLSQL(new ExecuteSQLTicket(txnState: txn, database: dbname, sql: ddl, parameters: null));
+            await database.Transactions.CommitAsync(txn);
+        }
+
+        for (int start = 0; start < rows; start += 250)
+        {
+            List<string> values = new(250);
+            for (int i = start; i < start + 250; i++)
+                values.Add($"({i}, '{(i >= rows * 3 / 4 ? "late" : "early")}', {i})");
+
+            KvTransaction txn = await database.Transactions.BeginAsync();
+            await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+                txnState: txn, database: dbname, sql: "INSERT INTO events (id, status, seen) VALUES " + string.Join(", ", values), parameters: null));
+            await database.Transactions.CommitAsync(txn);
+        }
+
+        return (dbname, database, executor);
     }
 
     /// <summary>

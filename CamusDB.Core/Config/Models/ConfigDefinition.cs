@@ -218,8 +218,9 @@ public class ConfigDefinition
     public int StatsFlushIntervalMs { get; set; } = 5000;
 
     /// <summary>
-    /// Row-count threshold below which manual <c>ANALYZE</c> full-scans a table; above it, the first N
-    /// rows in storage order are sampled. <c>0</c> = always full scan. Must be <c>&gt;= 0</c>.
+    /// The most values per column that a manual <c>ANALYZE</c> holds in memory; past it, the histogram
+    /// comes from a uniform sample of this size. The scan always reads the whole table. <c>0</c> =
+    /// hold every value. Must be <c>&gt;= 0</c>.
     /// Maps to <c>CamusDBOptions.StatsAnalyzeSampleRows</c>.
     /// </summary>
     public int StatsAnalyzeSampleRows { get; set; } = 100_000;
@@ -1559,7 +1560,7 @@ public class ConfigDefinition
             throw Invalid($"'transactional_ddl_resolve_after_ms' must be >= 0 (0 = resolve at the next run), got {TransactionalDdlResolveAfterMs}");
 
         if (StatsAnalyzeSampleRows < 0)
-            throw Invalid($"'stats_analyze_sample_rows' must be >= 0 (0 = always full scan), got {StatsAnalyzeSampleRows}");
+            throw Invalid($"'stats_analyze_sample_rows' must be >= 0 (0 = hold every value), got {StatsAnalyzeSampleRows}");
 
         if (StatsHistogramBuckets < 1)
             throw Invalid($"'stats_histogram_buckets' must be >= 1, got {StatsHistogramBuckets}");

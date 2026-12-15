@@ -1363,7 +1363,7 @@ internal sealed class SelectStatementExecutor
                     if (schemaOut is not null)
                         schemaOut.Schema = DerivedTableSchemaBuilder.AnalyzeTableSchema;
                     TableDescriptor table = await context.TableOpener.Open(database, ast.leftAst!.yytext!).ConfigureAwait(false);
-                    QueryResultRow result = await tableAnalyzer.AnalyzeAsync(database, table, ticket.TxnState).ConfigureAwait(false);
+                    QueryResultRow result = await tableAnalyzer.AnalyzeAsync(database, table, ticket.TxnState, ticket.CancellationToken).ConfigureAwait(false);
                     return (database, QueryResultStream.FromRow(result));
                 }
 

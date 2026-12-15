@@ -1141,9 +1141,12 @@ DML, and the others are built by `ANALYZE`.
 - **Built by `ANALYZE` only** (a one-pass scan; drift between two `ANALYZE` calls is acceptable): equi-depth
   **histograms** and **distinct-value counts**.
 
-`ANALYZE [TABLE] <name>` (`TableAnalyzer`) scans the table once (or samples the first
-`stats_analyze_sample_rows` rows for large tables) and rebuilds all statistics in a single pass, then
-persists them. The histogram is **equi-depth**: each bucket contains roughly the same number of rows.
+`ANALYZE [TABLE] <name>` (`TableAnalyzer`) scans the whole table once and rebuilds all statistics in a
+single pass, then persists them. It holds at most `stats_analyze_sample_rows` values per column in memory.
+Past that, the histogram comes from a uniform sample of that size, and a distinct count comes from a sketch.
+Row ids ascend with the insert time, so a sample of the first rows would hold only the oldest values.
+
+The histogram is **equi-depth**: each bucket contains roughly the same number of rows.
 This means that bucket *widths* vary, and dense value ranges get more buckets.
 
 ```
@@ -1830,7 +1833,7 @@ These are the meaningful missing pieces and where new work fits.
 |------|-------|-------|
 | **Table statistics — row counts** | **Done** | `StatisticsManager` tracks/persists `RowCount` per table (Kahuna meta KV `{db}:stats:{tableId}`), with a configurable flush cadence (`stats_flush_interval_ms`) and a close-hook flush. |
 | **Index counts & column min/max** | **Done** | `StatisticsManager` tracks/persists per-index entry counts and per-column min/max (`ColumnMinMax`/`ScalarBound`), respecting index element-state. |
-| **Histograms, NDV & `ANALYZE`** | **Done** | `ANALYZE [TABLE] <name>` (`TableAnalyzer`) one-pass-builds equi-depth `ColumnHistogram`s and distinct-value counts (`ColumnNdv`/`KeyNdv`, including every composite prefix), persisted. Sampling above `stats_analyze_sample_rows`. |
+| **Histograms, NDV & `ANALYZE`** | **Done** | `ANALYZE [TABLE] <name>` (`TableAnalyzer`) one-pass-builds equi-depth `ColumnHistogram`s and distinct-value counts (`ColumnNdv`/`KeyNdv`, including every composite prefix), persisted. The scan reads the whole table; its memory is bounded by `stats_analyze_sample_rows`. |
 | **Cardinality estimator** | **Done** | `CardinalityEstimator`: histogram/NDV filter selectivity, IN-list, composite-key correlation, and FK-aware join cardinality (`|A||B|/max(NDV)`). |
 | **Cost model + network** | **Done** | `PlanCost`/`CostEstimator` populate `EstimatedCardinality`/`Cost` incl. a real `NetworkFactor` (`DataDistribution` + `PlacementReader` + `RowWidthEstimator`); always-on vetoes (range-vs-scan, join algorithm) plus the two flagged passes below. |
 | **Cost-based access-path selection** | **Done** | `cost_based_access_path_enabled`: enumerate + cost all index candidates per table, pick cheapest. On by default; off → heuristic. |

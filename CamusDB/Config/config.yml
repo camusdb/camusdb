@@ -413,8 +413,9 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # stats_flush_interval_ms: 5000
 #
 # Manual ANALYZE:
-# stats_analyze_sample_rows: full scan below this row count; sample the first N rows above it.
-#   0 = always full scan.
+# stats_analyze_sample_rows: the most values per column to hold in memory. ANALYZE always reads the
+#   whole table. Up to this many values the statistics are exact. Past it, the histograms come from
+#   a uniform sample of this size. 0 = hold every value (memory grows with the table).
 # stats_histogram_buckets: equi-depth histogram buckets per column (>= 1).
 # stats_analyze_sample_rows: 100000
 # stats_histogram_buckets: 100

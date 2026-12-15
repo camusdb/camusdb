@@ -127,4 +127,59 @@ public sealed class TestBoundedSketches
         double fraction = firstHalf / (double)total;
         Assert.That(fraction, Is.EqualTo(0.5).Within(0.05), $"First-half retention {fraction:P1} indicates sampling bias");
     }
+
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(1000)]
+    public void DistinctCounter_UpToItsLimit_IsExact(int distinct)
+    {
+        DistinctCounter counter = new(1000);
+        for (int round = 0; round < 3; round++)
+            for (int i = 0; i < distinct; i++)
+                counter.Add("v" + i);
+
+        Assert.AreEqual(distinct, counter.Count);
+    }
+
+    [Test]
+    public void DistinctCounter_PastItsLimit_EstimatesTheWholeStream()
+    {
+        // The values before the switch to the sketch count too, and repeated ones do not add.
+        DistinctCounter counter = new(1000);
+        for (int round = 0; round < 2; round++)
+            for (int i = 0; i < 50_000; i++)
+                counter.Add("v" + i);
+
+        Assert.That(counter.Count, Is.EqualTo(50_000).Within(5).Percent);
+    }
+
+    [Test]
+    public void DistinctCounter_PastItsLimit_StaysBetweenTheKnownBounds()
+    {
+        DistinctCounter counter = new(10);
+        for (int i = 0; i < 11; i++)
+            counter.Add("v" + i);
+
+        Assert.AreEqual(11, counter.Count, "more than the limit, and no more than the values added");
+    }
+
+    [Test]
+    public void DistinctCounter_WithNoLimit_IsExactAtAnySize()
+    {
+        DistinctCounter counter = new(0);
+        for (int i = 0; i < 20_000; i++)
+            counter.Add("v" + i);
+
+        Assert.AreEqual(20_000, counter.Count);
+    }
+
+    [Test]
+    public void ReservoirSampler_BelowItsCapacity_KeepsTheStreamInOrder()
+    {
+        ReservoirSampler<int> sampler = new(5000, seed: 7);
+        for (int i = 0; i < 5000; i++)
+            sampler.Add(i);
+
+        Assert.That(sampler.Items, Is.EqualTo(System.Linq.Enumerable.Range(0, 5000)));
+    }
 }

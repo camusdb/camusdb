@@ -93,8 +93,10 @@ public sealed record CamusDBOptions
     public int StatsFlushIntervalMs { get; init; } = 5000;
 
     /// <summary>
-    /// Row count threshold below which ANALYZE performs a full scan; above it, rows are
-    /// sampled by reading the first N rows in storage order. 0 = always full scan.
+    /// The most values per column that a manual <c>ANALYZE</c> holds in memory. The scan reads the
+    /// whole table in every case. Up to this many values, the statistics are exact. Past it, the
+    /// histogram comes from a uniform sample of this size and a distinct count from a sketch.
+    /// <c>0</c> holds every value, so the memory grows with the table.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
     public int StatsAnalyzeSampleRows { get; init; } = 100_000;
@@ -118,9 +120,8 @@ public sealed record CamusDBOptions
     /// histogram for. The leading column of every readable index comes first, then the other
     /// columns in declaration order, so a filter on a column with no index gets an estimate from
     /// its own data instead of the default selectivity. The cap bounds the statistics blob and the
-    /// memory of a scan: a manual scan holds the sampled values of each column, the background scan
-    /// one reservoir and one sketch per column. The indexed leading columns are always collected,
-    /// also past the cap. <c>0</c> collects the indexed leading columns only.
+    /// memory of a scan, which holds one sample and one distinct counter per column. The indexed
+    /// leading columns are always collected, also past the cap. <c>0</c> collects the indexed leading columns only.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
     public int StatsAnalyzeMaxColumns { get; init; } = 32;

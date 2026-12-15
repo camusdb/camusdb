@@ -21,15 +21,19 @@ using Kahuna.Shared.KeyValue;
 namespace CamusDB.Core.CommandsExecutor.Controllers;
 
 /// <summary>
-/// Implements <c>ANALYZE TABLE</c>: full-scan (or sampled) statistics collection.
+/// Implements <c>ANALYZE TABLE</c>: statistics collection with one scan of the whole table.
 ///
-/// For tables with row count ≤ <see cref="CamusDBOptions.StatsAnalyzeSampleRows"/> the entire
-/// table is scanned; for larger tables the first N rows in storage order are used as the
-/// sample. v1 uses exact scan-based counting; HyperLogLog/reservoir sampling are deferred.
+/// <para>The scan always reads every row, because row ids ascend with the insert time: the first N
+/// rows of a table are its oldest ones. Statistics from them miss the recent values of each column
+/// that grows with time, such as a creation date, and the filters on recent rows are the common
+/// ones. <see cref="CamusDBOptions.StatsAnalyzeSampleRows"/> bounds the memory and not the scan. Up
+/// to that many values per column, the statistics are exact. Past it, the histogram comes from a
+/// uniform sample (<see cref="ReservoirSampler{T}"/>) and a distinct count from a sketch
+/// (<see cref="DistinctCounter"/>). Row counts, index entry counts and bounds are always exact.</para>
 ///
 /// One pass builds all statistics simultaneously:
 ///   • row count
-///   • per-column min/max, NDV (approximate — exact when within sample limit) and equi-depth
+///   • per-column min/max, NDV (exact up to the sample limit, then estimated) and equi-depth
 ///     histograms, for the analyzed columns: the leading column of every readable index, then the
 ///     other columns in declaration order up to <see cref="CamusDBOptions.StatsAnalyzeMaxColumns"/>
 ///     (<see cref="GetAnalyzedColumns"/>)
@@ -67,7 +71,8 @@ internal sealed class TableAnalyzer
     internal async Task<QueryResultRow> AnalyzeAsync(
         DatabaseDescriptor database,
         TableDescriptor table,
-        KvTransaction callerTxn)
+        KvTransaction callerTxn,
+        CancellationToken cancellationToken)
     {
         // The scan below runs under its own snapshot and reads committed data only, so it cannot see
         // the caller's uncommitted rows. Refuse instead of publishing statistics that silently miss
@@ -98,20 +103,34 @@ internal sealed class TableAnalyzer
         List<(string indexName, string[] keyColumns)> readableIndexes = GetReadableIndexes(table);
 
         // Per-column accumulators.
-        Dictionary<string, HashSet<string>> distinctSets   = new(StringComparer.Ordinal);
+        Dictionary<string, DistinctCounter> distinctCounts = new(StringComparer.Ordinal);
         Dictionary<string, ColumnMinMax> minMax         = new(StringComparer.Ordinal);
-        Dictionary<string, List<ScalarBound>> valueLists     = new(StringComparer.Ordinal);
+        Dictionary<string, ReservoirSampler<ScalarBound>> valueSamples = new(StringComparer.Ordinal);
         
         // Per-index entry counts (non-null rows).
         Dictionary<string, long> indexCounts    = new(StringComparer.Ordinal);
         
-        // Per-composite-key-tuple distinct sets.
-        Dictionary<string, HashSet<string>> keyDistinct    = new(StringComparer.Ordinal);
+        // Distinct counts of the composite key prefixes.
+        Dictionary<string, DistinctCounter> keyDistinct    = new(StringComparer.Ordinal);
+
+        // Scan under our own lock-free read-only snapshot (not the caller's transaction), like
+        // the background path: statistics must reflect committed data — a scan inside a user
+        // transaction would fold that transaction's uncommitted writes into globally published
+        // stats — and the snapshot must be pinned AFTER the baseline capture above. The reads
+        // are never folded into any validation set, so ANALYZE cannot abort foreground work.
+        KvTransaction tx = database.Transactions.BeginReadOnly();
+        Kommander.Time.HLCTimestamp analyzedAt = tx.ReadTimestamp;
+
+        // A sample that never fills holds every value in scan order, so a column with no more values
+        // than the limit gets the histogram of all its values.
+        int sampleCapacity = sampleLimit > 0 ? sampleLimit : int.MaxValue;
 
         foreach (string col in analyzedColumns)
         {
-            distinctSets[col] = new(StringComparer.Ordinal);
-            valueLists[col]   = [];
+            distinctCounts[col] = new(sampleLimit);
+            // Each column has its own seed, so the columns do not keep the values of the same rows. The
+            // seed is fixed, so a second ANALYZE of the same rows gives the same statistics and plans.
+            valueSamples[col]   = new(sampleCapacity, seed: (ulong)(valueSamples.Count + 1) * 0x100000001B3UL);
         }
 
         foreach ((string indexName, string[] keyCols) in readableIndexes)
@@ -122,38 +141,21 @@ internal sealed class TableAnalyzer
             for (int len = 2; len <= keyCols.Length; len++)
             {
                 string sig = StatisticsManager.KeyTupleSignature(keyCols[..len]);
-                keyDistinct.TryAdd(sig, new(StringComparer.Ordinal));
+                keyDistinct.TryAdd(sig, new(sampleLimit));
             }
 
             indexCounts[indexName] = 0;
         }
 
         long rowCount   = 0;
-        bool isSampled  = false;
-        long? limit     = sampleLimit > 0 ? sampleLimit : null;
         Dictionary<string, long> nullCounts = NullCounters(analyzedColumns);
-
-        // Request one row past the sample limit so the sentinel can set isSampled=true;
-        // the sentinel is detected below and not counted toward rowCount.
-        long? scanLimit = limit + 1;
-
-        // Scan under our own lock-free read-only snapshot (not the caller's transaction), like
-        // the background path: statistics must reflect committed data — a scan inside a user
-        // transaction would fold that transaction's uncommitted writes into globally published
-        // stats — and the snapshot must be pinned AFTER the baseline capture above. The reads
-        // are never folded into any validation set, so ANALYZE cannot abort foreground work.
-        KvTransaction tx = database.Transactions.BeginReadOnly();
-        Kommander.Time.HLCTimestamp analyzedAt = tx.ReadTimestamp;
 
         try
         {
-            await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(tx, maxRows: scanLimit))
+            await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in
+                table.Store.ScanRows(tx, cancellationToken: cancellationToken).ConfigureAwait(false))
             {
-                if (limit.HasValue && rowCount >= limit.Value)
-                {
-                    isSampled = true;
-                    break;
-                }
+                cancellationToken.ThrowIfCancellationRequested();
 
                 Dictionary<string, ColumnValue> row = RowEncoder.Decode(table.Schema, rowId, data.Span);
                 rowCount++;
@@ -171,10 +173,10 @@ internal sealed class TableAnalyzer
 
                     ScalarBound bound = ScalarBound.FromColumnValue(val);
                     UpdateMinMax(minMax, col, bound);
-                    distinctSets[col].Add(BoundKey(bound));
+                    distinctCounts[col].Add(BoundKey(bound));
 
                     if (IsOrderable(val.Type))
-                        valueLists[col].Add(bound);
+                        valueSamples[col].Add(bound);
                 }
 
                 // Index entry counts and composite-key NDV.
@@ -206,37 +208,39 @@ internal sealed class TableAnalyzer
         // --- Build result dicts ---
 
         Dictionary<string, long> columnNdv = new(StringComparer.Ordinal);
-        foreach ((string col, HashSet<string> set) in distinctSets)
-            columnNdv[col] = set.Count;
+        foreach ((string col, DistinctCounter counter) in distinctCounts)
+            columnNdv[col] = counter.Count;
 
         Dictionary<string, double> columnNullFraction = NullFractions(nullCounts, rowCount);
 
         Dictionary<string, long> keyNdv = new(StringComparer.Ordinal);
-        foreach ((string sig, HashSet<string> set) in keyDistinct)
-            keyNdv[sig] = set.Count;
+        foreach ((string sig, DistinctCounter counter) in keyDistinct)
+            keyNdv[sig] = counter.Count;
 
         Dictionary<string, ColumnHistogram> histograms = new(StringComparer.Ordinal);
-        foreach ((string col, List<ScalarBound> values) in valueLists)
+        bool isSampled = false;
+        foreach ((string col, ReservoirSampler<ScalarBound> sample) in valueSamples)
         {
-            if (values.Count == 0) continue;
-            histograms[col] = BuildEquiDepthHistogram(values, bucketCount, topValueCount);
+            if (sample.Items.Count == 0) continue;
+            isSampled |= sample.Seen > sample.Items.Count;
+            // The sample is not read again, so the sort in place is safe.
+            histograms[col] = BuildEquiDepthHistogram(sample.Items, bucketCount, topValueCount);
         }
 
         // --- Persist ---
 
         // One atomic generation: merges any DML that committed during the scan, resets staleness, and
-        // writes the whole blob in a single transaction. A sampled scan's row count is a sample, not
-        // the true size, so it must not correct the live tracked count (scanComplete: !isSampled).
+        // writes the whole blob in a single transaction.
         await statistics.PublishAsync(
             database, table,
-            rowCount, scanComplete: !isSampled,
+            rowCount,
             minMax, indexCounts, histograms, columnNdv, keyNdv.Count > 0 ? keyNdv : null,
             baseline, analyzedAt,
             columnNullFraction: columnNullFraction
         ).ConfigureAwait(false);
 
         string status = isSampled
-            ? $"sampled {rowCount} rows (table larger than {options.StatsAnalyzeSampleRows})"
+            ? $"analyzed {rowCount} rows (histograms from a sample of {sampleLimit} values per column)"
             : $"analyzed {rowCount} rows";
 
         return new(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
@@ -257,7 +261,7 @@ internal sealed class TableAnalyzer
     /// <list type="bullet">
     ///   <item><b>Constant peak memory.</b> Histograms are built from a fixed-size
     ///   <see cref="ReservoirSampler{T}"/> and NDV from fixed-size <see cref="HyperLogLog"/> sketches,
-    ///   so memory does not scale with table size (unlike the manual path's full distinct-sets).
+    ///   so memory does not scale with table size. The samples are smaller than those of the manual path.
     ///   Row and index-entry counts stay exact (running integers, O(1) memory).</item>
     ///   <item><b>Throttled scan.</b> Rows are paced to <see cref="CamusDBOptions.AutoAnalyzeMaxRowsPerSecond"/>
     ///   with an inter-batch delay and cooperative yield, bounding CPU/IO.</item>
@@ -475,7 +479,7 @@ internal sealed class TableAnalyzer
             // One atomic generation that merges any DML committed during the scan and resets staleness.
             await statistics.PublishAsync(
                 database, table,
-                rowCount, scanComplete: true,
+                rowCount,
                 minMax, indexCounts, histograms, columnNdv, keyNdv.Count > 0 ? keyNdv : null,
                 baseline, analyzedAt,
                 columnNullFraction: columnNullFraction

@@ -662,15 +662,14 @@ public sealed class StatisticsManager
     ///   mixture of old and new fields.</item>
     /// </list>
     ///
-    /// <paramref name="scanComplete"/> must be false for a sampled scan: <paramref name="scannedRowCount"/>
-    /// is then a sample size, not the true count, so the row-count correction is skipped and the live
-    /// tracked count is kept.
+    /// <paramref name="scannedRowCount"/> and <paramref name="scannedIndexCounts"/> must come from a scan
+    /// of the whole table. They correct the live counts, so the counts of a partial scan would replace
+    /// the size of the table with the size of the part.
     /// </summary>
     public async Task PublishAsync(
         DatabaseDescriptor database,
         TableDescriptor table,
         long scannedRowCount,
-        bool scanComplete,
         Dictionary<string, ColumnMinMax> scannedMinMax,
         Dictionary<string, long> scannedIndexCounts,
         Dictionary<string, ColumnHistogram> histograms,
@@ -698,9 +697,7 @@ public sealed class StatisticsManager
         lock (entry.ColumnStatsLock)
         {
             // Row count: apply the scan's correction to the live count (preserving concurrent DML).
-            // A sampled scan's count is not the true size, so it must not correct the live count.
-            if (scanComplete)
-                ApplyDelta(ref entry.RowCount, scannedRowCount - baseline.RowCount);
+            ApplyDelta(ref entry.RowCount, scannedRowCount - baseline.RowCount);
 
             // Per-index counts: same correction, then prune counts for dropped/unreadable indexes.
             foreach ((string name, long scanned) in scannedIndexCounts)

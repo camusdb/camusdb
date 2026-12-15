@@ -52,9 +52,10 @@ guarantees that keep it from disrupting a busy node.
 
 ### 1. Bounded, constant peak memory
 
-Manual `ANALYZE` counts exactly and stores all distinct values in memory. That is fine for a user
-command, but its memory would scale with table size. The background path samples with fixed-size
-sketches. This means that peak memory depends on the sample size and does not grow with the table.
+The background path uses samples and sketches of a fixed size. This means that peak memory depends on the
+sample size and does not grow with the table. Manual `ANALYZE` has the same property with a larger bound:
+it holds up to `stats_analyze_sample_rows` (default `100,000`) values per column, and its statistics are
+exact up to that size.
 
 - **Histograms** are built from a bounded [reservoir sample](../CamusDB.Core/Statistics/ReservoirSampler.cs)
   (Vitter's Algorithm R) of at most `auto_analyze_histogram_sample_rows` (default `10,000`) values per
@@ -77,10 +78,8 @@ boundary (`auto_analyze_ownership_check_rows`, default `1,000` rows).
 
 The background scan opens a **dedicated** serializable read-only snapshot transaction (a single minted
 HLC timestamp, no range locks, no read-set folding). Because it takes no locks, it can neither block
-nor be blocked by a foreground query or writer, and it cannot cause a writer to abort. This is why it
-is a separate code path from manual `ANALYZE`. The manual path uses the *caller's* transaction. In an
-explicit read-write transaction, that would fold the scanned rows into the transaction's read set and
-could make it abort.
+nor be blocked by a foreground query or writer, and it cannot cause a writer to abort. Manual `ANALYZE`
+reads in the same way: it opens its own snapshot and does not read through the transaction of the caller.
 
 ### Atomic, delta-safe publication
 
@@ -176,8 +175,14 @@ loaded). The feature is on by default; the tuning defaults around it are deliber
 
 ## Relationship to manual `ANALYZE TABLE`
 
-Manual `ANALYZE TABLE` is unchanged. It counts exactly (no sampling) and uses the caller's
-transaction. Like the background path, it publishes atomically and resets the staleness counter.
+Manual `ANALYZE TABLE` reads the whole table without a rate limit. Row counts, index entry counts and
+minimum and maximum values are always exact. Histograms and distinct counts are exact while a column has at
+most `stats_analyze_sample_rows` values. Past that, a histogram comes from a uniform sample of that size. A
+distinct count stays exact up to that many distinct values, and is then an estimate with a standard error
+of 0.8 %. The `status` column of the result says when a histogram came from a sample.
+
+The statement refuses to run in a transaction that has uncommitted writes (`CADB0522`), because it reads
+committed data only. Like the background path, it publishes atomically and resets the staleness counter.
 You can always run it by hand, and it takes precedence in the moment. Automatic ANALYZE refreshes
 the statistics between manual analyses.
 
