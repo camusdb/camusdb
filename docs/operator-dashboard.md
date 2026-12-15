@@ -244,6 +244,13 @@ the node refuses any request to them that another site's page could send.
 The rules apply to every request on these routes, with a cookie or a bearer token. A script that
 ends a transaction runs `KILL TRANSACTION` over the SQL endpoints instead.
 
+The sign-in route, `POST /v1/dashboard/login`, follows the same rules. It needs no cookie, but it sets
+one. Without the rules, a form on another site could sign the operator's browser in to an account that
+site controls, and the operator's cancels and kills would then be recorded under that account.
+
+A reverse proxy that rewrites the `Host` header makes these routes answer 403, because the browser's
+`Origin` still names the proxy's host. Pass the `Host` header through unchanged.
+
 The id is bound as a parameter (`CANCEL QUERY @id`, `KILL TRANSACTION @id`) and is never part of the
 SQL text. A missing id, or one longer than 64 characters, answers 400. Any other id that names no
 statement or transaction answers `CADB0551` or `CADB0566`, as it does over SQL.
@@ -316,10 +323,15 @@ page can read, and the action routes refuse its requests by the rules in
 
 ### Browser security headers
 
-The dashboard's pages and the error page carry a `Content-Security-Policy`, `X-Frame-Options: DENY`
-and `X-Content-Type-Options: nosniff`. The JSON endpoints deliberately do not. A policy has no effect
-on a response that no browser treats as a document. Sending one there would also invite a future
-policy written for the dashboard to be inherited by an endpoint nobody re-read.
+Every response from the node carries `X-Content-Type-Options: nosniff`, the dashboard's script and
+stylesheet included. Every dashboard response, its pages and its `/v1/dashboard/` endpoints, carries
+`Cache-Control: no-store`. Those answers hold other users' SQL text, client addresses and the node's
+configuration, and a stored page could be shown again by the browser's back button after sign-out.
+
+The dashboard's pages and the error page also carry a `Content-Security-Policy` and
+`X-Frame-Options: DENY`. The JSON endpoints deliberately do not. A policy has no effect on a response
+that no browser treats as a document. Sending one there would also invite a future policy written for
+the dashboard to be inherited by an endpoint nobody re-read.
 
 The policy allows inline script only through a per-request nonce. Two pages need one inline script
 each: the stamp of the theme and the sidebar state, which has to run before the first paint, and the
@@ -345,6 +357,11 @@ reach the node from loopback, and the browser lets that page read the answers: t
 the metrics, and other users' SQL text. The host name it sent is the only thing that tells it apart,
 so the pages and every dashboard endpoint answer 403 to any other host name. A name you added to
 `/etc/hosts` for 127.0.0.1 is refused for the same reason; use `localhost`.
+
+The rest of the node holds the same line with authentication off, as described in
+[Requests from a browser](sql-authentication.md#requests-from-a-browser). A read from this machine,
+such as `/v1/admin/stats` or `/v1/cluster/membership`, must also be addressed to `localhost` or a
+loopback address, and a write that another site's page sends is refused.
 
 ## Reading the Slow queries view
 
@@ -491,7 +508,12 @@ in place of the tiles. The same values of the other members are on the Members t
 
 Any other authenticated user sees those six views replaced by one line of explanation. The Indexes view
 shows its line after a database is selected. The Activity view lists their own transactions, statements
-and connections only, and the Databases view lists the databases that user may already reach. An account
+and connections only, and the Databases view lists the databases that user may already reach. A branch
+names its parent only when that user may also reach the parent.
+
+The top band follows the rule of the node resources. A superuser or a `MONITOR` account sees the node's
+endpoint, role, version, uptime, data directory, hosted partitions and load counters. Any other user sees
+their own name and the node's readiness state, which `/v1/cluster/health` gives to any caller. An account
 with `MONITOR` sees the views that it opens, every row of the Activity view, and every database. It
 cancels and kills only its own statements and transactions.
 

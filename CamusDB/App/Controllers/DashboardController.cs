@@ -186,6 +186,14 @@ public sealed class DashboardController : CommandsController
 
     /// <summary>
     /// Node identity and live load, in the one payload the page's top band renders.
+    ///
+    /// <para>Every signed-in account reads it, because the page needs it to start: who is signed in,
+    /// whether authentication is on, the refresh interval, and whether the privileged panels will
+    /// answer. The readiness bits go to everyone too, as <c>/v1/cluster/health</c> gives them to a caller
+    /// with no credential. The rest describes the node itself: its data directory, its Raft address and
+    /// role, its version and uptime, and counters of every user's work. That part needs a superuser or
+    /// MONITOR, the bar of <c>/v1/admin/stats</c> and of the partitions view, and is null for anyone
+    /// else.</para>
     /// </summary>
     [HttpGet]
     [Route("/v1/dashboard/summary")]
@@ -201,32 +209,41 @@ public sealed class DashboardController : CommandsController
 
             ClusterHealthResponse health = ClusterController.BuildHealth(kahuna.Raft, kahuna.Kahuna);
 
-            return new JsonResult(new DashboardSummaryResponse
+            bool canReadNode = !options.AuthenticationEnabled || principal?.CanMonitorNode == true;
+
+            DashboardSummaryResponse summary = new()
+            {
+                Initialized = health.Initialized,
+                Ready = health.Ready,
+                CommitStalled = health.CommitStalled,
+
+                AuthenticationEnabled = options.AuthenticationEnabled,
+                SignedInAs = principal?.UserName,
+
+                RefreshSeconds = Math.Clamp(options.DashboardRefreshSeconds, MinRefreshSeconds, MaxRefreshSeconds),
+                CanReadPrivileged = canReadNode,
+            };
+
+            if (canReadNode)
             {
                 // Empty on a node early in boot, which has no endpoint yet. The band shows the rest
                 // regardless rather than failing the whole panel over a name.
-                LocalEndpoint = ResolveLocalEndpoint(),
-                LocalRole = health.LocalRole,
-                Initialized = health.Initialized,
-                Ready = health.Ready,
-                HostedPartitions = health.HostedPartitions,
-                CommitStalled = health.CommitStalled,
+                summary.LocalEndpoint = ResolveLocalEndpoint();
+                summary.LocalRole = health.LocalRole;
+                summary.HostedPartitions = health.HostedPartitions;
 
-                ClusterMode = kahuna.IsClusterMode,
-                AuthenticationEnabled = options.AuthenticationEnabled,
-                SignedInAs = principal?.UserName,
-                DataDirectory = options.DataDirectory ?? "",
-                Version = ResolveVersion(),
-                UptimeSeconds = (long)(DateTime.UtcNow - ProcessStartUtc).TotalSeconds,
+                summary.ClusterMode = kahuna.IsClusterMode;
+                summary.DataDirectory = options.DataDirectory ?? "";
+                summary.Version = ResolveVersion();
+                summary.UptimeSeconds = (long)(DateTime.UtcNow - ProcessStartUtc).TotalSeconds;
 
-                InFlightRequests = foregroundRequests.InFlight,
-                ActiveTransactions = transactions.ActiveCount,
-                PreparedStatements = preparedStatements.Count,
-                PreparedStatementBytes = preparedStatements.RetainedBytes,
+                summary.InFlightRequests = foregroundRequests.InFlight;
+                summary.ActiveTransactions = transactions.ActiveCount;
+                summary.PreparedStatements = preparedStatements.Count;
+                summary.PreparedStatementBytes = preparedStatements.RetainedBytes;
+            }
 
-                RefreshSeconds = Math.Clamp(options.DashboardRefreshSeconds, MinRefreshSeconds, MaxRefreshSeconds),
-                CanReadPrivileged = !options.AuthenticationEnabled || principal?.IsSuperuser == true || principal?.CanMonitorNode == true,
-            });
+            return new JsonResult(summary);
         }
         catch (CamusDBException e)
         {
@@ -511,6 +528,9 @@ public sealed class DashboardController : CommandsController
     /// <summary>
     /// The newest entries in this node's slow query log.
     ///
+    /// <para>The caller must be a superuser or hold MONITOR, as for the statement, and that is checked
+    /// first, so a node with the log off answers the same refusal.</para>
+    ///
     /// <para>It runs <c>SHOW SLOW QUERIES</c> through the executor rather than reading the log
     /// directly, so the statement's privilege gate and its masking apply unchanged. Reading the ring here would
     /// mean a second copy of that rule, and a second copy is what eventually disagrees with the
@@ -529,6 +549,14 @@ public sealed class DashboardController : CommandsController
         try
         {
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
+
+            // The statement's own bar, decided before the early return below. Without it a caller the
+            // statement refuses would learn whether the log is on, and so whether a heavy statement of
+            // theirs would be recorded.
+            if (options.AuthenticationEnabled && principal?.CanMonitorNode != true)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InsufficientPrivilege,
+                    "The slow query log requires a superuser or the MONITOR privilege");
 
             DashboardSlowQueriesResponse response = new()
             {
@@ -576,7 +604,7 @@ public sealed class DashboardController : CommandsController
                     Outcome: Text(row, "outcome"),
                     ErrorCode: NullableText(row, "error_code"),
                     Truncated: truncated,
-                    Sql: sql.Length > MaxSlowQuerySqlLength ? sql[..MaxSlowQuerySqlLength] : sql));
+                    Sql: CutText(sql, MaxSlowQuerySqlLength)));
             }
 
             response.Omitted = omitted;
@@ -700,7 +728,7 @@ public sealed class DashboardController : CommandsController
             FirstSeenAt: Text(row, "first_seen_at"),
             LastSeenAt: Text(row, "last_seen_at"),
             Truncated: truncated,
-            Sql: sql.Length > MaxStatementStatsSqlLength ? sql[..MaxStatementStatsSqlLength] : sql);
+            Sql: CutText(sql, MaxStatementStatsSqlLength));
     }
 
     /// <summary>
@@ -750,11 +778,14 @@ public sealed class DashboardController : CommandsController
                 if (principal is not null && !principal.CanSeeDatabase(entry.Id))
                     continue;
 
+                // The parent is named under the same rule: a caller with no grant on it sees no parent,
+                // as SHOW ANCESTORS returns no row for it.
                 string? parent = null;
                 if (entry.Ancestors.Count > 0)
                 {
                     string parentId = entry.Ancestors[0].DatabaseId;
-                    parent = namesById.TryGetValue(parentId, out string? parentName) ? parentName : parentId;
+                    if (principal is null || principal.CanSeeDatabase(parentId))
+                        parent = namesById.TryGetValue(parentId, out string? parentName) ? parentName : parentId;
                 }
 
                 response.Databases.Add(new DashboardDatabaseRow
@@ -1435,7 +1466,7 @@ public sealed class DashboardController : CommandsController
             IdleMs = Number(row, "idle_ms"),
             State = NullableText(row, "state"),
             QueryId = NullableText(row, "query_id"),
-            LastSql = truncated ? lastSql![..MaxActivitySqlLength] : lastSql,
+            LastSql = truncated ? CutText(lastSql!, MaxActivitySqlLength) : lastSql,
             LastSqlTruncated = truncated,
             ModifiedKeys = Integer(row, "modified_keys"),
             HoldsDdlLock = Flag(row, "holds_ddl_lock"),
@@ -1466,7 +1497,7 @@ public sealed class DashboardController : CommandsController
             RowsReturned = Integer(row, "rows_returned"),
             Cancellable = Flag(row, "cancellable"),
             CancelRequested = Flag(row, "cancel_requested"),
-            Sql = truncated ? sql![..MaxActivitySqlLength] : sql,
+            Sql = truncated ? CutText(sql!, MaxActivitySqlLength) : sql,
             SqlTruncated = truncated,
             Error = NullableText(row, "error"),
         };
@@ -1686,6 +1717,19 @@ public sealed class DashboardController : CommandsController
 
         if (id.Length > MaxActivityIdLength)
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, $"{field} is longer than any id");
+    }
+
+    /// <summary>
+    /// <paramref name="text"/> cut to at most <paramref name="max"/> characters. A cut that would split a
+    /// surrogate pair keeps one character less, so the page never shows half of an emoji as U+FFFD.
+    /// </summary>
+    internal static string CutText(string text, int max)
+    {
+        if (text.Length <= max)
+            return text;
+
+        int length = char.IsHighSurrogate(text[max - 1]) ? max - 1 : max;
+        return text[..length];
     }
 
     /// <summary>The parameters that bind <paramref name="id"/> to <c>@id</c> as a string.</summary>

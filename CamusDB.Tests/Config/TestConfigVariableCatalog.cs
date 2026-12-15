@@ -147,6 +147,7 @@ internal sealed class TestConfigVariableCatalog
 
         CamusDBOptions configured = CamusDBOptions.Default with
         {
+            BootstrapSuperuser = "root_admin",
             BootstrapSuperuserPassword = secret,
             AccessTokenServerKey = secret,
             NodeSecret = secret,
@@ -156,7 +157,11 @@ internal sealed class TestConfigVariableCatalog
             .ToDictionary(v => v.Name, StringComparer.Ordinal);
         Dictionary<string, ConfigVariable> unset = Catalog().ToDictionary(v => v.Name, StringComparer.Ordinal);
 
-        foreach (string name in new[] { "bootstrap_superuser_password", "access_token_server_key", "node_secret" })
+        Assert.IsFalse(
+            ConfigVariableCatalog.Describe(configured).Any(v => v.Value == "root_admin"),
+            "the bootstrap superuser's name is masked too");
+
+        foreach (string name in new[] { "bootstrap_superuser", "bootstrap_superuser_password", "access_token_server_key", "node_secret" })
         {
             Assert.AreEqual("********", masked[name].Value, name);
             Assert.AreEqual("", unset[name].Value, name);

@@ -166,6 +166,76 @@ internal sealed class TestDashboardNodeStats : BaseTest
     }
 
     /// <summary>
+    /// The summary answers every signed-in account, because the page cannot start without it. An
+    /// account that is not a superuser and holds no MONITOR gets its own name, the page's settings and
+    /// the readiness bits the health probe gives anyone, and none of the node's own fields: the data
+    /// directory names a filesystem path, the endpoint and role are the node's Raft identity, and the
+    /// counters include other users' work.
+    /// </summary>
+    [Test]
+    public async Task TheSummaryNamesTheNodeOnlyToASuperuserOrAMonitorAccount()
+    {
+        (CommandExecutor ex, string root, string plain, string mon) = await SetupAsync();
+        NodeStatsCollector collector = NodeStatsTestFactory.Create(ex, TestNode!);
+
+        DashboardSummaryResponse narrow = (DashboardSummaryResponse)((JsonResult)await Dashboard(ex, collector, plain).GetSummary()).Value!;
+
+        Assert.AreEqual("ok", narrow.Status);
+        Assert.AreEqual("plain", narrow.SignedInAs);
+        Assert.IsTrue(narrow.AuthenticationEnabled);
+        Assert.IsFalse(narrow.CanReadPrivileged);
+        Assert.Greater(narrow.RefreshSeconds, 0);
+        Assert.IsTrue(narrow.Initialized, "the readiness bits are public through the health probe");
+
+        Assert.IsNull(narrow.DataDirectory);
+        Assert.IsNull(narrow.LocalEndpoint);
+        Assert.IsNull(narrow.LocalRole);
+        Assert.IsNull(narrow.HostedPartitions);
+        Assert.IsNull(narrow.ClusterMode);
+        Assert.IsNull(narrow.Version);
+        Assert.IsNull(narrow.UptimeSeconds);
+        Assert.IsNull(narrow.InFlightRequests);
+        Assert.IsNull(narrow.ActiveTransactions);
+        Assert.IsNull(narrow.PreparedStatements);
+        Assert.IsNull(narrow.PreparedStatementBytes);
+
+        foreach ((string name, string token) in new[] { ("root", root), ("mon", mon) })
+        {
+            DashboardSummaryResponse full = (DashboardSummaryResponse)((JsonResult)await Dashboard(ex, collector, token).GetSummary()).Value!;
+
+            Assert.IsTrue(full.CanReadPrivileged, name);
+            Assert.AreEqual(Options.DataDirectory ?? "", full.DataDirectory, name);
+            Assert.IsNotNull(full.Version, name);
+            Assert.IsNotNull(full.UptimeSeconds, name);
+            Assert.IsNotNull(full.InFlightRequests, name);
+            Assert.IsNotNull(full.ClusterMode, name);
+        }
+    }
+
+    /// <summary>
+    /// The slow-query view decides the privilege before it looks at whether the log is on. Otherwise an
+    /// account the statement refuses learns that the log is off, and so that its heavy statements will
+    /// not be recorded. The log is off in this fixture.
+    /// </summary>
+    [Test]
+    public async Task TheSlowQueryViewRefusesAnAccountWithoutMonitor_WhileTheLogIsOff()
+    {
+        (CommandExecutor ex, string root, string plain, string mon) = await SetupAsync();
+        NodeStatsCollector collector = NodeStatsTestFactory.Create(ex, TestNode!);
+        Assert.IsFalse(Options.SlowQueryLogEnabled, "the fixture runs with the log off");
+
+        JsonResult refused = (JsonResult)await Dashboard(ex, collector, plain).GetSlowQueries();
+        Assert.AreEqual(StatusCodes.Status403Forbidden, refused.StatusCode);
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, ((DashboardFailureResponse)refused.Value!).Code);
+
+        foreach (string token in new[] { root, mon })
+        {
+            DashboardSlowQueriesResponse body = (DashboardSlowQueriesResponse)((JsonResult)await Dashboard(ex, collector, token).GetSlowQueries()).Value!;
+            Assert.IsFalse(body.LogEnabled);
+        }
+    }
+
+    /// <summary>
     /// Both routes return one set of fields. The values that move between two calls (time, working set,
     /// free space) are left out of the comparison.
     /// </summary>

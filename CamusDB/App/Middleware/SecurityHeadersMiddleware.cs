@@ -11,9 +11,17 @@ using CamusDB.App.Services;
 namespace CamusDB.App.Middleware;
 
 /// <summary>
-/// Sets browser security headers on the HTML pages this host serves, and nothing else.
+/// Sets browser security headers. Every response gets <c>X-Content-Type-Options: nosniff</c>, so a
+/// browser never reads a JSON answer or a static file as a type other than the one it is served as.
+/// Every dashboard response, its pages and its JSON endpoints, gets <c>Cache-Control: no-store</c>: they
+/// carry other users' SQL text, client addresses and the node's configuration, and without it the
+/// browser's back-forward cache can show a rendered view again after sign-out. The policy headers below
+/// go on the HTML pages only.
 ///
-/// <para><b>Why it is scoped to pages.</b> A Content-Security-Policy governs what a browser will load
+/// <para>It runs before the static-file handler, so the dashboard's script and stylesheet carry
+/// <c>nosniff</c> too.</para>
+///
+/// <para><b>Why the policy is scoped to pages.</b> A Content-Security-Policy governs what a browser will load
 /// for a document; it means nothing on a JSON response, which no browser treats as a document. Sending
 /// one on the whole API surface would be inert today and a source of breakage later, when a policy
 /// written for the dashboard is quietly inherited by an endpoint nobody re-checked.</para>
@@ -38,7 +46,16 @@ public sealed class SecurityHeadersMiddleware
 
     public async Task Invoke(HttpContext context)
     {
-        if (!IsHtmlPage(context.Request.Path.Value ?? ""))
+        string path = context.Request.Path.Value ?? "";
+        IHeaderDictionary responseHeaders = context.Response.Headers;
+
+        responseHeaders.XContentTypeOptions = "nosniff";
+
+        // A route may set its own directive later; the sign-in and sign-out routes set the same one.
+        if (DashboardSession.IsDashboardRoute(path))
+            responseHeaders.CacheControl = "no-store";
+
+        if (!IsHtmlPage(path))
         {
             await next(context).ConfigureAwait(false);
             return;
@@ -65,7 +82,6 @@ public sealed class SecurityHeadersMiddleware
             "form-action 'self'";
 
         headers["X-Frame-Options"] = "DENY";
-        headers["X-Content-Type-Options"] = "nosniff";
         headers["Referrer-Policy"] = "same-origin";
 
         await next(context).ConfigureAwait(false);

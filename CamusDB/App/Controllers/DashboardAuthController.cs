@@ -61,6 +61,23 @@ public sealed class DashboardAuthController : CommandsController
             if (!options.DashboardEnabled)
                 return NotFound();
 
+            // The check the authentication middleware runs on this route, repeated so the action
+            // refuses a form or a fetch from another site even when the request reached it by a path
+            // the middleware's match did not cover. Such a request could sign the operator's browser
+            // in to an account the other site controls.
+            if (DashboardSession.RefuseForgedAction(Request, options.AuthenticationEnabled) is { } forged)
+                return new JsonResult(new DashboardLoginResponse
+                {
+                    Status = "failed",
+                    Code = forged.StatusCode == StatusCodes.Status403Forbidden
+                        ? CamusDBErrorCodes.InsufficientPrivilege
+                        : CamusDBErrorCodes.InvalidInput,
+                    Message = forged.Message,
+                })
+                {
+                    StatusCode = forged.StatusCode,
+                };
+
             // A password must never travel over a plaintext connection.
             EnsureSecureTransport();
 

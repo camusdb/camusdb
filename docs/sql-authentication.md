@@ -49,6 +49,35 @@ When the server starts with auth enabled, it checks its secrets and seeds the ca
 There is deliberately **no default account** and no "change on first login" default. Those are the
 most-exploited database misconfigurations. Security is opt-in and seeded from a secret you supply.
 
+An account name is at most 255 characters. `CREATE USER` and the bootstrap superuser refuse a longer
+name even when `max_identifier_length` is higher or turned off, because a login refuses one.
+
+### Requests from a browser
+
+A browser sends requests to the node for any page it shows, including a page on another site. The node
+refuses the requests such a page can send.
+
+- A request with a body must send `Content-Type: application/json`, with authentication on or off.
+  Otherwise the node answers 415 with `CADB0400`. An HTML form cannot send that type, and a page on
+  another site cannot send it without a CORS preflight, which the node never answers. A gRPC request
+  keeps its own type.
+- With authentication off, a request that can change state (any method other than GET, HEAD, OPTIONS
+  and TRACE) is refused with 403 and `CADB0517` when its `Origin` header names another host or port,
+  or its `Sec-Fetch-Site` header is anything other than `same-origin`. Drivers and command-line clients
+  send neither header and are not affected.
+- With authentication off, a request from the node's own machine must address the node as
+  `localhost` or a loopback address when it is a read (GET or HEAD) or comes from a browser.
+  Otherwise the node answers 403. This stops a page that points its own host name at 127.0.0.1 (DNS
+  rebinding) and then reads the node's answers. `/ping`, `/health` and the error page are exempt. A
+  caller on another machine is not affected.
+
+With authentication on, every route that reads or changes data needs an `Authorization` header, which
+a page on another site cannot add, so only the first rule applies.
+
+A proxy on the node's machine that forwards requests with the public host name in `Host` can still
+forward writes from drivers while authentication is off. Its reads, and every request from a browser,
+are refused. Configure the proxy to send `Host: localhost`, or turn authentication on.
+
 ## 2. The login / token flow
 
 A password is verified **once**, at `/login`, which returns a short-lived opaque bearer token.
@@ -141,10 +170,14 @@ reasons. The message names the reason.
   that logs in with many accounts at once, for example one account for each database, gets busy
   refusals until password checks are free. It does not lose all its accounts to the per-address limit
   for the rest of the minute.
+- An account name longer than 255 characters is refused with `CADB0400` (HTTP `400`) before the
+  password is checked. The refusal does not count against the rate limits, because the limiter would
+  have to keep the name to count it. No account can have such a name.
 - The server log records each login with the account and the source address:
   `Login succeeded for {Account} from {Source}` at Information, and
   `Login failed for {Account} from {Source}: {Code} ({Reason})` at Warning. The password is never
-  logged.
+  logged. An account name longer than 255 characters is logged cut to 255, followed by its length,
+  and a control character in it is logged as `?`.
 
 ## 3. Managing users
 

@@ -130,8 +130,12 @@ public sealed class TestHttpMalformedBody : BaseTest
     {
         byte[] bytes = Encoding.UTF8.GetBytes(body);
         DefaultHttpContext http = new();
+        http.Request.Method = "POST";
         http.Request.Body = new MemoryStream(bytes);
         http.Request.ContentLength = bytes.Length;
+        http.Request.ContentType = "application/json";
+        http.Request.Host = new HostString("localhost:5095");
+        http.Request.Headers["Sec-Fetch-Site"] = "same-origin";
         http.Request.IsHttps = true;
         http.Connection.RemoteIpAddress = IPAddress.Loopback;
         http.Response.Body = new MemoryStream();

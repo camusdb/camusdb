@@ -54,4 +54,17 @@ public static class CamusDBConstants
     /// ticket validation.
     /// </summary>
     public const int MaxPasswordBytes = 1024;
+
+    /// <summary>
+    /// Upper bound, in UTF-16 characters, on an account name. <c>CREATE USER</c> and the bootstrap
+    /// superuser refuse a longer name, so no account can have one, and a login refuses a longer name
+    /// before it reads the catalog, counts the attempt or logs the account.
+    ///
+    /// <para>It is a constant, apart from <see cref="CamusDBOptions.MaxIdentifierLength"/>. A login
+    /// cannot be checked against that setting: it changes at runtime, it can be turned off, and a name
+    /// created under a higher value stays valid. Without a fixed bound, an unauthenticated caller chose
+    /// the size of a key the login rate limiter keeps for minutes, and of the failure line it logs, up to
+    /// the size of the request body.</para>
+    /// </summary>
+    public const int MaxAccountNameLength = 255;
 }

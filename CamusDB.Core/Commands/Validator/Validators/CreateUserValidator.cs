@@ -12,8 +12,9 @@ using CamusDB.Core.CommandsExecutor.Models.Tickets;
 namespace CamusDB.Core.CommandsValidator.Validators;
 
 /// <summary>
-/// Shape/bounds checks for <c>CREATE USER</c> — a valid identifier, a supported auth plugin, and a
-/// password within the byte cap. The name <c>public</c> is refused: <c>GRANT EXECUTE ... TO PUBLIC</c>
+/// Shape/bounds checks for <c>CREATE USER</c> — a valid identifier no longer than
+/// <see cref="CamusDBConstants.MaxAccountNameLength"/>, a supported auth plugin, and a password within
+/// the byte cap. The name <c>public</c> is refused: <c>GRANT EXECUTE ... TO PUBLIC</c>
 /// means every user, so an account of that name could never get such a grant of its own. Existence (already-exists) is decided at execution time against the
 /// auth catalog, not here.
 /// </summary>
@@ -24,6 +25,13 @@ internal sealed class CreateUserValidator : ValidatorBase
     public void Validate(CreateUserTicket ticket)
     {
         ValidateIdentifier(ticket.UserName, "User");
+
+        // Checked apart from the identifier limit, which can be raised or turned off: a login refuses a
+        // longer name without reading the catalog, so an account with one could never sign in.
+        if (ticket.UserName.Length > CamusDBConstants.MaxAccountNameLength)
+            throw new CamusDBException(
+                CamusDBErrorCodes.SchemaLimitExceeded,
+                $"User name is too long ({ticket.UserName.Length} > {CamusDBConstants.MaxAccountNameLength})");
 
         if (ExecutableRoutine.IsPublicName(ticket.UserName))
             throw new CamusDBException(

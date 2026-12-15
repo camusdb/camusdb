@@ -176,6 +176,12 @@ internal sealed class UserAdminService
                 "Authentication is enabled with an empty user catalog but no bootstrap superuser is configured; " +
                 "refusing to start without an administrator (set the bootstrap superuser secret).");
 
+        // A login refuses a longer name before it reads the catalog, so this account could never sign in.
+        if (bootstrapUser.Length > CamusDBConstants.MaxAccountNameLength)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidConfig,
+                $"The bootstrap superuser name is longer than {CamusDBConstants.MaxAccountNameLength} characters");
+
         bool created = await catalog.TryBootstrapSuperuserAsync(
             bootstrapUser,
             PasswordHasher.Hash(bootstrapPassword, currentOptions.PasswordHashIterations)

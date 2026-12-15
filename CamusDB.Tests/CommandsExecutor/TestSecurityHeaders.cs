@@ -68,6 +68,37 @@ public sealed class TestSecurityHeaders
     }
 
     /// <summary>
+    /// Every response is served with <c>nosniff</c>, so a browser reads a JSON answer or the
+    /// dashboard's script only as the type it is served as.
+    /// </summary>
+    [TestCase("/execute-sql-query")]
+    [TestCase("/v1/dashboard/config")]
+    [TestCase("/js/dashboard.js")]
+    [TestCase("/health")]
+    [TestCase("/")]
+    public async Task EveryResponseCarriesNosniff(string path)
+    {
+        DefaultHttpContext http = await InvokeAsync(path);
+
+        Assert.AreEqual("nosniff", http.Response.Headers["X-Content-Type-Options"].ToString(), path);
+    }
+
+    /// <summary>
+    /// The dashboard's pages and JSON answers carry other users' SQL text and the node's configuration.
+    /// None of them may be stored, so the browser cannot show a view again after sign-out. Routes
+    /// outside the dashboard keep whatever directive they set.
+    /// </summary>
+    [Test]
+    public async Task DashboardResponsesAreNotStored()
+    {
+        foreach (string path in new[] { "/", "/Index", "/SignIn", "/v1/dashboard/summary", "/v1/dashboard/config", "/v1/dashboard/activity" })
+            Assert.AreEqual("no-store", (await InvokeAsync(path)).Response.Headers.CacheControl.ToString(), path);
+
+        foreach (string path in new[] { "/execute-sql-query", "/js/dashboard.js", "/health" })
+            Assert.IsFalse((await InvokeAsync(path)).Response.Headers.ContainsKey("Cache-Control"), path);
+    }
+
+    /// <summary>
     /// The policy allows inline script only through a per-request nonce, because the dashboard has two
     /// inline scripts it genuinely needs — the theme stamp that must run before the first paint, and
     /// the sign-in handler. Allowing inline script wholesale instead would give up most of what the

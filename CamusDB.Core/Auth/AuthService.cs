@@ -141,6 +141,10 @@ public sealed class AuthService
     /// <see cref="ResolvePrincipalAsync"/> later enforces, so a client can renew ahead of it instead of
     /// guessing a lifetime or waiting for a request to fail.</para>
     ///
+    /// <para>An account name longer than <see cref="CamusDBConstants.MaxAccountNameLength"/> is refused
+    /// with <see cref="CamusDBErrorCodes.InvalidInput"/> before anything else, and is not counted: the
+    /// rate limiter keys on the name, so counting it would keep a copy of it.</para>
+    ///
     /// <para><b>A login refused as busy does not count against the rate limits.</b> It verified no
     /// password, so it is not a guess, and it used no key-derivation time. When it counted, a burst of
     /// logins from one address (a pod that holds one account for each of many databases, all logging in
@@ -159,6 +163,14 @@ public sealed class AuthService
         // The code is a server fault: the caller of a login cannot fix the node's configuration.
         if (string.IsNullOrEmpty(options.AccessTokenServerKey))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "Access token server key is not configured");
+
+        // Before the name is normalized, counted, looked up or logged: no account has a longer name,
+        // and every one of those steps would otherwise keep or write a copy of whatever size the
+        // caller sent. The bound is public, so refusing early tells the caller nothing about accounts.
+        if (user.Length > CamusDBConstants.MaxAccountNameLength)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"Account name exceeds the maximum of {CamusDBConstants.MaxAccountNameLength} characters");
 
         string normalized = Normalize(user);
         AttemptReceipt receipt = RegisterAttempt(normalized, source);
