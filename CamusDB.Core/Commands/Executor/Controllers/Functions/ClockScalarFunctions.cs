@@ -16,8 +16,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 /// <summary>
 /// The functions that report the current time, and the rule that decides which time each one reports:
 /// <list type="bullet">
-/// <item><description><c>now()</c>, <c>current_timestamp()</c>, <c>transaction_timestamp()</c> and
-/// <c>current_date()</c> report the start of the transaction (<see cref="KvTransaction.StartTime"/>),
+/// <item><description><c>now()</c>, <c>current_timestamp</c>, <c>localtimestamp</c>,
+/// <c>transaction_timestamp()</c> and <c>current_date</c> report the start of the transaction (<see cref="KvTransaction.StartTime"/>),
 /// as in PostgreSQL. Every row and every statement of one transaction sees the same value, so
 /// <c>INSERT … SELECT now() FROM t</c> writes one time and two statements of a <c>BEGIN … COMMIT</c>
 /// agree. A no-argument <c>unix_timestamp()</c> reports the same instant
@@ -68,7 +68,9 @@ internal static class ClockScalarFunctions
         registry.Register(new ScalarFunctionDescriptor
         {
             Name = "current_timestamp",
-            Aliases = ["now", "transaction_timestamp"],
+            // LOCALTIMESTAMP is the wall clock of the session time zone in SQL. A session has no time zone
+            // setting and every value is UTC, so it is the same instant.
+            Aliases = ["now", "transaction_timestamp", "localtimestamp"],
             MinArity = 0,
             MaxArity = 0,
             IsVolatile = true,

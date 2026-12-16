@@ -92,6 +92,9 @@ internal class SqlAstRenderer
         {
             // ── leaves ───────────────────────────────────────────────────────────
             case NodeType.Identifier:
+                sb.Append(ClockCall.QuoteReference(expr.yytext ?? throw Unsupported(expr)));
+                return;
+
             case NodeType.Integer:
             case NodeType.Float:
             case NodeType.Bool:

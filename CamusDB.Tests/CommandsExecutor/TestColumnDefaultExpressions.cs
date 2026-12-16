@@ -173,7 +173,6 @@ public sealed class TestColumnDefaultExpressions : SharedNodeBaseTest
     [TestCase("r INT64 DEFAULT (@p + 1)", "cannot contain a parameter (@p)")]
     [TestCase("r INT64 DEFAULT (max(1) + 1)", "cannot contain an aggregate function")]
     [TestCase("r STRING DEFAULT (current_user())", "Function 'current_user' cannot be used as a column default")]
-    [TestCase("r DATETIME DEFAULT (CURRENT_TIMESTAMP)", "cannot reference a column ('CURRENT_TIMESTAMP')")]
     [TestCase("r INT64 DEFAULT (1 / 0)", "Division by zero")]
     public async Task ExpressionThatNeedsAStatementIsRefusedByName(string columnDefinition, string expected)
     {

@@ -1007,10 +1007,10 @@ them with a typed column, insert them with no `CAST`, and use them in an indexed
 
 | Function | Return type | Notes |
 |----------|-------------|-------|
-| `NOW()` / `CURRENT_TIMESTAMP()` / `TRANSACTION_TIMESTAMP()` | `datetime` | Start of the transaction, UTC. See [Current time](#current-time) |
+| `NOW()` / `CURRENT_TIMESTAMP` / `LOCALTIMESTAMP` / `TRANSACTION_TIMESTAMP()` | `datetime` | Start of the transaction, UTC. See [Current time](#current-time) |
 | `STATEMENT_TIMESTAMP()` | `datetime` | Start of the statement, UTC |
 | `CLOCK_TIMESTAMP()` / `SYSDATE()` | `datetime` | The clock at each call, UTC |
-| `CURRENT_DATE()` | `date` | UTC date of the start of the transaction |
+| `CURRENT_DATE` | `date` | UTC date of the start of the transaction |
 | `DATE_ADD(temporal, n, unit)` | `datetime` | See promotion rule below |
 | `DATE_ADD(temporal, interval)`, `DATE_SUB(temporal, interval)` | `datetime` | MySQL form: `DATE_ADD(d, INTERVAL 1 DAY)`. See [Intervals](#intervals) |
 | `DATE_SUB(temporal, n, unit)` | `datetime` | `DATE_ADD` with `-n` |
@@ -1050,9 +1050,9 @@ The `+` and `-` operators accept a `date` with the PostgreSQL rules. The integer
 | `date - date` | `int64`: the number of days from the right date to the left date |
 
 ```sql
-SELECT current_date() + 30                       -- 30 days from today
-SELECT due - current_date() FROM invoices        -- days until each invoice is due
-SELECT * FROM events WHERE day > current_date() - 7
+SELECT current_date + 30                         -- 30 days from today
+SELECT due - current_date FROM invoices          -- days until each invoice is due
+SELECT * FROM events WHERE day > current_date - 7
 ```
 
 - `CAST('2024-02-28' AS date) + 1` is `2024-02-29`, and `CAST('2024-03-01' AS date) - CAST('2024-02-01' AS date)`
@@ -1155,7 +1155,7 @@ cannot be an array element.
 
 **Index use.** A bound such as `created > now() - INTERVAL '7 days'` is a constant for the statement.
 This means that an index on `created` gives a range scan, and `EXPLAIN` shows `index-range-scan` with that index. This is also true for
-`DATE_SUB(now(), INTERVAL 1 WEEK)` and `current_date() - 7`. When the column is part of the expression
+`DATE_SUB(now(), INTERVAL 1 WEEK)` and `current_date - 7`. When the column is part of the expression
 (`created + INTERVAL '7 days' > now()`), the bound is not a constant, and the query reads all rows
 through the primary key.
 
@@ -1164,7 +1164,7 @@ through the primary key.
 | Function | Result | Example |
 |----------|--------|---------|
 | `age(a, b)` | `interval` | `age(CAST('2001-04-10' AS date), CAST('1957-06-13' AS date))` is 43 years 9 months 27 days |
-| `age(a)` | `interval` | the same as `age(current_date(), a)` |
+| `age(a)` | `interval` | the same as `age(current_date, a)` |
 | `make_interval(years, months, weeks, days, hours, mins, secs)` | `interval` | `make_interval(0, 0, 0, 1, 2)` is 1 day 2 hours |
 | `justify_days(i)` | `interval` | `'35 days'` gives 1 month 5 days |
 | `justify_hours(i)` | `interval` | `'27 hours'` gives 1 day 3 hours |
@@ -1242,7 +1242,7 @@ each function reads.
 
 | Function | Value | Same value for |
 |----------|-------|----------------|
-| `NOW()`, `CURRENT_TIMESTAMP()`, `TRANSACTION_TIMESTAMP()`, `CURRENT_DATE()`, `UNIX_TIMESTAMP()`, `UNIX_TIMESTAMP_MS()` | Start of the transaction | All rows and statements of the transaction |
+| `NOW()`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `TRANSACTION_TIMESTAMP()`, `CURRENT_DATE`, `UNIX_TIMESTAMP()`, `UNIX_TIMESTAMP_MS()` | Start of the transaction | All rows and statements of the transaction |
 | `STATEMENT_TIMESTAMP()` | Start of the statement | All rows of the statement |
 | `CLOCK_TIMESTAMP()`, `SYSDATE()` | The clock at the time of the call | Not shared. Each call reads the clock again |
 
@@ -1251,21 +1251,33 @@ into all rows. Two statements in one `BEGIN ... COMMIT` see the same `NOW()`. A 
 explicit transaction is executed in a separate transaction. This means that its `NOW()` is the start of
 that statement. `STATEMENT_TIMESTAMP()` is never earlier than `NOW()`.
 
+**Parentheses.** `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP` and `CURRENT_DATE` work without parentheses, as in the
+SQL standard, and with empty parentheses, as in MySQL. Both forms are the same call. Every other function in
+the table needs its parentheses. The following rules apply to the words without parentheses.
+
+- `LOCALTIMESTAMP` equals `CURRENT_TIMESTAMP`, because a session has no time zone setting and every value is
+  UTC.
+- `CURRENT_TIME` and `LOCALTIME` return `CADB0533`, because there is no `TIME` type.
+- A precision, as in `CURRENT_TIMESTAMP(3)`, returns `CADB0533`. Write
+  `date_trunc('millisecond', CURRENT_TIMESTAMP)`.
+- The five words are reserved. See [Reserved keywords](#reserved-keywords).
+
 **Behavior change.** Before this change, `NOW()`, `CURRENT_TIMESTAMP()`, `CURRENT_DATE()` and
 `UNIX_TIMESTAMP()` read the clock on each call. One statement could write a different time into
 each row. They now return the start of the transaction, as in PostgreSQL. To read the clock on each
 call, use `CLOCK_TIMESTAMP()`.
 
 **Comparison with PostgreSQL and MySQL.** CamusDB follows PostgreSQL. MySQL fixes `NOW()` at the start
-of the statement. CamusDB needs the parentheses: write `CURRENT_TIMESTAMP()`, because
-`CURRENT_TIMESTAMP` alone is not valid.
+of the statement.
 
 | CamusDB | PostgreSQL | MySQL |
 |---------|------------|-------|
-| `NOW()`, `CURRENT_TIMESTAMP()`, `TRANSACTION_TIMESTAMP()` | The same: start of the transaction | `NOW()` is the start of the statement. There is no transaction-start function |
+| `NOW()`, `CURRENT_TIMESTAMP`, `TRANSACTION_TIMESTAMP()` | The same: start of the transaction | `NOW()` is the start of the statement. There is no transaction-start function |
+| `LOCALTIMESTAMP` | The same instant, as a wall-clock time in the session time zone | The same as `NOW()` |
+| `CURRENT_TIMESTAMP(3)` is refused | Accepted: 3 digits of a second | Accepted: 3 digits of a second |
 | `STATEMENT_TIMESTAMP()` | The same | `NOW()` |
 | `CLOCK_TIMESTAMP()`, `SYSDATE()` | `clock_timestamp()` | `SYSDATE()` |
-| `CURRENT_DATE()` | The same: date of the start of the transaction | `CURDATE()`: date of the start of the statement |
+| `CURRENT_DATE` | The same: date of the start of the transaction | `CURDATE()`: date of the start of the statement |
 | `UNIX_TIMESTAMP()` | `extract(epoch FROM now())`, which includes the fraction | `UNIX_TIMESTAMP()`: start of the statement |
 
 **Precision and clocks.** The value has the full precision of the server clock (100 ns ticks). The
@@ -1290,7 +1302,7 @@ fill.
 - `WHERE col > NOW()` can use an index on `col`, also on a table of a join, as a literal bound
   can. The index range and the row filter read the same time, the start of the transaction.
 - In a distributed query, the node that coordinates the statement evaluates all clock calls (`NOW()`,
-  `CURRENT_DATE()` and the others). A clock call is not sent to another node. A filter that calls
+  `CURRENT_DATE` and the others). A clock call is not sent to another node. A filter that calls
   only functions of the row, such as `DATE_PART` with a zone, can be evaluated on the node that stores
   the rows.
 - With `AS OF SYSTEM TIME`, `NOW()` is the start of the transaction. It is not the time of the
@@ -1464,6 +1476,23 @@ date  datetime  timestamp  bytes  blob  array  numeric  decimal
 
 `id` is **not** a SQL type keyword and remains usable as an identifier (column/table name) —
 the ObjectId type is spelled `oid`/`object_id` in SQL. `bigint` and `precision` are also usable as names.
+
+The clock words of the SQL standard are reserved too:
+
+```
+current_date  current_timestamp  localtimestamp  current_time  localtime
+```
+
+A column with one of these names must be quoted with backticks or qualified: `` `current_date` `` and
+`t.current_date` read the column, and `current_date` alone reads the clock. A select alias can use the word
+without quotes (`SELECT d AS current_date`).
+
+**Behavior change.** These five words were plain names in earlier versions, so a table can have a column with
+one of them. A statement that reads the column by its bare name now reads the clock. No error is returned for
+`current_date`, `current_timestamp` and `localtimestamp`. Add backticks to the name in each such statement.
+`SHOW CREATE TABLE` already prints column names in backticks, and a view stores the columns of a table by id,
+so both keep the column. A `CHECK` condition on such a column must be dropped and added again with the quoted
+name.
 
 Only the exact keyword is reserved — identifiers that merely *start with* a keyword (e.g. `internal`,
 `dates`) are fine. `interval` is not reserved either. It is a keyword only right before a quote, a digit

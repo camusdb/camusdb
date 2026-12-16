@@ -2,18 +2,24 @@
 
 ```sql
 <column> <type> DEFAULT (<expression>)
+<column> <type> DEFAULT <function>(<arguments>)
+<column> <type> DEFAULT { CURRENT_TIMESTAMP | CURRENT_DATE | LOCALTIMESTAMP }
 ```
 
 A column default gives a value to a column that an `INSERT` leaves out, or that an `INSERT` or `UPDATE`
-sets to `DEFAULT`. `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` take the same forms. The parentheses
-are required: `DEFAULT 1` returns `CADB0406`. Write `DEFAULT (1)`.
+sets to `DEFAULT`. `CREATE TABLE` and `ALTER TABLE … ADD COLUMN` take the same forms.
+
+One function call needs no parentheses around it, so `DEFAULT now()`, `DEFAULT CURRENT_TIMESTAMP` and
+`DEFAULT nextval('s')` are the same as `DEFAULT (now())`, `DEFAULT (CURRENT_TIMESTAMP)` and
+`DEFAULT (nextval('s'))`. Every other default needs the parentheses: `DEFAULT 1` returns `CADB0406`. Write
+`DEFAULT (1)`.
 
 ## Forms
 
 | Default | When it is evaluated |
 | --- | --- |
 | An expression of literals, operators and deterministic functions, for example `DEFAULT (0)`, `DEFAULT ('new')`, `DEFAULT (1 + 2)`, `DEFAULT (upper('a') \|\| 'b')` or `DEFAULT (DATE '2026-03-15' + 1)` | Once, when the `CREATE TABLE` or `ALTER TABLE` runs. The column stores the value. `SHOW CREATE TABLE` shows the value, so `DEFAULT (1 + 2)` is shown as `DEFAULT(3)`. |
-| One call of a volatile function that takes no argument, for example `DEFAULT (gen_uuid_v7())`, `DEFAULT (random())` or `DEFAULT (now())` | For each inserted row. `now()` gives all rows of one `INSERT` the same time, see [Current time](data-types.md#current-time). |
+| One call of a volatile function that takes no argument, for example `DEFAULT (gen_uuid_v7())`, `DEFAULT (random())`, `DEFAULT now()` or `DEFAULT CURRENT_TIMESTAMP` | For each inserted row. `now()` gives all rows of one `INSERT` the same time, see [Current time](data-types.md#current-time). |
 | `DEFAULT (nextval('<sequence>'))` | For each inserted row, a value from the sequence. See [Sequences](sequences.md). |
 
 An expression that fails returns its error when the DDL runs. For example, `DEFAULT (1 / 0)` returns
@@ -90,4 +96,6 @@ expression around a volatile call would otherwise be evaluated once and give eve
 PostgreSQL accepts `DEFAULT (random() * 10)` and evaluates it for each row. See
 [Differences from PostgreSQL](postgresql-differences.md).
 
-`CURRENT_TIMESTAMP` without parentheses is read as a column name. Write `current_timestamp()` or `now()`.
+`SHOW CREATE TABLE` prints a clock default as a call in parentheses: `DEFAULT CURRENT_TIMESTAMP` is shown as
+`DEFAULT(current_timestamp())`. `DEFAULT CURRENT_TIMESTAMP(3)` returns `CADB0533`, because a clock function
+takes no precision.
