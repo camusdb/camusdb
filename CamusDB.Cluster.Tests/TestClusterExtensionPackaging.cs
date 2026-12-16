@@ -9,12 +9,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 
 using NUnit.Framework;
 using Microsoft.Extensions.Logging;
 
 using CamusDB.Core;
+using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Transactions;
@@ -177,6 +180,93 @@ public sealed class TestClusterExtensionPackaging
         finally
         {
             await cluster.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// A peer that takes the build check and does not answer within its timeout is skipped, as a peer that is down
+    /// is: the statement succeeds when every peer that answers loads the build, and a peer that answers without
+    /// the build still refuses it.
+    /// </summary>
+    [Test]
+    public async Task InstallAndUpdate_SkipAPeerThatDoesNotAnswerTheBuildCheckInTime()
+    {
+        // Node 2 loads version 1.0.0 only; nodes 0 and 1 load both versions.
+        InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
+            nodeCount: 3, partitions: 1, loggerFactory: sharedLoggerFactory, logger: logger,
+            options: CamusDBOptions.Default with { ExtensionAssemblies = [FixturePath("Fixture.Good")] },
+            configureNodeOptions: (index, options) => index == 2
+                ? options
+                : options with { ExtensionAssemblies = [FixturePath("Fixture.Good"), FixturePath("Fixture.GoodV2")] });
+
+        using StalledPeerHandler stalled = new();
+        using HttpClient client = new(stalled);
+        HttpSchemaDdlForwarder stalledProbe = new(client, _ => new Uri("http://stalled-peer:5095"), nodeSecret: "", logger);
+
+        try
+        {
+            string db = cluster.NextSchemaLogDatabaseName();
+            await cluster.OpenDatabaseOnAllNodesAsync(db);
+
+            InProcessSchemaCluster.Node lacking = cluster.Nodes[2];
+
+            // The leader must load both versions, so that only the check of its peers decides.
+            if ((await cluster.WaitForSchemaLeaderNodeAsync(db)).Index == lacking.Index)
+                await cluster.TransferSchemaLeadershipAsync(db, cluster.Nodes[0], timeout: TimeSpan.FromSeconds(30));
+
+            InProcessSchemaCluster.Node leader = await cluster.WaitForSchemaLeaderNodeAsync(db);
+            InProcessSchemaCluster.Node other = cluster.Nodes.Single(n => n.Index != leader.Index && n.Index != lacking.Index);
+
+            cluster.AskLoadedExtensionsThrough(lacking.Index, stalledProbe);
+            await DdlOnLeaderAsync(cluster, db, "CREATE EXTENSION good VERSION '1.0.0'");
+            Assert.AreEqual(1, stalled.Asked, "the install must have asked the stalled node");
+
+            foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+                Assert.AreEqual("1.0.0", await ScalarAsync(node, db, "SELECT fx_good_version()"), $"node {node.Index}");
+
+            // The node that lacks version 2.0.0 answers and the other one stalls: refused, and only the node
+            // that answered is named.
+            cluster.AskLoadedExtensionsThrough(lacking.Index, null);
+            cluster.AskLoadedExtensionsThrough(other.Index, stalledProbe);
+
+            CamusDBException refused = await RefusedOnLeaderAsync(cluster, db, "ALTER EXTENSION good UPDATE TO '2.0.0'");
+            Assert.AreEqual(CamusDBErrorCodes.ExtensionClusterMismatch, refused.Code);
+            StringAssert.Contains(lacking.Kahuna.Raft.GetLocalEndpoint(), refused.Message);
+            StringAssert.DoesNotContain(other.Kahuna.Raft.GetLocalEndpoint(), refused.Message);
+            Assert.AreEqual(2, stalled.Asked, "the refused update must have asked the stalled node");
+
+            // The node that lacks version 2.0.0 stalls: the update succeeds, and that node refuses to run a
+            // build it does not load.
+            cluster.AskLoadedExtensionsThrough(other.Index, null);
+            cluster.AskLoadedExtensionsThrough(lacking.Index, stalledProbe);
+
+            await DdlOnLeaderAsync(cluster, db, "ALTER EXTENSION good UPDATE TO '2.0.0'");
+            Assert.AreEqual(3, stalled.Asked, "the update must have asked the stalled node");
+
+            Assert.AreEqual("2.0.0", await ScalarAsync(leader, db, "SELECT fx_good_version()"));
+            Assert.AreEqual("2.0.0", await ScalarAsync(other, db, "SELECT fx_good_version()"));
+
+            CamusDBException notLoaded = Assert.ThrowsAsync<CamusDBException>(() => ScalarAsync(lacking, db, "SELECT fx_good_version()"))!;
+            Assert.AreEqual(CamusDBErrorCodes.ExtensionNotLoadedOnNode, notLoaded.Code);
+        }
+        finally
+        {
+            await cluster.DisposeAsync();
+        }
+    }
+
+    /// <summary>A peer that takes each request and never answers: a request ends only when its sender cancels it.</summary>
+    private sealed class StalledPeerHandler : HttpMessageHandler
+    {
+        private int asked;
+
+        public int Asked => Volatile.Read(ref asked);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref asked);
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("unreachable: the delay ends only by cancellation");
         }
     }
 

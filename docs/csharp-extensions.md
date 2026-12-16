@@ -939,7 +939,8 @@ its procedures. `GRANT` and `REVOKE EXECUTE ON EXTENSION` change both; see
 In cluster mode, the node where you run `CREATE EXTENSION` or `ALTER EXTENSION ... UPDATE` first asks
 the other nodes in the cluster which builds they loaded. The statement returns `CADB0835` while a node
 that answers does not load the target build: the same name, version, SHA-256 and dependency hash. The
-error names those nodes. A node that does not answer is skipped. If it comes back and the file is
+error names those nodes. A node that does not answer within 2 seconds is skipped, and the node that
+runs the statement logs a warning that names it. If the skipped node comes back and the file is
 missing, see the next section. The skip can affect availability on that node but not correctness:
 each statement on that node compares the installed build with the build that the node loaded
 (`CADB0834`).

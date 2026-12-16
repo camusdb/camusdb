@@ -28,8 +28,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// <para><b>Cluster check.</b> In cluster mode, before it proposes an install or an update, the
 /// statement asks every other node in the Raft roster which builds it loaded and refuses with
 /// <see cref="CamusDBErrorCodes.ExtensionClusterMismatch"/> when a node that answers lacks the target
-/// build. A node that does not answer is not live for this purpose and is skipped; if it comes back
-/// without the file it reports <see cref="CamusDBErrorCodes.ExtensionNotLoadedOnNode"/> for the
+/// build. A node that does not answer within the probe timeout is not live for this purpose and is
+/// skipped; if it comes back without the file it reports <see cref="CamusDBErrorCodes.ExtensionNotLoadedOnNode"/> for the
 /// statements that use the extension. This is what makes the rolling upgrade order (deploy the new
 /// file everywhere, then update) enforced rather than advised.</para>
 ///

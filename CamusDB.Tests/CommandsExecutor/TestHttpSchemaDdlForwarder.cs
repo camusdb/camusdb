@@ -41,11 +41,11 @@ public sealed class TestHttpSchemaDdlForwarder
 
     private const string StableOperationId = "aabbccdd11223344aabbccdd11223344";
 
-    private static HttpSchemaDdlForwarder BuildForwarder(HttpMessageHandler handler, Uri? resolvedUri = null, string nodeSecret = "")
+    private static HttpSchemaDdlForwarder BuildForwarder(HttpMessageHandler handler, Uri? resolvedUri = null, string nodeSecret = "", ILogger<ICamusDB>? logger = null)
     {
         Uri baseUri = resolvedUri ?? new Uri("http://fake-leader:5095");
         HttpClient client = new(handler);
-        return new HttpSchemaDdlForwarder(client, _ => baseUri, nodeSecret, Logger);
+        return new HttpSchemaDdlForwarder(client, _ => baseUri, nodeSecret, logger ?? Logger);
     }
 
     private static StringContent OkResponse(bool applied) =>
@@ -572,6 +572,68 @@ public sealed class TestHttpSchemaDdlForwarder
             (await ((ISchemaOpsPeerProbe)BuildForwarder(cancelled)).ProbeSchemaOpsAsync("node2:7070", timeout.Token)).Outcome);
     }
 
+    // ── Loaded-extensions probe ───────────────────────────────────────────────
+
+    /// <summary>
+    /// A peer that takes the request and does not answer before the caller's token fires is reported as no answer,
+    /// with a warning that names it. A cancellation that left the probe would fail <c>CREATE EXTENSION</c> instead
+    /// of skipping the peer.
+    /// </summary>
+    [Test]
+    public async Task LoadedExtensionsProbe_APeerThatDoesNotAnswerBeforeTheTimeout_IsNoAnswer()
+    {
+        HangingMessageHandler handler = new();
+        WarningRecorder warnings = new();
+        using CancellationTokenSource timeout = new(TimeSpan.FromMilliseconds(100));
+
+        IReadOnlyList<LoadedExtensionProbeEntry>? answer = await ((IExtensionPeerProbe)BuildForwarder(handler, logger: warnings))
+            .ProbeLoadedExtensionsAsync("node2:7070", timeout.Token).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.IsNull(answer);
+        Assert.IsTrue(handler.WasAsked, "the probe must have sent the request");
+        Assert.IsTrue(timeout.IsCancellationRequested, "only the caller's token ends this request");
+        Assert.AreEqual(1, warnings.Messages.Count);
+        StringAssert.Contains("http://fake-leader:5095/internal/schema-ddl/loaded-extensions", warnings.Messages[0]);
+    }
+
+    /// <summary>A refusal, a malformed answer, a transport failure and the timeout of the HTTP client are no answer either.</summary>
+    [Test]
+    public async Task LoadedExtensionsProbe_ARefusalAMalformedAnswerOrATransportFailure_IsNoAnswer()
+    {
+        HttpMessageHandler[] handlers =
+        [
+            new FakeMessageHandler(new StringContent("", Encoding.UTF8, "text/plain"), HttpStatusCode.ServiceUnavailable),
+            new FakeMessageHandler(new StringContent("not json", Encoding.UTF8, "application/json")),
+            new FakeMessageHandler(new StringContent("{\"status\":\"failed\"}", Encoding.UTF8, "application/json")),
+            new ErrorMessageHandler(new HttpRequestException("connection refused")),
+            new ErrorMessageHandler(new TaskCanceledException("the timeout of the HTTP client")),
+        ];
+
+        for (int i = 0; i < handlers.Length; i++)
+            Assert.IsNull(
+                await ((IExtensionPeerProbe)BuildForwarder(handlers[i])).ProbeLoadedExtensionsAsync("node2:7070", CancellationToken.None),
+                $"handler {i}");
+    }
+
+    /// <summary>A peer that answers with no extension loaded is an answer: an empty list, which refuses the statement, and not null.</summary>
+    [Test]
+    public async Task LoadedExtensionsProbe_ReadsTheBuildsOfThePeer()
+    {
+        FakeMessageHandler handler = new(new StringContent(
+            "{\"status\":\"ok\",\"extensions\":[{\"name\":\"geo\",\"version\":\"1.0.0\"}]}", Encoding.UTF8, "application/json"));
+
+        IReadOnlyList<LoadedExtensionProbeEntry>? answer = await ((IExtensionPeerProbe)BuildForwarder(handler))
+            .ProbeLoadedExtensionsAsync("node2:7070", CancellationToken.None);
+
+        Assert.AreEqual(1, answer!.Count);
+        Assert.AreEqual("geo", answer[0].Name);
+        Assert.AreEqual("1.0.0", answer[0].Version);
+        Assert.AreEqual("http://fake-leader:5095/internal/schema-ddl/loaded-extensions", handler.LastRequest!.RequestUri!.ToString());
+
+        FakeMessageHandler none = new(new StringContent("{\"status\":\"ok\",\"extensions\":[]}", Encoding.UTF8, "application/json"));
+        Assert.IsEmpty((await ((IExtensionPeerProbe)BuildForwarder(none)).ProbeLoadedExtensionsAsync("node2:7070", CancellationToken.None))!);
+    }
+
     // ── FakeMessageHandler ─────────────────────────────────────────────────────
 
     private sealed class FakeMessageHandler : HttpMessageHandler
@@ -602,6 +664,34 @@ public sealed class TestHttpSchemaDdlForwarder
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromException<HttpResponseMessage>(exception);
+    }
+
+    private sealed class WarningRecorder : ILogger<ICamusDB>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+                Messages.Add(formatter(state, exception));
+        }
+    }
+
+    // Takes the request and never answers: it ends only when the request is cancelled, as a stalled peer does.
+    private sealed class HangingMessageHandler : HttpMessageHandler
+    {
+        public bool WasAsked { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            WasAsked = true;
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("unreachable: the delay ends only by cancellation");
+        }
     }
 
     // Cycles through a pre-set list of (content, statusCode) pairs and records

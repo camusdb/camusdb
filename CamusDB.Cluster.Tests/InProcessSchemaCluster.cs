@@ -82,7 +82,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         CamusDBOptions Options,
         Action<EmbeddedKahunaOptions>? ConfigureNode,
         Func<int, CamusDBOptions, CamusDBOptions>? ConfigureNodeOptions,
-        ConcurrentDictionary<string, SchemaOpsProbeAnswer> ReportedSchemaOps);
+        ConcurrentDictionary<string, SchemaOpsProbeAnswer> ReportedSchemaOps,
+        ConcurrentDictionary<string, IExtensionPeerProbe> ExtensionProbes);
 
     /// <summary>Wraps a started embedded node in an executor and registers it with the shared in-process transports.</summary>
     private static Node BuildNode(int index, EmbeddedKahuna kahuna, BuildContext context, int starts = 1)
@@ -95,7 +96,7 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
 
         // Each start of a node sends through a transport of its own, so a kill stops what that start still
         // sends without touching the node that replaces it.
-        KillableSchemaTransport transport = new(context.SchemaTransport, context.ReportedSchemaOps);
+        KillableSchemaTransport transport = new(context.SchemaTransport, context.ReportedSchemaOps, context.ExtensionProbes);
         kahuna.SetSchemaAckForwarder(transport);
 
         CommandExecutor executor = new(
@@ -309,7 +310,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
             BuildContext context = new(
                 interNode, registry, schemaTransport, forwarder, fragmentTransport,
                 portBase, clusterId, partitions, loggerFactory, logger, effective,
-                configureNode, configureNodeOptions, new ConcurrentDictionary<string, SchemaOpsProbeAnswer>(StringComparer.Ordinal));
+                configureNode, configureNodeOptions, new ConcurrentDictionary<string, SchemaOpsProbeAnswer>(StringComparer.Ordinal),
+                new ConcurrentDictionary<string, IExtensionPeerProbe>(StringComparer.Ordinal));
 
             Node[] nodes = kahunaNodes
                 .Select((kahuna, index) => BuildNode(index, kahuna, context))
@@ -806,6 +808,23 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
             buildContext.ReportedSchemaOps[endpoint] = reported;
         else
             buildContext.ReportedSchemaOps.TryRemove(endpoint, out _);
+    }
+
+    /// <summary>
+    /// Makes every node ask the node at <paramref name="nodeIndex"/> for its loaded extensions through
+    /// <paramref name="probe"/>; null restores the in-process probe. Test-only: the in-process probe answers at
+    /// once, so a test of a peer that is slow to answer passes the HTTP transport of production over a handler
+    /// that does not answer.
+    /// </summary>
+    internal void AskLoadedExtensionsThrough(int nodeIndex, IExtensionPeerProbe? probe)
+    {
+        ValidateNodeIndex(nodeIndex);
+        string endpoint = Nodes[nodeIndex].Kahuna.Raft.GetLocalEndpoint();
+
+        if (probe is not null)
+            buildContext.ExtensionProbes[endpoint] = probe;
+        else
+            buildContext.ExtensionProbes.TryRemove(endpoint, out _);
     }
 
     /// <summary>

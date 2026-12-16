@@ -30,12 +30,20 @@ internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckS
     // answer as another build (InProcessSchemaCluster.ReportSchemaOps).
     private readonly IReadOnlyDictionary<string, SchemaOpsProbeAnswer> reportedSchemaOps;
 
+    // Shared by every transport of the cluster: the probe that asks a node for its loaded extensions when a test
+    // replaced the in-process one (InProcessSchemaCluster.AskLoadedExtensionsThrough).
+    private readonly IReadOnlyDictionary<string, IExtensionPeerProbe> extensionProbes;
+
     private volatile bool killed;
 
-    internal KillableSchemaTransport(InProcessSchemaDdlForwarder inner, IReadOnlyDictionary<string, SchemaOpsProbeAnswer> reportedSchemaOps)
+    internal KillableSchemaTransport(
+        InProcessSchemaDdlForwarder inner,
+        IReadOnlyDictionary<string, SchemaOpsProbeAnswer> reportedSchemaOps,
+        IReadOnlyDictionary<string, IExtensionPeerProbe> extensionProbes)
     {
         this.inner = inner;
         this.reportedSchemaOps = reportedSchemaOps;
+        this.extensionProbes = extensionProbes;
     }
 
     /// <summary>Set by <see cref="InProcessSchemaCluster.KillNodeAsync"/>; never cleared, because a restart builds a new transport.</summary>
@@ -91,7 +99,7 @@ internal sealed class KillableSchemaTransport : ISchemaDdlForwarder, ISchemaAckS
         string nodeEndpoint, CancellationToken cancellationToken) =>
         killed
             ? Task.FromResult<IReadOnlyList<LoadedExtensionProbeEntry>?>(null)
-            : ((IExtensionPeerProbe)inner).ProbeLoadedExtensionsAsync(nodeEndpoint, cancellationToken);
+            : extensionProbes.GetValueOrDefault(nodeEndpoint, inner).ProbeLoadedExtensionsAsync(nodeEndpoint, cancellationToken);
 
     async Task<SchemaOpsProbeAnswer> ISchemaOpsPeerProbe.ProbeSchemaOpsAsync(string nodeEndpoint, CancellationToken cancellationToken)
     {

@@ -532,7 +532,9 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
 
     /// <summary>
     /// Asks a peer's <c>/internal/schema-ddl/loaded-extensions</c> endpoint which extension builds it
-    /// loaded. Any transport failure, timeout or malformed answer is reported as null (unreachable).
+    /// loaded. Any transport failure, timeout or malformed answer is reported as null (unreachable). The end of
+    /// <paramref name="cancellationToken"/> is such a timeout: the caller bounds the probe with it, and a
+    /// cancellation that left this method would fail the statement instead of skipping a slow peer.
     /// </summary>
     async Task<IReadOnlyList<LoadedExtensionProbeEntry>?> IExtensionPeerProbe.ProbeLoadedExtensionsAsync(
         string nodeEndpoint,
@@ -551,8 +553,7 @@ public sealed class HttpSchemaDdlForwarder : ISchemaDdlForwarder, ISchemaAckSend
 
             return body is not null && string.Equals(body.Status, "ok", StringComparison.Ordinal) ? body.Extensions : null;
         }
-        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException
-                                   || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or OperationCanceledException)
         {
             Log.LogLoadedExtensionsProbeFailed(logger, ex, endpoint);
             return null;
