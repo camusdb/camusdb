@@ -1258,6 +1258,9 @@ internal static class CardinalityEstimator
 
         switch (op)
         {
+            case AnalyzedComparison.IsNullOperator:
+                return NullSelectivity(columnName, database, table, stats, trace, EstimateStage.Comparison);
+
             case "=":
                 return EqualitySelectivity(bound, hist, ndv, EqualityDistribution(hist, ndv), trace, columnName);
 
@@ -1297,6 +1300,34 @@ internal static class CardinalityEstimator
             default:
                 return RangeFallback(columnName, trace);
         }
+    }
+
+    /// <summary>
+    /// The share of the rows whose <paramref name="column"/> is NULL, as the last <c>ANALYZE</c> counted
+    /// them. The histogram and the distinct count describe the rows with a value, so neither can price
+    /// the NULL key. Without a count, <see cref="FallbackSelectivity"/>, which an equality with no
+    /// statistics takes, so <c>col IS NULL</c> and <c>col = v</c> then get the same plan.
+    /// </summary>
+    private static double NullSelectivity(
+        string column,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        StatisticsManager stats,
+        EstimateTrace? trace,
+        EstimateStage stage)
+    {
+        double? counted = stats.GetColumnNullFraction(database, table, column);
+        double value = counted is { } share ? Clamp(share) : FallbackSelectivity;
+
+        trace?.Factors.Add(new EstimateFactor
+        {
+            Rule = counted is null ? EstimateRule.EqualityFallback : EstimateRule.NullShare,
+            Stage = stage,
+            Column = column,
+            Selectivity = value,
+            Raw = value,
+        });
+        return value;
     }
 
     /// <summary>A one-sided range read from the histogram, clamped and recorded.</summary>
@@ -1351,8 +1382,11 @@ internal static class CardinalityEstimator
     /// equality must give the same estimate, or the planner prices a common value and a rare one
     /// alike when it prices the index, and the join-order search starts from that number.
     ///
+    /// <para>A NULL value is the key of <c>column IS NULL</c> and always gets a share
+    /// (<see cref="NullSelectivity"/>), so no caller prices it by distinct count.</para>
+    ///
     /// <para>Returns null when the statistics give every value the same share: no distinct count,
-    /// no histogram, no heavy value on the column, or a NULL value. The caller then keeps its own
+    /// no histogram, or no heavy value on the column. The caller then keeps its own
     /// distinct-count form, which divides the rows instead of multiplying by the inverse (see
     /// <see cref="EstimateFactor.Divided"/>). <paramref name="trace"/> receives the factor, with the
     /// <see cref="EstimateStage.Index"/> stage, only when the result is not null.</para>
@@ -1366,7 +1400,7 @@ internal static class CardinalityEstimator
         EstimateTrace? trace)
     {
         if (TryGetBound(value) is not { } bound)
-            return null;
+            return NullSelectivity(column, database, table, stats, trace, EstimateStage.Index);
 
         long? ndv = stats.GetColumnNdv(database, table, column);
         if (ndv is not > 0)

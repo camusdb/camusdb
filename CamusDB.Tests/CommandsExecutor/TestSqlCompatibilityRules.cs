@@ -126,6 +126,64 @@ public sealed class TestSqlCompatibilityRules : SharedNodeBaseTest
             Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SELECT 'abc"))!.Message);
     }
 
+    /// <summary>
+    /// A closed backtick text that is not a valid name gets the rule for a name. The message must not say
+    /// that the quote does not close, because it does.
+    /// </summary>
+    [TestCase("SELECT `my-col` FROM t", "`my-col`", TestName = "BacktickName_WithAHyphen")]
+    [TestCase("SELECT `my col` FROM t", "`my col`", TestName = "BacktickName_WithASpace")]
+    [TestCase("SELECT `año` FROM t", "`año`", TestName = "BacktickName_WithANonAsciiLetter")]
+    [TestCase("SELECT `1st` FROM t", "`1st`", TestName = "BacktickName_ThatStartsWithADigit")]
+    [TestCase("SELECT `` FROM t", "``", TestName = "BacktickName_ThatIsEmpty")]
+    [TestCase("SELECT `{0}` FROM t", "`{0}`", TestName = "BacktickName_WithBraces")]
+    [TestCase("SELECT `id`, `a b`, `a` FROM t", "`a b`", TestName = "BacktickName_BetweenValidNames")]
+    [TestCase("DROP INDEX `~pk` ON items", "`~pk`", TestName = "BacktickName_OfThePrimaryKeyIndex")]
+    public void InvalidBacktickName_MessageStatesTheRule(string sql, string name)
+    {
+        CamusDBException ex = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, ex.Code);
+        StringAssert.Contains($"Syntax error, invalid name {name}: ", ex.Message);
+        StringAssert.Contains("can hold only the letters a-z and A-Z, digits and _", ex.Message);
+        StringAssert.DoesNotContain("does not close", ex.Message);
+        StringAssert.DoesNotContain("DROP CONSTRAINT", ex.Message);
+        Assert.AreEqual(name.StartsWith("`~", StringComparison.Ordinal), ex.Message.Contains("belongs to the system"));
+    }
+
+    [Test]
+    public void ForeignKeyIndexName_MessageNamesTheConstraintToDrop()
+    {
+        CamusDBException ex = Assert.Throws<CamusDBException>(() =>
+            SQLParserProcessor.Parse("DROP INDEX `~fk_items_owner_id_fkey` ON items"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, ex.Code);
+        StringAssert.Contains("(line 1, col 12) Syntax error, invalid name `~fk_items_owner_id_fkey`", ex.Message);
+        StringAssert.Contains("A name that starts with ~ belongs to the system", ex.Message);
+        StringAssert.Contains("DROP CONSTRAINT items_owner_id_fkey removes the foreign key and its index", ex.Message);
+        StringAssert.DoesNotContain("does not close", ex.Message);
+    }
+
+    /// <summary>A backtick pairs with the next one on the same line only, and a raw control character ends the text.</summary>
+    [TestCase("SELECT `abc", TestName = "Backtick_WithNoSecondBacktick")]
+    [TestCase("SELECT `id`, `abc FROM t", TestName = "Backtick_AfterAClosedName")]
+    [TestCase("SELECT `abc\nFROM `t`", TestName = "Backtick_WithTheNextOneOnAnotherLine")]
+    [TestCase("SELECT `a\tb` FROM t", TestName = "Backtick_WithARawTabInTheName")]
+    public void UnclosedBacktick_KeepsTheUnclosedMessage(string sql)
+    {
+        StringAssert.Contains("quoted text starting with ` does not close, or holds a raw control character",
+            Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!.Message);
+    }
+
+    [Test]
+    public void InvalidBacktickName_MessageCutsALongText()
+    {
+        string message = Assert.Throws<CamusDBException>(() =>
+            SQLParserProcessor.Parse($"SELECT `{new string('a', 50_000)} ` FROM t"))!.Message;
+
+        StringAssert.Contains($"`{new string('a', 128)}...`", message);
+        Assert.Less(message.Length, 400);
+    }
+
     [Test]
     public async Task StrayCharacterInUpdate_WritesNothing()
     {

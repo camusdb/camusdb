@@ -49,7 +49,8 @@ public static class PredicateAnalyzer
                 continue;
             }
 
-            if (TryAnalyzeColumnConstantComparison(conjunct, parameters, out AnalyzedComparison? comparison))
+            if (TryAnalyzeColumnConstantComparison(conjunct, parameters, out AnalyzedComparison? comparison)
+                || TryAnalyzeNullTest(conjunct, out comparison))
                 indexable.Add(comparison!);
             else if (TryAnalyzeColumnColumnComparison(conjunct, out AnalyzedColumnComparison? columnComparison))
                 columnComparisons.Add(columnComparison!);
@@ -58,6 +59,22 @@ public static class PredicateAnalyzer
         }
 
         return new PredicateAnalysis(indexable, columnComparisons, residual, inListComparisons);
+    }
+
+    /// <summary>
+    /// <c>col IS NULL</c> on a bare column, as a comparison with
+    /// <see cref="AnalyzedComparison.IsNullOperator"/>. <c>IS NOT NULL</c> stays a residual conjunct: it
+    /// keeps most rows of most columns, so it does not select an index.
+    /// </summary>
+    private static bool TryAnalyzeNullTest(NodeAst conjunct, out AnalyzedComparison? comparison)
+    {
+        comparison = null;
+
+        if (conjunct.nodeType != NodeType.ExprIsNull || conjunct.leftAst is not { nodeType: NodeType.Identifier, yytext: { } columnName })
+            return false;
+
+        comparison = new AnalyzedComparison(columnName, AnalyzedComparison.IsNullOperator, ColumnValue.Null, conjunct);
+        return true;
     }
 
     public static PredicateAnalysis AnalyzeFilters(List<QueryFilter>? filters)
@@ -389,6 +406,14 @@ public static class PredicateAnalyzer
         for (int i = 0; i < analysis.IndexableComparisons.Count; i++)
         {
             AnalyzedComparison original = analysis.IndexableComparisons[i];
+
+            // A NULL test has no constant to convert: it fits a column of every type as it is.
+            if (original.IsNullTest)
+            {
+                coerced?.Add(original);
+                continue;
+            }
+
             AnalyzedComparison? mapped = CoerceStringConstant(original, table);
 
             TableColumnSchema? column = FindColumn(mapped.ColumnName, table);

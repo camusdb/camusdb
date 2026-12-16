@@ -388,7 +388,8 @@ All extend `PhysicalPlanNode` (`Models/Plans/PhysicalPlanNode.cs`): a single `In
 
 **File:** `Controllers/Queries/PredicateAnalyzer.cs`. Classifies the WHERE predicate into three kinds of term.
 
-1. **Indexable comparisons** — column-vs-constant (`=`, `<`, `>`, `<=`, `>=`, `BETWEEN`). Can drive index
+1. **Indexable comparisons** — column-vs-constant (`=`, `<`, `>`, `<=`, `>=`, `BETWEEN`) and `col IS NULL`
+   (`AnalyzedComparison.IsNullTest`; see *The NULL key* in 4c). Can drive index
    selection; once absorbed by a scan they are dropped from the execution filter. A constant
    (`PredicateAnalyzer.TryGetConstant`) is evaluated once, before any row is read. This means that it
    must give one value for the statement. A literal, a parameter and a statement-clock call such as `now()` qualify. An
@@ -396,8 +397,8 @@ All extend `PhysicalPlanNode` (`Models/Plans/PhysicalPlanNode.cs`): a single `In
    `nextval()`, `clock_timestamp()`; `ScalarFunctionEvaluator.ContainsPerCallVolatileFunction`) does
    not qualify, and its term remains in the residual filter.
 2. **Column comparisons** — column-vs-column (join `ON`, cross-table WHERE). Currently always residual.
-3. **Residual conjuncts** — everything else (`OR`, `LIKE`, `ILIKE`, non-deterministic, subquery
-   predicates). Always re-evaluated per row.
+3. **Residual conjuncts** — everything else (`OR`, `LIKE`, `ILIKE`, `IS NOT NULL`, non-deterministic,
+   subquery predicates). Always re-evaluated per row.
 
 `CollectAndConjuncts` splits an `AND` tree into individual terms. For example, `year >= 2001 AND year < 2005`
 yields two comparisons that `IndexScanSelector` fuses into one range scan. `BuildExecutionFilter`
@@ -438,7 +439,7 @@ the right rows.
 **File:** `Controllers/Queries/ExpressionIndexPredicates.cs`. Called by `QueryPlanner.GetPlan` after
 `ResolveQualifiedColumnNames` and before `CoerceConstantsForColumns`. For a table with an expression
 index ([expression-indexes.md](expression-indexes.md)), it looks at each residual conjunct of the shape
-`expr op constant`, `constant op expr`, `expr BETWEEN a AND b`, `expr IN (...)` or
+`expr op constant`, `constant op expr`, `expr BETWEEN a AND b`, `expr IS NULL`, `expr IN (...)` or
 `expr = a OR expr = b`. When the canonical text of `expr` (names in lower case, no table qualifier) equals
 the canonical text of an index expression, the conjunct becomes an indexable comparison or an IN list on
 that expression's hidden key name, the name the index has at that key position. The selector, the bound
@@ -536,10 +537,28 @@ This means that `WHERE b < 10` must not return a row whose `b` is NULL. A non-un
 that row, with NULL ordered first. A scan with an open lower side starts at those entries, and the
 planner has already dropped the absorbed conjunct from the residual filter. The index accessor therefore skips any
 key with a NULL in a bound-covered column (`KvIndexAccessor.HasNullInBoundColumns`): a bound on a column
-comes from a comparison on it, and no comparison admits NULL. The evaluator side of the same rule is in
+comes from a comparison on it, and no comparison admits NULL. A bound that holds NULL itself comes from
+`IS NULL` and admits the NULL key of that column only. The evaluator side of the same rule is in
 `SQLExecutorBaseCreator.EvalComparison`, `EvalAnd` and `EvalOr`, which all predicate walkers share
 (for example, WHERE and HAVING). For this reason, UNKNOWN propagates through `NOT`, `AND`, `OR` and
 `CASE` identically on the table-scan and index paths.
+
+**The NULL key.** All NULL keys of an ordered index are together, so `col IS NULL` is an equality on the
+NULL key. It extends the equality prefix, the next key column can take a range, and `ORDER BY` treats the
+column as a constant. On `(ended, act)`, the query `WHERE ended IS NULL AND act < 100 ORDER BY act LIMIT 10`
+renders as `index-range-scan(... from>=NULL, to<(NULL, 100))` with no sort, the shape of `ended = 0`. The
+rules that differ from an equality on a value are these.
+
+- The operator is not `=`. `col = NULL` is UNKNOWN and returns no row.
+- A unique index is never a candidate when its prefix holds the NULL key, also for an `IN` list after that
+  prefix. It has no entry for the rows that the query asks for.
+- NULL has no successor, so the seek uses the inclusive `[NULL, NULL]`.
+- The scan absorbs the `IS NULL` test only. Another comparison on the same column stays in the filter, so
+  `col IS NULL AND col >= v` returns no row.
+- `ANALYZE` counts the NULL rows of each column, and that share prices the test. A distinct count and a
+  histogram describe the other rows, and they do not apply.
+
+`IS NOT NULL` does not select an index. It stays in the filter.
 
 ### 4c′. GIN index scans
 
@@ -1175,6 +1194,7 @@ of the literal. A placeholder with no value has no estimate of its own, and the 
 | Predicate | Estimate |
 |-----------|----------|
 | `col = v` | the share of `v` from the statistics when `v` is a **heavy value** (one of the most common values `ANALYZE` kept, or a value that fills complete buckets of an older histogram) → else the residual `(1 − heavy shares) / (NDV − heavy count)`, at least one row, which is `1/NDV` when the column's statistics list no heavy value → else histogram bucket `rows/total/distinct` → else fixed |
+| `col IS NULL` | the share of NULL rows that `ANALYZE` counted → else fixed |
 | `col <> v` | `1 − equality(v)` |
 | `col > v` / `>= v` | histogram `RangeFraction(v, ∞)` |
 | `col < v` / `<= v` | histogram `RangeFraction(−∞, v)` |
@@ -1370,7 +1390,8 @@ NDV, else the product of the column NDVs. A key column with heavy values (see *C
 below) is priced by the same rule as the filter `col = v`, in the one-column form and in the product: the
 share of a heavy value, else the residual. Thus an index equality and a filter on the same value give the
 same estimate, and a common value and a rare one get different estimates through the index. The same rules
-apply to an equality on all the key columns. A `KeyNdv` is not scaled by the share of the first value, as in
+apply to an equality on all the key columns. A key column with an `IS NULL` test is priced by its share of
+NULL rows, and a prefix that contains one does not use `KeyNdv`. A `KeyNdv` is not scaled by the share of the first value, as in
 the filter estimate. The reason is that a common first value often has more distinct values of the next
 column (a large city has more postcodes), so its keys are not larger in proportion. If no distinct count exists for a prefix (for example, a `bool`
 column or a column `ANALYZE` did not reach), it is priced at the equality fallback 0.10. The filter estimate uses the same
