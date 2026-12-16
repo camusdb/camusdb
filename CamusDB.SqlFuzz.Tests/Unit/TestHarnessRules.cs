@@ -5,6 +5,8 @@
  * file that was distributed with this source code.
  */
 
+using System.Buffers.Binary;
+
 using NUnit.Framework;
 
 using CamusDB.Core;
@@ -295,7 +297,9 @@ internal sealed class TestHarnessRules
     /// <summary>
     /// A printed error-classification test keeps the campaign's rule on every route. Before the fix a
     /// write ran through a helper that swallowed every refusal, so an internal code of a write printed a
-    /// test that passed. The fault is planted in storage: a stored row with bytes that do not decode.
+    /// test that passed. The fault is planted in storage: a stored row that is shorter than its layout.
+    /// The row has the current schema version of the table, because a row with a later version is not
+    /// corrupt: the engine waits for that layout and then answers a retryable error.
     /// </summary>
     [Test]
     public async Task APrintedClassificationTestFailsOnADefectOfAWriteAndOfARead()
@@ -306,8 +310,10 @@ internal sealed class TestHarnessRules
         await Ok(runner, StatementRoute.NonQuery, "INSERT INTO tg (c0, c1) VALUES (1, 1)");
 
         TableDescriptor table = await db.Executor.OpenTableWithDescriptor(db.Database, new OpenTableTicket(db.DatabaseName, "tg"));
+        byte[] cutRow = [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0xFD];
+        BinaryPrimitives.WriteUInt32LittleEndian(cutRow, (uint)table.Schema.Version);
         KvTransaction tx = await db.Database.Transactions.BeginAsync();
-        await table.Store.InsertRow(tx, ObjectIdGenerator.Generate(), [0x01, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0xFD]);
+        await table.Store.InsertRow(tx, ObjectIdGenerator.Generate(), cutRow);
         await db.Database.Transactions.CommitAsync(tx);
 
         SqlFuzzReplay replay = new(db.Executor, db.Database, db.DatabaseName);
