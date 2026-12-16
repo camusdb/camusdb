@@ -53,7 +53,8 @@ public static class IntervalMath
 
     /// <summary>
     /// The column type a client sees for a result column: an interval column is a string column,
-    /// because every transport sends an interval as its ISO-8601 text. Every other type is unchanged.
+    /// because every transport sends an interval as its ISO-8601 text. The response marks the column as
+    /// an interval next to this type. Every other type is unchanged.
     /// </summary>
     public static Catalogs.Models.ColumnType ClientColumnType(Catalogs.Models.ColumnType type) =>
         type == Catalogs.Models.ColumnType.Interval ? Catalogs.Models.ColumnType.String : type;

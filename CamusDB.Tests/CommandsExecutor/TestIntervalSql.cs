@@ -506,4 +506,30 @@ internal sealed class TestIntervalSql : BaseTest
                 Is.EqualTo((int)ColumnType.String), "gRPC column type");
         });
     }
+
+    [Test]
+    public async Task AnIntervalColumn_IsMarked_AndAStringWithTheSameTextIsNot()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        QuerySchemaHolder holder = new();
+
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname,
+            "SELECT now() - ts AS age, 'P5DT12H37M' AS plain, CAST(INTERVAL '1 day' AS string) AS cast_text, d - d AS days FROM ev", null),
+            schemaOut: holder);
+        await cursor.ToListAsync();
+        await database.Transactions.RollbackAsync(tx);
+
+        List<ColumnSchemaDto> rest = ColumnSchemaDto.FromSchema(holder.Schema, []);
+        string json = JsonSerializer.Serialize(rest, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rest.Select(c => c.IntervalAsText), Is.EqualTo(new bool?[] { true, null, null, null }), "REST");
+            Assert.That(json, Does.Contain("{\"name\":\"age\",\"type\":3,\"intervalAsText\":true}"));
+            Assert.That(json, Does.Contain("{\"name\":\"plain\",\"type\":3}"));
+            Assert.That(CamusSqlService.BuildResultSchema(holder.Schema).Columns.Select(c => c.IntervalAsText),
+                Is.EqualTo(new[] { true, false, false, false }), "gRPC");
+        });
+    }
 }

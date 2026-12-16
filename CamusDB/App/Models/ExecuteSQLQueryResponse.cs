@@ -47,6 +47,15 @@ public sealed class ColumnSchemaDto
     public bool? JsonbAsText { get; set; }
 
     /// <summary>
+    /// True on a string column whose cells are intervals in their ISO-8601 text (<c>P1DT2H</c>).
+    /// <see cref="Type"/> is <see cref="ColumnType.String"/> for such a column, so this mark is the only
+    /// way for a client to tell an interval from a string with the same text. Omitted on every other
+    /// column. Clients read this exact name, so it must not be renamed.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IntervalAsText { get; set; }
+
+    /// <summary>
     /// Builds the response column list for <paramref name="schema"/>, resolving the element type of
     /// each array column.
     ///
@@ -68,13 +77,15 @@ public sealed class ColumnSchemaDto
 
         foreach (DerivedColumnSchema col in schema)
         {
-            // An interval column reaches the client as a string column of ISO-8601 text.
+            // An interval column reaches the client as a marked string column of ISO-8601 text.
             ColumnSchemaDto dto = new() { Name = col.Name, Type = IntervalMath.ClientColumnType(col.Type) };
 
             if (col.Type == ColumnType.Array)
                 dto.ElementType = KnownElementType(col.ElementType) ?? FirstCellElementType(col, rows);
             else if (col.Type == ColumnType.Jsonb && jsonbAsText)
                 dto.JsonbAsText = true;
+            else if (col.Type == ColumnType.Interval)
+                dto.IntervalAsText = true;
 
             dtos.Add(dto);
         }
