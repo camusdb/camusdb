@@ -8,6 +8,7 @@
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Apply;
 using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.Catalogs.Replication;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Extensions.Inline;
@@ -41,6 +42,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 /// calls cannot be dropped, and its types cannot change. A body that compiled against a function which
 /// changed before the proposal is compiled again, under the DDL semaphore that the function DDL also takes,
 /// so a procedure is never created over a function that is gone.</para>
+///
+/// <para><b>Older builds.</b> A node of a build without inline procedures stops at their schema changes. The
+/// dispatcher calls <see cref="RequirePeersKnowAsync"/> before each of these statements takes a lock, and the
+/// commit of a transaction asks again.</para>
 /// </summary>
 internal sealed class ProcedureDdlService
 {
@@ -55,6 +60,56 @@ internal sealed class ProcedureDdlService
         this.catalogs = catalogs;
         this.authorizer = authorizer;
         this.inlineDdl = inlineDdl;
+    }
+
+    /// <summary>
+    /// Refuses a statement on an inline procedure with <see cref="CamusDBErrorCodes.NodeBuildTooOld"/> while a node that
+    /// answers runs an older build that cannot apply its schema change (<see cref="SchemaOpsPeerGate"/>). Does nothing
+    /// for any other statement, and nothing in standalone mode.
+    ///
+    /// <para>Call it before the statement opens a private schema or takes the DDL lock, as the probe can take up to
+    /// its timeout. It therefore reads the shared schema. A procedure that only the caller's open transaction has is
+    /// not found here, and the commit of that transaction asks the nodes.</para>
+    ///
+    /// <para>A statement that proposes nothing passes and gives its own answer: a drop or an owner change of a
+    /// procedure that does not exist, and a create on a node that does not accept it. A caller who does not own the
+    /// procedure gets the privilege error, which names no node.</para>
+    /// </summary>
+    public async Task RequirePeersKnowAsync(DatabaseDescriptor database, NodeAst ast, ExecuteSQLTicket ticket)
+    {
+        // The highest op the statement can propose: CREATE OR REPLACE creates a procedure that does not exist.
+        (SchemaOp Op, string Verb, string Action)? change = ast.nodeType switch
+        {
+            NodeType.CreateProcedure => (SchemaOp.CreateProcedure, "CREATE PROCEDURE", "create"),
+            NodeType.CreateOrReplaceProcedure => (SchemaOp.ReplaceProcedure, "CREATE OR REPLACE PROCEDURE", "replace"),
+            NodeType.DropProcedure => (SchemaOp.DropProcedure, "DROP PROCEDURE", "drop"),
+            NodeType.AlterProcedureOwnerTo => (SchemaOp.SetProcedureOwner, "ALTER PROCEDURE", "change the owner of"),
+            _ => null,
+        };
+
+        if (change is not { } proposed || !database.Kahuna.IsClusterMode)
+            return;
+
+        string name = InlineDefinitionDdl.RequireName(ast, "procedure");
+        bool creates = proposed.Op is SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure;
+
+        if (creates && !inlineDdl.RequireRuntime().ProceduresEnabled)
+            return;
+
+        if (proposed.Op != SchemaOp.CreateProcedure)
+        {
+            // The ownership below is read from the record, so a node whose schema lease ran out reloads it first.
+            await Auth.RoutineAuthorization.RequireSchemaLeaseAsync(database, catalogs).ConfigureAwait(false);
+
+            if (database.Schema.Procedures.TryGetValue(name, out InlineProcedureDefinition? existing))
+                authorizer.RequireProcedureOwnership(database, existing, ticket, proposed.Action);
+            else if (!creates)
+                return;
+        }
+
+        await SchemaOpsPeerGate.RequirePeersKnowAsync(database.Kahuna, proposed.Op, nodes =>
+            $"{proposed.Verb} {database.Name}.{name} cannot run while these nodes run an older build that cannot apply it: " +
+            $"{nodes}. Upgrade them, then run the statement again").ConfigureAwait(false);
     }
 
     public async Task CreateAsync(DatabaseDescriptor database, NodeAst ast, ExecuteSQLTicket ticket)

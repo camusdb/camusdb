@@ -249,11 +249,21 @@ older build stops at the entry. The guarded ops are in `SchemaChangePublisher.Re
 so the statement waits for that peer and fails with a timeout when the peer does not apply the entry. The
 entry is committed then, and the other nodes applied it.
 
-The gate guards the ops in `SchemaOpsPeerGate.IsGuarded`: the three changes of what `PUBLIC` may
-execute (`SetExtensionPublicExecute`, `SetFunctionPublicExecute`, `SetProcedurePublicExecute`). Each
-statement that proposes one calls the gate before it takes a lock. A transaction's change set reaches
-the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the guarded ops among its
-deltas before it stages anything (§9.2).
+The gate guards the ops in `SchemaOpsPeerGate.IsGuarded`:
+
+| Ops | Statements |
+| --- | --- |
+| `CreateProcedure`, `ReplaceProcedure`, `DropProcedure`, `SetProcedureOwner` | `CREATE [OR REPLACE] PROCEDURE … LANGUAGE csharp`, `DROP PROCEDURE` and `ALTER PROCEDURE … OWNER TO` of an inline procedure |
+| `SetExtensionPublicExecute`, `SetFunctionPublicExecute`, `SetProcedurePublicExecute` | `GRANT` and `REVOKE EXECUTE` for `PUBLIC` |
+
+Each statement that proposes one calls the gate before it takes a lock. A transaction's change set
+reaches the log at `COMMIT`, so `ChangeSetCommitter.PrepareAsync` asks again for the guarded ops among
+its deltas before it stages anything (§9.2).
+
+**Adding a schema op.** Add the op to `IsGuarded` and call `RequirePeersKnowAsync` from its statement.
+`IsGuarded` covers the `COMMIT` check and the strict acknowledgement. The statement check needs the call.
+`TestSchemaOpsPeerGate` fails for an op above the highest op of the latest release that is neither guarded
+nor an edition op.
 
 `BEGIN EDITION` uses the strict form, `SchemaOpsPeerGate.RequireEveryPeerKnowsAsync`, for the edition
 ops (up to `ForgetEditions`, which takes old finished editions out of `SHOW EDITIONS`). It also refuses with `CADB0856` while a peer does not answer, because

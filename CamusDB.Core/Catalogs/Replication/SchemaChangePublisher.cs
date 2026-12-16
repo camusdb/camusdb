@@ -273,10 +273,14 @@ internal sealed class SchemaChangePublisher
     /// tables and can still land.</item>
     /// <item><see cref="SchemaOp.PublishChangeSet"/>: the success of <c>COMMIT</c> says that the schema
     /// changes are visible on every live node.</item>
-    /// <item>The three changes of what <c>PUBLIC</c> may execute: the success of <c>REVOKE EXECUTE … FROM PUBLIC</c>
-    /// says that no node lets a user without a grant call the routine. A call that reads no table, such as
-    /// <c>SELECT f(1)</c> or <c>CALL p()</c>, meets no table fence on a node that did not apply the entry, and
-    /// that node checks the old record.</item>
+    /// <item>Every op that <see cref="SchemaOpsPeerGate.IsGuarded"/> names. The gate skips a peer that does not
+    /// answer. When that peer comes back on an older build it stops at the entry, and a quorum would report success
+    /// for a change that the peer never applies. Two kinds of these ops need it on one build as well, because a call
+    /// that reads no table, such as <c>SELECT f(1)</c> or <c>CALL p()</c>, meets no table fence on a node that did not
+    /// apply the entry, and that node uses the old record. The success of <c>REVOKE EXECUTE … FROM PUBLIC</c> says that
+    /// no node lets a user without a grant call the routine. The success of a replace, a drop or an owner change of
+    /// an inline procedure says that a <c>CALL</c> that starts now runs the old body on no node, and runs its SQL
+    /// with the rights of the former owner on no node.</item>
     /// <item><see cref="SchemaOp.SetEditionState"/>: a step of the edition lifecycle closes an edition to new
     /// requests. The next step drops or renames what that edition used, so no live node may still admit a
     /// request to it.</item>
@@ -284,9 +288,8 @@ internal sealed class SchemaChangePublisher
     /// Every other entry keeps the quorum backstop: the next proposal waits for every live node anyway.
     /// </summary>
     private static bool RequiresEveryLiveNode(SchemaOp op) =>
-        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet
-            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute
-            or SchemaOp.SetEditionState;
+        op is SchemaOp.PendingChangeSet or SchemaOp.PublishChangeSet or SchemaOp.SetEditionState
+        || SchemaOpsPeerGate.IsGuarded(op);
 
     /// <summary>
     /// What the post-commit gate of <paramref name="entry"/> asks of each node beside the applied version.

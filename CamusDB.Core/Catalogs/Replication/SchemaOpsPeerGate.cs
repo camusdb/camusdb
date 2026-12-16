@@ -22,7 +22,7 @@ namespace CamusDB.Core.Catalogs.Replication;
 /// <see cref="CamusDBErrorCodes.NodeBuildTooOld"/> when a peer that answers cannot apply the op. A peer without
 /// the probe endpoint answers 404 and counts as such a peer. A peer that does not answer is skipped, as the
 /// extension build check skips it: a down node is not a reason to refuse. When it comes back on an older build it
-/// stops at the entry, and the strict acknowledgement of the guarded ops
+/// stops at the entry, and the strict acknowledgement that every guarded op has
 /// (<c>SchemaChangePublisher.RequiresEveryLiveNode</c>) keeps a statement from reporting success while a live
 /// node has not applied it.</para>
 ///
@@ -32,6 +32,11 @@ namespace CamusDB.Core.Catalogs.Replication;
 /// <para><b>Which ops.</b> <see cref="IsGuarded"/> lists them. Each statement that proposes a guarded op calls
 /// <see cref="RequirePeersKnowAsync"/> before it takes a lock, and the commit of a transaction's change set checks
 /// its deltas (<see cref="HighestGuarded"/>), because the change set reaches the log at <c>COMMIT</c>.</para>
+///
+/// <para><b>A new op.</b> Every op that the latest release does not define needs this gate. Add it to
+/// <see cref="IsGuarded"/>, which covers the commit and the acknowledgement, and call
+/// <see cref="RequirePeersKnowAsync"/> from its statement. A unit test fails for a new op that is in neither
+/// <see cref="IsGuarded"/> nor the list of ops that <c>BEGIN EDITION</c> checks.</para>
 ///
 /// <para>Standalone mode, and a node without a node-to-node channel, have no peers to ask, and the gate passes.</para>
 /// </summary>
@@ -44,11 +49,14 @@ internal static class SchemaOpsPeerGate
     internal static readonly int ThisBuild = HighestDefinedOp();
 
     /// <summary>
-    /// True for an op that the gate guards: the changes of what <c>PUBLIC</c> may execute. No release before them
-    /// knows them, and the release that added them added no probe endpoint either.
+    /// True for an op that the gate guards: the changes of an inline procedure, and the changes of what
+    /// <c>PUBLIC</c> may execute. A build without these ops stops at them. A release without them has no probe
+    /// endpoint either, so it answers 404. The edition ops are not here, because <c>BEGIN EDITION</c> checks them with
+    /// the strict form.
     /// </summary>
     internal static bool IsGuarded(SchemaOp op) =>
-        op is SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute;
+        op is SchemaOp.CreateProcedure or SchemaOp.ReplaceProcedure or SchemaOp.DropProcedure or SchemaOp.SetProcedureOwner
+            or SchemaOp.SetExtensionPublicExecute or SchemaOp.SetFunctionPublicExecute or SchemaOp.SetProcedurePublicExecute;
 
     /// <summary>The highest guarded op among <paramref name="deltas"/>, or null when none is guarded.</summary>
     internal static SchemaOp? HighestGuarded(IEnumerable<SchemaChangeLogEntry> deltas)

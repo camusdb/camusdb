@@ -799,6 +799,17 @@ refuses. With `inline_procedures_enabled` off, `CREATE PROCEDURE` is refused wit
 `CADB0841`; existing procedures can be called as before. `CREATE [OR REPLACE] PROCEDURE` counts against the
 same rate as `CREATE FUNCTION` (see [Compile rate](#compile-rate)).
 
+**In a rolling upgrade.** `CREATE [OR REPLACE] PROCEDURE`, `DROP PROCEDURE` and `ALTER PROCEDURE … OWNER TO`
+of an inline procedure are refused with `NodeBuildTooOld` (`CADB0856`) while a node of the cluster runs an older
+build without inline procedures. Such a node would stop at the change and apply no later schema change of the
+database until it is upgraded. The message names the nodes to upgrade. Upgrade them, then run the statement again.
+
+- In an explicit transaction the statement is checked, and the `COMMIT` is checked again.
+- A node that does not answer within 2 seconds is not counted. If it comes back on an older build, it stops at
+  the change, and the statement waits for it and fails with a timeout, although the other nodes applied the change.
+- The statement returns when every live node applied the change. A `CALL` that starts after that uses the new body
+  and the rights of the new owner on every live node.
+
 **Functions that a body calls.** `DROP FUNCTION`, and a `CREATE OR REPLACE FUNCTION` that changes the
 types, are refused with `CADB0844` while the body of a procedure calls the function. A call in C# counts, and
 a call in the SQL of the body counts too. `CREATE PROCEDURE` finds the names and stores them with the
@@ -1465,3 +1476,4 @@ and its members at startup.
 | `CADB0848` | A user ran more `CREATE [OR REPLACE] FUNCTION`, `CREATE [OR REPLACE] PROCEDURE` and `CREATE TRIGGER ... LANGUAGE csharp` statements than `max_inline_definitions_per_user_per_minute` allows; the message says when the next one can run (HTTP 429) |
 | `CADB0851` | The procedure exists, or a function, an aggregate, a table function or an extension member has the name (HTTP 409) |
 | `CADB0852` | An inline procedure runs its SQL as its owner, and the owner no longer exists, or the procedure has no owner because it was created while authentication was off (HTTP 403) |
+| `CADB0856` | A change of an inline procedure, or a `GRANT` or `REVOKE EXECUTE` for `PUBLIC`, while a node runs an older build that cannot apply it; the message names the nodes (HTTP 409) |

@@ -487,6 +487,10 @@ internal sealed class DdlStatementDispatcher
         DatabaseDescriptor database = await context.DatabaseOpener.Open(ticket.DatabaseName).ConfigureAwait(false);
         using DatabaseUseHandle _ = database.Use();
 
+        // A node of an older build stops at a change of an inline procedure and applies no later schema change of the
+        // database. Asked here, before the statement takes the DDL lock: a peer can take the whole probe timeout.
+        await procedureDdl.RequirePeersKnowAsync(database, ast, ticket).ConfigureAwait(false);
+
         // Entered in this frame, so every step of the statement below reads the transaction's private
         // schema; see OpenTransactionSchemaAsync.
         Transactions.KvTransaction? ddlTransaction = await OpenTransactionSchemaAsync(database, ticket, ast).ConfigureAwait(false);

@@ -347,6 +347,9 @@ public enum SchemaOp
     /// Add an inline procedure to the database (payload: <c>SchemaProcedurePayload</c>), from <c>CREATE
     /// PROCEDURE ... LANGUAGE csharp</c>. As for <see cref="CreateFunction"/>, the payload carries the source
     /// text and never compiled code, and the apply stores the record only.
+    ///
+    /// <para>A node on an older build stops at the four procedure ops with "Unknown schema operation", so their
+    /// statements are refused while a node that answers runs such a build.</para>
     /// </summary>
     CreateProcedure = 42,
 
@@ -401,8 +404,8 @@ public enum SchemaOp
     /// ends the block, are recorded as the migration of the new edition. Refused while another migration
     /// is live, and for a name the database used before.
     ///
-    /// <para>A node on an older build stops at this op with "Unknown schema operation". No gate refuses
-    /// <c>BEGIN EDITION</c> before every node runs a build that knows it.</para>
+    /// <para>A node on an older build stops at this op with "Unknown schema operation", so <c>BEGIN EDITION</c> is
+    /// refused until every node answers that its build knows the edition ops.</para>
     /// </summary>
     BeginEdition = 49,
 

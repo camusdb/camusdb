@@ -1396,8 +1396,9 @@ public static class CamusDBErrorCodes
     /// In cluster mode, a schema change is refused before it is proposed, because a node that answers runs an
     /// older build that cannot apply it. Such a node stops at a change it does not know and applies no later
     /// schema change of the database until it is upgraded. Today this guards <c>GRANT</c> and
-    /// <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>, as a statement and at the <c>COMMIT</c> of a transaction that holds
-    /// one, and <c>BEGIN EDITION</c>, at the statement and at the <c>COMMIT</c> of its block. <c>BEGIN EDITION</c> is
+    /// <c>REVOKE EXECUTE</c> for <c>PUBLIC</c>, and <c>CREATE</c>, <c>CREATE OR REPLACE</c>, <c>DROP</c> and
+    /// <c>ALTER … OWNER TO</c> of an inline procedure, each as a statement and at the <c>COMMIT</c> of a transaction
+    /// that holds one, and <c>BEGIN EDITION</c>, at the statement and at the <c>COMMIT</c> of its block. <c>BEGIN EDITION</c> is
     /// also refused while a node does not answer, because that node can run any build. The message names the
     /// nodes. Upgrade them, or bring them back, then run the statement again. Maps to HTTP 409 and gRPC
     /// <c>FAILED_PRECONDITION</c>.
