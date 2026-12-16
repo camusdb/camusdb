@@ -132,6 +132,9 @@
    FOLLOWING, UNBOUNDED, CURRENT, ROW, EXCLUDE — is a plain identifier checked in the parse action
    (WindowAst), so each stays usable as a table or column name. */
 %token TOVER
+/* The clock words of the SQL standard, reserved as in PostgreSQL: CURRENT_DATE alone is a call of
+   current_date(), and a column with one of these names needs backticks or a qualifier (see clock_word). */
+%token TCURRENT_DATE TCURRENT_TIMESTAMP TLOCALTIMESTAMP TCURRENT_TIME TLOCALTIME
 /* One unquoted "table@index" pair, produced by a single scanner rule so the '@' never reaches the
    parser as a placeholder. Accepted only in the SHOW ... FROM INDEX productions and split there. */
 %token TQUALIFIED_INDEX
@@ -2085,8 +2088,10 @@ fk_clause : fk_option { $$.n = $1.n; }
    The single-word actions (RESTRICT, CASCADE) are in fk_option, so their check knows whether they
    follow ON DELETE or ON UPDATE. MySQL's column clause ON UPDATE CURRENT_TIMESTAMP gets its own error. */
 fk_option : TON TDELETE TIDENTIFIER { $$.n = ForeignKeyOption("on_delete", ForeignKeyActionWord($3.s)); }
+          | TON TDELETE clock_word { $$.n = ForeignKeyOption("on_delete", ForeignKeyActionWord($3.s)); }
           | TON TDELETE fk_keyword_action { $$.n = ForeignKeyOption("on_delete", $3.s); }
           | TON TUPDATE TIDENTIFIER { $$.n = ForeignKeyOption("on_update", ForeignKeyUpdateActionWord($3.s)); }
+          | TON TUPDATE clock_word { $$.n = ForeignKeyOption("on_update", ForeignKeyUpdateActionWord($3.s)); }
           | TON TUPDATE fk_keyword_action { $$.n = ForeignKeyOption("on_update", $3.s); }
           | TDEFERRABLE { $$.n = ForeignKeyOption("deferrable", "true"); }
           | TNOT TDEFERRABLE { $$.n = ForeignKeyOption("deferrable", "false"); }
@@ -2132,6 +2137,11 @@ create_table_field_constraint : TNULL { $$.n = NodeAst.ConstraintNull; }
                            GetColumnConstraintList decides what a default may hold: no column, subquery,
                            window function or parameter, and a volatile call only on its own. */
                         | TDEFAULT LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintDefault, $3.n, null, null, null, null, null, null, null); }
+                        /* One function call needs no parentheses around it: DEFAULT now(), DEFAULT
+                           CURRENT_TIMESTAMP and DEFAULT nextval('s'), the forms that PostgreSQL and MySQL
+                           dumps write. The call delimits itself, so no constraint after it is read as part
+                           of the default. It builds the same node as the form with parentheses. */
+                        | TDEFAULT fcall_expr { $$.n = new(NodeType.ConstraintDefault, $2.n, null, null, null, null, null, null, null); }
                         | TUSING LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintUsing, $3.n, null, null, null, null, null, null, null); }
                         | TCHECK LPAREN condition RPAREN { $$.n = new(NodeType.ConstraintCheck, $3.n, null, null, null, null, null, null, null); }
                         | TCOMMENT string { $$.n = new(NodeType.ConstraintComment, $2.n, null, null, null, null, null, null, null); }
@@ -2237,6 +2247,8 @@ select_field_list : select_field_list TCOMMA select_field_item { $$.n = new(Node
 
 select_field_item  : expr { $$.n = $1.n; $$.s = $1.s; }
                    | expr TAS any_identifier { $$.n = new(NodeType.ExprAlias, $1.n, $3.n, null, null, null, null, null, null); }             
+                   /* After AS, only a name can follow, so a clock word is the name of the result column. */
+                   | expr TAS clock_word { $$.n = new(NodeType.ExprAlias, $1.n, ClockCall.Name($3.s), null, null, null, null, null, null); }
                    ;
 
 select_limit_offset : int  { $$.n = $1.n; $$.s = $1.s; }
@@ -2574,7 +2586,20 @@ fcall_expr : identifier LPAREN RPAREN { $$.n = new(NodeType.ExprFuncCall, $1.n, 
            | identifier LPAREN fcall_argument_list RPAREN { $$.n = new(NodeType.ExprFuncCall, $1.n, $3.n, null, null, null, null, null, null); }
            | qualified_identifier LPAREN RPAREN { $$.n = new(NodeType.ExprFuncCall, $1.n, null, null, null, null, null, null, null); }
            | qualified_identifier LPAREN fcall_argument_list RPAREN { $$.n = new(NodeType.ExprFuncCall, $1.n, $3.n, null, null, null, null, null, null); }
+           | clock_word { $$.n = ClockCall.Build($1.s, null); }
+           | clock_word LPAREN RPAREN { $$.n = ClockCall.Build($1.s, null); }
+           | clock_word LPAREN fcall_argument_list RPAREN { $$.n = ClockCall.Build($1.s, $3.n); }
            | identifier query_expr { $$.n = new(NodeType.ExprFuncCall, $1.n, new NodeAst(NodeType.ExprScalarSubquery, $2.n, null, null, null, null, null, null, null), null, null, null, null, null, null); }
+           ;
+
+/* The clock functions that the SQL standard writes without parentheses. Both spellings, CURRENT_DATE and
+   CURRENT_DATE(), build the same call node, so every later step reads one form. ClockCall refuses
+   CURRENT_TIME and LOCALTIME, which need the TIME type, and the precision argument. */
+clock_word : TCURRENT_DATE { $$.s = $1.s; }
+           | TCURRENT_TIMESTAMP { $$.s = $1.s; }
+           | TLOCALTIMESTAMP { $$.s = $1.s; }
+           | TCURRENT_TIME { $$.s = $1.s; }
+           | TLOCALTIME { $$.s = $1.s; }
            ;
 
 /* A window function call: fn(args) OVER (PARTITION BY … ORDER BY … frame). Only `expr` admits it,
@@ -2763,6 +2788,9 @@ qualified_identifier : any_identifier TDOT any_identifier
                      { $$.n = new(NodeType.Identifier, null, null, null, null, null, null, null, string.Concat($1.n.yytext, ".", $3.n.yytext)); }
                      | any_identifier TDOT TKEY
                      { $$.n = new(NodeType.Identifier, null, null, null, null, null, null, null, string.Concat($1.n.yytext, ".key")); }
+                     /* After a dot a clock word is a column name, as in PostgreSQL: t.current_date. */
+                     | any_identifier TDOT clock_word
+                     { $$.n = new(NodeType.Identifier, null, null, null, null, null, null, null, string.Concat($1.n.yytext, ".", $3.s)); }
                      ;
            
 identifier  : TIDENTIFIER { $$.n = new(NodeType.Identifier, null, null, null, null, null, null, null, $$.s); }

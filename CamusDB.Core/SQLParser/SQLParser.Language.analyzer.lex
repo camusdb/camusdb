@@ -126,6 +126,11 @@ TNoAction       (N|n)(O|o)[ \t\r\n]+(A|a)(C|c)(T|t)(I|i)(O|o)(N|n)
 TReturning      (R|r)(E|e)(T|t)(U|u)(R|r)(N|n)(I|i)(N|n)(G|g)
 TUsing          (U|u)(S|s)(I|i)(N|n)(G|g)
 TLateral        (L|l)(A|a)(T|t)(E|e)(R|r)(A|a)(L|l)
+TCurrentDate      (C|c)(U|u)(R|r)(R|r)(E|e)(N|n)(T|t)_(D|d)(A|a)(T|t)(E|e)
+TCurrentTimestamp (C|c)(U|u)(R|r)(R|r)(E|e)(N|n)(T|t)_(T|t)(I|i)(M|m)(E|e)(S|s)(T|t)(A|a)(M|m)(P|p)
+TLocalTimestamp   (L|l)(O|o)(C|c)(A|a)(L|l)(T|t)(I|i)(M|m)(E|e)(S|s)(T|t)(A|a)(M|m)(P|p)
+TCurrentTime      (C|c)(U|u)(R|r)(R|r)(E|e)(N|n)(T|t)_(T|t)(I|i)(M|m)(E|e)
+TLocalTime        (L|l)(O|o)(C|c)(A|a)(L|l)(T|t)(I|i)(M|m)(E|e)
 TExplain        (E|e)(X|x)(P|p)(L|l)(A|a)(I|i)(N|n)
 TBegin          (B|b)(E|e)(G|g)(I|i)(N|n)
 TStart          (S|s)(T|t)(A|a)(R|r)(T|t)
@@ -526,6 +531,20 @@ TSequence       (S|s)(E|e)(Q|q)(U|u)(E|e)(N|n)(C|c)(E|e)
 /* LATERAL is reserved, as in PostgreSQL: in a FROM list, a plain word before a parenthesis would read
    as the name of a table function. */
 {TLateral} { return (int)Token.TLATERAL; }
+
+/* The clock words of the SQL standard are reserved, as in PostgreSQL: without parentheses each one is a
+   call of the function with its name. A plain word would read as a column, so the choice between the two
+   would depend on the tables of the statement. The token keeps the text as written, because a name after
+   a dot (t.current_date) and a select alias (AS current_date) still use it as a name. */
+{TCurrentDate} { yylval.s = yytext; return (int)Token.TCURRENT_DATE; }
+
+{TCurrentTimestamp} { yylval.s = yytext; return (int)Token.TCURRENT_TIMESTAMP; }
+
+{TLocalTimestamp} { yylval.s = yytext; return (int)Token.TLOCALTIMESTAMP; }
+
+{TCurrentTime} { yylval.s = yytext; return (int)Token.TCURRENT_TIME; }
+
+{TLocalTime} { yylval.s = yytext; return (int)Token.TLOCALTIME; }
 
 {TAt} { return (int)Token.TAT; }
 
