@@ -106,6 +106,9 @@ message ArrayValue {
 message ColumnSchema {
   string     name = 1;
   ColumnType type = 2;
+  // True on a STRING column whose values are intervals in their ISO-8601 text, e.g. "P1DT2H".
+  // An interval has no ColumnType, and its text alone looks like any other string.
+  bool       interval_as_text = 3;
 }
 
 // Ordered output column schema. Emitted once as the first message in every

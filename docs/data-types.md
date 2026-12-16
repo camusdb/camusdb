@@ -1142,6 +1142,14 @@ interval is `PT0S`. `CAST(x AS string)` and `||` give this text. A query that re
 this text on all transports (REST JSON and gRPC), and the column type in the result metadata is `string`. Thus a
 client needs no change.
 
+The result metadata also marks an interval column, so a client can tell it from a `string` column with
+the same text. The mark is `"intervalAsText": true` in the `columns` entry over REST, and
+`interval_as_text` in `ColumnSchema` over gRPC. REST omits the field on every other column:
+
+```json
+{"name": "difference", "type": 3, "intervalAsText": true}
+```
+
 **No table stores an interval.** An interval is a value of an expression only. Each of the following is
 an error.
 

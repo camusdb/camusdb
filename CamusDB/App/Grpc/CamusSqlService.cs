@@ -27,6 +27,7 @@ using CamusDB.Grpc;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
+using CoreColumnType = CamusDB.Core.Catalogs.Models.ColumnType;
 using ProtoColType = CamusDB.Grpc.ColumnType;
 using ProtoPriority = CamusDB.Grpc.TransactionPriority;
 using EnginePriority = Kahuna.Shared.KeyValue.TransactionPriority;
@@ -2260,8 +2261,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             rs.Columns.Add(new ColumnSchema
             {
                 Name = col.Name,
-                // An interval column reaches the client as a string column of ISO-8601 text.
+                // An interval column reaches the client as a marked string column of ISO-8601 text.
                 Type = (ProtoColType)(int)IntervalMath.ClientColumnType(col.Type),
+                IntervalAsText = col.Type == CoreColumnType.Interval,
             });
         return rs;
     }
