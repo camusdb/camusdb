@@ -121,7 +121,7 @@ internal static class ExpressionIndexPredicates
             this.keyNameByCanonical = keyNameByCanonical;
         }
 
-        /// <summary><c>expr op constant</c>, <c>constant op expr</c> and <c>expr BETWEEN a AND b</c>.</summary>
+        /// <summary><c>expr op constant</c>, <c>constant op expr</c>, <c>expr BETWEEN a AND b</c> and <c>expr IS NULL</c>.</summary>
         public bool TryComparisons(NodeAst conjunct, out List<AnalyzedComparison>? comparisons)
         {
             comparisons = null;
@@ -141,6 +141,15 @@ internal static class ExpressionIndexPredicates
                     new AnalyzedComparison(keyName, ">=", low!, Comparison(NodeType.ExprGreaterEqualsThan, operand, lowNode)),
                     new AnalyzedComparison(keyName, "<=", high!, Comparison(NodeType.ExprLessEqualsThan, operand, highNode)),
                 ];
+                return true;
+            }
+
+            if (conjunct.nodeType == NodeType.ExprIsNull)
+            {
+                if (conjunct.leftAst is null || KeyNameOf(conjunct.leftAst) is not { } testedKey)
+                    return false;
+
+                comparisons = [new AnalyzedComparison(testedKey, AnalyzedComparison.IsNullOperator, ColumnValue.Null, conjunct)];
                 return true;
             }
 

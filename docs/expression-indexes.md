@@ -120,10 +120,11 @@ that example). Rebuild it with `DROP INDEX` and `CREATE INDEX`.
 
 The predicate analysis recognizes `column op constant`. A WHERE term over an expression is first left in
 the residual conjuncts. `ExpressionIndexPredicates.Match` then examines each residual conjunct that has
-one of the four shapes below.
+one of the five shapes below.
 
 - `expr op constant` and `constant op expr`, with `=`, `<`, `<=`, `>` or `>=`;
 - `expr BETWEEN a AND b`;
+- `expr IS NULL`, through a non-unique index (a unique index has no entry for a NULL key);
 - `expr IN (v1, v2, ...)`;
 - `expr = a OR expr = b ...`.
 

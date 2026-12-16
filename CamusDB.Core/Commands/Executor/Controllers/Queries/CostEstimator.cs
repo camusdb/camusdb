@@ -1494,7 +1494,7 @@ internal static class CostEstimator
 
                 if (eqCols.Length > 1)
                 {
-                    long? keyNdv = stats.GetKeyNdv(database, table, eqCols);
+                    long? keyNdv = HoldsNull(eqValues, eqCols.Length) ? null : stats.GetKeyNdv(database, table, eqCols);
                     if (keyNdv is { } kn && kn > 0)
                         return DividedRows(tableRowCount, kn, EstimateRule.IndexEqualityKeyNdv, string.Join(",", eqCols), eqCols.Length, trace);
 
@@ -1689,7 +1689,7 @@ internal static class CostEstimator
         }
         else
         {
-            long? keyNdv = stats.GetKeyNdv(database, table, prefixCols);
+            long? keyNdv = HoldsNull(prefixValues, prefixCols.Length) ? null : stats.GetKeyNdv(database, table, prefixCols);
             if (keyNdv is { } kn && kn > 0)
                 return PrefixNdvFactor(prefixCols, 1.0 / kn, kn, trace);
 
@@ -1708,6 +1708,22 @@ internal static class CostEstimator
             Values = prefixCols.Length,
         });
         return CardinalityEstimator.FallbackSelectivity;
+    }
+
+    /// <summary>
+    /// True when one of the first <paramref name="length"/> key values is the NULL key of an
+    /// <c>IS NULL</c>. A key distinct count gives every key the same share, and the NULL rows of a column
+    /// are often most of the table or almost none, so such a key is priced column by column.
+    /// </summary>
+    private static bool HoldsNull(ColumnValue[] values, int length)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            if (values[i].Type == ColumnType.Null)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>Records the distinct-count factor of an equality prefix and returns its selectivity.</summary>

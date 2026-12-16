@@ -1358,7 +1358,9 @@ internal sealed class KvIndexAccessor
     /// them, and <c>b &lt;= 10</c> on a descending <c>b</c> ends after them. <see cref="ComparePrefix"/>
     /// is an ordering compare and would place them inside the bounds. The planner drops the absorbed
     /// conjunct from the residual filter, so nothing downstream would exclude them: this check must.
-    /// A key with a NULL in any bound-covered column is never in range.
+    /// A key with a NULL in a bound-covered column is in range only where a bound holds NULL in that
+    /// column: <c>a IS NULL</c> scans the NULL key itself, and <c>a IS NULL AND b &lt; 10</c> must keep
+    /// the NULL <c>a</c> and still drop a NULL <c>b</c>.
     /// </summary>
     private static bool HasNullInBoundColumns(CompositeColumnValue key, CompositeColumnValue? from, CompositeColumnValue? to)
     {
@@ -1367,12 +1369,15 @@ internal sealed class KvIndexAccessor
 
         for (int i = 0; i < n; i++)
         {
-            if (key.Values[i].Type == ColumnType.Null)
+            if (key.Values[i].Type == ColumnType.Null && !BoundHoldsNull(from, i) && !BoundHoldsNull(to, i))
                 return true;
         }
 
         return false;
     }
+
+    private static bool BoundHoldsNull(CompositeColumnValue? bound, int position)
+        => bound is not null && position < bound.Values.Length && bound.Values[position].Type == ColumnType.Null;
 
     /// <summary>
     /// Compares <paramref name="key"/> against <paramref name="bound"/> over the bound's columns

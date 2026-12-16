@@ -139,6 +139,12 @@ public enum EstimateRule
     /// </summary>
     PredicateDefault,
 
+    /// <summary>
+    /// An <c>IS NULL</c> on a column whose NULL rows <c>ANALYZE</c> counted: their share. On a filter (stage
+    /// comparison), or on a key column of an index scan (stage index).
+    /// </summary>
+    NullShare,
+
     /// <summary>A small dimension leaf whose rows the planner read at plan time: the kept count.</summary>
     LeafLookup,
 

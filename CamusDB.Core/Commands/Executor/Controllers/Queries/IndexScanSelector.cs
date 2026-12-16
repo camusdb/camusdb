@@ -151,6 +151,10 @@ internal static class IndexScanSelector
 
     private static bool ConstantMatchesColumnType(TableDescriptor table, AnalyzedComparison comparison)
     {
+        // The NULL key has one encoding for every type.
+        if (comparison.IsNullTest)
+            return true;
+
         TableColumnSchema? column = table.Schema.Columns?.Find(
             c => string.Equals(c.Name, comparison.ColumnName, StringComparison.OrdinalIgnoreCase));
 
@@ -176,6 +180,9 @@ internal static class IndexScanSelector
     /// the index for that query unless the schema proves those columns NOT NULL. A residual filter
     /// cannot repair this — the missing row never enters the pipeline — so the index is not a
     /// candidate at all, and the planner falls through to another index or the table scan.</para>
+    /// <para><c>col IS NULL</c> counts as an equality with the NULL key, so it extends the equality
+    /// prefix. For the same reason a unique index is never a candidate when that prefix holds a NULL:
+    /// it has no entry for any row the query asks for.</para>
     /// </summary>
     private static bool TryMatchPredicateIndex(
         TableDescriptor table,
@@ -199,7 +206,10 @@ internal static class IndexScanSelector
             if (!TryGetEquality(byColumn, columns[i], out ColumnValue? equalityValue))
                 break;
 
-            equalityValues[i] = equalityValue!;
+            if (equalityValue!.Type == ColumnType.Null && index.Type == IndexType.Unique)
+                return false;
+
+            equalityValues[i] = equalityValue;
             equalityPrefixLength++;
         }
 
@@ -419,7 +429,8 @@ internal static class IndexScanSelector
     /// predicate, so the omitted row was never a qualifying row) or declared NOT NULL in the
     /// schema. A non-unique index stores every row and always passes. A <c>!=</c> comparison
     /// does not count as a constraint: under three-valued logic a NULL fails it, but the index
-    /// never absorbs it, so the schema must carry the proof.
+    /// never absorbs it, so the schema must carry the proof. <c>IS NULL</c> does not count either:
+    /// it selects exactly the rows the index omits.
     /// </summary>
     internal static bool UniqueIndexHoldsEveryQualifyingRow(
         TableDescriptor table,
@@ -502,6 +513,10 @@ internal static class IndexScanSelector
             if (position < 0)
                 continue;
 
+            // A unique index has no entry for a row with NULL in a prefix column.
+            if (index.Type == IndexType.Unique && PrefixHoldsNull(index, position, byColumn))
+                continue;
+
             bool isPoint = IsInListPointLookup(index, position);
 
             if (!isPoint && !UniqueIndexHoldsEveryQualifyingRow(table, index, byColumn, constrainedPrefixLength: position + 1))
@@ -555,6 +570,21 @@ internal static class IndexScanSelector
         }
 
         return -1;
+    }
+
+    /// <summary>True when a NULL test fixes one of the first <paramref name="prefixLength"/> key columns.</summary>
+    private static bool PrefixHoldsNull(
+        TableIndexSchema index,
+        int prefixLength,
+        Dictionary<string, List<AnalyzedComparison>>? byColumn)
+    {
+        for (int i = 0; i < prefixLength; i++)
+        {
+            if (byColumn is not null && TryGetEquality(byColumn, index.Columns[i], out ColumnValue? value) && value!.Type == ColumnType.Null)
+                return true;
+        }
+
+        return false;
     }
 
     private static bool HasAbsorbableComparison(Dictionary<string, List<AnalyzedComparison>> byColumn, string column)
@@ -737,8 +767,9 @@ internal static class IndexScanSelector
     }
 
     /// <summary>
-    /// The bare names of the columns that a top-level <c>=</c> conjunct with a constant fixes to
-    /// one value, or null when there is none. Feeds <see cref="ScanSatisfiesOrderBy"/>.
+    /// The bare names of the columns that a top-level <c>=</c> conjunct with a constant, or a
+    /// top-level <c>IS NULL</c>, fixes to one value, or null when there is none. Feeds
+    /// <see cref="ScanSatisfiesOrderBy"/>.
     /// </summary>
     internal static IReadOnlySet<string>? ConstantColumns(PredicateAnalysis analysis)
     {
@@ -746,7 +777,7 @@ internal static class IndexScanSelector
 
         foreach (AnalyzedComparison comparison in analysis.IndexableComparisons)
         {
-            if (comparison.Operator != "=")
+            if (comparison.Operator != "=" && !comparison.IsNullTest)
                 continue;
 
             columns ??= new HashSet<string>(StringComparer.Ordinal);
@@ -791,6 +822,11 @@ internal static class IndexScanSelector
         return dot >= 0 && dot < columnName.Length - 1 ? columnName[(dot + 1)..] : columnName;
     }
 
+    /// <summary>
+    /// The one value a <c>=</c> or an <c>IS NULL</c> fixes the column to; NULL for the latter. A
+    /// <c>=</c> wins over an <c>IS NULL</c> on the same column: the two contradict each other, and the
+    /// one that does not drive the seek stays in the residual filter and removes every row.
+    /// </summary>
     private static bool TryGetEquality(
         Dictionary<string, List<AnalyzedComparison>> byColumn,
         string columnName,
@@ -808,9 +844,12 @@ internal static class IndexScanSelector
                 value = comparison.Constant;
                 return true;
             }
+
+            if (comparison.IsNullTest)
+                value = comparison.Constant;
         }
 
-        return false;
+        return value is not null;
     }
 
     /// <summary>
@@ -1002,6 +1041,11 @@ internal static class IndexScanSelector
 
     internal static ColumnValue? NextSortValue(ColumnType columnType, ColumnValue value)
     {
+        // The smallest value of a type is no bound for the NULL key: its payload reads as 0, and a
+        // successor computed from it would include negative values. The inclusive range covers NULL.
+        if (value.Type == ColumnType.Null)
+            return null;
+
         return columnType switch
         {
             ColumnType.Integer64 when value.LongValue < long.MaxValue

@@ -57,12 +57,13 @@ internal static class IndexScanBoundAnalysis
     /// such a column stays in the residual filter and is evaluated again on every row.
     /// A second equality on the same column with another constant is not absorbed: the seek used
     /// the other value, and the residual filter must keep this one so the conjunction returns no rows.
+    /// <c>IS NULL</c> follows the same rule with the NULL key as its value.
     /// </summary>
     private static bool IsEqualityOnEqualityPrefix(AnalyzedComparison comparison, in QueryPlanStep step)
     {
         if (step.Type != QueryPlanStepType.RangeScanFromIndex
             || step.EqualityPrefixLength == 0
-            || comparison.Operator != "="
+            || (comparison.Operator != "=" && !comparison.IsNullTest)
             || step.FromBound is null)
         {
             return false;
@@ -165,6 +166,12 @@ internal static class IndexScanBoundAnalysis
 
     private static bool IsComparisonAbsorbed(AnalyzedComparison comparison, ColumnScanBounds bounds)
     {
+        // A scan of the NULL key returns rows that satisfy no comparison with a value. The per-type
+        // ranges below would read the NULL bound as an open side and absorb a comparison that every
+        // value satisfies, such as a >= with the smallest value of the type.
+        if (bounds.Lower?.Type == ColumnType.Null || bounds.Upper?.Type == ColumnType.Null)
+            return false;
+
         return comparison.Constant.Type switch
         {
             ColumnType.Integer64 => IsIntegerComparisonAbsorbed(comparison, bounds),
