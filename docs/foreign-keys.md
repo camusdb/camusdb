@@ -251,7 +251,8 @@ referencing columns, in any order.
   The constraint owns it. `SHOW INDEXES` lists it. `SHOW CREATE TABLE` does not list it. The
   constraint in that output creates it again.
 - An index name that starts with `~` belongs to the engine. SQL cannot name it. This means that the
-  owned index cannot be dropped alone. `DROP CONSTRAINT` drops it.
+  owned index cannot be dropped alone. `DROP CONSTRAINT` drops it. A statement that names the index in
+  backticks fails with `CADB0406`, and the message gives the constraint to drop.
 - A reused index is not dropped by `DROP CONSTRAINT`. `DROP INDEX` of a reused index is refused while the
   constraint exists (section 7).
 

@@ -6,6 +6,8 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Catalogs.Replication;
+
 namespace CamusDB.Core.SQLParser;
 
 /// <summary>
@@ -99,6 +101,37 @@ internal partial class sqlScanner
 	private CamusDBException InvalidNumericLiteral(string text) =>
 		new(CamusDBErrorCodes.SqlSyntaxError,
 			$"(line {yyline}, col {yycol + 1}) Invalid numeric literal '{text}': an underscore must sit between two digits");
+
+	/// <summary>
+	/// The error for a closed backtick text that is not a valid name, such as <c>`my-col`</c>. The message
+	/// states the rule for a name. A text that starts with <c>~</c> is a name that the engine gives and that
+	/// <c>SHOW INDEXES</c> prints, so the message also says why SQL cannot use it. The index of a foreign key
+	/// goes only with its constraint, so for that name the message gives the statement that removes both.
+	/// </summary>
+	private CamusDBException InvalidBacktickName(string text)
+	{
+		string name = text[1..^1];
+		string shown = name.Length <= MaxShownNameLength ? name : name[..MaxShownNameLength] + "...";
+
+		string message =
+			$"(line {yyline}, col {yycol + 1}) Syntax error, invalid name `{shown}`: a name between backticks starts with a letter " +
+			"or _, and can hold only the letters a-z and A-Z, digits and _";
+
+		if (name.StartsWith('~'))
+			message += ". A name that starts with ~ belongs to the system";
+
+		if (name.StartsWith(ForeignKeyDefinitionBuilder.OwnedIndexPrefix, StringComparison.Ordinal))
+			message += ". This index belongs to a foreign key: ALTER TABLE ... DROP CONSTRAINT " +
+				$"{shown[ForeignKeyDefinitionBuilder.OwnedIndexPrefix.Length..]} removes the foreign key and its index";
+
+		return new(CamusDBErrorCodes.SqlSyntaxError, message);
+	}
+
+	/// <summary>
+	/// The most characters of an invalid name that an error shows. A backtick that does not close pairs
+	/// with the next backtick on the line, so the text between them can be most of a long statement.
+	/// </summary>
+	private const int MaxShownNameLength = 128;
 
 	/// <summary>
 	/// The error for a character that no token starts with. Without it the scanner drops the character

@@ -113,6 +113,7 @@ internal static class ForeignKeyDdlGuardScenarios
         CamusDBException sqlRefusal = Assert.ThrowsAsync<CamusDBException>(async () =>
             await Ddl(executor, database, dbname, "ALTER TABLE weather DROP INDEX `~fk_weather_city_fkey`"))!;
         Assert.AreEqual(CamusDBErrorCodes.SqlSyntaxError, sqlRefusal.Code);
+        StringAssert.Contains("DROP CONSTRAINT weather_city_fkey removes the foreign key and its index", sqlRefusal.Message);
 
         CamusDBException ticketRefusal = Assert.ThrowsAsync<CamusDBException>(async () => await executor.AlterIndex(new AlterIndexTicket(
             databaseName: dbname,

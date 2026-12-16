@@ -185,6 +185,10 @@ Identifier      [a-zA-Z_][a-zA-Z0-9_]*
    escape, and it may hold quotes, semicolons, comments and line breaks. */
 DollarQuote     \$([a-zA-Z_][a-zA-Z0-9_]*)?\$
 EscIdentifier   (`)[a-zA-Z_][a-zA-Z0-9_]*(`)
+/* A text between two backticks on one line that is not a valid name. A valid name matches both rules
+   with the same length, and the tie goes to the earlier {EscIdentifier} rule. A backtick that does
+   not close, or a text with a raw control character, matches neither and stays with the last rule. */
+BadEscIdentifier (`)[^`\a\b\f\n\r\t\v\0]*(`)
 Placeholder     (@)([a-zA-Z0-9_]+)
 IndexNamePart   (~)?{Identifier}
 QualifiedIndex  {Identifier}@{IndexNamePart}
@@ -680,6 +684,8 @@ TSequence       (S|s)(E|e)(Q|q)(U|u)(E|e)(N|n)(C|c)(E|e)
 {Identifier} { yylval.s = yytext; return (int)Token.TIDENTIFIER; }
 
 {EscIdentifier} { yylval.s = yytext; return (int)Token.TESCAPED_IDENTIFIER; }
+
+{BadEscIdentifier} { throw InvalidBacktickName(yytext); }
 
 {Placeholder} { yylval.s = yytext; return (int)Token.TPLACEHOLDER; }
 
