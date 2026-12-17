@@ -94,8 +94,9 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
     }
 
     /// <summary>
-    /// Number of in-flight explicit transactions this node is tracking. Used as a lightweight
-    /// foreground-load signal so background work (e.g. auto-analyze) can back off when the node is busy.
+    /// Number of transactions this node is tracking: the explicit ones, and the autocommit ones whose
+    /// statement writes. The dashboard shows it. It is not a load signal for background work; see
+    /// <see cref="ForegroundRequestGauge"/>.
     /// </summary>
     public int ActiveCount => active.Count;
 

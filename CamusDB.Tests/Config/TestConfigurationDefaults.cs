@@ -58,7 +58,7 @@ public class TestConfigurationDefaults
         Assert.AreEqual(50_000, CamusDBOptions.Default.AutoAnalyzeMaxRowsPerSecond, nameof(CamusDBOptions.Default.AutoAnalyzeMaxRowsPerSecond));
         Assert.AreEqual(10_000, CamusDBOptions.Default.AutoAnalyzeHistogramSampleRows, nameof(CamusDBOptions.Default.AutoAnalyzeHistogramSampleRows));
         Assert.AreEqual(11, CamusDBOptions.Default.AutoAnalyzeHllPrecision, nameof(CamusDBOptions.Default.AutoAnalyzeHllPrecision));
-        Assert.AreEqual(16, CamusDBOptions.Default.AutoAnalyzeLoadPauseThreshold, nameof(CamusDBOptions.Default.AutoAnalyzeLoadPauseThreshold));
+        Assert.AreEqual(32, CamusDBOptions.Default.AutoAnalyzeLoadPauseThreshold, nameof(CamusDBOptions.Default.AutoAnalyzeLoadPauseThreshold));
         Assert.AreEqual(1000, CamusDBOptions.Default.AutoAnalyzeOwnershipCheckRows, nameof(CamusDBOptions.Default.AutoAnalyzeOwnershipCheckRows));
         Assert.AreEqual(true, CamusDBOptions.Default.TtlEnabled, nameof(CamusDBOptions.Default.TtlEnabled));
         Assert.AreEqual(512, CamusDBOptions.Default.KeyspacePurgeBatchSize, nameof(CamusDBOptions.Default.KeyspacePurgeBatchSize));

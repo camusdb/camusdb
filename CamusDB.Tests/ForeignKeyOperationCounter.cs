@@ -123,3 +123,20 @@ internal sealed class KvScanEntryCounter : FlowTaggedCounter
     /// <summary>Starts counting. Call it from the test's own flow, and dispose it at the end.</summary>
     public static KvScanEntryCounter Start() => new();
 }
+
+/// <summary>
+/// Counts the background <c>ANALYZE</c> scans of the test that started it, or the rows they read, by
+/// <c>outcome</c>; see <see cref="FlowTaggedCounter"/>.
+/// </summary>
+internal sealed class AutoAnalyzeOutcomeCounter : FlowTaggedCounter
+{
+    private AutoAnalyzeOutcomeCounter(string instrumentName) : base(instrumentName, "outcome")
+    {
+    }
+
+    /// <summary>Starts counting scans. Call it from the test's own flow, and dispose it at the end.</summary>
+    public static AutoAnalyzeOutcomeCounter OfScans() => new("camus.auto_analyze.scans");
+
+    /// <summary>Starts counting the rows that scans read. Call it from the test's own flow, and dispose it at the end.</summary>
+    public static AutoAnalyzeOutcomeCounter OfRows() => new("camus.auto_analyze.rows");
+}

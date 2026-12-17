@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Statistics;
 using CamusDB.Core.Statistics.Models;
 using CamusDB.Core.Storage.Kv;
@@ -264,7 +265,10 @@ internal sealed class TableAnalyzer
     ///   so memory does not scale with table size. The samples are smaller than those of the manual path.
     ///   Row and index-entry counts stay exact (running integers, O(1) memory).</item>
     ///   <item><b>Throttled scan.</b> Rows are paced to <see cref="CamusDBOptions.AutoAnalyzeMaxRowsPerSecond"/>
-    ///   with an inter-batch delay and cooperative yield, bounding CPU/IO.</item>
+    ///   with an inter-batch delay and cooperative yield, bounding CPU/IO. Foreground load lowers the rate
+    ///   and does not stop the scan (<see cref="AutoAnalyzePacer"/>).</item>
+    ///   <item><b>Resumes after a transient read error.</b> A page the store cannot serve for now does not
+    ///   cost the rows read before it (<see cref="ResumableRowScan"/>).</item>
     ///   <item><b>Zero lock contention.</b> It opens its <em>own</em> read-only snapshot transaction
     ///   (no range locks, no read-set folding), so it can neither block nor abort a foreground
     ///   query/writer, and is never itself aborted. It must not reuse a caller's ambient transaction —
@@ -272,25 +276,33 @@ internal sealed class TableAnalyzer
     /// </list>
     ///
     /// <para><b>All-or-nothing.</b> Statistics are accumulated in bounded memory and persisted only
-    /// after a complete scan. If <paramref name="cancellationToken"/> fires, a load surge trips
-    /// <paramref name="shouldPause"/>, or leadership is lost (<paramref name="stillOwner"/> returns
-    /// false), the scan aborts by throwing and nothing is persisted, so the table stays marked stale
-    /// and is retried later — making the whole operation idempotent and safe to resume.</para>
+    /// after a complete scan. If <paramref name="cancellationToken"/> fires, the collection is switched
+    /// off (<paramref name="stillEnabled"/> returns false), or leadership is lost
+    /// (<paramref name="stillOwner"/> returns false), the scan aborts by throwing and nothing is
+    /// persisted, so the table stays marked stale and is retried later — making the whole operation
+    /// idempotent and safe to resume. Every abort but the cancelled token is an
+    /// <see cref="AutoAnalyzeStoppedException"/> that names its reason.</para>
     /// </summary>
     /// <param name="analyzedAt">HLC timestamp recorded as the table's last-analyzed marker.</param>
     /// <param name="stillOwner">Re-checked at each batch boundary and immediately before publishing;
     /// returning false (this node is no longer the elected owner) aborts the scan without persisting,
     /// so a former leader can never publish after losing its lease. Null disables the check (tests).</param>
-    /// <param name="shouldPause">Re-checked at each batch boundary; returning true (foreground load
-    /// surged) aborts the scan so it retries when the node is quieter. Null disables the check.</param>
+    /// <param name="stillEnabled">Re-checked at each batch boundary; returning false (auto-analyze was
+    /// switched off) aborts the scan, which at a reduced rate can have a long way to go. Null disables the
+    /// check.</param>
+    /// <param name="pacer">Sets the rate of the scan and counts its rows. The caller keeps it to report
+    /// what a scan did, also when the scan threw. Null paces at the full rate.</param>
     internal async Task AnalyzeBackgroundAsync(
         DatabaseDescriptor database,
         TableDescriptor table,
         Kommander.Time.HLCTimestamp analyzedAt,
         Func<CancellationToken, ValueTask<bool>>? stillOwner,
-        Func<bool>? shouldPause,
+        Func<bool>? stillEnabled,
+        AutoAnalyzePacer? pacer,
         CancellationToken cancellationToken)
     {
+        pacer ??= new();
+
         // Rows between successive leadership/load re-checks. Amortizes the (async) leadership probe
         // while still noticing a surge or a lost lease within a bounded number of rows mid-scan.
         int checkEveryRows = Math.Max(1, options.AutoAnalyzeOwnershipCheckRows);
@@ -298,7 +310,7 @@ internal sealed class TableAnalyzer
         // Honor a per-table opt-out that landed on this node's descriptor after discovery selected it
         // (discovery already filters on the fresh meta blob; this covers the disable-during-sweep race).
         if (!table.Schema.AutoStatsCollectionEnabled)
-            return;
+            throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.OptedOut, "Auto-analyze not started: table opted out");
 
         int bucketCount = options.StatsHistogramBuckets;
         if (bucketCount < 1) bucketCount = 1;
@@ -309,8 +321,6 @@ internal sealed class TableAnalyzer
 
         int hllPrecision = options.AutoAnalyzeHllPrecision;
         if (hllPrecision is < 4 or > 16) hllPrecision = 11;
-
-        int maxRowsPerSecond = options.AutoAnalyzeMaxRowsPerSecond;
 
         List<string> analyzedColumns = GetAnalyzedColumns(table, options.StatsAnalyzeMaxColumns);
         List<(string indexName, string[] keyColumns)> readableIndexes = GetReadableIndexes(table);
@@ -352,11 +362,35 @@ internal sealed class TableAnalyzer
         // single HLC across every scan page (consistent), takes no range locks, and does not fold
         // reads into any transaction's validation set — so it cannot interfere with foreground work.
         KvTransaction tx = database.Transactions.BeginReadOnly();
-        
+
+        // Bails out (without persisting) if auto-analyze was switched off, the node lost leadership, or the
+        // table was opted out of automatic collection mid-scan.
+        async ValueTask StopIfNotWantedAsync(CancellationToken ct)
+        {
+            if (stillEnabled is not null && !stillEnabled())
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.Disabled, "Auto-analyze aborted: switched off mid-scan");
+
+            if (stillOwner is not null && !await stillOwner(ct).ConfigureAwait(false))
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.LeadershipLost, "Auto-analyze aborted: leadership lost");
+
+            if (!table.Schema.AutoStatsCollectionEnabled)
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.OptedOut, "Auto-analyze aborted: table opted out mid-scan");
+        }
+
         try
         {
-            long throttleStartTicks = Environment.TickCount64;
-            ConfiguredCancelableAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> cursor = table.Store.ScanRows(tx, maxRows: null, afterRowId: null, cancellationToken).ConfigureAwait(false);
+            pacer.Start(options, baseline.RowCount);
+
+            // A page the store cannot serve for now is read again in the same snapshot, after the last row
+            // that arrived, so the rows counted so far stay valid.
+            ConfiguredCancelableAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> cursor = ResumableRowScan.ReadAsync(
+                afterRowId => table.Store.ScanRows(tx, maxRows: null, afterRowId, cancellationToken),
+                beforeRetry: async ct =>
+                {
+                    await StopIfNotWantedAsync(ct).ConfigureAwait(false);
+                    pacer.ReadRetried();
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in cursor)
             {
@@ -398,26 +432,27 @@ internal sealed class TableAnalyzer
                     }
                 }
 
-                // At each batch boundary, bail out (without persisting) if the node lost leadership, the
-                // foreground load surged, or the table was opted out of automatic collection mid-scan.
-                // Cheap-and-lock-free reads, so abandoning here loses nothing.
+                int delayMs = pacer.RowRead();
+
+                // At each batch boundary, check that the scan is still wanted. Foreground load does not end
+                // it: a scan that starts again from the first row whenever the node is busy never finishes on
+                // a node that is always busy.
                 if (rowCount % checkEveryRows == 0)
                 {
-                    if (shouldPause is not null && shouldPause())
-                        throw new OperationCanceledException("Auto-analyze paused: foreground load surge");
-                    
-                    if (stillOwner is not null && !await stillOwner(cancellationToken).ConfigureAwait(false))
-                        throw new OperationCanceledException("Auto-analyze aborted: leadership lost");
-                    
-                    if (!table.Schema.AutoStatsCollectionEnabled)
-                        throw new OperationCanceledException("Auto-analyze aborted: table opted out mid-scan");
+                    await StopIfNotWantedAsync(cancellationToken).ConfigureAwait(false);
+
+                    // The options of now, not those of the start: a lower cap must reach a scan that runs.
+                    pacer.Refresh(options);
                 }
 
-                await ThrottleAsync(rowCount, throttleStartTicks, maxRowsPerSecond, cancellationToken).ConfigureAwait(false);
+                if (delayMs > 0)
+                    await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
+            pacer.Stop();
+
             // A read-only snapshot holds no locks; finalizing it is a cheap no-op (or a bare rollback
             // for a promoted identity). Always finalize so nothing leaks even on cancellation.
             await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
@@ -466,15 +501,15 @@ internal sealed class TableAnalyzer
                 coordinatorKey: fenceTx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()).ConfigureAwait(false);
 
             if (lockType != KeyValueResponseType.Locked)
-                throw new OperationCanceledException("Auto-analyze fence held by another node");
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.FenceHeld, "Auto-analyze fence held by another node");
 
             if (stillOwner is not null && !await stillOwner(cancellationToken).ConfigureAwait(false))
-                throw new OperationCanceledException("Auto-analyze aborted before publish: leadership lost");
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.LeadershipLost, "Auto-analyze aborted before publish: leadership lost");
 
             // Final opt-out fence: a SET (... = false) that committed during the scan must prevent
             // publication, so the scheduler never publishes statistics for a now-disabled table.
             if (!table.Schema.AutoStatsCollectionEnabled)
-                throw new OperationCanceledException("Auto-analyze aborted before publish: table opted out");
+                throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.OptedOut, "Auto-analyze aborted before publish: table opted out");
 
             // One atomic generation that merges any DML committed during the scan and resets staleness.
             await statistics.PublishAsync(
@@ -492,23 +527,6 @@ internal sealed class TableAnalyzer
             await database.Transactions.RollbackIfNotCompletedAsync(fenceTx).ConfigureAwait(false);
             throw;
         }
-    }
-
-    // Paces the scan to the configured rows/second. Checked every row but only actually delays when
-    // the scan has run ahead of its rate budget, so steady-state overhead is one comparison per row.
-    private static async Task ThrottleAsync(long rowsProcessed, long startTicks, int maxRowsPerSecond, CancellationToken cancellationToken)
-    {
-        if (maxRowsPerSecond <= 0)
-            return;
-
-        // Time this many rows *should* have taken at the cap, minus how long they actually took.
-        double targetMs = rowsProcessed * 1000.0 / maxRowsPerSecond;
-        double elapsedMs = Environment.TickCount64 - startTicks;
-        double aheadMs = targetMs - elapsedMs;
-
-        // Only sleep once we're at least a few ms ahead, to avoid thousands of sub-millisecond delays.
-        if (aheadMs >= 5.0)
-            await Task.Delay((int)Math.Min(aheadMs, 1000), cancellationToken).ConfigureAwait(false);
     }
 
     // Stable per-(table, run) seed so a reservoir sample is reproducible for a given snapshot.
