@@ -1486,4 +1486,13 @@ public enum NodeType
     /// from the registry with no open database. <c>ALIASES</c> is a plain identifier, checked in the action.
     /// </summary>
     ShowDatabaseAliases,
+
+    /// <summary>
+    /// <c>SHOW CLUSTER MEMBERS</c>: one row for each member of the committed Raft roster, with its node
+    /// id, endpoint, role and the roster version it joined at. A server-level query: it reads the roster
+    /// that this node holds in memory, opens no database and asks no peer. <c>MEMBERS</c> is a plain
+    /// identifier, not a keyword. Appended at the end because <see cref="NodeAstWireCodec"/> sends the
+    /// member's number between nodes.
+    /// </summary>
+    ShowClusterMembers,
 }

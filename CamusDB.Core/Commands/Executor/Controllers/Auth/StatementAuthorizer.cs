@@ -237,6 +237,15 @@ internal sealed class StatementAuthorizer
             return;
         }
 
+        // The member list has the partition list's bar: it names the peer endpoints, which the voters
+        // and leaders of that list name too.
+        if (ast.nodeType is NodeType.ShowClusterMembers)
+        {
+            if (!principal.CanMonitorNode)
+                throw new CamusDBException(CamusDBErrorCodes.InsufficientPrivilege, "The cluster member list requires a superuser or the MONITOR privilege");
+            return;
+        }
+
         // The rows of the slow query log carry the SQL text of statements other users ran, so a
         // predicate value from a table this caller has no grant on can appear in the output. No
         // per-database grant scopes that down. A holder of MONITOR who is not a superuser gets the

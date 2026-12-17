@@ -2954,6 +2954,26 @@ internal sealed class SchemaQuerier
         }
     }
 
+    /// <summary>
+    /// Turns the roster entries that <see cref="Queries.ShowClusterMembersReader"/> read into result
+    /// rows, in roster order.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> ShowClusterMembers(IReadOnlyList<Queries.ShowClusterMembersRow> rows)
+    {
+        await Task.CompletedTask;
+
+        foreach (Queries.ShowClusterMembersRow member in rows)
+        {
+            yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(4, StringComparer.OrdinalIgnoreCase)
+            {
+                { "node_id",        OptionalLong(member.NodeId) },
+                { "endpoint",       new ColumnValue(ColumnType.String, member.Endpoint) },
+                { "role",           new ColumnValue(ColumnType.String, member.Role) },
+                { "joined_version", new ColumnValue(ColumnType.Integer64, member.JoinedVersion) },
+            });
+        }
+    }
+
     private static ColumnValue OptionalLong(long? value) =>
         value is null ? ColumnValue.Null : new ColumnValue(ColumnType.Integer64, value.Value);
 }

@@ -595,6 +595,18 @@ internal sealed class SelectStatementExecutor
             return (null!, schemaQuerier.ShowPartitions(partitions, LocalNodeLabel()));
         }
 
+        // SHOW CLUSTER MEMBERS reports the committed Raft roster. The roster is a consensus record that
+        // every node holds in memory, so this node answers alone and asks no peer. It opens no database
+        // and no transaction. An executor without a shared node has no roster and returns no rows.
+        if (ast.nodeType == NodeType.ShowClusterMembers)
+        {
+            if (schemaOut is not null)
+                schemaOut.Schema = DerivedTableSchemaBuilder.ShowClusterMembersSchema;
+
+            return (null!, schemaQuerier.ShowClusterMembers(
+                context.SharedNode is null ? [] : ShowClusterMembersReader.Read(context.SharedNode)));
+        }
+
         // SHOW SLOW QUERIES reports the statements this process recorded as slow. Node-local for the
         // same reason as the metrics above — the log is this process's own memory — and it opens no
         // database and no transaction.

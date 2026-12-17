@@ -289,8 +289,8 @@ session. With authentication off, name the user explicitly.
 exists. This means that it cannot be used to enumerate the catalog. Your own grants are always
 readable, by either spelling. The output is the full privilege layout of the account named: which
 databases and tables it reaches, and whether it is a superuser. `SHOW VARIABLES`,
-`SHOW ENGINE STATS`, `SHOW PARTITIONS`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS` and
-`SHOW INDEX USAGE` describe the whole node for the same reason. They require a superuser or the
+`SHOW ENGINE STATS`, `SHOW PARTITIONS`, `SHOW CLUSTER MEMBERS`, `SHOW SLOW QUERIES`,
+`SHOW STATEMENT STATS` and `SHOW INDEX USAGE` describe the whole node for the same reason. They require a superuser or the
 `MONITOR` privilege.
 
 The privileges fall into five groups.
@@ -321,7 +321,7 @@ An account with `MONITOR` can do these operations:
 - Read the disk, CPU and memory of the node through the node stats call (gRPC `GetNodeStats`, REST
   `GET /v1/admin/stats`). See [node-stats.md](node-stats.md).
 - Run `SHOW ENGINE STATS`, `SHOW VARIABLES`, `SHOW SLOW QUERIES`, `SHOW STATEMENT STATS`,
-  `SHOW INDEX USAGE` and `SHOW PARTITIONS`.
+  `SHOW INDEX USAGE`, `SHOW PARTITIONS` and `SHOW CLUSTER MEMBERS`.
 - Read all rows of `SHOW QUERIES`, `SHOW TRANSACTIONS` and `SHOW CONNECTIONS`, on each node of the
   cluster.
 - See every database and table: `SHOW DATABASES` and `SHOW TABLES` list them all.

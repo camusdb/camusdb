@@ -260,6 +260,22 @@ internal sealed class TestHttpAuth : BaseTest
         Assert.AreEqual(403, denied.StatusCode);
     }
 
+    /// <summary>The same coverage for SHOW CLUSTER MEMBERS, which names the peer endpoints.</summary>
+    [Test]
+    public async Task ShowClusterMembers_SuperuserOverRest_ReaderForbidden()
+    {
+        (_, CommandExecutor ex) = await Setup();
+
+        string root = await TokenFor(ex, "root", "root-pw");
+        JsonResult ok = await QueryRest(ex, "", "SHOW CLUSTER MEMBERS", root);
+        Assert.AreEqual(200, ok.StatusCode ?? 200);
+        Assert.AreEqual("ok", ((ExecuteSQLQueryResponse)ok.Value!).Status);
+
+        string reader = await TokenFor(ex, "reader", "reader-pw");
+        JsonResult denied = await QueryRest(ex, "", "SHOW CLUSTER MEMBERS", reader);
+        Assert.AreEqual(403, denied.StatusCode);
+    }
+
     /// <summary>
     /// The same coverage for SHOW VARIABLES: the REST controller keeps its own database-less allowlist,
     /// so a statement missing from it would be routed down the normal path and fail on the empty

@@ -159,6 +159,8 @@ public static class StatementScope
         NodeType.ShowEngineStats or
         // This node's in-memory view of the Raft partitions; not read from any database either.
         NodeType.ShowPartitions or
+        // The committed Raft roster, from this node's memory; not read from any database either.
+        NodeType.ShowClusterMembers or
         // Per-process configuration; likewise not read from any database.
         NodeType.ShowVariables or
         // The C# extensions this process loaded at startup; per node, not read from any database.

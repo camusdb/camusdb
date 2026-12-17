@@ -108,8 +108,8 @@ public sealed class Principal
     /// <see cref="Privilege.Monitor"/>. The diagnostics are the node's own resource state
     /// (<c>GetNodeStats</c>, <c>GET /v1/admin/stats</c>), the diagnostic views (<c>SHOW ENGINE STATS</c>,
     /// <c>SHOW VARIABLES</c>, <c>SHOW SLOW QUERIES</c>, <c>SHOW STATEMENT STATS</c>, <c>SHOW INDEX USAGE</c>,
-    /// <c>SHOW PARTITIONS</c>, and every row of the activity lists), and the catalog: every database and
-    /// table is visible (<see cref="CanSeeDatabase"/>, <see cref="HasAnyPrivilege"/>), and the table
+    /// <c>SHOW PARTITIONS</c>, <c>SHOW CLUSTER MEMBERS</c>, and every row of the activity lists), and the
+    /// catalog: every database and table is visible (<see cref="CanSeeDatabase"/>, <see cref="HasAnyPrivilege"/>), and the table
     /// statements that read no row (<c>DESCRIBE</c>, <c>SHOW INDEXES</c>, <c>SHOW STATISTICS</c> and a plain
     /// <c>EXPLAIN</c> with no subquery) run on each table.
     ///

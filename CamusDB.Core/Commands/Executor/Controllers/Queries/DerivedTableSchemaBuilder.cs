@@ -324,6 +324,17 @@ internal static class DerivedTableSchemaBuilder
         new("stalled_followers",  ColumnType.Integer64),
     ];
 
+    // SHOW CLUSTER MEMBERS: one row per member of the committed roster, in roster order. `node_id` is
+    // NULL while the roster does not know the id of a member: the node that creates the roster of a new
+    // cluster knows the other founding members by endpoint only.
+    internal static readonly IReadOnlyList<DerivedColumnSchema> ShowClusterMembersSchema =
+    [
+        new("node_id",        ColumnType.Integer64),
+        new("endpoint",       ColumnType.String),
+        new("role",           ColumnType.String),
+        new("joined_version", ColumnType.Integer64),
+    ];
+
     // SHOW SLOW QUERIES: one row per recorded statement, newest first. `duration_ms` is Float64
     // rather than an integer because a threshold of 0 records sub-millisecond statements, and
     // rounding those to 0 would make the column useless at exactly the setting used to debug with
