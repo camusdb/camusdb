@@ -28,8 +28,9 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// the one an audit-log table had in production: four non-unique indexes that all start with the
 /// same uuid column, only one of them with the range column second, and that one is neither the
 /// first nor the last by name. The uuid column holds one value, so its distinct count is 1 and
-/// it has no histogram (ANALYZE builds none for uuid), which is the statistics shape that made
-/// the cost model prefer an index that binds only the equality.
+/// the equality keeps every row. In production the uuid column had no histogram, because
+/// ANALYZE built none for uuid at that time, and the cost model preferred an index that binds
+/// only the equality.
 ///
 /// <para>Each query runs on <c>plain</c> (no secondary index) and on <c>audit</c>, and both must
 /// return the same ids. The data puts a row at the range bound and one just below it, so a bound

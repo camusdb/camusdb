@@ -1158,7 +1158,9 @@ DML, and the others are built by `ANALYZE`.
   per-column min/max (`ColumnMinMax` of typed `ScalarBound`). Flushed on a debounced cadence
   (`stats_flush_interval_ms`) and on database close.
 - **Built by `ANALYZE` only** (a one-pass scan; drift between two `ANALYZE` calls is acceptable): equi-depth
-  **histograms** and **distinct-value counts**.
+  **histograms** and **distinct-value counts**. A column of type `int64`, `float64`, `float32`, `numeric`,
+  `string`, `id`, `date`, `datetime` or `uuid` gets a histogram and a list of most common values. A column of
+  another type gets none.
 
 `ANALYZE [TABLE] <name>` (`TableAnalyzer`) scans the whole table once and rebuilds all statistics in a
 single pass, then persists them. It holds at most `stats_analyze_sample_rows` values per column in memory.
@@ -1400,9 +1402,9 @@ priced by its histogram over the bounds the step puts on it, else by linear inte
 min and max, else, when the step pins one value of it (the last column of a prefix-only step), by its
 distinct count, else by the fixed range constants for the bounds that column itself has (one side 0.50,
 two sides 0.10). The last rule makes `studio_id = ? AND created_at >= ?` use the index
-`(studio_id, created_at)` when four indexes start with `studio_id`. A `uuid` column has no histogram.
-Before this rule, the prefix-only steps on the other three indexes were priced at the fixed 10 %. The step
-that also bound `created_at` was priced by the histogram at its true third of the table, and lost.
+`(studio_id, created_at)` when four indexes start with `studio_id`. Before this rule, the prefix-only
+steps on the other three indexes were priced at the fixed 10 %. The step that also bound `created_at` was
+priced by the histogram at its true third of the table, and lost.
 
 **Ties.** Two candidates with the same cost are separated by three rules, in order.
 

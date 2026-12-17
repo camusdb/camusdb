@@ -395,8 +395,8 @@ public sealed class TestInListAfterEqualityPrefix : SharedNodeBaseTest
     /// A list of 300 keys in a table of 400 rows: 300 point lookups and 300 row fetches cost more
     /// than one pass over the table, so the read modes that take no predicate lock scan the table.
     /// A Serializable read-write read keeps the bounded list. Every mode returns the same rows.
-    /// The table holds one studio: a uuid column has no histogram, so with several studios the
-    /// estimate prices the large studio at its share of the distinct values.
+    /// The table holds one studio, so the equality on the studio keeps every row and the list alone
+    /// decides the plan.
     /// </summary>
     [Test]
     public async Task WideListOnALaterKeyColumnTakesTheTableScan()

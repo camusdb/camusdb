@@ -176,7 +176,7 @@ internal sealed class TableAnalyzer
                     UpdateMinMax(minMax, col, bound);
                     distinctCounts[col].Add(BoundKey(bound));
 
-                    if (IsOrderable(val.Type))
+                    if (HasColumnStatistics(val.Type))
                         valueSamples[col].Add(bound);
                 }
 
@@ -414,7 +414,7 @@ internal sealed class TableAnalyzer
                     UpdateMinMax(minMax, col, bound);
                     columnHll[col].Add(BoundKey(bound));
 
-                    if (IsOrderable(val.Type))
+                    if (HasColumnStatistics(val.Type))
                         valueSamples[col].Add(bound);
                 }
 
@@ -569,7 +569,12 @@ internal sealed class TableAnalyzer
         return columns;
     }
 
-    /// <summary>The types with a value key and a total order, the ones a filter estimate can read.</summary>
+    /// <summary>
+    /// The types with a value key and a total order, the ones a filter estimate can read. It selects
+    /// the columns a scan analyzes and the values that go into the sample of the histogram and of the
+    /// most common values. One list serves both, so a type that gets a distinct count and bounds also
+    /// gets a histogram. The estimate of an equality on a common value reads the histogram.
+    /// </summary>
     private static bool HasColumnStatistics(ColumnType type) => type is
         ColumnType.Integer64 or ColumnType.Float64 or ColumnType.Float32 or ColumnType.String or
         ColumnType.Id or ColumnType.Date or ColumnType.DateTime or ColumnType.Uuid or ColumnType.Numeric;
@@ -660,10 +665,6 @@ internal sealed class TableAnalyzer
             fractions[col] = rowCount > 0 ? Math.Clamp((double)nulls / rowCount, 0.0, 1.0) : 0.0;
         return fractions;
     }
-
-    private static bool IsOrderable(ColumnType t) => t is
-        ColumnType.Integer64 or ColumnType.Float64 or ColumnType.Float32 or
-        ColumnType.String or ColumnType.Id or ColumnType.Date or ColumnType.DateTime or ColumnType.Numeric;
 
     private static string BuildTupleKey(Dictionary<string, ColumnValue> row, string[] keyCols)
     {
