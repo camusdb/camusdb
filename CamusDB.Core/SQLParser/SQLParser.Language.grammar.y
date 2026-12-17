@@ -1401,11 +1401,11 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
                     "Expected: SHOW STATISTICS FOR [TABLE] <table>");
             $$.n = new(NodeType.ShowStatistics, $5.n, null, null, null, null, null, null, null);
           }
-          /* ENGINE STATS, CLUSTER SETTINGS, SLOW QUERIES, STATEMENT STATS, CLUSTER QUERIES and CLUSTER CONNECTIONS are
-             matched as plain identifiers, not keywords, so every one of those words remains usable as a
-             column and table name. The statements share ONE two-identifier production dispatched on
-             the words — a second production with
-             the same token shape would be a reduce/reduce conflict, the same constraint SET
+          /* ENGINE STATS, CLUSTER SETTINGS, SLOW QUERIES, STATEMENT STATS, CLUSTER QUERIES, CLUSTER
+             CONNECTIONS, CLUSTER TRANSACTIONS and CLUSTER MEMBERS are matched as plain identifiers, not
+             keywords, so every one of those words remains usable as a column and table name. The
+             statements share ONE two-identifier production dispatched on the words — a second production
+             with the same token shape would be a reduce/reduce conflict, the same constraint SET
              TRANSACTION LOCKING/PRIORITY documents. */
           | TSHOW TIDENTIFIER TIDENTIFIER
           {
@@ -1430,10 +1430,13 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             else if (string.Equals($2.s, "cluster", System.StringComparison.OrdinalIgnoreCase) &&
                 string.Equals($3.s, "transactions", System.StringComparison.OrdinalIgnoreCase))
                 $$.n = new(NodeType.ShowClusterTransactions, null, null, null, null, null, null, null, null);
+            else if (string.Equals($2.s, "cluster", System.StringComparison.OrdinalIgnoreCase) &&
+                string.Equals($3.s, "members", System.StringComparison.OrdinalIgnoreCase))
+                $$.n = new(NodeType.ShowClusterMembers, null, null, null, null, null, null, null, null);
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS, SHOW CLUSTER MEMBERS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
           | TSHOW TIDENTIFIER TIDENTIFIER TLIKE string
           {
@@ -1455,7 +1458,7 @@ show_stmt : TSHOW TCOLUMNS TFROM any_identifier { $$.n = new(NodeType.ShowColumn
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS, SHOW CLUSTER MEMBERS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
           /* VARIABLES, USERS, QUERIES, CONNECTIONS, TRANSACTIONS and PARTITIONS are likewise plain identifiers rather than
              keywords, so all of these words stay usable as column and table names. "users" in particular is a table name in most

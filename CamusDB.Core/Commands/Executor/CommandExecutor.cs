@@ -137,9 +137,9 @@ public sealed class CommandExecutor : IAsyncDisposable
     private readonly BackupManager? backupManager;
 
     /// <summary>
-    /// Optional probe returning the number of in-flight foreground transactions, wired by the host so
-    /// the auto-analyze scheduler can back off under load. Null in contexts (tests, standalone) that
-    /// don't track foreground load — treated as zero load.
+    /// Optional probe returning the number of foreground requests in progress on this node, wired by the
+    /// host so background work (auto-analyze, row-level TTL) can back off under load. Null in contexts
+    /// (tests, standalone) that don't track foreground load — treated as zero load.
     /// </summary>
     public Func<int>? ForegroundLoadProbe { get; set; }
 
@@ -1194,13 +1194,12 @@ public sealed class CommandExecutor : IAsyncDisposable
 
     /// <summary>
     /// Test-only seam: runs the throttled background analyzer directly against one table, with an
-    /// optional load-pause callback, so a test can drive the mid-scan cancel path without going through
-    /// leader election or the sweep's pre-dispatch load gate.
+    /// optional pacer, so a test can drive the rate of the scan without going through leader election.
     /// </summary>
     internal Task RunBackgroundAnalyzeForTestsAsync(
-        DatabaseDescriptor database, TableDescriptor table, Func<bool>? shouldPause, CancellationToken cancellationToken)
+        DatabaseDescriptor database, TableDescriptor table, Controllers.AutoAnalyzePacer? pacer, CancellationToken cancellationToken)
         => tableAnalyzer.AnalyzeBackgroundAsync(
-            database, table, default, stillOwner: null, shouldPause: shouldPause, cancellationToken: cancellationToken);
+            database, table, default, stillOwner: null, stillEnabled: null, pacer: pacer, cancellationToken: cancellationToken);
 
     /// <summary>
     /// Test-only seam: runs the background analyzer against a table with the <b>real</b> registry
@@ -1218,7 +1217,8 @@ public sealed class CommandExecutor : IAsyncDisposable
         await tableAnalyzer.AnalyzeBackgroundAsync(
             database, table, default,
             stillOwner: c => sharedNode!.AmILeaderForKeyAsync(registry.RegistryBucket, c),
-            shouldPause: null,
+            stillEnabled: null,
+            pacer: null,
             cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 

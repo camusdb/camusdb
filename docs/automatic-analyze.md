@@ -74,6 +74,26 @@ The scan is paced to `auto_analyze_max_rows_per_second` (default `50,000`), dela
 so that it does not saturate a core or the KV read path. It also re-checks ownership and load at each batch
 boundary (`auto_analyze_ownership_check_rows`, default `1,000` rows).
 
+**Under foreground load the scan slows down. It does not stop.** The load is the number of data requests
+in progress on the node that sweeps, over HTTP and gRPC. Each request counts once. An open transaction
+that waits for its client does not count. Above `auto_analyze_load_pause_threshold` (default `32`) the rate
+is:
+
+```
+max_rows_per_second * load_pause_threshold / load
+```
+
+For example, with the defaults a load of 64 gives 25,000 rows per second. The rate goes back up when the
+load falls. Two floors apply, and the higher one wins:
+
+- A tenth of the full rate.
+- The rate that reads the table in half of the PITR window (`kahuna.pitr_window_seconds`, one hour by
+  default). The scan reads one snapshot from start to end, and the store keeps the history of a snapshot
+  for at least that window. A slower scan of a large table would lose its snapshot (`CADB0847`) before it
+  finished, on each attempt.
+
+When `auto_analyze_max_rows_per_second` sets no cap, the full rate under load is 50,000 rows per second.
+
 ### 3. Lock-free reads — no interference, no priority inversion
 
 The background scan opens a **dedicated** serializable read-only snapshot transaction (a single minted
@@ -92,8 +112,14 @@ Min/max is replaced with the freshly scanned truth (so it corrects delete-drift)
 are rebuilt wholesale.
 
 If the scan is cancelled or the publish fails, **no statistics are persisted** and the staleness
-counter is not reset. A shutdown, a load surge or a leadership loss can cancel the scan. The table is
-left marked stale and is retried later. The operation is idempotent and safe to re-run.
+counter is not reset. A shutdown, a leadership loss, a table that opts out or
+`auto_analyze_enabled = false` cancels the scan. The table is left marked stale and is retried later, from
+its first row. The operation is idempotent and safe to re-run.
+
+A page that the store cannot serve for now does not cancel the scan. This happens during a leader election,
+or while the write of a row waits for its outcome. The scan waits (250 ms, then longer, up to 5 s) and reads
+on after the last row it has, in the same snapshot. After 8 retries in a row with no new row it fails, and a
+later sweep starts it again.
 
 ## Turning it off for one table
 
@@ -123,11 +149,11 @@ A background loop, owned by the engine and modeled on the orphan-reclaimer, swee
    registry and each table's per-object meta key, and reads each table's persisted staleness. It
    does not use its local open-object list. This means that a table created and mutated on one node
    is found and analyzed by the owner, even if the owner has not opened it.
-3. **Backs off under load.** A foreground-load probe (in-flight explicit transactions plus in-flight
-   HTTP and gRPC data requests) gates the sweep: above `auto_analyze_load_pause_threshold`, it skips
-   starting new analyses and cancels a running one at the next batch boundary. Because the reads are
-   lock-free, this addresses only raw CPU/IO contention — there is no lock-based priority inversion to
-   solve.
+3. **Slows down under load.** Above `auto_analyze_load_pause_threshold` foreground requests in progress,
+   each scan reads slower (see [Throttled scan](#2-throttled-scan)). Load does not skip a sweep and does
+   not cancel a scan: a node that is always busy would then never refresh its statistics. Because the
+   reads are lock-free, this addresses only raw CPU/IO contention — there is no lock-based priority
+   inversion to solve.
 4. **Bounds concurrency and spreads work.** At most `auto_analyze_max_concurrent` (default `1`) tables
    are analyzed at once. The candidate order is shuffled so that a burst of simultaneously-stale tables
    is spread across sweeps, and no tail of tables is starved.
@@ -145,6 +171,33 @@ The scan itself remains lock-free; only the brief publish is fenced.
 A per-node in-flight claim additionally prevents the timer loop and any forced run from overlapping on
 the same table on one node.
 
+## Monitoring
+
+The node that sweeps writes one `Information` line when a scan ends, and one when load first brings a scan below
+half of its full rate:
+
+```
+Auto-analyze of table orders in database shop slowed to 20000 rows/s: 80 foreground requests in progress
+Auto-analyzed table orders in database shop: 1000000 rows in 31.4 s, 22.8 s of it slowed by load, 0 read retries
+Auto-analyze of table orders in database shop stopped after 412000 rows and 9.1 s (leadership_lost); nothing was published
+```
+
+A scan that fails writes a warning with the error and the number of rows it had read. When diagnostics are
+enabled, the same facts are in five metrics. They have no table name, because it has no bound.
+
+| Metric | Type | Tags | Meaning |
+|---|---|---|---|
+| `camus.auto_analyze.scans` | counter | `outcome` | Scans that ended |
+| `camus.auto_analyze.rows` | counter | `outcome` | Rows that those scans read |
+| `camus.auto_analyze.duration` | histogram, ms | `outcome` | Time from the start of a scan to its end |
+| `camus.auto_analyze.slowed_time` | counter, ms | — | Time that scans ran below their full rate because of load |
+| `camus.auto_analyze.read_retries` | counter | — | Times that a scan read again after a page the store could not serve for now |
+
+`outcome` is one of `completed`, `leadership_lost`, `opted_out`, `disabled`, `fence_held`, `shutdown` and
+`failed`. A `completed` scan published its statistics, and the others did not, with one exception: a scan
+that loses the publish lock just after it wrote them counts as `failed`. The rows of every outcome but
+`completed` were read for nothing, so a high share of them shows a table whose scans do not finish.
+
 ## Configuration
 
 All knobs live in `CamusDBOptions` (see [`docs/configuration.md`](./configuration.md) for how config is
@@ -160,15 +213,15 @@ loaded). The feature is on by default; the tuning defaults around it are deliber
 | `auto_analyze_max_rows_per_second` | `50000` | Scan-rate throttle (CPU/IO cap). `<= 0` disables throttling. |
 | `auto_analyze_histogram_sample_rows` | `10000` | Reservoir size per column — the memory bound. |
 | `auto_analyze_hll_precision` | `11` | HyperLogLog index bits (register count `2^p`); ~2 KB/column, ~2.3% error. |
-| `auto_analyze_load_pause_threshold` | `16` | Foreground in-flight work above which the sweep backs off. `<= 0` disables. |
+| `auto_analyze_load_pause_threshold` | `32` | Foreground requests in progress above which a scan slows down. `<= 0` disables the slowdown. |
 | `auto_analyze_ownership_check_rows` | `1000` | Rows between mid-scan ownership/load re-checks. |
 
 ## Resource-safety summary
 
 - **Memory** is bounded by the reservoir sample plus the HLL sketches — independent of table size.
 - **CPU/disk** are bounded by the rows/second throttle and single-analysis concurrency, on one node.
-- **Foreground work** is never blocked or aborted (lock-free snapshot reads), and the load probe backs
-  the job off under surge.
+- **Foreground work** is never blocked or aborted (lock-free snapshot reads), and the scan slows down
+  while the node is busy.
 - **Failure** leaves statistics internally consistent and the table marked stale for retry. This
   applies to a crash or a failover, and to a cancel or a failed publish. No generation is partially
   applied or applied twice.

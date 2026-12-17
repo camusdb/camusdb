@@ -95,6 +95,39 @@ public static class ServerDiagnostics
         MatViewReclaims.Add(1, new TagList { { "outcome", outcome } });
     }
 
+    // ── Automatic ANALYZE ──────────────────────────────────────────────────────
+    // One count per background scan that ends, tagged by how it ended, plus the rows it read. Rows of every
+    // outcome but "completed" were read for nothing: the next scan starts from the first row. Never tagged
+    // with a table name, which has no bound; the log line of each scan names the table.
+    private static readonly Counter<long> AutoAnalyzeScans =
+        Meter.CreateCounter<long>("camus.auto_analyze.scans", unit: "{scan}", description: "Background ANALYZE scans that ended, by outcome.");
+
+    private static readonly Counter<long> AutoAnalyzeRows =
+        Meter.CreateCounter<long>("camus.auto_analyze.rows", unit: "{row}", description: "Rows that background ANALYZE scans read, by outcome of the scan.");
+
+    private static readonly Histogram<double> AutoAnalyzeDuration =
+        Meter.CreateHistogram<double>("camus.auto_analyze.duration", unit: "ms", description: "Background ANALYZE duration, by outcome.");
+
+    private static readonly Counter<double> AutoAnalyzeSlowedTime =
+        Meter.CreateCounter<double>("camus.auto_analyze.slowed_time", unit: "ms", description: "Time that background ANALYZE scans ran below their full rate because of foreground load.");
+
+    private static readonly Counter<long> AutoAnalyzeReadRetries =
+        Meter.CreateCounter<long>("camus.auto_analyze.read_retries", unit: "{retry}", description: "Times that a background ANALYZE scan read again after a page the store could not serve for now.");
+
+    /// <summary>Records the end of one background scan; <paramref name="outcome"/> is a <see cref="Tags.AutoAnalyzeOutcome"/> value.</summary>
+    public static void RecordAutoAnalyzeScan(string outcome, long rows, double milliseconds, double slowedMilliseconds, int readRetries)
+    {
+        if (!Enabled)
+            return;
+
+        TagList tags = new() { { "outcome", outcome } };
+        AutoAnalyzeScans.Add(1, tags);
+        AutoAnalyzeRows.Add(rows, tags);
+        AutoAnalyzeDuration.Record(milliseconds, tags);
+        AutoAnalyzeSlowedTime.Add(slowedMilliseconds);
+        AutoAnalyzeReadRetries.Add(readRetries);
+    }
+
     // ── Schema editions ────────────────────────────────────────────────────────
     // Tagged by the role of an edition in the live migration, never by its name: an edition name is chosen by
     // the user and has no bound. The per-edition counts are in SHOW EDITIONS (EditionUseRegistry).
@@ -558,6 +591,36 @@ public static class ServerDiagnostics
             public const string NoKeys = "no_keys";
 
             public static readonly IReadOnlyList<string> All = new[] { Released, Deferred, Dropped, Disabled, NoKeys };
+        }
+
+        /// <summary>
+        /// How a background <c>ANALYZE</c> scan ended. <see cref="Completed"/> published its statistics, and the
+        /// others did not, with one exception: a scan that loses the publish fence just after it wrote them
+        /// counts as <see cref="Failed"/>.
+        /// </summary>
+        public static class AutoAnalyzeOutcome
+        {
+            public const string Completed = "completed";
+
+            /// <summary>The node lost the leadership that makes it the one that sweeps.</summary>
+            public const string LeadershipLost = "leadership_lost";
+
+            /// <summary>The table was excluded from automatic collection during the scan.</summary>
+            public const string OptedOut = "opted_out";
+
+            /// <summary><c>auto_analyze_enabled</c> was switched off during the scan.</summary>
+            public const string Disabled = "disabled";
+
+            /// <summary>Another node held the publish fence of the table.</summary>
+            public const string FenceHeld = "fence_held";
+
+            /// <summary>The node shut down during the scan.</summary>
+            public const string Shutdown = "shutdown";
+
+            /// <summary>The scan or the publish failed, for example because a partition changed its leader.</summary>
+            public const string Failed = "failed";
+
+            public static readonly IReadOnlyList<string> All = new[] { Completed, LeadershipLost, OptedOut, Disabled, FenceHeld, Shutdown, Failed };
         }
 
         /// <summary>The role of the edition that a statement named during a live migration.</summary>

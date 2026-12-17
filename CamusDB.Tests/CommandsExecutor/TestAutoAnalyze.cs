@@ -9,6 +9,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -18,20 +19,26 @@ using Nito.AsyncEx;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Statistics;
 using CamusDB.Core.Statistics.Models;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using CamusDB.Core.Util.ObjectIds;
+using CamusDB.Tests.Storage;
+using Kahuna;
 using Kahuna.Server.KeyValues;
 using Kahuna.Shared.KeyValue;
+using Kommander.Time;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
 /// Integration tests for automatic background <c>ANALYZE</c>: staleness detection, the throttled
-/// lock-free background collector, the disable switch, and load-based backoff. These drive the real
+/// lock-free background collector, the disable switch, and the slowdown under load. These drive the real
 /// stack (CommandExecutor → AutoAnalyzeScheduler → TableAnalyzer.AnalyzeBackgroundAsync →
 /// StatisticsManager) against an in-memory Kahuna node.
 /// </summary>
@@ -209,12 +216,15 @@ public sealed class TestAutoAnalyze : BaseTest
             "Statistics must not be built while auto-analyze is disabled");
     }
 
-    /// <summary>Under foreground load above the pause threshold, the sweep backs off and analyzes nothing.</summary>
+    /// <summary>
+    /// Foreground load above the threshold slows the sweep and does not skip it: a node that is always
+    /// busy must still refresh its statistics.
+    /// </summary>
     [Test]
-    public async Task LoadBackoffSkipsSweep()
+    public async Task SweepUnderLoadStillAnalyzes()
     {
-        CamusDBOptions options = AutoAnalyze(enabled: true, fractionStaleRows: 0.0, minStaleRows: 5, loadPauseThreshold: 4);
-
+        CamusDBOptions options = AutoAnalyze(
+            enabled: true, fractionStaleRows: 0.0, minStaleRows: 5, loadPauseThreshold: 4, maxRowsPerSecond: 3000);
 
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(options);
         TableDescriptor table = await OpenTableAsync(database, "robots");
@@ -223,15 +233,16 @@ public sealed class TestAutoAnalyze : BaseTest
         await RunManualAnalyzeAsync(executor, database, dbname, "robots");
         await InsertRobotsAsync(executor, database, dbname, 20, baseYear: 3000);
 
-        // Simulate a busy node: report more in-flight foreground work than the threshold allows.
+        // A busy node: far more foreground requests in progress than the threshold.
         executor.ForegroundLoadProbe = () => 999;
 
         int analyzed = await executor.RunAutoAnalyzeForTestsAsync();
 
-        Assert.AreEqual(0, analyzed, "Sweep must back off entirely when foreground load exceeds the threshold");
-        Assert.IsTrue(
+        Assert.AreEqual(1, analyzed, "Load above the threshold must not skip the stale table");
+        Assert.AreEqual(30, executor.Statistics.GetRowCountEstimate(database, table));
+        Assert.IsFalse(
             executor.Statistics.IsStale(database, table, options.AutoAnalyzeFractionStaleRows, options.AutoAnalyzeMinStaleRows),
-            "Table stays stale after a load-skipped sweep (retried when quieter)");
+            "The table must not stay stale while the node is busy");
     }
 
     /// <summary>
@@ -305,27 +316,143 @@ public sealed class TestAutoAnalyze : BaseTest
     }
 
     /// <summary>
-    /// A load surge that arrives after a background scan has started must cancel it at the next batch
-    /// boundary, persisting nothing (the table stays stale for a later retry).
+    /// A load surge slows a running scan, and the scan still reads every row and publishes. At 5,000 rows/s
+    /// the 600 rows take 0.12 s; the load brings the rate to its floor of 500 rows/s, so they take 1.2 s.
     /// </summary>
     [Test]
-    public async Task BackgroundAnalyzeCancelsMidScanUnderLoad()
+    public async Task BackgroundAnalyzeSlowsUnderLoadAndPublishes()
     {
-        CamusDBOptions options = AutoAnalyze();
+        CamusDBOptions options = AutoAnalyze(loadPauseThreshold: 4, maxRowsPerSecond: 5000);
 
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(options);
         TableDescriptor table = await OpenTableAsync(database, "robots");
+        await InsertRobotsAsync(executor, database, dbname, 600);
 
-        // More than the analyzer's mid-scan check interval (1000 rows) so the pause callback is hit.
-        await InsertRobotsAsync(executor, database, dbname, 1100);
+        AutoAnalyzePacer pacer = new(foregroundLoad: () => 999);
 
-        Assert.ThrowsAsync<OperationCanceledException>(async () =>
-            await executor.RunBackgroundAnalyzeForTestsAsync(
-                database, table, shouldPause: () => true, CancellationToken.None),
-            "A persistent load surge must cancel the scan mid-flight");
+        Stopwatch sw = Stopwatch.StartNew();
+        await executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer, CancellationToken.None);
+        sw.Stop();
 
-        Assert.IsNull(executor.Statistics.GetColumnNdv(database, table, "year"),
-            "A cancelled background analyze must not publish any statistics");
+        Assert.Greater(sw.ElapsedMilliseconds, 700, "Load above the threshold must slow the scan");
+        Assert.AreEqual(600, pacer.RowsRead);
+        Assert.Greater(pacer.SlowedTime, TimeSpan.Zero);
+        Assert.IsNotNull(executor.Statistics.GetColumnNdv(database, table, "year"), "A slowed scan must still publish");
+    }
+
+    /// <summary>
+    /// Switching the feature off stops a scan that runs. A slowed scan can have minutes left, and the
+    /// operator who switches it off expects it to end.
+    /// </summary>
+    [Test]
+    public async Task SwitchingOffStopsARunningScanAndReportsIt()
+    {
+        // 300 rows at 50 rows/s: the switch lands in the middle of a 6 s scan.
+        CamusDBOptions options = AutoAnalyze(maxRowsPerSecond: 50) with { AutoAnalyzeOwnershipCheckRows = 25 };
+
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(options);
+        TableDescriptor table = await OpenTableAsync(database, "robots");
+        await InsertRobotsAsync(executor, database, dbname, 300);
+
+        using AutoAnalyzeOutcomeCounter scans = AutoAnalyzeOutcomeCounter.OfScans();
+        using AutoAnalyzeOutcomeCounter rows = AutoAnalyzeOutcomeCounter.OfRows();
+
+        Task<int> sweep = executor.RunAutoAnalyzeForTestsAsync();
+        await Task.Delay(500);
+        executor.ApplyOptions(options with { AutoAnalyzeEnabled = false });
+
+        Assert.AreEqual(0, await sweep);
+        Assert.IsNull(executor.Statistics.GetColumnNdv(database, table, "year"), "A stopped scan must publish nothing");
+
+        Assert.AreEqual(1, scans.Count(ServerDiagnostics.Tags.AutoAnalyzeOutcome.Disabled));
+        Assert.AreEqual(1, scans.Total());
+        Assert.That(rows.Count(ServerDiagnostics.Tags.AutoAnalyzeOutcome.Disabled), Is.InRange(25, 299),
+            "The rows that the stopped scan read for nothing must be counted");
+    }
+
+    /// <summary>
+    /// Test-only: a node whose row scans end with <c>MustRetry</c>, as they do when a page does not settle.
+    /// Each scan takes the next entry of <paramref name="failAfterRows"/>; later scans read to the end.
+    /// </summary>
+    private sealed class UnsettledPageKahuna(IKahuna inner, params int[] failAfterRows) : DelegatingKahuna(inner)
+    {
+        public List<HLCTimestamp> Snapshots { get; } = [];
+
+        public override async IAsyncEnumerable<(string Key, ReadOnlyKeyValueEntry Entry)> LocateAndScanRange(
+            HLCTimestamp txId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive, int pageSize,
+            HLCTimestamp readTimestamp, KeyValueDurability durability, [EnumeratorCancellation] CancellationToken ct,
+            string coordinatorKey = "", TransactionOperationId operationId = default, KeyValueScanObservationSink? observations = null,
+            KeyValueReadMode readMode = KeyValueReadMode.Default)
+        {
+            int left = Snapshots.Count < failAfterRows.Length ? failAfterRows[Snapshots.Count] : int.MaxValue;
+            Snapshots.Add(readTimestamp);
+
+            await foreach ((string, ReadOnlyKeyValueEntry) row in base.LocateAndScanRange(
+                               txId, prefix, startKey, startInclusive, endKey, endInclusive, pageSize, readTimestamp, durability, ct,
+                               coordinatorKey, operationId, observations, readMode))
+            {
+                if (left-- == 0)
+                    throw new KahunaServerException("injected: the page did not settle", KeyValueResponseType.MustRetry);
+                yield return row;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A page that the store cannot serve for now does not cost the rows read before it: the scan reads on
+    /// after the last one, in the same snapshot, and the published counts have each row once. Rows that
+    /// commit between the two parts are not in the snapshot, so the second part must not see them.
+    /// </summary>
+    [Test]
+    public async Task ScanResumesAfterAnUnsettledPageAndCountsEachRowOnce()
+    {
+        CamusDBOptions options = AutoAnalyze();
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(options);
+        TableDescriptor table = await OpenTableAsync(database, "robots");
+        await InsertRobotsAsync(executor, database, dbname, 40);
+
+        // An uninterrupted scan of the same rows. The distinct count is an estimate, but the same values always
+        // give the same one.
+        await executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None);
+        long? uninterruptedNdv = executor.Statistics.GetColumnNdv(database, table, "year");
+        Assert.IsNotNull(uninterruptedNdv);
+
+        UnsettledPageKahuna store = new(database.Kahuna.Kahuna, 15, 0, 10);
+        TableDescriptor unsettled = new(table.Id, table.Name, table.Schema, new KvTableStore(store, options, database.Id, table.Id));
+
+        AutoAnalyzePacer pacer = new();
+        Task analyze = executor.RunBackgroundAnalyzeForTestsAsync(database, unsettled, pacer, CancellationToken.None);
+
+        // The first wait is 250 ms. These rows have higher ids, so a resumed scan at a later timestamp reads them.
+        while (store.Snapshots.Count == 0)
+            await Task.Delay(1);
+        await InsertRobotsAsync(executor, database, dbname, 5, baseYear: 5000);
+        await analyze;
+
+        Assert.AreEqual(40, pacer.RowsRead, "Each row of the snapshot must be read once");
+        Assert.AreEqual(3, pacer.ReadRetries);
+        Assert.AreEqual(4, store.Snapshots.Count);
+        Assert.IsFalse(store.Snapshots[0].IsNull());
+        Assert.That(store.Snapshots, Is.All.EqualTo(store.Snapshots[0]), "Every part must read the same snapshot");
+        Assert.AreEqual(45, executor.Statistics.GetRowCountEstimate(database, table), "40 scanned, and 5 committed during the scan");
+        Assert.AreEqual(uninterruptedNdv, executor.Statistics.GetColumnNdv(database, table, "year"));
+    }
+
+    /// <summary>A scan that finishes is counted as completed, with every row it read.</summary>
+    [Test]
+    public async Task CompletedScanIsCounted()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(AutoAnalyze());
+        await InsertRobotsAsync(executor, database, dbname, 40);
+
+        using AutoAnalyzeOutcomeCounter scans = AutoAnalyzeOutcomeCounter.OfScans();
+        using AutoAnalyzeOutcomeCounter rows = AutoAnalyzeOutcomeCounter.OfRows();
+
+        Assert.AreEqual(1, await executor.RunAutoAnalyzeForTestsAsync());
+
+        Assert.AreEqual(1, scans.Count(ServerDiagnostics.Tags.AutoAnalyzeOutcome.Completed));
+        Assert.AreEqual(1, scans.Total());
+        Assert.AreEqual(40, rows.Count(ServerDiagnostics.Tags.AutoAnalyzeOutcome.Completed));
     }
 
     /// <summary>
@@ -349,7 +476,7 @@ public sealed class TestAutoAnalyze : BaseTest
         {
             // The scan completes; only the publish flush faults. FlushAsync swallows the fault, so the
             // call returns, but nothing is committed to KV.
-            await executor.RunBackgroundAnalyzeForTestsAsync(database, table, shouldPause: null, CancellationToken.None);
+            await executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None);
         }
         finally
         {
@@ -391,9 +518,10 @@ public sealed class TestAutoAnalyze : BaseTest
 
         try
         {
-            Assert.ThrowsAsync<OperationCanceledException>(async () =>
-                await executor.RunBackgroundAnalyzeForTestsAsync(database, table, shouldPause: null, CancellationToken.None),
+            AutoAnalyzeStoppedException? stopped = Assert.ThrowsAsync<AutoAnalyzeStoppedException>(async () =>
+                await executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None),
                 "Background analyze must abort when another owner holds the analyze fence");
+            Assert.AreEqual(ServerDiagnostics.Tags.AutoAnalyzeOutcome.FenceHeld, stopped!.Outcome);
 
             Assert.IsNull(executor.Statistics.GetColumnNdv(database, table, "year"),
                 "A fenced-out analyze must not publish any statistics");
@@ -419,7 +547,7 @@ public sealed class TestAutoAnalyze : BaseTest
         await InsertRobotsAsync(executor, database, dbname, 600);
 
         var sw = Stopwatch.StartNew();
-        await executor.RunBackgroundAnalyzeForTestsAsync(database, table, shouldPause: null, CancellationToken.None);
+        await executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None);
         sw.Stop();
 
         // 600 rows at 500 rows/s ≈ 1.2s. Assert the throttle clearly engaged (well above instant),
@@ -445,7 +573,7 @@ public sealed class TestAutoAnalyze : BaseTest
 
         // Start the background analyze (~1.5s at 2000 rows/s) and, while it scans, commit a foreground
         // write. It must neither block nor throw.
-        Task analyzeTask = executor.RunBackgroundAnalyzeForTestsAsync(database, table, shouldPause: null, CancellationToken.None);
+        Task analyzeTask = executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None);
         await InsertRobotsAsync(executor, database, dbname, 5, baseYear: 9000);
 
         await analyzeTask; // completes without deadlock/abort

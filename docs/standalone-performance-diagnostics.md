@@ -57,6 +57,11 @@ Prometheus exporter lowercases names and replaces `.` with `_`. It also appends 
 | `camus.transaction.active` | `camus_transaction_active` | up-down | transaction_mode |
 | `camus.transaction.commit.duration` | `camus_transaction_commit_duration_milliseconds` | histogram | outcome |
 | `camus.transaction.staged_mutations` | `camus_transaction_staged_mutations` | histogram | — |
+| `camus.auto_analyze.scans` | `camus_auto_analyze_scans_total` | counter | outcome (see [Automatic ANALYZE](./automatic-analyze.md#monitoring)) |
+| `camus.auto_analyze.rows` | `camus_auto_analyze_rows_total` | counter | outcome |
+| `camus.auto_analyze.duration` | `camus_auto_analyze_duration_milliseconds` | histogram | outcome |
+| `camus.auto_analyze.slowed_time` | `camus_auto_analyze_slowed_time_milliseconds_total` | counter | — |
+| `camus.auto_analyze.read_retries` | `camus_auto_analyze_read_retries_total` | counter | — |
 | `camus.edition.requests` | `camus_edition_requests_total` | counter | role (previous/new/none) |
 | `camus.edition.refused` | `camus_edition_refused_total` | counter | reason (deadline/not_selectable) |
 | `camus.edition.computations` | `camus_edition_computations_total` | counter | direction (up/down) |

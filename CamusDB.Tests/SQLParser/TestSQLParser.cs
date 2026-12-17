@@ -1656,6 +1656,44 @@ public class TestSQLParser
         Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW PARTITIONS EXTRA"));
     }
 
+    [TestCase("SHOW CLUSTER MEMBERS")]
+    [TestCase("show cluster members")]
+    [TestCase("Show  Cluster  Members")]
+    public void TestParseShowClusterMembers(string sql)
+    {
+        NodeAst ast = SQLParserProcessor.Parse(sql);
+
+        Assert.AreEqual(NodeType.ShowClusterMembers, ast.nodeType);
+        Assert.IsNull(ast.leftAst);
+    }
+
+    /// <summary>
+    /// MEMBERS is a plain identifier, not a keyword: the statement matches it by text in the two-word SHOW
+    /// production. A table, a column and an alias can still have the name.
+    /// </summary>
+    [TestCase("CREATE TABLE members (id OID PRIMARY KEY)", NodeType.CreateTable)]
+    [TestCase("SELECT members FROM t", NodeType.Select)]
+    [TestCase("SELECT x AS members FROM t", NodeType.Select)]
+    [TestCase("SELECT * FROM members WHERE members = 1", NodeType.Select)]
+    [TestCase("INSERT INTO members (members) VALUES (1)", NodeType.Insert)]
+    public void TestMembersStaysUsableAsAName(string sql, NodeType expected)
+    {
+        Assert.AreEqual(expected, SQLParserProcessor.Parse(sql).nodeType);
+    }
+
+    [Test]
+    public void TestParseShowClusterMembersRejectsOtherWords()
+    {
+        foreach (string sql in new[] { "SHOW CLUSTER MEMBERZ", "SHOW NODE MEMBERS", "SHOW CLUSTER MEMBERS LIKE '1%'" })
+        {
+            CamusDBException ex = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse(sql))!;
+            Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code, sql);
+            StringAssert.Contains("SHOW CLUSTER MEMBERS", ex.Message, "the error must name the statement the caller can run");
+        }
+
+        Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SHOW CLUSTER MEMBERS EXTRA"));
+    }
+
     [Test]
     public void TestParseShowSlowQueries()
     {

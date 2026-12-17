@@ -3,8 +3,8 @@
 // (see accompanying GPPGcopyright.rtf)
 
 // GPPG version 1.6.0
-// DateTime: 12/15/2026 9:41:09 PM
-// Input file <SQLParser/SQLParser.Language.grammar.y - 12/15/2026 9:41:06 PM>
+// DateTime: 12/17/2026 11:23:05 AM
+// Input file <SQLParser/SQLParser.Language.grammar.y - 12/17/2026 11:23:01 AM>
 
 // options: no-lines gplex
 
@@ -9462,10 +9462,13 @@ internal partial class sqlParser: ShiftReduceParser<ValueType, LexLocation>
             else if (string.Equals(ValueStack[ValueStack.Depth-2].s, "cluster", System.StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(ValueStack[ValueStack.Depth-1].s, "transactions", System.StringComparison.OrdinalIgnoreCase))
                 CurrentSemanticValue.n = new(NodeType.ShowClusterTransactions, null, null, null, null, null, null, null, null);
+            else if (string.Equals(ValueStack[ValueStack.Depth-2].s, "cluster", System.StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(ValueStack[ValueStack.Depth-1].s, "members", System.StringComparison.OrdinalIgnoreCase))
+                CurrentSemanticValue.n = new(NodeType.ShowClusterMembers, null, null, null, null, null, null, null, null);
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS, SHOW CLUSTER MEMBERS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
   }
 
@@ -9492,7 +9495,7 @@ internal partial class sqlParser: ShiftReduceParser<ValueType, LexLocation>
             else
                 throw new CamusDB.Core.CamusDBException(
                     CamusDB.Core.CamusDBErrorCodes.InvalidInput,
-                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
+                    "Expected: SHOW ENGINE STATS [LIKE '<pattern>'], SHOW CLUSTER SETTINGS [LIKE '<pattern>'], SHOW SLOW QUERIES [LIKE '<pattern>'], SHOW STATEMENT STATS [LIKE '<pattern>'], SHOW CLUSTER QUERIES [LIKE '<pattern>'], SHOW CLUSTER CONNECTIONS, SHOW CLUSTER TRANSACTIONS, SHOW CLUSTER MEMBERS or SHOW CLUSTER INDEX USAGE [FROM <table>]");
           }
   }
 

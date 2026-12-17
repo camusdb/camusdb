@@ -199,16 +199,17 @@ public sealed record CamusDBOptions
     public int AutoAnalyzeHllPrecision { get; init; } = 11;
 
     /// <summary>
-    /// Foreground-load surge protector: when the number of in-flight foreground transactions
-    /// exceeds this, the scheduler skips starting (and cancels a running) background analyze this
-    /// sweep and retries when the node is quieter. <c>&lt;= 0</c> disables load-based backoff.
+    /// Foreground requests in progress on the sweeping node above which a background analyze reads
+    /// slower than <see cref="AutoAnalyzeMaxRowsPerSecond"/>: at twice this value it reads at half the
+    /// rate, down to a tenth of it. Load does not skip or cancel an analyze, so a busy node still
+    /// refreshes its statistics. <c>&lt;= 0</c> disables the slowdown.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
-    public int AutoAnalyzeLoadPauseThreshold { get; init; } = 16;
+    public int AutoAnalyzeLoadPauseThreshold { get; init; } = 32;
 
     /// <summary>
     /// How many rows the background scan processes between successive mid-scan re-checks of ownership
-    /// (leadership) and foreground load. Smaller reacts faster to a lost lease or a load surge but adds
+    /// (leadership) and foreground load. Smaller reacts faster to a lost lease or a change of load but adds
     /// per-batch overhead; larger amortizes the (async) leadership probe. Clamped to at least 1.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
@@ -287,9 +288,10 @@ public sealed record CamusDBOptions
     public int TtlMaxConcurrentSpansPerNode { get; init; } = 1;
 
     /// <summary>
-    /// Foreground-load surge protector, mirroring <see cref="AutoAnalyzeLoadPauseThreshold"/>: when
-    /// in-flight foreground transactions exceed this, the sweep pauses at the next batch boundary
-    /// rather than only at span start. <c>&lt;= 0</c> disables load-based backoff. CamusDB extension —
+    /// Foreground-load surge protector: when the foreground requests in progress on this node exceed
+    /// this, the sweep pauses at the next batch boundary rather than only at span start. Unlike
+    /// <see cref="AutoAnalyzeLoadPauseThreshold"/>, which slows its scan, this stops the deletes.
+    /// <c>&lt;= 0</c> disables load-based backoff. CamusDB extension —
     /// CockroachDB has no equivalent.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]

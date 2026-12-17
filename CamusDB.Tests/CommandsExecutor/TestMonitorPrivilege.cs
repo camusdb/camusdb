@@ -291,7 +291,7 @@ internal sealed class TestMonitorPrivilege : BaseTest
         Principal mon = await Login(ex, "mon", "mon-pw");
         Principal reader = await Login(ex, "reader", "reader-pw");
 
-        foreach (string view in new[] { "SHOW ENGINE STATS", "SHOW VARIABLES", "SHOW SLOW QUERIES", "SHOW STATEMENT STATS", "SHOW PARTITIONS" })
+        foreach (string view in new[] { "SHOW ENGINE STATS", "SHOW VARIABLES", "SHOW SLOW QUERIES", "SHOW STATEMENT STATS", "SHOW PARTITIONS", "SHOW CLUSTER MEMBERS" })
         {
             await Rows(ex, "", view, mon);
             AssertRefused(() => Rows(ex, "", view, reader), view);

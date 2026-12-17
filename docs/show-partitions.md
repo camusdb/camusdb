@@ -17,6 +17,8 @@ Its result shows the state of each partition on this node, and you can use it to
 - Which partition is busy or slow to commit.
 - Which partition has a follower that falls behind.
 
+For the nodes of the cluster with their ids and roles, see
+[`SHOW CLUSTER MEMBERS`](show-cluster-members.md).
 For the partition that serves one table or index span, see [`SHOW RANGES`](show-ranges.md). For the
 Kahuna and Kommander meters of the node, see [`SHOW ENGINE STATS`](engine-stats.md).
 `GET /v1/cluster/placement` returns part of the same data over HTTP. The

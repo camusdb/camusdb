@@ -253,7 +253,7 @@ public sealed class TestAutoAnalyzeTableSetting : BaseTest
         await InsertRobotsAsync(executor, database, dbname, 300);
 
         // Start a slow background analyze, then opt the table out while it is still scanning.
-        Task analyze = executor.RunBackgroundAnalyzeForTestsAsync(database, table, shouldPause: null, CancellationToken.None);
+        Task analyze = executor.RunBackgroundAnalyzeForTestsAsync(database, table, pacer: null, CancellationToken.None);
         await Task.Delay(500);
         await ExecDdlAsync(executor, dbname, "ALTER TABLE robots SET (sql_stats_automatic_collection_enabled = false)");
 

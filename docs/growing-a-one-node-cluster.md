@@ -65,6 +65,7 @@ Or use `--join-existing true` on the command line.
 The node enters the committed roster as a learner. It receives a snapshot of each partition, and
 the leader promotes it to voter when it has caught up. Kommander changes membership one server at a
 time. This means that you should wait until the node is a voter before you add the next node.
+[`SHOW CLUSTER MEMBERS`](show-cluster-members.md) shows the role of each node.
 
 Each node needs a unique `node_name` and `raft_node_id`. A `peers` entry must not be the node's own
 `raft_host:raft_port`.
