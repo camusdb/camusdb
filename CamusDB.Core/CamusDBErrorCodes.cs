@@ -1283,7 +1283,8 @@ public static class CamusDBErrorCodes
     /// an older build, whose rules refuse a member the proposing node accepted. The message carries the
     /// reason. Other nodes are not affected, so the statement can run on one of them. The owner fixes it
     /// for every node: a new body for a function or a procedure (<c>CREATE OR REPLACE</c>), a new trigger for a
-    /// trigger. Maps to HTTP 503.
+    /// trigger. A compile that ran out of time gives this code too, as on a busy host; the node then compiles
+    /// again by itself at the first use after 30 seconds. Maps to HTTP 503.
     /// </summary>
     public const string InlineFunctionUnavailableOnNode = "CADB0845";
 

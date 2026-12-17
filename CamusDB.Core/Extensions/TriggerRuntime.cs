@@ -199,8 +199,9 @@ internal sealed class TriggerRuntime
     /// <summary>
     /// Binds an inline trigger to its compiled unit, or returns the cached binding when the table's
     /// columns, the function snapshot and the runtime are the ones it was compiled against. A compile
-    /// that failed for a reason that can pass (no compile slot in time) is tried again after its retry
-    /// time; any other failure is cached and fails each statement until the key changes.
+    /// that failed for a reason that can pass (it got no compile slot in time, or ran over its time limit)
+    /// is tried again after its retry time; any other failure is cached and fails each statement until the
+    /// key changes.
     /// </summary>
     private BoundTrigger BindInline(DatabaseDescriptor database, TableDescriptor table, TriggerDefinition definition)
     {

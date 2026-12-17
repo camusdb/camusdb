@@ -58,7 +58,12 @@ internal sealed record CompiledInlineFunction(MethodInfo Method, InlineFunctionL
 /// lets <see cref="CamusDBOptions.InlineFunctionCompileConcurrency"/> compiles run at a time, each on
 /// one core. A compile that times out fails its statement, never the node; one that does not even
 /// stop keeps its slot, so the damage of a body that finds a new way to be slow has a ceiling.</para>
-
+///
+/// <para><b>A timeout can pass.</b> A busy host can push one stage of an ordinary body past the limit and
+/// past the wait for its thread. Every timeout is therefore an
+/// <see cref="InlineFunctionCompileBusyException"/>, and a node compiles the source again later. While the
+/// thread of a compile that was left still runs, the same source is refused at once: each new try would
+/// take one more slot, and one slow body would then hold all the slots of the node.</para>
 ///
 /// <para><b>Pinned options.</b> The language version is one fixed value, so a newer compiler in a
 /// newer server build still reads a stored body the same way. It is C# 12 and not 13 for a reason:
@@ -134,6 +139,13 @@ internal sealed class InlineFunctionCompiler : IDisposable
 
     private int abandoned;
 
+    /// <summary>
+    /// The compiles that a caller left and whose thread still runs. Each one holds a slot, so there are
+    /// never more than the concurrency limit. A job is left and added under the lock on this list, so its
+    /// thread cannot take it out before it is in.
+    /// </summary>
+    private readonly List<CompileJob> stillRunning = [];
+
     private readonly int sourceLimitBytes;
 
     private readonly int timeoutMs;
@@ -179,10 +191,18 @@ internal sealed class InlineFunctionCompiler : IDisposable
 
     /// <summary>
     /// How many compiles a caller stopped waiting for because the compiler did not stop at the time
-    /// limit. Each one held a compile slot until its thread ended. More than zero means that a body
-    /// found work the checks before the compiler do not bound.
+    /// limit. Each one held a compile slot until its thread ended. More than zero means that the host was
+    /// too busy to end a compile in time, or that a body found work the checks before the compiler do not
+    /// bound.
     /// </summary>
     public int AbandonedCompilations => Volatile.Read(ref abandoned);
+
+    /// <summary>
+    /// Test-only seam. Runs on the compile thread before the first compile, with the name of the function,
+    /// trigger or procedure. A test blocks in it to make a stage that does not see the cancelled token: no
+    /// body that the checks accept does that at will. Null in production.
+    /// </summary>
+    internal Action<string>? CompileStageForTesting { get; set; }
 
     /// <summary>
     /// The identity of the code a function compiles to: the SHA-256 of its signature, its NULL rule and
@@ -214,7 +234,8 @@ internal sealed class InlineFunctionCompiler : IDisposable
     /// looks at the cancellation token between its stages, not inside them, so a caller that only
     /// passed a token would wait for as long as the compiler works. A caller that stops waiting gets
     /// the timeout error; the thread keeps its compile slot until it ends, so runaway compiles can
-    /// never use more cores than <see cref="CamusDBOptions.InlineFunctionCompileConcurrency"/>.</para>
+    /// never use more cores than <see cref="CamusDBOptions.InlineFunctionCompileConcurrency"/>. Until
+    /// then a new compile of the same source gets the timeout error too, and takes no slot.</para>
     /// </summary>
     public CompiledInlineFunction Compile(InlineFunctionDefinition function, CancellationToken cancellation) =>
         CompileFunction(function, counted: true, cancellation);
@@ -354,6 +375,14 @@ internal sealed class InlineFunctionCompiler : IDisposable
 
     private CompiledInlineFunction Compile(InlineUnitPlan plan, CancellationToken cancellation)
     {
+        lock (stillRunning)
+        {
+            if (stillRunning.Exists(left => string.Equals(left.Plan.Unit, plan.Unit, StringComparison.Ordinal)))
+                throw new InlineFunctionCompileBusyException(
+                    $"{plan.Label} '{plan.Name}' did not compile: an earlier compile of the same source did not stop at its limit of " +
+                    $"{timeoutMs} ms (inline_function_compile_timeout_ms) and still runs; make the body simpler, or try again later");
+        }
+
         CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(timeoutMs);
 
@@ -388,8 +417,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
         }
 
         // The thread has its time limit, and then a little more to see the cancelled token.
-        if (!job.Done.Wait(timeoutMs + stopGraceMs) && job.TryAbandon())
-
+        if (!job.Done.Wait(timeoutMs + stopGraceMs) && Leave(job))
         {
             Interlocked.Increment(ref abandoned);
 
@@ -398,10 +426,9 @@ internal sealed class InlineFunctionCompiler : IDisposable
                 "holds one compile slot until it ends; {Abandoned} compiles were left this way since the node started",
                 plan.Label, plan.Name, plan.Unit, timeoutMs, Volatile.Read(ref abandoned));
 
-            throw new CamusDBException(
-                CamusDBErrorCodes.InlineFunctionCompileFailed,
+            throw new InlineFunctionCompileBusyException(
                 $"{plan.Label} '{plan.Name}' did not compile within {timeoutMs} ms (inline_function_compile_timeout_ms) and the compiler " +
-                "did not stop; make the body simpler");
+                "did not stop; make the body simpler, or try again when the node is less busy");
         }
 
         job.Done.Wait();
@@ -432,6 +459,22 @@ internal sealed class InlineFunctionCompiler : IDisposable
         $"{plan.Label} '{plan.Name}' did not compile within {timeoutMs} ms (inline_function_compile_timeout_ms); " +
         "make the body simpler, or try again when the node compiles fewer functions");
 
+    /// <summary>
+    /// Stops waiting for <paramref name="job"/> and keeps it in <see cref="stillRunning"/> until its thread
+    /// ends. False when the thread completed it first.
+    /// </summary>
+    private bool Leave(CompileJob job)
+    {
+        lock (stillRunning)
+        {
+            if (!job.TryAbandon())
+                return false;
+
+            stillRunning.Add(job);
+            return true;
+        }
+    }
+
     /// <summary>The body of the compile thread. It never lets an exception leave: that would end the process.</summary>
     private void Run(CompileJob job)
     {
@@ -452,6 +495,15 @@ internal sealed class InlineFunctionCompiler : IDisposable
         }
         finally
         {
+            bool awaited = job.TryComplete();
+
+            // Before the count and the slot: who sees this compile ended can start the same source again.
+            if (!awaited)
+            {
+                lock (stillRunning)
+                    stillRunning.Remove(job);
+            }
+
             Interlocked.Decrement(ref running);
 
             if (job.Plan.Counted)
@@ -469,7 +521,7 @@ internal sealed class InlineFunctionCompiler : IDisposable
             }
 
             // Nobody waits for a compile that was left: its code has no owner, so unload it here.
-            if (!job.TryComplete())
+            if (!awaited)
                 job.Result?.Context.Unload();
 
             job.Done.Set();
@@ -535,6 +587,8 @@ internal sealed class InlineFunctionCompiler : IDisposable
         cancellation.ThrowIfCancellationRequested();
 
         // ── 2. First compile and the allowed list ────────────────────────────────────────────────
+
+        CompileStageForTesting?.Invoke(plan.Name);
 
         string unit = plan.Unit;
         string? found = plan.References?.Wrap(parsed, unit);

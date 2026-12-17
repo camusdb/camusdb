@@ -17,9 +17,11 @@ using Microsoft.Extensions.Logging;
 namespace CamusDB.Core.Extensions.Inline;
 
 /// <summary>
-/// A compile that failed for a reason that can pass: no compile slot was free in time, or the compile
-/// ran over its time limit while the node was busy. A node remembers this failure for a short time
-/// only (<see cref="InlineFunctionRuntime.BusyRetryMs"/>) and then compiles again.
+/// A compile that failed for a reason that can pass: no compile slot was free in time, the compile ran
+/// over its time limit, or an earlier compile of the same source that ran over the limit has not ended.
+/// A compile that does not stop at the limit is in this group too, because a busy host can cause that
+/// with any body. A node remembers this failure for a short time only
+/// (<see cref="InlineFunctionRuntime.BusyRetryMs"/>) and then compiles again.
 /// </summary>
 internal sealed class InlineFunctionCompileBusyException(string message)
     : CamusDBException(CamusDBErrorCodes.InlineFunctionCompileFailed, message);
@@ -123,6 +125,8 @@ internal sealed class InlineFunctionRuntime : IDisposable
     private readonly InlineFunctionCompiler compiler;
 
     private volatile bool disposed;
+
+    private int busyRetryMs = BusyRetryMs;
 #endif
 
     public InlineFunctionRuntime(CamusDBOptions options, ILogger? logger)
@@ -193,6 +197,18 @@ internal sealed class InlineFunctionRuntime : IDisposable
         0;
 #else
         compiler.PeakConcurrentCompilations;
+#endif
+
+#if !CAMUSDB_BROWSER
+    /// <summary>Test-only access to the compiler, for its compile stage hook and its count of left compiles.</summary>
+    internal InlineFunctionCompiler CompilerForTesting => compiler;
+
+    /// <summary>Test-only: a short wait before a new compile, so a test sees it without <see cref="BusyRetryMs"/>.</summary>
+    internal int BusyRetryMsForTesting
+    {
+        get => busyRetryMs;
+        set => busyRetryMs = value;
+    }
 #endif
 
     /// <summary>The lowercase hex SHA-256 of a body, as a function record stores it.</summary>
@@ -591,7 +607,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
         {
             // Remembered for a short time: a call for each row must not start a compile for each row.
             unit.Failure = Unavailable(function, busy.Message);
-            unit.RetryAt = Environment.TickCount64 + BusyRetryMs;
+            unit.RetryAt = Environment.TickCount64 + busyRetryMs;
         }
         catch (CamusDBException refused)
         {
@@ -605,6 +621,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
         }
         catch (Exception unexpected)
         {
+            unit.RetryAt = 0;
             unit.Failure = Unavailable(function, unexpected.Message);
             logger?.LogError(unexpected, "Inline function {Function} cannot run on this node", label);
         }
@@ -669,7 +686,7 @@ internal sealed class InlineFunctionRuntime : IDisposable
         catch (InlineFunctionCompileBusyException busy)
         {
             unit.Failure = unavailable(busy.Message);
-            unit.RetryAt = Environment.TickCount64 + BusyRetryMs;
+            unit.RetryAt = Environment.TickCount64 + busyRetryMs;
         }
         catch (CamusDBException refused)
         {

@@ -124,28 +124,102 @@ public sealed class TestInlineFunctionCompileLimits
     [Test]
     public void ACompileThatDoesNotStop_IsLeftByItsCaller_AndKeepsItsSlotUntilItEnds()
     {
-        // No wait past the time limit: the caller leaves the compile thread at once. With the wait a
-        // server has, no body that the checks accept keeps the compiler busy for long enough.
+        // No wait past the time limit: the caller leaves the compile thread at once.
         using InlineFunctionCompiler compiler = new(
-            sourceLimitBytes: 65_536, compileTimeoutMs: 20, concurrency: 1, arrayLimit: 1_000_000, logger: null, stopGraceMs: 0);
+            sourceLimitBytes: 65_536, compileTimeoutMs: 3_000, concurrency: 2, arrayLimit: 1_000_000, logger: null, stopGraceMs: 0);
+        using ManualResetEventSlim gate = new(false);
 
-        CamusDBException left = Assert.Throws<CamusDBException>(
-            () => compiler.Compile(InlineFunctionProbe.Number(NestedSum(4)), CancellationToken.None))!;
+        InlineFunctionDefinition slow = InlineFunctionProbe.Number("return n + 1;");
+        int slowCompiles = 0;
 
-        Assert.AreEqual(CamusDBErrorCodes.InlineFunctionCompileFailed, left.Code, left.Message);
-        StringAssert.Contains("did not compile within 20 ms", left.Message);
+        compiler.CompileStageForTesting = _ =>
+        {
+            if (Interlocked.Increment(ref slowCompiles) == 1)
+                gate.Wait(60_000);
+        };
 
-        StringAssert.Contains("the compiler did not stop", left.Message);
-        Assert.IsNotInstanceOf<InlineFunctionCompileBusyException>(left, "a compile that does not stop is not tried again");
+        try
+        {
+            InlineFunctionCompileBusyException left = Assert.Throws<InlineFunctionCompileBusyException>(
+                () => compiler.Compile(slow, CancellationToken.None), "a busy host can cause this with any body, so it can pass")!;
+
+            Assert.AreEqual(CamusDBErrorCodes.InlineFunctionCompileFailed, left.Code, left.Message);
+            StringAssert.Contains("did not compile within 3000 ms", left.Message);
+            StringAssert.Contains("the compiler did not stop", left.Message);
+            Assert.AreEqual(1, compiler.AbandonedCompilations);
+
+            // The same source does not take the second slot while the first compile of it still runs.
+            InlineFunctionCompileBusyException refused = Assert.Throws<InlineFunctionCompileBusyException>(
+                () => compiler.Compile(slow, CancellationToken.None))!;
+
+            StringAssert.Contains("still runs", refused.Message);
+            Assert.AreEqual(1, Volatile.Read(ref slowCompiles), "the refused compile did not start");
+            Assert.AreEqual(0, compiler.Compilations, "the first compile still runs");
+
+            // Another source compiles in the slot that is free.
+            compiler.Compile(InlineFunctionProbe.Number("return n + 2;"), CancellationToken.None).Context.Unload();
+            Assert.AreEqual(1, compiler.Compilations);
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        Assert.That(() => compiler.Compilations, Is.EqualTo(2).After(30_000, 20), "the compile thread ends");
+
+        // Then the same source compiles.
+        compiler.Compile(slow, CancellationToken.None).Context.Unload();
         Assert.AreEqual(1, compiler.AbandonedCompilations);
+    }
 
-        // The thread still holds the only slot until it ends; then the compiler works again.
-        Assert.That(() => compiler.Compilations, Is.EqualTo(1).After(30_000, 20), "the compile thread ends");
-        Assert.AreEqual(1, compiler.PeakConcurrentCompilations);
+    [Test]
+    public void ACompileThatDoesNotStop_IsRememberedForAShortTime_AndThenTriedAgain()
+    {
+        using InlineFunctionProbe probe = new(CamusDBOptions.Default with { InlineFunctionCompileTimeoutMs = 3_000 });
+        using ManualResetEventSlim gate = new(false);
 
-        using InlineFunctionCompiler patient = new(sourceLimitBytes: 65_536, compileTimeoutMs: 30_000, concurrency: 1, arrayLimit: 1_000_000);
-        CompiledInlineFunction compiled = patient.Compile(InlineFunctionProbe.Number("return n + 1;"), CancellationToken.None);
-        compiled.Context.Unload();
+        InlineFunctionDefinition function = InlineFunctionProbe.Number("return n + 1;");
+        probe.Runtime.CompilerForTesting.CompileStageForTesting = _ => gate.Wait(60_000);
+
+        InlineFunctionUnit unit;
+
+        try
+        {
+            unit = probe.Runtime.Acquire(function, "t.f");
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        try
+        {
+            CamusDBException failure = unit.Failure!;
+            Assert.AreEqual(CamusDBErrorCodes.InlineFunctionUnavailableOnNode, failure.Code);
+            StringAssert.Contains("the compiler did not stop", failure.Message);
+
+            long wait = unit.RetryAt - Environment.TickCount64;
+            Assert.That(wait, Is.GreaterThan(0).And.LessThanOrEqualTo(InlineFunctionRuntime.BusyRetryMs));
+
+            Assert.That(() => probe.Runtime.Compilations, Is.EqualTo(1).After(30_000, 20), "the compile thread ends");
+
+            // A call for each row must not start a compile for each row.
+            probe.Runtime.EnsureBuilt(unit, function, "t.f");
+            Assert.AreSame(failure, unit.Failure);
+            Assert.AreEqual(1, probe.Runtime.Compilations);
+
+            // The wait is over.
+            unit.RetryAt = Environment.TickCount64;
+            probe.Runtime.EnsureBuilt(unit, function, "t.f");
+
+            Assert.IsNull(unit.Failure);
+            Assert.IsNotNull(unit.Evaluator);
+            Assert.AreEqual(2, probe.Runtime.Compilations);
+        }
+        finally
+        {
+            probe.Runtime.Release(unit, "t.f");
+        }
     }
 
     [Test]

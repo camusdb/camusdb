@@ -1248,11 +1248,14 @@ system then does not have to stop the process.
 The limits of the compiler are `inline_function_source_limit_bytes` (64 KiB for one body),
 `inline_function_compile_timeout_ms` (10 s), `inline_function_compile_concurrency` (2 compiles at a
 time on a node) and `max_inline_functions_per_database` (256 functions, and as many procedures). A body may be nested at most 128
-levels deep. A compile that goes over a limit fails its statement. A compile that waited too long for
-a slot, or that stopped at its time limit, is tried again after 30 seconds. A compile that does not
-stop within 2 seconds after its time limit is kept as a failure on that node: each statement that
-fires the trigger or calls the function returns `CADB0845` until the trigger or function is created
-again or the node restarts.
+levels deep. A compile that goes over a limit fails its statement.
+
+A compile that runs out of time is a failure that can pass: a busy host can cause it with any body. This
+applies to a compile that waited too long for a slot, to one that stopped at its time limit, and to one
+that did not stop. For 30 seconds, each statement on that node that fires the trigger, or calls the
+function or the procedure, returns `CADB0845`. The first statement after that compiles the body again. No
+restart and no change of the trigger is necessary. A body that runs out of time on each try must be made
+simpler. All other compile failures stay until the owner replaces the body.
 
 The compiler checks its time limit between its stages. For this reason, the server does not rely
 on the limit alone. The two shapes of body that make a compiler work for hours (lambdas nested
@@ -1261,8 +1264,10 @@ syntax, before the compiler sees them (see the table above). Each compile has a 
 thread, with a stack large enough for the deepest type a body of the largest size can make. The
 statement stops waiting at the time limit and returns `CADB0838`. A compile that does not stop even
 then uses its compile slot until it ends. It is counted and logged with the function's name and
-source hash. This means that a body that finds a new way to be slow can occupy at most
-`inline_function_compile_concurrency` cores, and it cannot take over the node.
+source hash. While it runs, the node does not start a second compile of the same source: a statement that
+needs one fails at once, and the node tries again after 30 seconds. This means that one slow body occupies
+one slot however often it is used, and that slow bodies together occupy at most
+`inline_function_compile_concurrency` cores.
 
 ### Compile rate
 
@@ -1348,7 +1353,8 @@ If a node cannot compile a function, the statements that call it on that node re
 The other nodes are not affected. This can happen in a rolling upgrade, when a function uses a member that the
 older build does not allow yet. Upgrade all nodes before you create functions that need the new
 build, or replace the function. Each function record stores the revision of the rules it was
-accepted under.
+accepted under. If the compile ran out of time, the node compiles the function again by itself after
+30 seconds (see [Budgets](#budgets)).
 
 Rule revision 3 removed `Comparison<T>` and `Comparer<T>.Create`. A function or a trigger that was
 created under an earlier revision and that defines a comparison in its body returns `CADB0845` on a
