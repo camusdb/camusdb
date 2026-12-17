@@ -8,6 +8,7 @@
 
 using System.Collections.Concurrent;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Storage.Kv;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -32,14 +33,19 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// or abort foreground work), samples to bound memory, and throttles its row rate. This scheduler adds
 /// three protections: it analyzes at most <see cref="CamusDBOptions.AutoAnalyzeMaxConcurrent"/> tables
 /// at once; it holds a per-node in-flight claim per table so the loop and the test seam never overlap
-/// on one table; and it passes the analyzer a load callback that cancels a running scan at the next
-/// batch boundary when foreground load exceeds <see cref="CamusDBOptions.AutoAnalyzeLoadPauseThreshold"/>.
-/// Because the reads take no locks, there is no priority inversion — load backoff addresses raw
+/// on one table; and it gives each scan an <see cref="AutoAnalyzePacer"/> that lowers its rate while
+/// foreground load exceeds <see cref="CamusDBOptions.AutoAnalyzeLoadPauseThreshold"/>. Load never skips a
+/// sweep or ends a scan, because a node that is always busy would then never refresh its statistics.
+/// Because the reads take no locks, there is no priority inversion — the lower rate addresses raw
 /// CPU/IO contention only.</para>
 ///
-/// <para><b>Idempotent &amp; resumable.</b> A cancelled analyze (shutdown, load-cancel, or leadership
+/// <para><b>Idempotent &amp; resumable.</b> A stopped analyze (shutdown, switched off, or leadership
 /// loss) persists nothing and leaves the table marked stale, so it is simply retried on a later sweep —
 /// no partial statistics, no double counting.</para>
+///
+/// <para><b>Every scan reports its end.</b> One log line and one measurement
+/// (<see cref="ServerDiagnostics.RecordAutoAnalyzeScan"/>) say how it ended and how many rows it read,
+/// so a table whose scans never finish is visible.</para>
 /// </summary>
 internal sealed class AutoAnalyzeScheduler : IAsyncDisposable
 {
@@ -153,15 +159,6 @@ internal sealed class AutoAnalyzeScheduler : IAsyncDisposable
     private HLCTimestamp Now() =>
         sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
 
-    // True when the foreground load probe reports more in-flight work than the pause threshold allows.
-    private bool LoadExceeded()
-    {
-        int threshold = options.AutoAnalyzeLoadPauseThreshold;
-        if (threshold <= 0)
-            return false; // load-based backoff disabled
-        return foregroundLoad() > threshold;
-    }
-
     private ValueTask<bool> AmILeaderAsync(CancellationToken ct) =>
         sharedNode.AmILeaderForKeyAsync(leaderKey, ct);
 
@@ -175,10 +172,6 @@ internal sealed class AutoAnalyzeScheduler : IAsyncDisposable
             return 0;
 
         if (!await AmILeaderAsync(ct).ConfigureAwait(false))
-            return 0;
-
-        // Surge protector: if the node is already busy, don't add background scan load this sweep.
-        if (LoadExceeded())
             return 0;
 
         IReadOnlyList<(DatabaseDescriptor db, TableDescriptor table)> candidates = await discoverStale(ct).ConfigureAwait(false);
@@ -202,9 +195,9 @@ internal sealed class AutoAnalyzeScheduler : IAsyncDisposable
             if (ct.IsCancellationRequested)
                 break;
 
-            // Re-check leadership and load between dispatches: leadership can flip mid-sweep, and a
-            // load surge should stop new starts (in-flight scans self-cancel via the pause callback).
-            if (!await AmILeaderAsync(ct).ConfigureAwait(false) || LoadExceeded())
+            // Re-check between dispatches: leadership can flip mid-sweep, and a sweep over many stale
+            // tables can run long after the setting was switched off.
+            if (!options.AutoAnalyzeEnabled || !await AmILeaderAsync(ct).ConfigureAwait(false))
                 break;
 
             // Per-node exclusion: skip a table already being analyzed on this node (loop vs test seam).
@@ -246,36 +239,72 @@ internal sealed class AutoAnalyzeScheduler : IAsyncDisposable
         SemaphoreSlim slots,
         Action onSuccess)
     {
+        AutoAnalyzePacer pacer = new(
+            foregroundLoad,
+            onSlowedBelowHalf: (load, rowsPerSecond) =>
+            {
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(
+                        "Auto-analyze of table {Table} in database {Db} slowed to {RowsPerSecond} rows/s: {Load} foreground requests in progress",
+                        table.Name, db.Name, rowsPerSecond, load);
+            });
+
+        string outcome = ServerDiagnostics.Tags.AutoAnalyzeOutcome.Failed;
+
         try
         {
             // stillOwner: re-checked at each batch boundary and before publish, so a former leader that
-            // loses its lease mid-scan aborts without publishing. shouldPause: cancels the scan when
-            // foreground load surges after it started.
+            // loses its lease mid-scan aborts without publishing. stillEnabled: the same for an operator
+            // who switches the feature off.
             await analyzer.AnalyzeBackgroundAsync(
                 db, table, analyzedAt,
                 stillOwner: AmILeaderAsync,
-                shouldPause: LoadExceeded,
+                stillEnabled: () => options.AutoAnalyzeEnabled,
+                pacer: pacer,
                 cancellationToken: ct
             ).ConfigureAwait(false);
 
+            outcome = ServerDiagnostics.Tags.AutoAnalyzeOutcome.Completed;
             onSuccess();
 
             if (logger.IsEnabled(LogLevel.Information))
-                logger.LogInformation("Auto-analyzed table {Table} in database {Db}", table.Name, db.Name);
+                logger.LogInformation(
+                    "Auto-analyzed table {Table} in database {Db}: {Rows} rows in {Seconds:F1} s, {SlowedSeconds:F1} s of it slowed by load, {ReadRetries} read retries",
+                    table.Name, db.Name, pacer.RowsRead, pacer.Elapsed.TotalSeconds, pacer.SlowedTime.TotalSeconds, pacer.ReadRetries);
         }
-        catch (OperationCanceledException)
+        catch (AutoAnalyzeStoppedException ex)
         {
-            // Shutdown, load-cancel, or leadership loss: nothing persisted, table stays stale, retried.
+            outcome = ex.Outcome;
+            LogStopped(db, table, outcome, pacer);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            outcome = ServerDiagnostics.Tags.AutoAnalyzeOutcome.Shutdown;
+            LogStopped(db, table, outcome, pacer);
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Auto-analyze of table {Table} in database {Db} failed", table.Name, db.Name);
+            logger.LogWarning(
+                ex, "Auto-analyze of table {Table} in database {Db} failed after {Rows} rows and {ReadRetries} read retries",
+                table.Name, db.Name, pacer.RowsRead, pacer.ReadRetries);
         }
         finally
         {
+            ServerDiagnostics.RecordAutoAnalyzeScan(
+                outcome, pacer.RowsRead, pacer.Elapsed.TotalMilliseconds, pacer.SlowedTime.TotalMilliseconds, pacer.ReadRetries);
+
             inFlight.TryRemove(claim, out _);
             slots.Release();
         }
+    }
+
+    // Nothing was published and the table stays stale, so a later sweep starts it again from the first row.
+    private void LogStopped(DatabaseDescriptor db, TableDescriptor table, string outcome, AutoAnalyzePacer pacer)
+    {
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation(
+                "Auto-analyze of table {Table} in database {Db} stopped after {Rows} rows and {Seconds:F1} s ({Outcome}); nothing was published",
+                table.Name, db.Name, pacer.RowsRead, pacer.Elapsed.TotalSeconds, outcome);
     }
 
     private static string ClaimKey(DatabaseDescriptor db, TableDescriptor table) =>

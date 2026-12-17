@@ -113,7 +113,7 @@ public sealed class TestAnalyzeNonIndexedColumns : BaseTest
         Db db = await CreateCities(Options);
         TableDescriptor table = await db.Database.TableDescriptors["cities"];
 
-        await db.Executor.RunBackgroundAnalyzeForTestsAsync(db.Database, table, shouldPause: null, CancellationToken.None);
+        await db.Executor.RunBackgroundAnalyzeForTestsAsync(db.Database, table, pacer: null, CancellationToken.None);
 
         long? regions = db.Executor.Statistics.GetColumnNdv(db.Database, table, "region");
         Assert.That(regions, Is.Not.Null.And.InRange(45, 55), "the sketch counts the fifty regions within its error");

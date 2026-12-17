@@ -854,13 +854,13 @@ CommandExecutor commandExecutor = app.Services.GetRequiredService<CommandExecuto
 // (re-installing the boot record here would undo any overlay the cluster carries).
 camusOptions = camusOptions with { BootstrapSuperuserPassword = "" };
 
-// Give the background auto-analyze scheduler a foreground-load signal so it backs off under load:
-// explicit transactions plus in-flight autocommit data requests.
+// Give the background work (auto-analyze, row-level TTL) a foreground-load signal so it backs off under
+// load: the data requests in progress. Open transactions are not added. A request that runs in one would
+// count twice, and one that waits for its client uses no CPU or disk.
 {
-    HttpTransactionCoordinator loadCoordinator = app.Services.GetRequiredService<HttpTransactionCoordinator>();
     CamusDB.App.Services.ForegroundRequestGauge requestGauge =
         app.Services.GetRequiredService<CamusDB.App.Services.ForegroundRequestGauge>();
-    commandExecutor.ForegroundLoadProbe = () => loadCoordinator.ActiveCount + requestGauge.InFlight;
+    commandExecutor.ForegroundLoadProbe = () => requestGauge.InFlight;
 }
 
 try

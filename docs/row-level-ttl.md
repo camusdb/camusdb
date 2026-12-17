@@ -92,7 +92,7 @@ can set a fleet-wide policy and override it only where a table needs it.
 | `ttl_default_delete_rate_limit` | `100` | `ttl_delete_rate_limit` |
 | `ttl_spans_per_table` | `64` | how many spans a run divides the table into |
 | `ttl_max_concurrent_spans_per_node` | `1` | spans one node works at once |
-| `ttl_load_pause_threshold` | `16` | in-flight foreground transactions that pause the sweep |
+| `ttl_load_pause_threshold` | `16` | foreground requests in progress that pause the sweep |
 | `ttl_span_lease_ms` | `30000` | span claim lease |
 | `ttl_span_lease_renew_interval_ms` | `10000` | how often an owner renews its claim |
 

@@ -150,8 +150,8 @@ Priority decides who starts first. It does not reduce what running work consumes
 uses rate limiting and load-reactive backoff. These work when the gate is off.
 
 - `auto_analyze_max_rows_per_second` — caps the background statistics scan's row rate.
-- `auto_analyze_load_pause_threshold` — pauses or cancels a background analyze when in-flight
-  foreground transactions exceed a threshold, re-checked during the scan as well as at start.
+- `auto_analyze_load_pause_threshold` — slows a background analyze when the foreground requests in
+  progress exceed a threshold, re-checked during the scan. It does not cancel the scan.
 
 The auto-analyze **scan** is not admission-gated. It reads from a zero-identity snapshot and opens no
 coordinator session. This means that no ceiling applies to it. Only its brief statistics-publish write

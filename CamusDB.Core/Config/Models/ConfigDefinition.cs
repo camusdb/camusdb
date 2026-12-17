@@ -304,11 +304,11 @@ public class ConfigDefinition
     public int AutoAnalyzeHllPrecision { get; set; } = 11;
 
     /// <summary>
-    /// Foreground-load surge protector: when in-flight foreground work exceeds this, the sweep skips
-    /// starting (and cancels a running) background analyze. <c>&lt;= 0</c> disables load backoff.
+    /// Foreground requests in progress above which a background analyze slows down in proportion to the
+    /// load. It is never skipped or cancelled for load. <c>&lt;= 0</c> disables the slowdown.
     /// Maps to <c>CamusDBOptions.AutoAnalyzeLoadPauseThreshold</c>.
     /// </summary>
-    public int AutoAnalyzeLoadPauseThreshold { get; set; } = 16;
+    public int AutoAnalyzeLoadPauseThreshold { get; set; } = 32;
 
     /// <summary>
     /// Rows the background scan processes between successive mid-scan re-checks of ownership and load.
