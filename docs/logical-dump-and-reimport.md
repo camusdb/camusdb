@@ -269,9 +269,9 @@ camus-dump -e http://db1.internal:5096 --all-databases -b 100 \
 
 ### Choosing the batch size
 
-One row per `INSERT` is the tool default, and it is by far the slowest choice. The table shows the
-throughput measured on a single node, restoring 20,000 narrow rows, 5,000 rows of about 1 KB, and
-1,500 rows of about 8 KB.
+The default is 100 rows per `INSERT` from `camus-dump` 0.12.1, and one row in earlier versions. One
+row per `INSERT` is by far the slowest choice. The table shows the throughput measured on a single
+node, restoring 20,000 narrow rows, 5,000 rows of about 1 KB, and 1,500 rows of about 8 KB.
 
 | Rows per `INSERT` | narrow (~100 B) | ~1 KB rows | ~8 KB rows |
 | --- | --- | --- | --- |

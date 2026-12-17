@@ -374,8 +374,8 @@ internal sealed class StatementAuthorizer
 
         // Changing configuration fleet-wide is gated harder still in effect: several of these knobs
         // bound memory, concurrency and background work, so a non-superuser who could SET one has a
-        // denial-of-service lever on every node. Reading the overlay follows SHOW VARIABLES' bar so
-        // the whole configuration surface is consistent.
+        // denial-of-service lever on every node. Reading the overlay needs a superuser too. MONITOR
+        // opens SHOW VARIABLES, but none of these statements.
         if (ast.nodeType is NodeType.SetClusterSetting or NodeType.ResetClusterSetting or NodeType.ShowClusterSettings)
         {
             if (!principal.IsSuperuser)

@@ -56,6 +56,9 @@ All endpoints are versioned under `/v1`. Requests and responses are JSON with ca
 | `POST` | `/v1/backups/gc?dryRun=<bool>` | — | Preview (`dryRun=true`) or run backup retention + orphan sweep. |
 | `POST` | `/v1/restore` | `{ "leafBackupId": "<guid>", "targetDir": "/abs/data-root", "targetTimeMs": 0 }` | Offline restore into a fresh CamusDB **data root**. |
 
+The `backup` commands of [`camus-cli`](https://github.com/camusdb/camussqlsh) cover all of these
+operations. `backup restore` needs `camus-cli` 0.20.4 or later.
+
 `targetTimeMs` is Unix epoch **milliseconds**; `0` means "latest recoverable point in the chain". A
 non-zero value must fall within the selected chain's **exact recoverable coverage**
 (`minRecoverablePhysicalMs`..`maxRecoverablePhysicalMs`, reported by the chain/restore responses) —
@@ -97,43 +100,81 @@ HTTP status: `BackupNotConfigured` → 503, `RemoteRestoreDisabled` → 403, `Ba
 
 ```sh
 # Take a full backup
-curl -sX POST http://localhost:5000/v1/backups/full -H "Authorization: Bearer $TOKEN"
+curl -sX POST http://localhost:5095/v1/backups/full -H "Authorization: Bearer $TOKEN"
 
 # Take an incremental on top of it
-curl -sX POST http://localhost:5000/v1/backups/incremental \
+curl -sX POST http://localhost:5095/v1/backups/incremental \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"parentBackupId":"<full-guid>"}'
 
 # List and inspect a chain
-curl -s http://localhost:5000/v1/backups -H "Authorization: Bearer $TOKEN"
-curl -s http://localhost:5000/v1/backups/<leaf-guid>/chain -H "Authorization: Bearer $TOKEN"
+curl -s http://localhost:5095/v1/backups -H "Authorization: Bearer $TOKEN"
+curl -s http://localhost:5095/v1/backups/<leaf-guid>/chain -H "Authorization: Bearer $TOKEN"
 
 # Restore to a point in time into a fresh directory
-curl -sX POST http://localhost:5000/v1/restore \
+curl -sX POST http://localhost:5095/v1/restore \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"leafBackupId":"<leaf-guid>","targetDir":"/data/restored","targetTimeMs":1750000000000}'
+  -d '{
+    "leafBackupId": "<leaf-guid>",
+    "targetDir": "/opt/camusdb/restores/shop",
+    "targetTimeMs": 1786335000000
+  }'
 ```
 
 ## Restore is offline — the runbook
 
 Taking backups (full/incremental/coordinated), listing, and chain validation are **online** and safe
 while the server serves traffic. **Restore is offline**: it rebuilds the data into a *fresh* directory
-and does **not** touch the running server's storage. There is no hot in-place restore. A restored
-image is put into use in four steps.
+and does **not** touch the running server's storage. There is no hot in-place restore.
 
-1. **Restore into a fresh data root.** Call `POST /v1/restore` with a `targetDir` that is a new,
-   empty/absent directory and is **not** the live `data_dir` (nor its `kv`/`wal` subdirectories — the
-   request is rejected otherwise). The running server is unaffected. CamusDB lays out the restored
-   storage under `{targetDir}/kv` and creates an empty `{targetDir}/wal`. This means that `targetDir`
-   is a complete, bootable CamusDB data directory. The response echoes it back as `dataRoot`.
+A restore needs the id of the last backup in the chain. `backup list` in `camus-cli` (or
+`GET /v1/backups`) returns it. The catalog is stored in `backup_dir`, and it survives the loss of the
+data directory. In that case, start a server with the same `backup_dir` and an empty `data_dir`, and
+list the backups there.
+
+A restored image is put into use in four steps.
+
+1. **Restore into a fresh data root.** Run `backup restore` in `camus-cli`, or call `POST /v1/restore`.
+
+   ```text
+   backup restore <leaf-backup-id> to '<directory>' [at '<time>']
+   ```
+
+   This example restores the data as it was at 04:10 UTC.
+
+   ```text
+   camus> backup restore a8f84658-1f1a-46de-b47e-41f8b3d47cec to '/opt/camusdb/restores/shop' at '2026-08-10 04:10:00'
+             Folder: /opt/camusdb/restores/shop
+          Backup Id: a8f84658-1f1a-46de-b47e-41f8b3d47cec
+    Entries Applied: 120
+   Last Entry (UTC): 2026-08-10 04:09:58.871
+   Restore OK (00:00:05.204)
+   ```
+
+   - The target is an absolute path on the server, under `restore_root`. It is a new, empty/absent
+     directory and is **not** the live `data_dir` (nor its `kv`/`wal` subdirectories — the request is
+     rejected otherwise). The running server is unaffected.
+   - `at` is optional. It is a UTC time or Unix epoch milliseconds, within the coverage that
+     `backup chain` shows. Without it, the restore uses the latest recoverable point in the chain.
+   - `camus-cli` waits 300 seconds for the restore. For a large backup, set a higher `BackupTimeout=`
+     in the connection string. The server continues the restore after the client stops waiting.
+
+   CamusDB lays out the restored storage under `{targetDir}/kv` and creates an empty
+   `{targetDir}/wal`. This means that the target is a complete, bootable CamusDB data directory.
+   `camus-cli` shows it as `Folder`, and the HTTP response echoes it back as `dataRoot`.
 2. **Stop the CamusDB server.**
-3. **Start a fresh server with `data_dir = dataRoot`.** No manual file moves are needed — the node's
-   storage (`{dataRoot}/kv/{revision}`) and WAL (`{dataRoot}/wal/{revision}`) resolve directly to the restored
-   image. Keep the same `kahuna.storage`/revision settings the backup was taken with. A backup
-   is bound to the storage revision it was taken under: a server on a newer revision opens a
-   different directory and does not read it. To carry a backup across revisions, restore it with
-   the CamusDB version that took it and then dump it logically — see
-   [logical-dump-and-reimport.md](logical-dump-and-reimport.md).
+3. **Start a fresh server with `data_dir` set to the restored directory.**
+
+   ```sh
+   camusdb --data-dir /opt/camusdb/restores/shop
+   ```
+
+   No manual file moves are needed — the node's storage (`{dataRoot}/kv/{revision}`) and WAL
+   (`{dataRoot}/wal/{revision}`) resolve directly to the restored image. Keep the same
+   `kahuna.storage`/revision settings the backup was taken with. A backup is bound to the storage
+   revision it was taken under: a server on a newer revision opens a different directory and does
+   not read it. To carry a backup across revisions, restore it with the CamusDB version that took it
+   and then dump it logically — see [logical-dump-and-reimport.md](logical-dump-and-reimport.md).
 4. **(Cluster only)** whole-cluster disaster recovery restores all nodes to one coordinated point and
    brings the cluster back up. To add a node to a **running** cluster from a backup, use the seeded
    join below: a restored data root started alone does not keep its data.
@@ -146,8 +187,9 @@ This means that a restored data root alone does not help. The seeded join fixes 
 replays the backup chain into its store and writes one committed checkpoint per partition into its
 WAL at the index the chain reached. The leader then sends only the entries after that index.
 
-1. **Restore the chain into a fresh data root** with `POST /v1/restore` on any node, as in step 1
-   above. Note the `leafBackupId` and the `targetTimeMs` you used.
+1. **Restore the chain into a fresh data root** with `backup restore` or `POST /v1/restore` on any
+   node, as in step 1 above. Note the backup id and the target time you used. Give the time to `at` in
+   Unix epoch milliseconds, because the seed options below use that unit.
 2. **Copy the data root to the new host** and use it as the new node's `data_dir`. Do not start a
    node on it before the next step: its WAL must stay empty.
 3. **Make the backup catalog readable on the new host** and set `kahuna.backup_dir` to it. The seed
@@ -194,7 +236,10 @@ the store and the WAL describe two different points in time.
   equivalent; coordinated matters for real multi-node clusters, where it takes one consistent cut
   across all partitions.
 - **Incremental fallback.** If an incremental's parent has aged past the retention floor, Kahuna cannot
-  produce a contiguous increment; take a fresh full backup instead.
+  produce a contiguous increment. The server then takes a full backup in its place, and the response
+  shows the substitution in `actualKind` and `substitutionReason`. When the parent chain spans several
+  nodes, the replacement is a coordinated backup. A node that is not the coordinator then returns
+  `BackupNotCoordinator` (421); retry the request on the coordinator.
 - **Retention cost.** Retained WAL is roughly `pitr_window_seconds × write throughput`, plus the base
   images overlapping the window. Choose the window from how far back you need to recover.
 - **Local filesystem only** in this version — there is no object-storage backup target yet.
