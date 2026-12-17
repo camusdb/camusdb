@@ -41,7 +41,8 @@ namespace CamusDB.Core.Extensions;
 /// the caller's transaction, so everything the <c>CALL</c> wrote commits or rolls back as one
 /// statement. An exception from the procedure ends the statement as
 /// <see cref="CamusDBErrorCodes.ProcedureFailed"/>; the transport then rolls the transaction back. A
-/// <see cref="CamusDBException"/> raised by the procedure's own SQL keeps its code.</para>
+/// <see cref="CamusDBException"/> raised by the procedure's own SQL keeps its code. A refusal for the rights of
+/// an inline procedure's owner names the procedure and the owner.</para>
 ///
 /// <para><b>Whose rights.</b> The SQL of an extension's procedure runs with the rights of the caller, so a
 /// grant of <c>EXECUTE</c> on the extension gives the caller no right on a table. The SQL of an inline procedure runs with the rights of its owner, for every caller: the body is
@@ -181,7 +182,10 @@ internal static class ProcedureRunner
 
         RoutineAuthorization.RequireFunctions(database, procedure.CalledFunctions, owner);
 
-        return new ExtensionSqlSession(executor, database.Name, ticket.TxnState, owner);
+        return ExtensionSqlSession.ForOwner(
+            executor, database, ticket.TxnState, owner,
+            $"Procedure '{procedure.Name}'",
+            $"a superuser gives the procedure an owner who has it, with ALTER PROCEDURE {procedure.Name} OWNER TO");
     }
 
     private static readonly IReadOnlyDictionary<string, ColumnValue> EmptyRow = new Dictionary<string, ColumnValue>();

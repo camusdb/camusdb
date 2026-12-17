@@ -597,8 +597,11 @@ SQL of an inline trigger can do.
 - An owner who does not have those rights cannot get them from the writer, or from a superuser.
 - `current_user()` in the SQL of the body returns the owner. To record the writer in an audit row,
   the writer's statement sets a column to `current_user()`, and the trigger copies it from `NEW`.
+- When the owner does not have a privilege that the SQL needs, the write that fires the trigger returns
+  `CADB0517`. The message names the trigger, its table and its owner. Give the owner the privilege, or
+  create the trigger again as a user who has it.
 - In a new branch, the owner has no grant until one is given. Until then, a write that fires the
-  trigger returns `CADB0010` for the branch.
+  trigger returns the same `CADB0517` error for the branch.
 - When the owner is dropped, or a new user has the old name, the fire returns `CADB0846`. The rights
   of the writer are not used in this case. To fix it, a superuser drops the trigger or creates it
   again as a user who may run its SQL.
@@ -779,7 +782,10 @@ by a superuser would execute the author's SQL with superuser rights.
 - A procedure that was created while authentication was off has no owner. After authentication is turned
   on, only a superuser or a user with `EXECUTE` can call it, and each statement that its body sends through `Sql` returns
   `CADB0852` until a superuser gives it an owner.
-- In a new branch, the owner has no grant until one is given.
+- When the owner does not have a privilege that the SQL needs, the `CALL` returns `CADB0517`. The message
+  names the procedure and its owner.
+- In a new branch, the owner has no grant until one is given. Until then, a `CALL` whose body sends SQL
+  returns the same `CADB0517` error for the branch.
 
 `CREATE OR REPLACE PROCEDURE`, `DROP PROCEDURE` and `ALTER PROCEDURE` need the owner or a superuser.
 **`OWNER TO` another user needs a superuser.** The body then has that user's rights. Without this rule, an

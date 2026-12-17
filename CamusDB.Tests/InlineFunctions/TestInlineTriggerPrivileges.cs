@@ -179,6 +179,136 @@ internal sealed class TestInlineTriggerPrivileges : BaseTest
         Assert.AreEqual(0, await Count(ex, db, "SELECT COUNT(*) FROM posts", root), "the failed fire rolls the row back");
     }
 
+    private static CamusDBException Fails(Func<Task> action) => Assert.ThrowsAsync<CamusDBException>(async () => await action())!;
+
+    /// <summary>Creates the user <paramref name="name"/> with <paramref name="grants"/>, each as <c>privileges ON table</c>, and logs it in.</summary>
+    private static async Task<Principal> User(CommandExecutor ex, string db, Principal root, string name, params string[] grants)
+    {
+        await ServerDdl(ex, $"CREATE USER {name} IDENTIFIED BY 'pw'", root);
+
+        foreach (string grant in grants)
+            await ServerDdl(ex, $"GRANT {grant.Replace(" ON ", $" ON {db}.")} TO {name}", root);
+
+        return await Login(ex, name, "pw");
+    }
+
+    /// <summary>Checks that <paramref name="refused"/> is a privilege error that names the trigger, its table and its owner.</summary>
+    private static void NamesTheOwner(CamusDBException refused, string trigger, string table, string owner)
+    {
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code, refused.Message);
+        Assert.AreEqual(403, CamusDBErrorCodes.GetHttpStatus(refused.Code));
+        StringAssert.StartsWith($"Trigger '{trigger}' on table '{table}' runs its SQL as its owner '{owner}'", refused.Message);
+    }
+
+    [Test]
+    public async Task InANewBranch_WhereOnlyTheWriterHasAGrant_TheErrorNamesTheOwner_AndNotAMissingDatabase()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        Principal author = await User(ex, db, root, "author", "ALTER ON posts", "INSERT ON audit_log");
+        await Ddl(ex, db, "CREATE TRIGGER audit ON posts " + AuditBody, author);
+
+        string branch = "b" + db;
+        await ServerDdl(ex, $"CREATE DATABASE {branch} BRANCH FROM {db}", root);
+        TrackDatabase(branch, ex);
+        await ServerDdl(ex, $"GRANT ALL PRIVILEGES ON {branch}.* TO writer", root);
+        Principal writer = await Login(ex, "writer", "pw");
+
+        foreach (Principal caller in new[] { writer, root })
+        {
+            CamusDBException refused = Fails(() => Dml(ex, branch, "INSERT INTO posts (id, title) VALUES (1, 'a')", caller));
+            NamesTheOwner(refused, "audit", "posts", "author");
+            StringAssert.Contains($"no privilege on database '{branch}'", refused.Message);
+            StringAssert.DoesNotContain("does not exist", refused.Message);
+        }
+
+        Assert.AreEqual(0, await Count(ex, branch, "SELECT COUNT(*) FROM posts", root), "the failed fire rolls the row back");
+
+        // A caller with no grant on the branch learns nothing about it: the trigger's owner is one.
+        Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, Fails(() => Dml(ex, branch, "INSERT INTO posts (id, title) VALUES (1, 'a')", author)).Code);
+
+        await ServerDdl(ex, $"GRANT INSERT ON {branch}.audit_log TO author", root);
+        await Dml(ex, branch, "INSERT INTO posts (id, title) VALUES (1, 'a')", writer);
+        Assert.AreEqual(1, await Count(ex, branch, "SELECT COUNT(*) FROM audit_log WHERE post_id = 1", root));
+    }
+
+    [Test]
+    public async Task AnOwnerWhoLostATablePrivilege_IsNamed_WithThePrivilege()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        await Ddl(ex, db, "CREATE TRIGGER audit ON posts " + AuditBody, await User(ex, db, root, "author", "ALTER ON posts", "INSERT ON audit_log"));
+        Principal writer = await Login(ex, "writer", "pw");
+        await Dml(ex, db, "INSERT INTO posts (id, title) VALUES (1, 'a')", writer);
+
+        await ServerDdl(ex, $"REVOKE INSERT ON {db}.audit_log FROM author", root);
+
+        CamusDBException refused = Fails(() => Dml(ex, db, "INSERT INTO posts (id, title) VALUES (2, 'b')", writer));
+        NamesTheOwner(refused, "audit", "posts", "author");
+        StringAssert.Contains($"Missing Insert privilege on table '{db}.audit_log'", refused.Message);
+
+        // The writer's own missing privilege stays a plain refusal.
+        StringAssert.StartsWith("Missing Insert privilege", Fails(() => Dml(ex, db, "INSERT INTO audit_log (post_id) VALUES (0)", writer)).Message);
+    }
+
+    [Test]
+    public async Task AnOwnerWhoseOnlyGrantIsOnADroppedFunction_IsNamed()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        await Ddl(ex, db, "CREATE FUNCTION plus_one(n INT64) RETURNS INT64 LANGUAGE csharp AS $$ return n + 1; $$", root);
+        await Ddl(ex, db, "CREATE TRIGGER audit ON posts " + AuditBody, await User(ex, db, root, "author", "ALTER ON posts"));
+
+        await ServerDdl(ex, $"GRANT EXECUTE ON FUNCTION {db}.plus_one TO author", root);
+        await ServerDdl(ex, $"REVOKE ALTER ON {db}.posts FROM author", root);
+        await Ddl(ex, db, "DROP FUNCTION plus_one", root);
+
+        CamusDBException refused = Fails(() => Dml(ex, db, "INSERT INTO posts (id, title) VALUES (1, 'a')", root));
+        NamesTheOwner(refused, "audit", "posts", "author");
+        StringAssert.Contains($"no privilege on database '{db}'", refused.Message);
+    }
+
+    [Test]
+    public async Task TwoTriggersOfOneOwner_TheErrorNamesTheOneThatWasRefused()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        Principal author = await User(ex, db, root, "author", "ALTER ON posts", "INSERT ON audit_log");
+        await Ddl(ex, db, "CREATE TRIGGER audit ON posts " + AuditBody, author);
+        await Ddl(ex, db, "CREATE TRIGGER clean ON posts AFTER INSERT LANGUAGE csharp AS $$ await Sql.ExecuteAsync(\"DELETE FROM audit_log WHERE post_id = 7\"); $$", author);
+
+        NamesTheOwner(Fails(() => Dml(ex, db, "INSERT INTO posts (id, title) VALUES (1, 'a')", root)), "clean", "posts", "author");
+    }
+
+    [Test]
+    public async Task ATriggerFiredByATrigger_TheErrorNamesTheOwnerWhoLacksThePrivilege()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        await Ddl(ex, db, "CREATE TABLE archive (id OID PRIMARY KEY DEFAULT (gen_id()), post_id INT64)", root);
+        await Ddl(ex, db, "CREATE TRIGGER audit ON posts " + AuditBody, await User(ex, db, root, "author", "ALTER ON posts", "INSERT ON audit_log"));
+        await Ddl(ex, db,
+            "CREATE TRIGGER keep ON audit_log AFTER INSERT LANGUAGE csharp AS $$ await Sql.Set(\"id\", NEW!.post_id).ExecuteAsync(\"INSERT INTO archive (post_id) VALUES (@id)\"); $$",
+            await User(ex, db, root, "keeper", "ALTER ON audit_log"));
+
+        Principal writer = await Login(ex, "writer", "pw");
+        CamusDBException refused = Fails(() => Dml(ex, db, "INSERT INTO posts (id, title) VALUES (1, 'a')", writer));
+        NamesTheOwner(refused, "keep", "audit_log", "keeper");
+        StringAssert.DoesNotContain("'author'", refused.Message, "the owner of the outer trigger has its privilege");
+    }
+
+    [Test]
+    public async Task ABodyThatCatchesTheRefusal_FailsItsStatement_WithTheOwnerInTheReason()
+    {
+        (CommandExecutor ex, string db, Principal root) = await Start();
+        Principal author = await User(ex, db, root, "author", "ALTER ON posts");
+        await Ddl(ex, db,
+            "CREATE TRIGGER audit ON posts AFTER INSERT LANGUAGE csharp AS $$ " +
+            "try { await Sql.Set(\"id\", NEW!.id).ExecuteAsync(\"INSERT INTO audit_log (post_id) VALUES (@id)\"); } catch (Exception) { } $$",
+            author);
+        await ServerDdl(ex, $"REVOKE ALTER ON {db}.posts FROM author", root);
+
+        CamusDBException failed = Fails(() => Dml(ex, db, "INSERT INTO posts (id, title) VALUES (1, 'a')", root));
+        Assert.AreEqual(CamusDBErrorCodes.ExtensionCaughtSqlError, failed.Code);
+        StringAssert.Contains($"its owner 'author', who has no privilege on database '{db}'", failed.Message);
+        StringAssert.DoesNotContain("does not exist", failed.Message);
+    }
+
     [Test]
     public async Task AnOwnerWhoIsGone_FailsTheFireClosed()
     {

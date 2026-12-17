@@ -348,7 +348,9 @@ public static class CamusDBErrorCodes
     public const string AuthenticationFailed = "CADB0516";
 
     /// <summary>
-    /// The caller is authenticated but lacks the privilege the statement requires. Maps to HTTP 403.
+    /// The caller is authenticated but lacks the privilege the statement requires. Also the answer when the
+    /// SQL of an inline trigger or procedure needs a privilege that its owner lacks; the message then names
+    /// the trigger or procedure, and the owner. Maps to HTTP 403.
     /// </summary>
     public const string InsufficientPrivilege = "CADB0517";
 

@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core.CommandsExecutor;
+using CamusDB.Core.CommandsExecutor.Controllers.Auth;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Results;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -73,6 +74,14 @@ namespace CamusDB.Core.Extensions;
 /// <see cref="ProcedureRunner"/>). The refusal is recorded as a
 /// <see cref="Failure"/>, so a body that catches it and returns still fails its statement: an audit
 /// trigger cannot skip its write and let the statement commit.</para>
+///
+/// <para><b>An owner without the rights.</b> The user who reads the error of an owner's session
+/// (<see cref="ForOwner"/>) is the one whose statement failed, and not the owner. A refusal for a missing
+/// privilege therefore becomes an <see cref="CamusDBErrorCodes.InsufficientPrivilege"/> error that names the
+/// trigger or the procedure, and its owner. The same applies when the database is hidden from the owner, as in
+/// a new branch, where nobody has a grant. The owner's own answer is
+/// <see cref="CamusDBErrorCodes.DatabaseDoesntExist"/>, which is false for a user whose statement runs in that
+/// database. The error reveals no hidden database: it names only the one that the calling statement opened.</para>
 /// </summary>
 internal sealed class ExtensionSqlSession : ISqlSession
 {
@@ -83,6 +92,9 @@ internal sealed class ExtensionSqlSession : ISqlSession
     private readonly KvTransaction transaction;
 
     private readonly Principal? principal;
+
+    /// <summary>Whose rights this session uses, for its errors; null when it uses those of the calling statement.</summary>
+    private readonly OwnerLabel? owner;
 
     private readonly string? refusal;
 
@@ -122,6 +134,22 @@ internal sealed class ExtensionSqlSession : ISqlSession
         this.refusalCode = refusalCode;
         this.refusal = refusal;
     }
+
+    private ExtensionSqlSession(CommandExecutor executor, KvTransaction transaction, Principal principal, OwnerLabel owner)
+        : this(executor, owner.Database.Name, transaction, principal)
+    {
+        this.owner = owner;
+    }
+
+    /// <summary>
+    /// A session that runs its SQL with the rights of <paramref name="principal"/>, the owner of an inline trigger
+    /// or procedure, whoever the calling statement runs as. Its refusals name the owner; see the class summary.
+    /// </summary>
+    /// <param name="subject">What the owner owns, as it starts an error: <c>Trigger 'a' on table 't'</c>.</param>
+    /// <param name="otherOwner">How to run the SQL as another user, as it ends an error after "or".</param>
+    public static ExtensionSqlSession ForOwner(
+        CommandExecutor executor, DatabaseDescriptor database, KvTransaction transaction, Principal principal, string subject, string otherOwner) =>
+        new(executor, transaction, principal, new OwnerLabel(database, subject, otherOwner));
 
     /// <summary>
     /// A session that runs no statement: each call throws <paramref name="refusal"/> with
@@ -292,16 +320,57 @@ internal sealed class ExtensionSqlSession : ISqlSession
     /// <summary>
     /// Records a failure of a statement this session was given and marks the transaction rollback-only, then
     /// returns the exception to throw: the original one, except a schema fence error, which becomes
-    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/> (see the class summary).
+    /// <see cref="CamusDBErrorCodes.TransactionMustRetry"/>, and a refusal for the rights of the owner, which
+    /// becomes an error that names the owner (see the class summary).
     /// </summary>
     private Exception Fail(string sql, Exception ex)
     {
+        // First, so that the recorded reasons name the owner too: a body that catches the error ends with them.
+        ex = OwnerRefusal(ex) ?? ex;
+
         string reason = $"a statement run by a C# extension failed ({ex.Message}): {sql}";
         Interlocked.CompareExchange(ref failure, reason, null);
         transaction.MarkRollbackOnly(reason);
 
         return ex is CamusDBException { Code: CamusDBErrorCodes.SchemaCatchingUp } fence ? MustRetry(fence) : ex;
     }
+
+    /// <summary>
+    /// The error that names the owner when <paramref name="ex"/> refused a statement of an owner's session for the
+    /// owner's rights, else null.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="CamusDBErrorCodes.DatabaseDoesntExist"/> is also the answer for a database that was dropped or
+    /// renamed while the statement ran. It is a matter of rights only when the rule that hides the database from a
+    /// user hides this one from the owner.
+    /// </remarks>
+    private CamusDBException? OwnerRefusal(Exception ex)
+    {
+        if (owner is null || principal is null || ex is not CamusDBException { NamesOwner: false } refused)
+            return null;
+
+        string? reason = refused.Code switch
+        {
+            // The text of the refusal stays: the privilege can be missing for the owner of a view that the SQL reads.
+            CamusDBErrorCodes.InsufficientPrivilege => $", and that SQL was refused: {refused.Message.TrimEnd('.')}",
+
+            CamusDBErrorCodes.DatabaseDoesntExist when DatabaseVisibility.IsHiddenFrom(principal, owner.Database.Id)
+                || DatabaseVisibility.IsSeenOnlyThroughDroppedRoutines(principal, owner.Database) =>
+                $", who has no privilege on database '{databaseName}'",
+
+            _ => null,
+        };
+
+        return reason is null
+            ? null
+            : new CamusDBException(
+                CamusDBErrorCodes.InsufficientPrivilege,
+                $"{owner.Subject} runs its SQL as its owner '{principal.UserName}'{reason}. Grant the missing privilege, or {owner.OtherOwner}",
+                refused) { NamesOwner = true };
+    }
+
+    /// <summary>What the errors of an owner's session say besides the owner's name; see <see cref="ForOwner"/>.</summary>
+    private sealed record OwnerLabel(DatabaseDescriptor Database, string Subject, string OtherOwner);
 
     private static CamusDBException Refused(string sql, string rule) =>
         new(CamusDBErrorCodes.ExtensionStatementRefused, $"An extension's SQL session refused the statement ({rule}): {sql}");

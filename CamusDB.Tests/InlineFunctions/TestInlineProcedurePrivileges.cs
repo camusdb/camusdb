@@ -194,8 +194,10 @@ internal sealed class TestInlineProcedurePrivileges : ExtensionTestBase
         await Ddl(ex, db, "CREATE " + Steal, author);
 
         Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, Code(() => Dml(ex, db, "CALL steal()", author)));
-        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, Code(() => Dml(ex, db, "CALL steal()", root)),
+        CamusDBException refused = Fails(() => Dml(ex, db, "CALL steal()", root));
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code,
             "a body that a user wrote does not get the rights of the superuser who calls it");
+        StringAssert.StartsWith("Procedure 'steal' runs its SQL as its owner 'author', and that SQL was refused: Missing ", refused.Message);
         Assert.AreEqual("kept", await Secret(ex, db, root));
 
         // The right that counts is the owner's, as it is now.
@@ -226,8 +228,10 @@ internal sealed class TestInlineProcedurePrivileges : ExtensionTestBase
         await ServerDdl(ex, $"CREATE DATABASE {branch} BRANCH FROM {db}", root);
         TrackDatabase(branch, ex);
 
-        Assert.AreEqual(CamusDBErrorCodes.DatabaseDoesntExist, Code(() => Dml(ex, branch, "CALL note('x')", root)),
-            "the owner has no grant on the branch, so the body's SQL does not see it");
+        // The owner has no grant on the branch. The caller sees the branch, so the error names the owner.
+        CamusDBException refused = Fails(() => Dml(ex, branch, "CALL note('x')", root));
+        Assert.AreEqual(CamusDBErrorCodes.InsufficientPrivilege, refused.Code, refused.Message);
+        StringAssert.StartsWith($"Procedure 'note' runs its SQL as its owner 'author', who has no privilege on database '{branch}'", refused.Message);
 
         await ServerDdl(ex, $"GRANT INSERT ON {branch}.log TO author", root);
         author = await Login(ex, "author"); // a principal holds the grants of the time it was resolved

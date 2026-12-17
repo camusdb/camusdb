@@ -42,4 +42,14 @@ internal static class DatabaseVisibility
     /// </summary>
     internal static bool IsHiddenFrom(Principal? principal, string databaseId)
         => principal is not null && !principal.CanSeeDatabase(databaseId);
+
+    /// <summary>
+    /// True when <paramref name="principal"/> sees the database only through grants of <c>EXECUTE</c>, and each of
+    /// them names a routine that was dropped. Such a grant gives nothing, so the database is hidden then too.
+    /// Separate from <see cref="IsHiddenFrom"/>, because the routines are known only once the database is loaded.
+    /// </summary>
+    internal static bool IsSeenOnlyThroughDroppedRoutines(Principal? principal, DatabaseDescriptor database)
+        => principal is not null
+            && principal.SeesDatabaseOnlyThroughRoutines(database.Id)
+            && !principal.HasLiveRoutineGrant(database.Id, database.Schema);
 }

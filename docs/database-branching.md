@@ -551,7 +551,7 @@ usual. Grant access to the branch after you create it. The same applies to a gra
 What `PUBLIC` can execute is part of the schema, so the branch has the same state as its source: a function
 that was closed with `REVOKE EXECUTE … FROM PUBLIC` is closed in the branch. The branch copies the inline triggers
 and procedures of the source with their owners. Until an owner has a grant on the branch, a write that
-fires its trigger, or a `CALL` of its procedure, returns `CADB0010` for the branch.
+fires its trigger, or a `CALL` of its procedure, returns `CADB0517`. The message names the owner and the branch.
 
 **Deep chains cost reads, and are observable.** Read cost is proportional to lineage depth (one
 ancestor probe per level on a point-read miss, one extra scan iterator per level). There is no

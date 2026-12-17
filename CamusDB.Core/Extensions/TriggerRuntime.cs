@@ -96,7 +96,7 @@ internal sealed class TriggerRuntime
         long queueBudget = database.Options.SpillThresholdBytes > 0 ? database.Options.SpillThresholdBytes : long.MaxValue;
 
         return new StatementTriggers(
-            new StatementTriggers.StatementSessions(executor, database.Name, transaction, principal),
+            new StatementTriggers.StatementSessions(executor, database, transaction, principal),
             table,
             operation,
             before?.ToArray() ?? [],
@@ -469,7 +469,8 @@ internal sealed record InlineTriggerFire(Func<ITriggerContext, ISqlSession, Task
 /// <para><b>Errors.</b> An exception from trigger code ends the statement as
 /// <see cref="CamusDBErrorCodes.TriggerFailed"/>. A <see cref="CamusDBException"/> raised by the
 /// trigger's own SQL keeps its code (a duplicate key stays a duplicate key), and cancellation passes
-/// through unchanged.</para>
+/// through unchanged. A refusal for the rights of an inline trigger's owner names the trigger and the owner
+/// (see <see cref="ExtensionSqlSession"/>).</para>
 /// </summary>
 internal sealed class StatementTriggers
 {
@@ -650,7 +651,8 @@ internal sealed class StatementTriggers
 
     /// <summary>
     /// The SQL sessions the triggers of one statement use: the statement's own session, and one session
-    /// per inline trigger owner, made at the first fire that needs it and kept for the statement.
+    /// per inline trigger, made at the first fire that needs it and kept for the statement. Two triggers of one
+    /// owner have a session each, because the errors of a session name its trigger. Their owner is loaded once.
     ///
     /// <para><b>When the owner's rights apply.</b> When the engine has an auth service and the
     /// statement runs as a principal. Without an auth service or a principal there are no rights to
@@ -673,21 +675,25 @@ internal sealed class StatementTriggers
     {
         private readonly CommandExecutor executor;
 
-        private readonly string databaseName;
+        private readonly DatabaseDescriptor database;
 
         private readonly KvTransaction transaction;
 
         private readonly Principal? principal;
 
-        private Dictionary<string, ExtensionSqlSession>? owners;
+        /// <summary>The owners loaded for this statement, by user id.</summary>
+        private Dictionary<string, Principal>? owners;
 
-        public StatementSessions(CommandExecutor executor, string databaseName, KvTransaction transaction, Principal? principal)
+        /// <summary>The sessions of the inline triggers, by trigger name: all triggers of a statement are on one table.</summary>
+        private Dictionary<string, ExtensionSqlSession>? sessions;
+
+        public StatementSessions(CommandExecutor executor, DatabaseDescriptor database, KvTransaction transaction, Principal? principal)
         {
             this.executor = executor;
-            this.databaseName = databaseName;
+            this.database = database;
             this.transaction = transaction;
             this.principal = principal;
-            Statement = new ExtensionSqlSession(executor, databaseName, transaction, principal);
+            Statement = new ExtensionSqlSession(executor, database.Name, transaction, principal);
         }
 
         /// <summary>The session with the rights of the user who ran the statement.</summary>
@@ -699,42 +705,43 @@ internal sealed class StatementTriggers
             if (principal is null || executor.OwnerPrincipalResolver is not { } resolve)
                 return Statement;
 
-            if (trigger.OwnerId is not { Length: > 0 } ownerId)
-                return Ownerless(triggerName, tableName);
-
-            if (owners is not null && owners.TryGetValue(ownerId, out ExtensionSqlSession? cached))
+            if (sessions is not null && sessions.TryGetValue(triggerName, out ExtensionSqlSession? cached))
                 return cached;
 
-            Principal owner = await resolve(trigger.Owner ?? "", ownerId).ConfigureAwait(false)
+            ExtensionSqlSession session = trigger.OwnerId is { Length: > 0 } ownerId
+                ? ExtensionSqlSession.ForOwner(
+                    executor, database, transaction,
+                    await LoadOwnerAsync(resolve, trigger.Owner, ownerId, triggerName, tableName).ConfigureAwait(false),
+                    $"Trigger '{triggerName}' on table '{tableName}'",
+                    "create the trigger again as a user who has it")
+                : Ownerless(triggerName, tableName);
+
+            (sessions ??= new Dictionary<string, ExtensionSqlSession>(StringComparer.Ordinal))[triggerName] = session;
+            return session;
+        }
+
+        private async ValueTask<Principal> LoadOwnerAsync(
+            Func<string, string, Task<Principal?>> resolve, string? ownerName, string ownerId, string triggerName, string tableName)
+        {
+            if (owners is not null && owners.TryGetValue(ownerId, out Principal? loaded))
+                return loaded;
+
+            Principal owner = await resolve(ownerName ?? "", ownerId).ConfigureAwait(false)
                 ?? throw new CamusDBException(
                     CamusDBErrorCodes.TriggerOwnerMissing,
-                    $"Trigger '{triggerName}' on table '{tableName}' runs its SQL as its owner '{trigger.Owner}', who no longer exists; " +
+                    $"Trigger '{triggerName}' on table '{tableName}' runs its SQL as its owner '{ownerName}', who no longer exists; " +
                     "drop the trigger and create it again as a user who may run its SQL");
 
-            ExtensionSqlSession session = new(executor, databaseName, transaction, owner);
-            (owners ??= new Dictionary<string, ExtensionSqlSession>(StringComparer.Ordinal))[ownerId] = session;
-            return session;
+            (owners ??= new Dictionary<string, Principal>(StringComparer.Ordinal))[ownerId] = owner;
+            return owner;
         }
 
-        /// <summary>
-        /// The refusing session of a trigger with no owner, kept for the statement. The key cannot be
-        /// a user id: a user id never starts with a NUL character.
-        /// </summary>
-        private ExtensionSqlSession Ownerless(string triggerName, string tableName)
-        {
-            string key = "\0" + tableName + "\0" + triggerName;
-
-            if (owners is not null && owners.TryGetValue(key, out ExtensionSqlSession? cached))
-                return cached;
-
-            ExtensionSqlSession session = ExtensionSqlSession.Refusing(
-                executor, databaseName, transaction, CamusDBErrorCodes.TriggerOwnerMissing,
+        /// <summary>The refusing session of a trigger with no owner.</summary>
+        private ExtensionSqlSession Ownerless(string triggerName, string tableName) =>
+            ExtensionSqlSession.Refusing(
+                executor, database.Name, transaction, CamusDBErrorCodes.TriggerOwnerMissing,
                 $"Trigger '{triggerName}' on table '{tableName}' has no owner, because it was created while authentication was off, " +
                 "so its SQL has no rights to run with; a superuser drops the trigger and creates it again as a user who may run its SQL");
-
-            (owners ??= new Dictionary<string, ExtensionSqlSession>(StringComparer.Ordinal))[key] = session;
-            return session;
-        }
     }
 
     private sealed class TriggerContext : ITriggerContext

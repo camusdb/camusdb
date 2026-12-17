@@ -23,6 +23,15 @@ public class CamusDBException : Exception
     /// </summary>
     public TimeSpan? RetryAfter { get; init; }
 
+    /// <summary>
+    /// True when the message already names the owner whose rights refused the SQL of an inline trigger or
+    /// procedure. The SQL of a trigger can fire a trigger of another owner, and the refusal of the inner one
+    /// passes through the session of the outer one (<see cref="Extensions.ExtensionSqlSession"/>). The outer
+    /// session reads this flag and leaves the error as it is, so the outer owner is not reported for a privilege
+    /// that the inner owner lacks.
+    /// </summary>
+    internal bool NamesOwner { get; init; }
+
     public CamusDBException(string code, string? msg) : base(msg)
     {
         Code = code;

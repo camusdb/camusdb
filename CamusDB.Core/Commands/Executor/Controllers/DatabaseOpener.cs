@@ -250,9 +250,7 @@ internal sealed class DatabaseOpener
 
         AuthorizationScope scope = AuthorizationContext.Current;
 
-        return !scope.TableCheckSuspended && scope.Principal is { } principal
-            && principal.SeesDatabaseOnlyThroughRoutines(descriptor.Id)
-            && !principal.HasLiveRoutineGrant(descriptor.Id, descriptor.Schema);
+        return !scope.TableCheckSuspended && DatabaseVisibility.IsSeenOnlyThroughDroppedRoutines(scope.Principal, descriptor);
     }
 
     /// <summary>
