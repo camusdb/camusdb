@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Net.Http.Headers;
@@ -36,12 +37,20 @@ namespace CamusDB.App.Services;
 /// the host name tells it apart. A same-origin GET over plain HTTP carries no <c>Origin</c> and no
 /// <c>Sec-Fetch-Site</c>, so every read is held to the rule. The liveness routes and the error page
 /// carry no data and are exempt.</item>
+/// <item>With authentication off, a caller off loopback that addressed this node by a DNS name is
+/// refused (403) when the request comes from a browser. A rebinding page can also point its name at the
+/// node's private address. It needs a DNS name to do so, so an IP address or <c>localhost</c> passes.
+/// A browser sends <c>Origin</c> with every POST, so this covers every SQL route.</item>
 /// </list>
 ///
-/// <para>Rule 3 does not apply to a caller off loopback, so an orchestrator or a peer that reaches the
-/// node by its address is not affected. A proxy on the same machine that forwards with the public host
-/// name can still forward writes from a client that is not a browser. Its reads, and any request from a
-/// browser, are refused while authentication is off.</para>
+/// <para>A rebinding page can still read the GET routes at a private address, such as
+/// <c>/v1/admin/stats</c>. Over plain HTTP that read carries no browser header, so it looks the same as
+/// one from an orchestrator or a peer that uses a DNS name, and those must pass.</para>
+///
+/// <para>A proxy on the same machine that forwards with the public host name can still forward writes
+/// from a client that is not a browser. Its reads, and any request from a browser, are refused while
+/// authentication is off. A proxy on another machine can forward everything except a browser's
+/// requests.</para>
 /// </summary>
 public static class ForgedRequestGuard
 {
@@ -56,6 +65,10 @@ public static class ForgedRequestGuard
     public const string LoopbackHostMessage =
         "Without authentication, a request from this machine must address the node as localhost or a loopback address";
 
+    /// <summary>The message of rule 4.</summary>
+    public const string NetworkHostMessage =
+        "Without authentication, a request from a browser must address the node by its IP address or as localhost";
+
     /// <summary>
     /// Routes rule 3 leaves open to any read: the liveness probes and the error page. None of them
     /// names a path, a setting, a peer or a row.
@@ -67,7 +80,7 @@ public static class ForgedRequestGuard
 
     /// <summary>
     /// Why the request must be refused, or null when it may proceed. See the class summary for the
-    /// three rules.
+    /// four rules.
     /// </summary>
     public static DashboardSession.ActionRefusal? Refuse(HttpContext context, bool authenticationEnabled)
     {
@@ -91,14 +104,22 @@ public static class ForgedRequestGuard
                 return new DashboardSession.ActionRefusal(StatusCodes.Status403Forbidden, ForeignOriginMessage);
         }
 
+        if (IsLoopbackHost(request.Host))
+            return null;
+
+        bool fromBrowser = origin.Length > 0 || secFetchSite.Length > 0;
+
         IPAddress? remote = context.Connection.RemoteIpAddress;
-        if (remote is not null && IPAddress.IsLoopback(remote) && !IsLoopbackHost(request.Host))
+        if (remote is not null && IPAddress.IsLoopback(remote))
         {
-            bool fromBrowser = origin.Length > 0 || secFetchSite.Length > 0;
             bool read = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method);
 
             if (fromBrowser || (read && !DataFreeRoutes.Contains(request.Path.Value ?? "")))
                 return new DashboardSession.ActionRefusal(StatusCodes.Status403Forbidden, LoopbackHostMessage);
+        }
+        else if (fromBrowser && !TryParseAddress(request.Host, out _))
+        {
+            return new DashboardSession.ActionRefusal(StatusCodes.Status403Forbidden, NetworkHostMessage);
         }
 
         return null;
@@ -169,13 +190,26 @@ public static class ForgedRequestGuard
         if (!host.HasValue)
             return false;
 
-        string name = host.Host;
-        if (string.Equals(name, "localhost", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(host.Host, "localhost", StringComparison.OrdinalIgnoreCase))
             return true;
 
+        return TryParseAddress(host, out IPAddress? address) && IPAddress.IsLoopback(address);
+    }
+
+    /// <summary>
+    /// Reads the <c>Host</c> header as an IP address: IPv4, or IPv6 in brackets. A DNS name that begins
+    /// with an address, such as <c>127.0.0.1.attacker.example</c>, is a name and gives false.
+    /// </summary>
+    private static bool TryParseAddress(HostString host, [NotNullWhen(true)] out IPAddress? address)
+    {
+        address = null;
+        if (!host.HasValue)
+            return false;
+
+        ReadOnlySpan<char> name = host.Host;
         if (name.Length > 2 && name[0] == '[' && name[^1] == ']')
             name = name[1..^1];
 
-        return IPAddress.TryParse(name, out IPAddress? address) && IPAddress.IsLoopback(address);
+        return IPAddress.TryParse(name, out address);
     }
 }

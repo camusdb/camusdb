@@ -68,15 +68,27 @@ refuses the requests such a page can send.
 - With authentication off, a request from the node's own machine must address the node as
   `localhost` or a loopback address when it is a read (GET or HEAD) or comes from a browser.
   Otherwise the node answers 403. This stops a page that points its own host name at 127.0.0.1 (DNS
-  rebinding) and then reads the node's answers. `/ping`, `/health` and the error page are exempt. A
-  caller on another machine is not affected.
+  rebinding) and then reads the node's answers. `/ping`, `/health` and the error page are exempt.
+- With authentication off, a browser that reaches the node over the network must address it by its IP
+  address or as `localhost`. A request with an `Origin` or `Sec-Fetch-Site` header and a DNS name in
+  `Host` is refused with 403. This stops a page that points its own host name at the node's private
+  address and then runs SQL on it. Drivers, command-line clients and cluster peers send neither header
+  and can use a DNS name. Over HTTPS a browser also sends `Sec-Fetch-Site` when you open an address
+  yourself, so use the IP address there.
+
+With authentication off, a page that rebinds its name to the node's private address can still read the
+GET routes outside the dashboard and the backup API, such as `/v1/admin/stats` and
+`/v1/cluster/membership`. Over plain HTTP such a read carries no header that marks it as a browser's.
+Turn authentication on if a browser that opens untrusted pages can reach the node.
 
 With authentication on, every route that reads or changes data needs an `Authorization` header, which
 a page on another site cannot add, so only the first rule applies.
 
 A proxy on the node's machine that forwards requests with the public host name in `Host` can still
 forward writes from drivers while authentication is off. Its reads, and every request from a browser,
-are refused. Configure the proxy to send `Host: localhost`, or turn authentication on.
+are refused. Configure the proxy to send `Host: localhost`, or turn authentication on. A proxy on
+another machine that forwards the public host name can forward everything except requests from a
+browser.
 
 ## 2. The login / token flow
 

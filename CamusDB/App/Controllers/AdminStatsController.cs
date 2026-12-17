@@ -26,8 +26,8 @@ namespace CamusDB.App.Controllers;
 /// superuser or hold MONITOR on <c>*.*</c>; anyone else gets <c>403</c> with
 /// <see cref="CamusDBErrorCodes.InsufficientPrivilege"/>. With authentication off, any client that reaches
 /// the port may read it, as it may run any statement. A caller on this machine must address the node as
-/// localhost or a loopback address, so a DNS-rebinding page in a local browser cannot read it (see
-/// <see cref="ForgedRequestGuard"/>).</para>
+/// localhost or a loopback address, so a page that rebinds its DNS name to 127.0.0.1 cannot read it. A
+/// page that rebinds to the node's private address still can (see <see cref="ForgedRequestGuard"/>).</para>
 ///
 /// <para>The route does not start with <c>/execute</c>, so a monitor's poll is not counted as
 /// foreground load (see <see cref="ForegroundRequestGaugeMiddleware"/>).</para>

@@ -156,9 +156,9 @@ public sealed class AuthenticationMiddleware
             }
         }
 
-        // Every other route: a body must be JSON, and with authentication off a request another site's
-        // page sent, or a DNS-rebinding page's read, is refused. The dashboard's routes passed stricter
-        // rules above. See ForgedRequestGuard.
+        // Every other route: a body must be JSON, and with authentication off a request from another
+        // site's page or from a DNS-rebinding page is refused. The dashboard's routes passed stricter
+        // rules above. See ForgedRequestGuard, which also names the reads it cannot refuse.
         DashboardSession.ActionRefusal? forged = ForgedRequestGuard.Refuse(context, options.AuthenticationEnabled);
         if (forged is { } refusedRequest)
         {

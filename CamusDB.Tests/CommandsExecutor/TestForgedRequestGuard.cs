@@ -214,6 +214,72 @@ public class TestForgedRequestGuard
         }
     }
 
+    /// <summary>
+    /// The rebinding name can point at the node's private address instead. The request then comes from
+    /// the network, also when the browser runs on the node's own machine. Its <c>Origin</c> matches its
+    /// <c>Host</c>, and only the DNS name in both tells it apart. Every SQL route is a POST, which a
+    /// browser always sends with <c>Origin</c>.
+    /// </summary>
+    [TestCase("attacker.example:5095", "http://attacker.example:5095", null)]
+    [TestCase("attacker.example", "http://attacker.example", null)]
+    [TestCase("attacker.example:5095", "https://attacker.example:5095", "same-origin")]
+    [TestCase("attacker.example:5095", null, "same-origin")]
+    [TestCase("192.168.1.20.attacker.example:5095", "http://192.168.1.20.attacker.example:5095", null)]
+    [TestCase("localhost.attacker.example:5095", "http://localhost.attacker.example:5095", null)]
+    public async Task WithAuthenticationOff_ARebindingPageAtAPrivateAddress_IsRefused(string host, string? origin, string? secFetchSite)
+    {
+        foreach (string remote in new[] { "192.168.1.20", "::ffff:192.168.1.20", "fd00::9" })
+        {
+            foreach (string path in new[]
+            {
+                "/execute-sql-query", "/execute-sql-query-stream", "/execute-sql-non-query", "/execute-sql-ddl",
+                "/create-db", "/query", "/v1/restore", "/internal/schema-ddl/drop-table",
+            })
+            {
+                DefaultHttpContext http = Post(path, host: host, remote: IPAddress.Parse(remote));
+                if (origin is not null)
+                    http.Request.Headers.Origin = origin;
+                if (secFetchSite is not null)
+                    http.Request.Headers["Sec-Fetch-Site"] = secFetchSite;
+
+                Assert.AreEqual((false, 403), await ThroughMiddlewareAsync(http, Off), $"{path} from {remote}");
+                StringAssert.Contains(ForgedRequestGuard.NetworkHostMessage, BodyOf(http));
+            }
+        }
+    }
+
+    /// <summary>
+    /// A browser that addressed the node by an address passes: a rebinding page needs a DNS name. So does
+    /// one that used <c>localhost</c> and arrives off loopback, as through a published container port.
+    /// </summary>
+    [TestCase("192.168.1.20:5095")]
+    [TestCase("[fd00::20]:5095")]
+    [TestCase("localhost:5095")]
+    [TestCase("127.0.0.1:5095")]
+    public async Task WithAuthenticationOff_ABrowserThatAddressedTheNodeByAddress_Passes(string host)
+    {
+        DefaultHttpContext http = FromSite(
+            Post("/execute-sql-query", host: host, remote: IPAddress.Parse("192.168.1.9")), $"http://{host}", "same-origin");
+        Assert.IsTrue((await ThroughMiddlewareAsync(http, Off)).Reached);
+    }
+
+    /// <summary>
+    /// A client that is not a browser reaches the node by any name: drivers by a service name, and peers
+    /// by the names the cluster is configured with.
+    /// </summary>
+    [Test]
+    public async Task WithAuthenticationOff_AClientThatIsNotABrowser_MayUseADnsName()
+    {
+        foreach (string path in new[] { "/execute-sql-query", "/execute-sql-ddl", "/internal/query-fragment", "/internal/schema-ddl/schema-ack" })
+        {
+            DefaultHttpContext http = Post(path, host: "camus1:5095", remote: IPAddress.Parse("10.0.0.9"));
+            Assert.IsTrue((await ThroughMiddlewareAsync(http, Off)).Reached, path);
+        }
+
+        DefaultHttpContext probe = Get("/v1/cluster/membership", "camus1:5095", IPAddress.Parse("10.0.0.9"));
+        Assert.IsTrue((await ThroughMiddlewareAsync(probe, Off)).Reached);
+    }
+
     [Test]
     public async Task WithAuthenticationOff_AReadAddressedToLoopbackOrFromTheNetwork_Passes()
     {
@@ -239,6 +305,11 @@ public class TestForgedRequestGuard
     {
         Assert.IsTrue((await ThroughMiddlewareAsync(Get("/ping", "evil.example:5095"), On)).Reached);
         Assert.IsTrue((await ThroughMiddlewareAsync(Get("/v1/cluster/health", "evil.example:5095"), On)).Reached);
+
+        DefaultHttpContext named = FromSite(
+            Post("/login", body: "{\"user\":\"u\",\"password\":\"p\"}", host: "db.example.test", remote: IPAddress.Parse("10.0.0.9")),
+            "https://db.example.test", "same-origin");
+        Assert.IsTrue((await ThroughMiddlewareAsync(named, On)).Reached);
     }
 
     // ─── The dashboard's sign-in route ────────────────────────────────────────

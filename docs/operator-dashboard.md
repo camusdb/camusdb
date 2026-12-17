@@ -361,7 +361,8 @@ so the pages and every dashboard endpoint answer 403 to any other host name. A n
 The rest of the node holds the same line with authentication off, as described in
 [Requests from a browser](sql-authentication.md#requests-from-a-browser). A read from this machine,
 such as `/v1/admin/stats` or `/v1/cluster/membership`, must also be addressed to `localhost` or a
-loopback address, and a write that another site's page sends is refused.
+loopback address, and a write that another site's page sends is refused. A browser on another machine
+must address the node by its IP address or as `localhost`.
 
 ## Reading the Slow queries view
 
