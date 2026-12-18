@@ -118,6 +118,18 @@ public sealed class TestConfigReaderCharacterization
         Assert.That(config.Kahuna.MaxAdmissionWaitMs, Is.EqualTo(20_000));
     }
 
+    [TestCase(-1)]
+    [TestCase(1)]
+    [TestCase(999)]
+    public void RejectsATransactionClientLeaseBelowOneSecond(int leaseMs)
+    {
+        CamusDBException ex = Assert.Throws<CamusDBException>(
+            () => new ConfigReader().Read($"transaction_client_lease_ms: {leaseMs}"))!;
+
+        Assert.That(ex.Code, Is.EqualTo(CamusDBErrorCodes.InvalidConfig));
+        Assert.That(ex.Message, Does.Contain("transaction_client_lease_ms"));
+    }
+
     [Test]
     public void RejectsNegativeTransactionAdmissionWait()
     {

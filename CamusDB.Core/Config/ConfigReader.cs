@@ -109,6 +109,7 @@ public class ConfigReader
         "transaction_admission_wait_ms",
         "range_lock_expires_ms",
         "max_serializable_transaction_lifetime_ms",
+        "transaction_client_lease_ms",
         "transactional_ddl_enabled",
         "transactional_ddl_resolve_after_ms",
         "edition_max_deadline_ms",

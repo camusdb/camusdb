@@ -293,6 +293,8 @@ public sealed class KvTransactionsManager : IDisposable
             Diagnostics.ServerDiagnostics.Tags.Outcome.Ok);
 
         Diagnostics.ServerDiagnostics.AddActiveTransaction(ModeTag(tx), 1);
+
+        EnsureLeaseRenewal();
     }
 
     private void Untrack(KvTransaction tx)
@@ -678,9 +680,12 @@ public sealed class KvTransactionsManager : IDisposable
                     AdmissionWaitMs   = options.TransactionAdmissionWaitMs,
                     // Bound an abandoned session server-side: the Kahuna reaper reclaims a session that
                     // is never finalized after this window plus its grace period, releasing its range
-                    // locks. Non-positive leaves the server default. This replaces the client-side
-                    // heartbeat as the backstop for a transaction whose client disconnects.
-                    Timeout           = options.MaxSerializableTransactionLifetimeMs
+                    // locks. Non-positive leaves the server default.
+                    Timeout           = options.MaxSerializableTransactionLifetimeMs,
+                    // The session usually lives on another node (the leader of the first table), which
+                    // cannot tell when this node dies. With a lease it rolls the session back once this
+                    // node's renewals stop (RenewClientLeasesLoopAsync), long before the timeout above.
+                    ClientLeaseMs     = Math.Max(0, options.TransactionClientLeaseMs)
                 },
                 cancellationToken
             ).ConfigureAwait(false);
@@ -2527,6 +2532,170 @@ public sealed class KvTransactionsManager : IDisposable
     // Set once by Dispose. Read by the write-shape drain, which must not keep polling transactions
     // that a disposed manager will never finalize.
     private int disposed;
+
+    // ---- client lease renewal ----
+
+    /// <summary>1 while <see cref="RenewClientLeasesLoopAsync"/> runs. Started by <see cref="Track"/>, ended by
+    /// the loop itself when this manager tracks no transaction, and by <see cref="Dispose"/>.</summary>
+    private int leaseRenewalRunning;
+
+    /// <summary>The shortest pause between two renewal passes, whatever the lease.</summary>
+    private const int MinLeaseRenewalIntervalMs = 250;
+
+    /// <summary>The pause between two renewal passes: a quarter of the lease, so a session misses three
+    /// renewals before its lease runs out.</summary>
+    private static int LeaseRenewalIntervalMs(int leaseMs) => Math.Max(MinLeaseRenewalIntervalMs, leaseMs / 4);
+
+    /// <summary>Starts the renewal loop when the lease is on and the loop does not run. Called for every tracked
+    /// transaction; one compare-and-swap when the loop already runs.</summary>
+    private void EnsureLeaseRenewal()
+    {
+        if (options.TransactionClientLeaseMs <= 0 || Volatile.Read(ref disposed) != 0)
+            return;
+
+        if (Interlocked.CompareExchange(ref leaseRenewalRunning, 1, 0) != 0)
+            return;
+
+        // The loop outlives the statement that tracked the transaction, so it takes none of its ambient state
+        // (the statement's profile and origin, the principal, the trace).
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            _ = Task.Run(RenewClientLeasesLoopAsync);
+            return;
+        }
+
+        using (ExecutionContext.SuppressFlow())
+            _ = Task.Run(RenewClientLeasesLoopAsync);
+    }
+
+    /// <summary>
+    /// Renews the client lease (<see cref="CamusDBOptions.TransactionClientLeaseMs"/>) of every open transaction of
+    /// this manager every quarter of the lease, in one batched call (<see cref="IKahuna.LocateAndRenewTransactionLeases"/>).
+    /// The session of a transaction lives on the leader of the first table it touched, usually another node, and that
+    /// node rolls the session back once the renewals stop: this is how the locks of a crashed node's transactions are
+    /// freed, and why a node must renew the sessions of transactions that are only idle.
+    ///
+    /// <para>The loop runs only while this manager tracks a transaction. It ends when the map is empty, and the next
+    /// <see cref="Track"/> starts it again; the exit re-checks the map after it clears the running flag, so a
+    /// transaction tracked during the exit is never left without renewals. It never throws: a pass that fails is
+    /// logged and the next pass runs. <see cref="Dispose"/> ends it through <see cref="finalizeFollowUps"/>.</para>
+    /// </summary>
+    private async Task RenewClientLeasesLoopAsync()
+    {
+        CancellationToken stop = finalizeFollowUps.Token;
+
+        while (true)
+        {
+            int leaseMs = options.TransactionClientLeaseMs;
+
+            if (leaseMs <= 0 || Volatile.Read(ref disposed) != 0)
+            {
+                Volatile.Write(ref leaseRenewalRunning, 0);
+                return;
+            }
+
+            int intervalMs = LeaseRenewalIntervalMs(leaseMs);
+
+            try
+            {
+                await Task.Delay(intervalMs, stop).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                Volatile.Write(ref leaseRenewalRunning, 0);
+                return;
+            }
+
+            if (activeTransactions.IsEmpty)
+            {
+                Volatile.Write(ref leaseRenewalRunning, 0);
+
+                // A Track between the check and the write saw the loop running and started none.
+                if (activeTransactions.IsEmpty || Interlocked.CompareExchange(ref leaseRenewalRunning, 1, 0) != 0)
+                    return;
+
+                continue;
+            }
+
+            // A pass gets one interval: a node that does not answer must not hold up the renewals of the sessions
+            // on the other nodes until their leases run out. Renewals that reached their node before the budget
+            // ran out stand.
+            using CancellationTokenSource pass = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            pass.CancelAfter(intervalMs);
+
+            try
+            {
+                await RenewClientLeasesAsync(intervalMs / 2, pass.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+                Volatile.Write(ref leaseRenewalRunning, 0);
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                logger.LogWarning("A renewal pass of the storage session leases of open transactions did not end within {IntervalMs} ms; the next pass tries again", intervalMs);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Renewing the storage session leases of open transactions failed; the next pass tries again");
+            }
+        }
+    }
+
+    /// <summary>
+    /// One renewal pass. Renews the sessions of the transactions that are open or finalizing (a commit that answered
+    /// <c>MustRetry</c> keeps its session for the retry) and that started at least <paramref name="minAgeMs"/> ago: the
+    /// start of a session counts as a renewal, so a short transaction costs nothing here. The loop passes half an
+    /// interval, so a session waits at most one and a half intervals (3/8 of the lease) for its first renewal, below
+    /// the half lease after which <c>SHOW TRANSACTIONS</c> lists it as having no client node.
+    ///
+    /// <para>A session that no node holds any more is marked on its transaction (<see cref="KvTransaction.SessionEnded"/>),
+    /// so its next write or lock fails at once instead of on a session that is gone. The mark is set only when the
+    /// transaction still has the id that was renewed: the id is read from another thread than the one that seats it,
+    /// and a read that raced the seating must not mark a live session.</para>
+    /// </summary>
+    private async Task RenewClientLeasesAsync(int minAgeMs, CancellationToken cancellationToken)
+    {
+        List<KvTransaction>? renewing = null;
+        List<TransactionHandle>? handles = null;
+
+        foreach (KvTransaction tx in activeTransactions.Values)
+        {
+            if (tx.Status is not (KvTransactionStatus.Active or KvTransactionStatus.Finalizing) || tx.SessionEnded)
+                continue;
+
+            Kommander.Time.HLCTimestamp sessionId = tx.TransactionId;
+            if (sessionId == Kommander.Time.HLCTimestamp.Zero || tx.AgeMs is not { } ageMs || ageMs < minAgeMs)
+                continue;
+
+            renewing ??= [];
+            handles ??= [];
+            renewing.Add(tx);
+            handles.Add(new TransactionHandle(sessionId, tx.CoordinatorKey));
+        }
+
+        if (handles is null)
+            return;
+
+        IReadOnlyList<KeyValueResponseType> answers = await kahuna.LocateAndRenewTransactionLeases(handles, cancellationToken).ConfigureAwait(false);
+
+        for (int i = 0; i < handles.Count && i < answers.Count; i++)
+        {
+            if (answers[i] != KeyValueResponseType.DoesNotExist)
+                continue;
+
+            KvTransaction tx = renewing![i];
+            if (tx.TransactionId != handles[i].TransactionId || tx.Status is not (KvTransactionStatus.Active or KvTransactionStatus.Finalizing))
+                continue;
+
+            tx.MarkSessionEnded();
+
+            logger.LogWarning(
+                "Transaction {UniqueId} lost its storage session {SessionId}: no node holds it any more, so it was rolled back; its next statement fails",
+                tx.UniqueId, handles[i].TransactionId);
+        }
+    }
 
     public void Dispose()
     {

@@ -7,6 +7,9 @@
 
 using System.Globalization;
 using CamusDB.Core.Auth;
+using Kahuna;
+using Kahuna.Server.KeyValues.Transactions.Data;
+using Kahuna.Shared.KeyValue;
 
 namespace CamusDB.Core.Diagnostics;
 
@@ -52,6 +55,13 @@ public sealed class QueryActivityService
     /// <summary>Reads this node's disk, CPU and memory, or null on an engine whose host does not measure them.</summary>
     private Func<NodeStats>? nodeStats;
 
+    /// <summary>The storage sessions this node holds, for the ones whose client node is gone; null on an engine
+    /// with no storage node.</summary>
+    private SessionSource? storageSessions;
+
+    /// <summary>The node's Kahuna and the name of a database by its id, set together.</summary>
+    private sealed record SessionSource(IKahuna Kahuna, Func<string, string?> DatabaseNameOfId);
+
     /// <param name="registry">This node's running statements and connections.</param>
     /// <param name="transport">The channel to peers, or null on an engine that has none.</param>
     /// <param name="peers">
@@ -93,6 +103,16 @@ public sealed class QueryActivityService
     /// engine: a second call replaces the first.
     /// </summary>
     public void AttachNodeStats(Func<NodeStats> collect) => Volatile.Write(ref nodeStats, collect);
+
+    /// <summary>
+    /// Lets <c>SHOW TRANSACTIONS</c> list, and <c>KILL TRANSACTION</c> end, the storage sessions this node holds
+    /// whose client node stopped renewing them (see <see cref="IsWithoutClient"/>). Such a session belongs to a
+    /// transaction that another node ran and that node crashed or was cut off, so no host lists it, and until its
+    /// lease runs out its locks block every writer of its rows. <paramref name="databaseNameOfId"/> names the
+    /// database of a session from the id in its coordinator key, or returns null.
+    /// </summary>
+    public void AttachStorageSessions(IKahuna kahuna, Func<string, string?> databaseNameOfId) =>
+        Volatile.Write(ref storageSessions, new SessionSource(kahuna, databaseNameOfId));
 
     /// <summary>
     /// The index counters of every member for one database, or for one table of it: this node's first,
@@ -199,7 +219,8 @@ public sealed class QueryActivityService
     }
 
     /// <summary>
-    /// This node's open explicit transactions that <paramref name="viewer"/> may see, oldest first.
+    /// This node's open explicit transactions that <paramref name="viewer"/> may see, oldest first, and the storage
+    /// sessions this node holds for a client node that is gone (<see cref="AddSessionsWithoutClient"/>).
     ///
     /// <para>The SQL text is redacted before it is cut, as for <c>SHOW QUERIES</c>.</para>
     /// </summary>
@@ -207,14 +228,25 @@ public sealed class QueryActivityService
     {
         List<TransactionActivityRow> rows = [];
 
+        AddHostTransactions(rows, viewer);
+        AddSessionsWithoutClient(rows, viewer);
+
+        rows.Sort(static (a, b) => a.StartedAt.CompareTo(b.StartedAt));
+        return rows;
+    }
+
+    /// <summary>Adds the open explicit transactions of this node's host that <paramref name="viewer"/> may see.
+    /// An engine with no host has none.</summary>
+    private void AddHostTransactions(List<TransactionActivityRow> rows, ActivityViewer viewer)
+    {
         ITransactionActivitySource? source = Volatile.Read(ref transactions);
         if (source is null)
-            return rows;
+            return;
 
         List<TrackedTransaction> tracked = [];
         source.Snapshot(tracked);
         if (tracked.Count == 0)
-            return rows;
+            return;
 
         int maxSql = Math.Max(1, options.QueryActivityMaxSqlLength);
         string node = registry.NodeLabel;
@@ -251,9 +283,169 @@ public sealed class QueryActivityService
                 tx.SchemaChanges is { HoldsDdlLock: true },
                 Error: null));
         }
+    }
 
-        rows.Sort(static (a, b) => a.StartedAt.CompareTo(b.StartedAt));
-        return rows;
+    /// <summary>
+    /// True when the session's client node stopped renewing it: it has a client lease, and it heard nothing from its
+    /// client for half of it. A live client node renews every quarter of the lease, so this is two missed renewals.
+    /// The node that holds the session rolls it back once the whole lease passes.
+    /// </summary>
+    internal static bool IsWithoutClient(TransactionSessionInfo session) =>
+        session.ClientLeaseMs > 0 && session.MsSinceClientContact >= session.ClientLeaseMs / 2;
+
+    /// <summary>
+    /// Adds a row for each storage session this node holds whose client node is gone (<see cref="IsWithoutClient"/>).
+    /// Such a session has no owner this node knows, so only a viewer who sees every transaction sees it. The row
+    /// names the client node in <c>client_address</c>, has the state <see cref="TransactionActivityStates.NoClient"/>,
+    /// and an id that names this node (<see cref="SessionIdOf"/>), so <c>KILL TRANSACTION</c> reaches it here.
+    /// </summary>
+    private void AddSessionsWithoutClient(List<TransactionActivityRow> rows, ActivityViewer viewer)
+    {
+        SessionSource? source = Volatile.Read(ref storageSessions);
+        if (source is null || !viewer.CanSee(null, null))
+            return;
+
+        IReadOnlyList<TransactionSessionInfo> sessions = source.Kahuna.GetLocalTransactionSessions();
+        if (sessions.Count == 0)
+            return;
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string node = registry.NodeLabel;
+        string prefix = registry.IdPrefix;
+
+        foreach (TransactionSessionInfo session in sessions)
+        {
+            if (!IsWithoutClient(session))
+                continue;
+
+            long startedMs = session.TransactionId.L;
+            string? database = DatabaseIdOfSession(session.CoordinatorKey) is { } databaseId
+                ? source.DatabaseNameOfId(databaseId) ?? databaseId
+                : null;
+
+            rows.Add(new TransactionActivityRow(
+                SessionIdOf(prefix, session.TransactionId),
+                node,
+                database ?? "",
+                UserName: null,
+                ClientAddress: session.ClientNode,
+                Transport: "storage",
+                Isolation: "unknown",
+                Locking: "unknown",
+                Mode: "unknown",
+                DateTime.UnixEpoch.AddMilliseconds(startedMs),
+                AgeMs: Math.Max(0, nowMs - startedMs),
+                IdleMs: session.MsSinceClientContact,
+                TransactionActivityStates.NoClient,
+                QueryId: null,
+                LastSql: null,
+                ModifiedKeys: 0,
+                HoldsDdlLock: false,
+                Error: null));
+        }
+    }
+
+    /// <summary>
+    /// The database id inside the coordinator key of a session that a transaction anchored to its first table:
+    /// <c>{dbId}:{tableId}|tx/{uniqueId}</c>, maybe behind Kahuna's pinned prefix <c>"\u0001p/{partition}/"</c>.
+    /// Null for a key of another shape, such as the bare id of an eagerly started transaction.
+    /// </summary>
+    internal static string? DatabaseIdOfSession(string coordinatorKey)
+    {
+        int anchor = coordinatorKey.IndexOf(Storage.Kv.KvKeyBuilder.SessionSpaceSuffix + "/", StringComparison.Ordinal);
+        if (anchor <= 0)
+            return null;
+
+        ReadOnlySpan<char> group = coordinatorKey.AsSpan(0, anchor);
+        int slash = group.LastIndexOf('/');
+        if (slash >= 0)
+            group = group[(slash + 1)..];
+
+        int colon = group.IndexOf(':');
+        return colon > 0 ? group[..colon].ToString() : null;
+    }
+
+    /// <summary>
+    /// The id <c>SHOW TRANSACTIONS</c> reports for a storage session with no client node:
+    /// <c>{nodeTag}{instanceTag}-s{N}.{L}.{C}</c>, the session's transaction id behind the prefix of the node that
+    /// holds it. The prefix routes a kill to that node as for a transaction id (<see cref="TransactionIdOf"/>).
+    /// </summary>
+    internal static string SessionIdOf(string prefix, Kommander.Time.HLCTimestamp sessionId)
+        => string.Create(CultureInfo.InvariantCulture, $"{prefix}-s{sessionId.N}.{sessionId.L}.{sessionId.C}");
+
+    /// <summary>The session's transaction id inside a session id, or false when the text is not shaped like one.</summary>
+    internal static bool TryParseSessionId(string id, out Kommander.Time.HLCTimestamp sessionId)
+    {
+        sessionId = Kommander.Time.HLCTimestamp.Zero;
+
+        int start = ActivityIdMinter.PrefixLength + 2;
+        if (id.Length <= start || id[ActivityIdMinter.PrefixLength] != '-' || id[ActivityIdMinter.PrefixLength + 1] != 's')
+            return false;
+
+        ReadOnlySpan<char> rest = id.AsSpan(start);
+        int first = rest.IndexOf('.');
+        if (first <= 0)
+            return false;
+
+        ReadOnlySpan<char> tail = rest[(first + 1)..];
+        int second = tail.IndexOf('.');
+        if (second <= 0)
+            return false;
+
+        if (!int.TryParse(rest[..first], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int n) ||
+            !long.TryParse(tail[..second], NumberStyles.None, CultureInfo.InvariantCulture, out long l) ||
+            !uint.TryParse(tail[(second + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out uint c))
+            return false;
+
+        sessionId = new Kommander.Time.HLCTimestamp(n, l, c);
+        return true;
+    }
+
+    /// <summary>
+    /// Rolls back the storage session this node holds with the id in <paramref name="id"/>, when it has no client
+    /// node (<see cref="IsWithoutClient"/>) and <paramref name="viewer"/> sees every transaction. Only a superuser
+    /// may end it: the session has no owner this node knows. A session that still has a client is not killed here;
+    /// its transaction is listed, and killed, on its client node.
+    /// </summary>
+    private async Task<TransactionKillOutcome> KillSessionWithoutClientAsync(string id, ActivityViewer viewer)
+    {
+        SessionSource? source = Volatile.Read(ref storageSessions);
+        if (source is null || !TryParseSessionId(id, out Kommander.Time.HLCTimestamp sessionId) || !viewer.CanSee(null, null))
+            return TransactionKillOutcome.NotFound;
+
+        TransactionSessionInfo? session = null;
+        foreach (TransactionSessionInfo candidate in source.Kahuna.GetLocalTransactionSessions())
+        {
+            if (candidate.TransactionId == sessionId)
+            {
+                session = candidate;
+                break;
+            }
+        }
+
+        if (session is null || !IsWithoutClient(session))
+            return TransactionKillOutcome.NotFound;
+
+        if (!viewer.CanActOn(null, null))
+            return viewer.MonitorsAll ? TransactionKillOutcome.NotPermitted : TransactionKillOutcome.NotFound;
+
+        using CancellationTokenSource timeout = new(Math.Max(1, options.ClusterActivityPeerTimeoutMs / 2));
+
+        KeyValueResponseType answer = await source.Kahuna
+            .LocateAndRollbackTransaction(new TransactionHandle(sessionId, session.CoordinatorKey), timeout.Token)
+            .ConfigureAwait(false);
+
+        TransactionKillOutcome outcome = answer switch
+        {
+            KeyValueResponseType.RolledBack or KeyValueResponseType.Aborted or KeyValueResponseType.DoesNotExist => TransactionKillOutcome.Killed,
+            KeyValueResponseType.Committed => TransactionKillOutcome.Committed,
+            KeyValueResponseType.MustRetry => TransactionKillOutcome.Finalizing,
+            _ => throw new CamusDBException(
+                CamusDBErrorCodes.TransactionKillRollbackFailed,
+                $"The rollback of storage session '{id}' answered {answer}; the session may still hold its locks until its lease runs out")
+        };
+
+        return outcome;
     }
 
     /// <summary>
@@ -386,6 +578,9 @@ public sealed class QueryActivityService
     /// </summary>
     public async Task<TransactionKillOutcome> KillLocalTransactionAsync(string transactionId, ActivityViewer viewer, TransactionKiller killedBy)
     {
+        if (registry.IsLocalId(transactionId) && TryParseSessionId(transactionId, out _))
+            return await KillSessionWithoutClientAsync(transactionId, viewer).ConfigureAwait(false);
+
         ITransactionActivitySource? source = Volatile.Read(ref transactions);
 
         if (source is null || !registry.IsLocalId(transactionId) ||

@@ -1094,6 +1094,28 @@ public sealed record CamusDBOptions
     public int MaxSerializableTransactionLifetimeMs { get; init; } = 3_600_000;
 
     /// <summary>
+    /// How long, in milliseconds, the Kahuna session of a transaction may go without a renewal from this
+    /// node before the node that holds the session rolls it back. <c>0</c> turns the lease off.
+    ///
+    /// <para>The session lives on the leader of the first table the transaction touches, which is often
+    /// another node than the one the client's <c>BEGIN</c> reached. When that client node dies, the session
+    /// node is alive and nothing else ends the session: its locks blocked every writer of their rows until
+    /// <see cref="MaxSerializableTransactionLifetimeMs"/> ran out. With the lease, each node renews the
+    /// sessions of its open transactions every quarter of the lease, so a session whose node died is rolled
+    /// back within the lease plus the session node's reaper tick (at most 5 s).</para>
+    ///
+    /// <para>The cost of a short lease: a node that pauses longer than the lease (a long GC pause, a
+    /// cut-off link to the session node) loses its open transactions, and their next statement fails with
+    /// <see cref="CamusDBErrorCodes.TransactionConflict"/>.</para>
+    ///
+    /// <para>Read at each session start and at each renewal pass, so a change applies to the transactions
+    /// that start after it and to the renewal interval at the next pass. Each node renews only its own
+    /// sessions, so nodes may differ. Minimum 1 000 when on. Default: 10 000 ms.</para>
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
+    public int TransactionClientLeaseMs { get; init; } = 10_000;
+
+    /// <summary>
     /// Makes schema DDL inside an explicit transaction part of that transaction, with the PostgreSQL
     /// rule: <c>COMMIT</c> makes the data and the schema change visible together, <c>ROLLBACK</c> undoes
     /// both, and later statements of the same transaction see the change. When false, each DDL statement

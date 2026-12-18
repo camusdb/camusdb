@@ -775,6 +775,13 @@ public sealed class CommandExecutor : IAsyncDisposable
             indexUsage,
             options);
 
+        // The storage sessions this node holds for transactions of a client node that is gone; the registry
+        // names their database once it has loaded.
+        if (sharedNode is not null)
+            queryActivityService.AttachStorageSessions(
+                sharedNode.Kahuna,
+                id => registryTask.IsCompletedSuccessfully ? registryTask.Result.GetById(id)?.Name : null);
+
         // Built here rather than earlier because it names the openers, and DatabaseOpener is itself
         // constructed with a back-reference to this half-built executor — so the collaborators it
         // carries only all exist by this point.

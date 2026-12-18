@@ -224,6 +224,7 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # transaction_admission_wait_ms: 0            # how long a transaction queues at the admission gate before a retryable refusal; 0 = use kahuna.default_admission_wait_ms. NOT the transaction lifetime
 # range_lock_expires_ms: 150000               # initial range-lock TTL; must be >= 2x the effective kahuna.collection_interval_ms (60 s default); <= 0 = no expiry
 # max_serializable_transaction_lifetime_ms: 3600000  # <= 0 disables the cap; also the Kahuna session timeout (kahuna.max_transaction_timeout_ms is derived from it unless set larger)
+# transaction_client_lease_ms: 10000          # a transaction's storage session is rolled back when this node sends no renewal for this long (frees the locks of a crashed node's transactions); 0 = off, else >= 1000
 # lock_escalation_threshold: 1000             # shared point locks in one bucket before whole-bucket escalation (> 0)
 # lock_wait_deadline_ms: 500                  # per-operation cap on waiting for a Serializable conflict (> 0)
 # optimistic_intent_wait_ms: 100              # how long an optimistic read-write row read waits for another transaction's uncommitted write; 0 = no wait

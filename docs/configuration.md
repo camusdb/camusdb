@@ -74,6 +74,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `transaction_admission_wait_ms` | — | `0` (node default) |
 | `range_lock_expires_ms` | — | `150000` |
 | `max_serializable_transaction_lifetime_ms` | — | `3600000` |
+| `transaction_client_lease_ms` | — | `10000`; how long the storage session of a transaction may go without a renewal from the node that runs the transaction before the node that holds the session rolls it back. The session often lives on another node, so after a crash of the transaction's node this frees its locks within the lease plus up to 5 s. Each node renews its open transactions every quarter of the lease; a node paused longer than the lease loses them. `0` turns it off; otherwise at least `1000`. Runtime, per node |
 | `transaction_idle_timeout_ms` | — | `300000`; how long an explicit transaction may wait for its client before the node rolls it back, counted from the end of its last statement. A transaction with a running statement is not idle, also when its client reads the rows slowly. `0` or less disables it. Runtime and cluster-wide (see [idle transactions](request-resource-limits.md#idle-transactions)) |
 | `transaction_reaper_interval_ms` | — | `30000`; how often the node looks for idle transactions. Runtime, per node |
 | `transactional_ddl_enabled` | — | `true`; makes schema DDL in an explicit transaction commit and roll back with it, with the PostgreSQL rule. Runtime and cluster-wide. See [schema statements inside an explicit transaction](transactions-locking-and-isolation.md#97-schema-statements-inside-an-explicit-transaction) |
@@ -863,6 +864,7 @@ form an invalid combination silently.
 | Invalid `default_isolation_level` | `InvalidConfig` |
 | `range_lock_expires_ms` > 0 and < 2 × effective `kahuna.collection_interval_ms` (60 s by default) | `InvalidConfig` |
 | `kahuna.max_transaction_timeout_ms` < `max_serializable_transaction_lifetime_ms` | `InvalidConfig` |
+| `transaction_client_lease_ms` other than `0` and below `1000` | `InvalidConfig` |
 | `kahuna.locks_workers` or `kahuna.key_value_workers` set to ≤ 0 | `InvalidConfig` |
 | `spill_threshold_rows` ≤ 0 | `InvalidConfig` |
 | `spill_merge_fan_in` ≤ 0 | `InvalidConfig` |

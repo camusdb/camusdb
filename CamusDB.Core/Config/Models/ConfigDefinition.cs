@@ -801,6 +801,13 @@ public class ConfigDefinition
     public int MaxSerializableTransactionLifetimeMs { get; set; } = 3_600_000;
 
     /// <summary>
+    /// How long a transaction's Kahuna session may go without a renewal from its node before the session node
+    /// rolls it back. Maps to <c>CamusDBOptions.TransactionClientLeaseMs</c> (yml
+    /// <c>transaction_client_lease_ms</c>). <c>0</c> turns it off; otherwise at least 1 000. Default 10 000.
+    /// </summary>
+    public int TransactionClientLeaseMs { get; set; } = 10_000;
+
+    /// <summary>
     /// Schema DDL inside an explicit transaction commits and rolls back with it. Maps to
     /// <c>CamusDBOptions.TransactionalDdlEnabled</c> (yml <c>transactional_ddl_enabled</c>). Default on, the
     /// same as <c>CamusDBOptions.Default</c>, so a config file that does not name the key keeps it on.
@@ -1710,6 +1717,12 @@ public class ConfigDefinition
             throw Invalid(
                 "'transaction_admission_wait_ms' must be >= 0 (0 leaves the node default in force), got " +
                 TransactionAdmissionWaitMs);
+
+        // Renewals run every quarter of the lease, and the session node checks it every 5 s at most, so a
+        // lease below one second renews many times a second and still reaps no sooner.
+        if (TransactionClientLeaseMs != 0 && TransactionClientLeaseMs < 1_000)
+            throw Invalid(
+                "'transaction_client_lease_ms' must be 0 (off) or at least 1000, got " + TransactionClientLeaseMs);
 
         if (LockEscalationThreshold <= 0)
             throw Invalid($"'lock_escalation_threshold' must be > 0, got {LockEscalationThreshold}");

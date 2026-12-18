@@ -167,6 +167,13 @@ public static class TransactionActivityStates
     /// to end.
     /// </summary>
     public const string Killing = "killing";
+
+    /// <summary>
+    /// A storage session whose client node stopped renewing it: the node that ran the transaction crashed or
+    /// was cut off. The node that holds the session lists it and rolls it back when the lease runs out, or at
+    /// <c>KILL TRANSACTION</c>. Its client columns name the client node; isolation, locking and mode are unknown.
+    /// </summary>
+    public const string NoClient = "no client";
 }
 
 /// <summary>
