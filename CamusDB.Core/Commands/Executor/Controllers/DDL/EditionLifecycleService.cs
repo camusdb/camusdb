@@ -1936,8 +1936,8 @@ internal sealed class EditionLifecycleService
     /// <summary>
     /// Drops each column that <paramref name="selects"/> picks, with the rules of an ordinary column drop, and
     /// reports each one to <paramref name="dropped"/> with the table it had at the drop. The completion drops the columns that the migration hid;
-    /// the rollback drops the columns that the migration added. Each drop changes the schema only
-    /// (<see cref="AlterTableTicket.KeepsStoredRows"/>), so K columns cost K schema changes and no row rewrite. A
+    /// the rollback drops the columns that the migration added. A drop of a column with an id changes the schema only
+    /// (<see cref="TableColumnDropper"/>), so K columns cost K schema changes and no row rewrite. A
     /// column that is gone already is skipped, so a second run drops the rest. Runs after the relation drops, so a view that the migration created and that
     /// reads an added column is gone first.
     /// </summary>
@@ -1964,10 +1964,7 @@ internal sealed class EditionLifecycleService
 
             // Changes the schema only: the rows keep the cell, and no reader decodes it by the dropped id.
             await schemaDdl.AlterColumnWithSequencesAsync(database, descriptor, new AlterTableTicket(
-                database.Name, tableName, AlterTableOperation.DropColumn, new ColumnInfo(column.Name, column.Type))
-            {
-                KeepsStoredRows = true,
-            }).ConfigureAwait(false);
+                database.Name, tableName, AlterTableOperation.DropColumn, new ColumnInfo(column.Name, column.Type))).ConfigureAwait(false);
 
             dropped?.Invoke(table, column);
         }

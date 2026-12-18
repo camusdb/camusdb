@@ -228,8 +228,11 @@ That window governs log compaction and does not apply to these physical row keys
 
 ## Limitations
 
-- **Dropped columns are not recoverable.** `ALTER TABLE … DROP COLUMN` physically rewrites all rows
-  to remove the column's bytes; there is no column orphan and `SHOW ORPHAN …` does not cover columns.
+- **Dropped columns are not recoverable.** `ALTER TABLE … DROP COLUMN` changes the schema and rewrites
+  no row: each value stays in its row, under the column's id, until the row is next updated or deleted.
+  No statement attaches a dropped column again, there is no column orphan, and `SHOW ORPHAN …` does not
+  cover columns. A column with no id, from a table stored before column ids existed, is different: the
+  drop writes every row again without the column's value.
 - **Branch (COW-fork) databases drop immediately.** A dropped branch database is purged right away.
   It is not deferred and is not recoverable via `RELINK`. (Deferring a branch would require pinning
   its parent's snapshot history for the full retention window.) Root databases and their tables are

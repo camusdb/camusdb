@@ -383,8 +383,9 @@ DROP TRIGGER audit ON orders;
 APIs over HTTP and gRPC.
 
 **What does not fire.** Row work that the engine does for itself: `DROP TABLE`, `TRUNCATE`, TTL
-expiry, the backfill of `ALTER TABLE … ADD COLUMN`, the rewrite of `DROP COLUMN` and
-`ALTER TABLE … REWRITE STORAGE`, `CREATE TABLE … AS SELECT`, materialized-view refresh, and restore.
+expiry, the backfill of `ALTER TABLE … ADD COLUMN`, the rewrite that `DROP COLUMN` does for a column
+with no id, `ALTER TABLE … REWRITE STORAGE`, `CREATE TABLE … AS SELECT`, materialized-view refresh,
+and restore.
 
 **A trigger is not a security control.** Because of the list above, a user who may run `TRUNCATE`
 or `DROP TABLE`, and an operator who restores a backup, change rows that no trigger sees. The

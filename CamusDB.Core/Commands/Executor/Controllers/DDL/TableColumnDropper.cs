@@ -9,10 +9,7 @@
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
-using CamusDB.Core.CommandsExecutor.Models.StateMachines;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
-using CamusDB.Core.Flux;
-using CamusDB.Core.Flux.Models;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Util.ObjectIds;
 using CamusDB.Core.Transactions;
@@ -21,6 +18,30 @@ using Microsoft.Extensions.Logging;
 
 namespace CamusDB.Core.CommandsExecutor.Controllers.DDL;
 
+/// <summary>
+/// <c>ALTER TABLE … DROP COLUMN</c>: the checks of a drop, and the drop itself, outside a transaction, inside a
+/// transaction with a private schema, and at the completion or rollback of a schema edition.
+///
+/// <para><b>A column with an id changes the schema only, and rewrites no row.</b> The drop takes no row lock, so a
+/// transaction that holds a row lock on the table does not stop it, and a transaction does not count every row
+/// against its write limit. No reader sees the dropped value: a stored row decodes with the layout it was written
+/// under and matches its cells to the current columns by column id, and a later column with the same name gets a
+/// new id. The value stays on disk, out-of-line values included, until the row is next written: an UPDATE encodes
+/// the row under the current layout and removes the out-of-line values it does not write, and a DELETE removes the
+/// row.</para>
+///
+/// <para><b>Nothing that can fail runs after the schema change.</b> <see cref="CatalogsManager.AlterTable"/>
+/// publishes the change when it returns, before the statement's KV transaction commits, and a rollback of that
+/// transaction does not take it back. A step after it that fails, such as a row write that meets another
+/// transaction's row lock, would report a retryable failure for a change that is already in place, and the retry
+/// would then fail because the column is gone.</para>
+///
+/// <para><b>A column with no id</b>, from a table stored before column ids existed, matches a stored cell by name,
+/// so a later column with the same name would read the old value. Its rows are written again with NULL in the
+/// column before the schema change, in the statement's transaction (<see cref="ClearColumnInStoredRowsAsync"/>).
+/// A row lock fails the statement with the column still in place. A row that another transaction writes between
+/// the rewrite and the schema change keeps its value.</para>
+/// </summary>
 public sealed class TableColumnDropper
 {
     private readonly ILogger<ICamusDB> logger;
@@ -104,74 +125,50 @@ public sealed class TableColumnDropper
             );
     }
 
+    /// <summary>
+    /// Drops the column of <paramref name="ticket"/> from <paramref name="table"/> and returns the number of rows
+    /// rewritten, which is zero for a column with an id (see the class summary).
+    /// </summary>
     internal async Task<int> DropColumn(CatalogsManager catalogs, KvTransaction tx, QueryExecutor queryExecutor, DatabaseDescriptor database, TableDescriptor table, AlterColumnTicket ticket)
     {
         Validate(database, table, ticket);
 
-        if (!RewritesRows(database, table, ticket))
+        TableColumnSchema dropped = table.Schema.Columns!.Find(
+            c => string.Equals(c.Name, ticket.Column.Name, StringComparison.OrdinalIgnoreCase))!;
+
+        if (!string.IsNullOrEmpty(dropped.Id))
         {
             await catalogs.AlterTable(database, ticket, tx).ConfigureAwait(false);
             return 0;
         }
 
-        AlterColumnFluxState state = new(
-            catalogs: catalogs,
-            tx: tx,
-            database: database,
-            table: table,
-            ticket: ticket,
-            queryExecutor: queryExecutor,
-            indexes: new AlterColumnFluxIndexState()
-        );
+        ValueStopwatch timer = ValueStopwatch.StartNew();
 
-        FluxMachine<AlterColumnFluxSteps, AlterColumnFluxState> machine = new(state);
+        int rewritten = await ClearColumnInStoredRowsAsync(queryExecutor, database, table, tx, ticket, dropped).ConfigureAwait(false);
 
-        return await AlterColumnInternal(machine, state);
+        await catalogs.AlterTable(database, ticket, tx).ConfigureAwait(false);
+
+        Log.LogColumnDropped(logger, rewritten, timer.GetElapsedTime());
+
+        return rewritten;
     }
 
     /// <summary>
-    /// False for a drop inside a transaction with a private schema: there the drop changes only the schema,
-    /// as in PostgreSQL, so it neither counts every row against the transaction's write limit nor locks
-    /// every row until COMMIT. No reader sees the dropped value: each stored row decodes with the layout it
-    /// was written under, and its cells match the current columns by column id. The value leaves the disk
-    /// when the row is next updated, because an UPDATE encodes an older-layout row again and removes the
-    /// out-of-line values it does not write, or when the row is deleted.
-    ///
-    /// <para>A column with no id, from before column ids existed, matches by name, so a later column with
-    /// the same name would read the old value. Its rows are still rewritten.</para>
-    ///
-    /// <para>False also for a drop that keeps the stored rows (<see cref="AlterColumnTicket.KeepsStoredRows"/>):
-    /// the completion and the rollback of a schema edition. Such a drop takes no row lock, so a transaction that
-    /// still reads the table through the edition that the drop ends does not stop it, and that transaction reads
-    /// the stored value to its end.</para>
+    /// Writes each stored row of <paramref name="table"/> again, under the current layout, with NULL in
+    /// <paramref name="dropped"/>, and returns the number of rows written. Runs before the schema change, so a row
+    /// lock that another transaction holds fails the statement while the column is still in place. The writes hold
+    /// their row locks until <paramref name="tx"/> commits, after the schema change.
     /// </summary>
-    private static bool RewritesRows(DatabaseDescriptor database, TableDescriptor table, AlterColumnTicket ticket)
+    private static async Task<int> ClearColumnInStoredRowsAsync(
+        QueryExecutor queryExecutor,
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        KvTransaction tx,
+        AlterColumnTicket ticket,
+        TableColumnSchema dropped)
     {
-        if (!ticket.KeepsStoredRows && CamusDB.Core.Catalogs.Transactional.TransactionSchemaScope.OverlayFor(database) is null)
-            return true;
-
-        foreach (TableColumnSchema column in table.Schema.Columns!)
-        {
-            if (string.Equals(column.Name, ticket.Column.Name, StringComparison.OrdinalIgnoreCase))
-                return string.IsNullOrEmpty(column.Id);
-        }
-
-        return true;
-    }
-
-    private async Task<FluxAction> AlterSchema(AlterColumnFluxState state)
-    {
-        await state.Catalogs.AlterTable(state.Database, state.Ticket, state.Tx);
-
-        return FluxAction.Continue;
-    }
-
-    private Task<FluxAction> LocateTuplesToAlterColumn(AlterColumnFluxState state)
-    {
-        AlterColumnTicket ticket = state.Ticket;
-
         QueryTicket queryTicket = new(
-            txnState: state.Tx,
+            txnState: tx,
             databaseName: ticket.DatabaseName,
             tableName: ticket.TableName,
             index: null,
@@ -184,61 +181,36 @@ public sealed class TableColumnDropper
             parameters: null
         );
 
-        state.DataCursor = state.QueryExecutor.Query(state.Database, state.Table, queryTicket);
-
-        return Task.FromResult(FluxAction.Continue);
-    }
-
-    private Task<FluxAction> AlterColumnUniqueIndexes(AlterColumnFluxState state)
-    {
-        return Task.FromResult(FluxAction.Continue);
-    }
-
-    private Task<FluxAction> AlterColumnMultiIndexes(AlterColumnFluxState state)
-    {
-        return Task.FromResult(FluxAction.Continue);
-    }
-
-    private async Task<FluxAction> AlterColumnRowsFromDisk(AlterColumnFluxState state)
-    {
-        if (state.DataCursor is null)
-        {
-            logger.LogWarning("Invalid rows to AlterColumn");
-            return FluxAction.Abort;
-        }
-
-        TableDescriptor table = state.Table;
-        KvTransaction tx = state.Tx;
-
         List<ObjectIdValue> pending = new(StoredRowRewriter.BatchRows);
+        int rewritten = 0;
 
-        await foreach (QueryResultRow row in state.DataCursor)
+        await foreach (QueryResultRow row in queryExecutor.Query(database, table, queryTicket).ConfigureAwait(false))
         {
             pending.Add(row.RowId);
-            state.ModifiedRows++;
 
             if (pending.Count >= StoredRowRewriter.BatchRows)
             {
-                await RewriteBatchAsync(state.Database, table, tx, pending).ConfigureAwait(false);
+                rewritten += await RewriteBatchAsync(database, table, tx, pending, dropped).ConfigureAwait(false);
                 pending.Clear();
             }
         }
 
-        await RewriteBatchAsync(state.Database, table, tx, pending).ConfigureAwait(false);
+        rewritten += await RewriteBatchAsync(database, table, tx, pending, dropped).ConfigureAwait(false);
 
-        return FluxAction.Continue;
+        return rewritten;
     }
 
     /// <summary>
     /// Reads the rows <paramref name="rowIds"/> again with every writable column of the current schema and writes
-    /// them back without the dropped column. The query that found the rows reads the columns of a <c>SELECT *</c>,
-    /// which leave out a column with a hidden name: a column that a schema edition retired, or that its rollback
-    /// moves. A rewrite from the query rows would lose the values of that column.
+    /// them back with NULL in <paramref name="dropped"/>. Returns the number of rows written. The query that found the
+    /// rows reads the columns of a <c>SELECT *</c>, which leave out a column with a hidden name: a column that a schema
+    /// edition retired, or that its rollback moves. A rewrite from the query rows would lose the values of that column.
     /// </summary>
-    private static async Task RewriteBatchAsync(DatabaseDescriptor database, TableDescriptor table, KvTransaction tx, List<ObjectIdValue> rowIds)
+    private static async Task<int> RewriteBatchAsync(
+        DatabaseDescriptor database, TableDescriptor table, KvTransaction tx, List<ObjectIdValue> rowIds, TableColumnSchema dropped)
     {
         if (rowIds.Count == 0)
-            return;
+            return 0;
 
         ReadOnlyMemory<byte>?[] stored = await table.Store.GetRowsBatch(tx, rowIds).ConfigureAwait(false);
 
@@ -250,32 +222,18 @@ public sealed class TableColumnDropper
             if (stored[i] is not { } data)
                 continue;
 
-            rows.Add((rowIds[i], await RowEncoder.DecodeWritableAsync(
+            Dictionary<string, ColumnValue> values = await RowEncoder.DecodeWritableAsync(
                 table.Schema, tx.TransactionId, rowIds[i], data,
                 visibilitySchemaVersion: table.Schema.Version,
-                decodeState: decodeState).ConfigureAwait(false)));
+                decodeState: decodeState).ConfigureAwait(false);
+
+            // A value the row does not hold is encoded as NULL.
+            values.Remove(dropped.Name);
+            rows.Add((rowIds[i], values));
         }
 
         await StoredRowRewriter.RewriteAsync(database, table, tx, rows).ConfigureAwait(false);
-    }
 
-    private async Task<int> AlterColumnInternal(FluxMachine<AlterColumnFluxSteps, AlterColumnFluxState> machine, AlterColumnFluxState state)
-    {
-        ValueStopwatch timer = ValueStopwatch.StartNew();
-
-        machine.When(AlterColumnFluxSteps.AlterSchema, AlterSchema);
-        machine.When(AlterColumnFluxSteps.LocateTupleToAlterColumn, LocateTuplesToAlterColumn);
-        machine.When(AlterColumnFluxSteps.UpdateUniqueIndexes, AlterColumnUniqueIndexes);
-        machine.When(AlterColumnFluxSteps.UpdateMultiIndexes, AlterColumnMultiIndexes);
-        machine.When(AlterColumnFluxSteps.AlterColumnRow, AlterColumnRowsFromDisk);
-
-        while (!machine.IsAborted)
-            await machine.RunStep(machine.NextStep());
-
-        TimeSpan timeTaken = timer.GetElapsedTime();
-
-        Log.LogColumnDropped(logger, state.ModifiedRows, timeTaken);
-
-        return state.ModifiedRows;
+        return rows.Count;
     }
 }

@@ -128,10 +128,7 @@ internal sealed class TableColumnAlterer
             tableName: table.Name,
             column: ticket.Column,
             operation: ticket.Operation
-        )
-        {
-            KeepsStoredRows = ticket.KeepsStoredRows,
-        };
+        );
 
         await tableColumnDropper.DropColumn(catalogs, tx, queryExecutor, database, table, alterColumnTicket).ConfigureAwait(false);
 
