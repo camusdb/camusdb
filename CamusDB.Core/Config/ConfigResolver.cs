@@ -364,6 +364,7 @@ public static class ConfigResolver
         TransactionAdmissionWaitMs = config.TransactionAdmissionWaitMs,
         RangeLockExpiresMs = config.RangeLockExpiresMs,
         MaxSerializableTransactionLifetimeMs = config.MaxSerializableTransactionLifetimeMs,
+        TransactionClientLeaseMs = config.TransactionClientLeaseMs,
         TransactionalDdlEnabled = config.TransactionalDdlEnabled,
         TransactionalDdlResolveAfterMs = config.TransactionalDdlResolveAfterMs,
         EditionMaxDeadlineMs = config.EditionMaxDeadlineMs,

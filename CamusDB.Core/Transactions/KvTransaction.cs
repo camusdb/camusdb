@@ -958,6 +958,22 @@ public sealed class KvTransaction
     /// </summary>
     public long? AgeMs => lifetimeWatch?.ElapsedMilliseconds;
 
+    /// <summary>1 once a lease renewal learned that no node holds this transaction's Kahuna session.</summary>
+    private int sessionEnded;
+
+    /// <summary>
+    /// True once a renewal of the session's client lease (<see cref="CamusDBOptions.TransactionClientLeaseMs"/>)
+    /// answered that no node holds the Kahuna session any more: the node that held it heard nothing from this node
+    /// for longer than the lease and rolled the session back, or the session was lost with its node. The
+    /// transaction's locks and staged writes are gone, so <see cref="EnsureSessionStartedAsync"/> refuses every
+    /// further write and lock, and the commit gets its outcome from Kahuna (never a commit).
+    /// </summary>
+    public bool SessionEnded => Volatile.Read(ref sessionEnded) != 0;
+
+    /// <summary>Records that no node holds the Kahuna session any more (see <see cref="SessionEnded"/>). Set by the
+    /// lease renewal pass of <see cref="KvTransactionsManager"/>; never cleared.</summary>
+    internal void MarkSessionEnded() => Volatile.Write(ref sessionEnded, 1);
+
     /// <summary>
     /// Disk-space admission gate installed by <see cref="KvTransactionsManager"/>: throws
     /// <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/> when the data volume's free space is
@@ -1554,6 +1570,13 @@ public sealed class KvTransaction
             throw new CamusDBException(
                 CamusDBErrorCodes.TransactionAlreadyCompleted,
                 $"Transaction {UniqueId} is {Status} and can no longer accept data operations");
+
+        // The session node rolled the session back, so a write or a lock here would stand on no session.
+        if (Volatile.Read(ref sessionEnded) != 0)
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionConflict,
+                $"Transaction {UniqueId} was rolled back by the node that held its storage session: that node got no " +
+                "renewal from this node for longer than 'transaction_client_lease_ms'; roll back and retry from BEGIN");
 
         // Fast path: not a deferred transaction, or the session is already open.
         if (SessionStarter is null || TransactionId != HLCTimestamp.Zero)

@@ -155,6 +155,16 @@ public sealed class TestConfigResolver
     }
 
     [Test]
+    public void Resolve_SetsTransactionClientLeaseFromYaml()
+    {
+        Assert.That(ConfigResolver.Resolve(new ConfigReader().Read("transaction_client_lease_ms: 4000")).TransactionClientLeaseMs, Is.EqualTo(4_000));
+        Assert.That(ConfigResolver.Resolve(new ConfigReader().Read("transaction_client_lease_ms: 0")).TransactionClientLeaseMs, Is.Zero);
+
+        // Absent, the lease is on with its default, so a crashed node's transactions free their locks.
+        Assert.That(ConfigResolver.Resolve(new ConfigReader().Read("default_isolation_level: serializable")).TransactionClientLeaseMs, Is.EqualTo(10_000));
+    }
+
+    [Test]
     public void TransactionAdmissionWait_DefaultsToZeroWhenKeyAbsent()
     {
         // Zero means "leave the node's own budget in force" — the engine imposes no door-wait of its

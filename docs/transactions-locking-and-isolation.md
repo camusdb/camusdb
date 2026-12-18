@@ -569,6 +569,11 @@ A few cluster-specific notes for newcomers:
 - **Isolation behaves identically on one node or many.** A Serializable transaction gives the same
   result whether the data lives on one partition or several — single node is the one-partition
   case of the same algorithm. A client can't tell from the isolation behavior how many nodes there are.
+- **A transaction's storage session can live on another node.** The session that holds a transaction's
+  locks lives on the leader of the first table the transaction touches. The node the client talks to
+  renews it every quarter of `transaction_client_lease_ms` (10 s by default). If that node crashes, the
+  session node rolls the session back once the renewals stop for the lease, so the rows are blocked for
+  the lease plus at most 5 s. See [transactions of a crashed node](query-activity.md#transactions-of-a-crashed-node).
 
 For how schema changes (DDL) replicate and stay consistent across the cluster, see
 `distributed-schema-architecture.md`. This document covers data-path reads/writes.

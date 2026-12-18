@@ -132,6 +132,9 @@ stream) and has not committed or rolled back yet. A transaction that waits for i
 statements is listed too; it is the kind that `SHOW QUERIES` cannot show. The server-side transaction
 of an autocommit statement is not listed: `SHOW QUERIES` lists that statement with its `transaction_id`.
 
+A node also lists the storage sessions it holds for a transaction whose own node is gone: a row with
+`state = 'no client'` (see [Transactions of a crashed node](#transactions-of-a-crashed-node)).
+
 | Column | Meaning |
 |---|---|
 | `transaction_id` | The id `KILL TRANSACTION` takes, `{node and process tag}-t{pt}.{counter}`. `{pt}.{counter}` is the handle that `SHOW QUERIES` reports as `transaction_id`. |
@@ -146,7 +149,7 @@ of an autocommit statement is not listed: `SHOW QUERIES` lists that statement wi
 | `started_at` | When the transaction began, UTC. |
 | `age_ms` | How long it has been open. |
 | `idle_ms` | How long it has waited for its client since its last statement ended. 0 unless `state` is `idle`. |
-| `state` | `idle`: no statement runs. `running`: a statement runs. `finalizing`: a commit, a rollback or a kill's rollback runs. `killing`: `KILL TRANSACTION` ended it, and its rollback waits for a running statement. |
+| `state` | `idle`: no statement runs. `running`: a statement runs. `finalizing`: a commit, a rollback or a kill's rollback runs. `killing`: `KILL TRANSACTION` ended it, and its rollback waits for a running statement. `no client`: the storage session of a transaction whose node stopped renewing it; see [Transactions of a crashed node](#transactions-of-a-crashed-node). |
 | `query_id` | The `SHOW QUERIES` id of the oldest statement that runs on it now. NULL when none runs. |
 | `last_sql` | The last statement it ran, with credential literals masked, cut to `query_activity_max_sql_length`. NULL before the first statement. The typed row APIs send no SQL and leave it unchanged. |
 | `modified_keys` | The keys it has written so far: rows, index entries and out-of-line values. A transaction that wrote nothing holds no row lock. |
@@ -261,6 +264,39 @@ writes or the DDL lock, and kills the selected one from its detail panel after a
 
 The idle reaper ends such a transaction too, but only after `transaction_idle_timeout_ms` (5 minutes
 by default), and every statement of the transaction restarts that time.
+
+## Transactions of a crashed node
+
+The storage session of a transaction lives on the leader of the first table the transaction touches,
+which is often another node than the one its client began it on. When the client's node crashes, the
+session node is alive and keeps the session and its locks. Each node renews the sessions of its open
+transactions every quarter of `transaction_client_lease_ms` (10 s by default). Once the renewals stop
+for the whole lease, the session node rolls the session back and releases its locks. A crash therefore
+blocks the rows for the lease plus at most 5 s. With the lease off (`0`), the session stayed until
+`max_serializable_transaction_lifetime_ms` (an hour by default).
+
+While it waits, the session node lists the session in `SHOW TRANSACTIONS` and `SHOW CLUSTER
+TRANSACTIONS` once it missed two renewals (half the lease):
+
+| Column | Value |
+|---|---|
+| `transaction_id` | `{node and process tag}-s{node}.{pt}.{counter}`: the id of the session, behind the tag of the node that holds it. |
+| `node` | The node that holds the session. |
+| `database_name` | The database of the first table the transaction touched, or empty when the session names none. |
+| `user_name` | NULL: the node that holds the session does not know the owner. |
+| `client_address` | The node the transaction ran on. |
+| `transport` | `storage`. |
+| `isolation`, `locking`, `mode` | `unknown`. |
+| `idle_ms` | How long the session has heard nothing from that node. |
+| `state` | `no client`. |
+
+Only a user who sees every transaction (a superuser, or a holder of `MONITOR`) sees these rows, and
+only a superuser can end one. `KILL TRANSACTION` with the id rolls the session back at once and
+releases its locks.
+
+The node that ran the transaction is gone, so no client learns of the kill. A node that comes back
+does not resume its old transactions. A node that was only paused or cut off for longer than the lease
+finds its transactions rolled back: their next write fails with `CADB0502`.
 
 ## Who sees what
 
