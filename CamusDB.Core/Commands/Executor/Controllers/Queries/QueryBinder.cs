@@ -531,7 +531,11 @@ internal sealed class QueryBinder
                     }
                     else
                     {
-                        functionColumns.Add(new DerivedColumnSchema(call.ColumnNames[0], function.OutputType) { ElementType = function.OutputElementType });
+                        // The argument types pick the variant, and so the column type: generate_series is
+                        // an int64 series, or a datetime series when an argument is a datetime, a date or
+                        // an interval. The leaf scan finds the variant again from this column type.
+                        TableFunction variant = TableFunctionEvaluation.ForStaticArgumentTypes(function, call);
+                        functionColumns.Add(new DerivedColumnSchema(call.ColumnNames[0], variant.OutputType) { ElementType = variant.OutputElementType });
                     }
 
                     derivedSources.Add(new BoundDerivedTableSource(
