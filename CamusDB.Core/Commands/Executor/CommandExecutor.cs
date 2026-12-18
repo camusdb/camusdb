@@ -701,7 +701,7 @@ public sealed class CommandExecutor : IAsyncDisposable
         coordinatorJobSweeper.Start();
         databaseCreator = new(logger);
         indexUsage = new Diagnostics.IndexUsageRegistry(options);
-        tableOpener = new(catalogs, logger, indexUsage);
+        tableOpener = new(catalogs, logger, indexUsage, statisticsManager);
         tableCreator = new(catalogs, logger, options);
         tableIndexAlterer = new(catalogs, logger);
         tableConstraintAlterer = new(logger);

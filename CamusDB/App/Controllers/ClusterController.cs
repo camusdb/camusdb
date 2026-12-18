@@ -307,6 +307,11 @@ public sealed class ClusterController : CommandsController
     /// then the removal commits. The node keeps serving afterwards so the caller can read the
     /// committed verdict; stopping the process is the caller's next step. Only one node may drain
     /// at a time, and consensus refuses a removal that would leave the cluster without a voter.
+    ///
+    /// <para>A standalone node is refused here, before consensus is asked. Its Raft roster holds two
+    /// phantom witnesses that Kahuna adds so a lone node can elect itself, and consensus counts them
+    /// as voters, so it would commit the removal. The witnesses discard every entry, so after that
+    /// commit nothing can be written, and a restart keeps the node out of the roster.</para>
     /// </summary>
     [HttpPost]
     [Route("/v1/cluster/leave")]
@@ -316,6 +321,12 @@ public sealed class ClusterController : CommandsController
         try
         {
             principal = await EnsureClusterAdminAllowedAsync().ConfigureAwait(false);
+
+            if (!kahuna.IsClusterMode)
+            {
+                AuditCluster($"leave:{LeaveClusterOutcome.RefusedInsufficientVoters}", principal, "standalone", failure: true);
+                return StandaloneLeaveRefusal();
+            }
 
             LeaveClusterResult result = await ClusterLeave.ExecuteAsync(kahuna.Raft, HttpContext.RequestAborted)
                 .ConfigureAwait(false);
@@ -1033,6 +1044,40 @@ public sealed class ClusterController : CommandsController
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// The answer to a leave request on a standalone node. It uses the outcome and status of the
+    /// last-voter refusal (409, not retryable), because a standalone node is the only voter of its
+    /// database: a caller that branches on either already treats this as permanent. The membership
+    /// version is read only to report it, so a failed read reports 0 and still refuses.
+    /// </summary>
+    private JsonResult StandaloneLeaveRefusal()
+    {
+        long membershipVersion;
+        try
+        {
+            membershipVersion = kahuna.Raft.GetMembership().MembershipVersion;
+        }
+        catch (Exception)
+        {
+            membershipVersion = 0;
+        }
+
+        return new JsonResult(new ClusterLeaveResponse
+        {
+            Left = false,
+            Drained = false,
+            Outcome = nameof(LeaveClusterOutcome.RefusedInsufficientVoters),
+            MembershipVersion = membershipVersion,
+            Retryable = false,
+            Reason = "Refused: this node runs in standalone mode and is the only voter of its data. " +
+                     "Removing it would stop every write on this node, also after a restart. Nothing changed. " +
+                     "To retire the node, stop the process instead.",
+        })
+        {
+            StatusCode = StatusCodes.Status409Conflict,
+        };
     }
 
     private static JsonResult Failure(CamusDBException e) => new(new ClusterLeaveResponse
