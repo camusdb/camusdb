@@ -1192,9 +1192,11 @@ public sealed class TestPlanCostBasedJoinOrder : BaseTest
         // When the left input to a hash/NLJ join is an IndexRangeScanNode with BoundSource,
         // TryResolveLeftTable must return its table so the unique-key check on the left join
         // key fires.  Here o.id is a unique PK (left join key) and log_entries.order_id is
-        // non-unique (right join key): EstimateJoinCardinality returns rightRows (5000).
+        // non-unique (right join key): each log entry matches one order at most, and the status
+        // filter keeps 200 of the 1,000 orders, so EstimateJoinCardinality returns
+        // rightRows × 200 / 1,000 = 1,000.
         // Without the IndexRangeScanNode arm in TryResolveLeftTable, leftTable is null →
-        // unique check skipped → fallback product or NDV-only path, both ≠ 5000.
+        // unique check skipped → the fallback product 200 × 5,000 × 0.1 = 100,000.
         try
         {
             (DatabaseDescriptor database, BoundSelectQuery bound, QueryTicket ticket, CommandExecutor executor)
@@ -1211,14 +1213,17 @@ public sealed class TestPlanCostBasedJoinOrder : BaseTest
 
             CostEstimator.AnnotatePlan(plan.Root, database, table: null, executor.Statistics, planning, parameters: null);
 
-            // The left key (o.id) is unique → unique-left-key formula → join cardinality = rightRows.
+            // The left key (o.id) is unique → unique-left-key formula → join cardinality =
+            // rightRows × the share of the orders that the left leaf keeps.
             long joinCard = plan.Root.EstimatedCardinality ?? 0L;
             const long rightRows = 5_000L;
+            const long keptOrders = 200L;
+            const long orders = 1_000L;
 
-            Assert.AreEqual(rightRows, joinCard,
+            Assert.AreEqual(rightRows * keptOrders / orders, joinCard,
                 "When the left join key is a unique PK and the left leaf is an IndexRangeScanNode, " +
                 "TryResolveLeftTable must return ordersTable so the unique-left-key formula fires " +
-                "and join cardinality = rightRows.");
+                "and join cardinality = rightRows × the kept share of the orders.");
         }
         finally
         {

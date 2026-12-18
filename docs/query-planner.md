@@ -1236,6 +1236,12 @@ value counts the rows at or below the end of its run.
 |A ⋈ B| ≈ |A| · |B| / max(NDV_A.key, NDV_B.key)
 ```
 
+`|A|` and `|B|` are the rows that each side gives to the join. A hash, merge or nested-loop join reads
+its right table with the filter pushed to that side, so the right count is the rows that pass the
+filter (`CostEstimator.FilteredRightRows`): the rows of the index leaf when the right side has one,
+else the table rows times the selectivity of the filter. The join-order search counts a leaf the same
+way, so `estimated_rows` and `join-order-est-rows` agree on the right side.
+
 The estimator refines this formula in four ways.
 
 - **NULL keys do not match**: `ANALYZE` counts the share of each column's rows that are NULL
@@ -1248,7 +1254,10 @@ The estimator refines this formula in four ways.
 - **FK-aware uniqueness**: if the join key *contains all columns* of a unique index
   on one side (`IsJoinKeyUnique`, set-containment), that side is unique. A prefix match does not count:
   a join on `tenant_id` alone of a `UNIQUE(tenant_id, email)` is *not* unique. For a unique side, that side contributes ≤1 match per row, and the result is the
-  other side's keyed row count. Multi-column join keys use `KeyNdv`; single-column keys use `ColumnNdv`.
+  other side's keyed row count, times the share of the unique side's table that reaches the join
+  (`CardinalityEstimator.KeptShare`). A row finds its one match only when the filter of the unique
+  side kept that match: 4,000 items joined with the 100 of 400 players that pass a filter give
+  1,000 rows. Multi-column join keys use `KeyNdv`; single-column keys use `ColumnNdv`.
 - **Skew-aware keys** (`JoinKeyDistribution`): a single-column key that is unique on neither side and has
   a histogram on both is estimated from the two value distributions, `|A| · |B| · Σ_v f_A(v) · f_B(v)`.
   The textbook formula assumes that all values are equally common. When both sides concentrate on

@@ -551,8 +551,8 @@
       "resultHash": "e5af12e3902de903",
       "work": 12100,
       "statementRowsRead": 6100,
-      "qErrorMedian": 4.5,
-      "qErrorMax": 8,
+      "qErrorMedian": 1.02,
+      "qErrorMax": 1.04,
       "joinOrder": "heuristic",
       "joinStepsCosted": 0,
       "plan": [
@@ -1947,17 +1947,16 @@
       ],
       "rows": 1,
       "resultHash": "1b557337acc0ea38",
-      "work": 4000,
-      "statementRowsRead": 2000,
-      "qErrorMedian": 1.48,
-      "qErrorMax": 5.08,
+      "work": 394,
+      "statementRowsRead": 0,
+      "qErrorMedian": 1,
+      "qErrorMax": 1,
       "joinOrder": null,
       "joinStepsCosted": 0,
       "plan": [
         "project",
         "aggregate(aggs=[count(*)])",
-        "filter(tier IS NULL)",
-        "table-scan(table=customers)"
+        "index-range-scan(index=customers_tier_idx, from>=NULL, to<=NULL, index-only=true)"
       ]
     },
     {

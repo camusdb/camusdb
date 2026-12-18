@@ -658,15 +658,17 @@ internal static class CardinalityEstimator
     ///   |A ⋈ B| ≈ |A| × |B| / max(NDV_A.key, NDV_B.key)
     ///
     /// FK-aware: when the join key is unique on one side that side contributes ≤1 match per row
-    /// on the other side → cardinality ≈ the other side's row count.  Uniqueness is detected
+    /// on the other side → cardinality ≈ the other side's row count, times the share of the unique
+    /// side's table that reaches the join (<see cref="KeptShare"/>): the one match of a row exists
+    /// only when a filter of the unique side kept it. Uniqueness is detected
     /// from the table's index descriptors (<see cref="IndexType.Unique"/>; covers both PK and UNIQUE).
     /// A single-column key with a histogram on both sides, unique on neither, uses the value
     /// distributions (<see cref="JoinKeyDistribution"/>), so two columns skewed on the same values
     /// multiply as they do in the data. Falls back to |A| × |B| × <see cref="FallbackSelectivity"/>
     /// when no stats are available.
     /// </summary>
-    /// <param name="leftRows">Estimated row count of the left (probe) input.</param>
-    /// <param name="rightRows">Estimated row count of the right (build/inner) input.</param>
+    /// <param name="leftRows">Estimated row count of the left (probe) input, after its filters.</param>
+    /// <param name="rightRows">Estimated row count of the right (build/inner) input, after its filter.</param>
     /// <param name="rightKeyColumns">Unqualified join-key column names on the right side.</param>
     /// <param name="rightTable">Right table descriptor (may be null for derived sources).</param>
     /// <param name="leftKeyColumns">Unqualified join-key column names on the left side.</param>
@@ -703,27 +705,31 @@ internal static class CardinalityEstimator
             trace.RightKeyed = rightKeyed;
         }
 
-        // FK-aware: unique key on the right → at most 1 right match per keyed left row.
+        // FK-aware: unique key on the right → at most 1 right match per keyed left row, and the
+        // match is in the join only when the filter of the right side kept it.
         if (rightTable is not null && rightKeyColumns.Count > 0
             && IsJoinKeyUnique(rightTable, rightKeyColumns))
         {
-            long rows = Math.Max(1, (long)(leftRows * leftKeyed));
+            double kept = KeptShare(rightRows, rightTable, database, stats);
+            long rows = Math.Max(1, (long)(leftRows * leftKeyed * kept));
             if (trace is not null)
             {
-                trace.Factors.Add(new EstimateFactor { Rule = EstimateRule.JoinUniqueRight, Stage = EstimateStage.Join, Selectivity = leftKeyed, Raw = 1.0, Keyed = leftKeyed });
+                trace.Factors.Add(new EstimateFactor { Rule = EstimateRule.JoinUniqueRight, Stage = EstimateStage.Join, Selectivity = leftKeyed * kept, Raw = kept, Keyed = leftKeyed });
                 trace.Complete(EstimateFormula.JoinUniqueRight, leftRows, rows);
             }
             return rows;
         }
 
-        // FK-aware: unique key on the left → at most 1 left match per keyed right row.
+        // FK-aware: unique key on the left → at most 1 left match per keyed right row, and the
+        // match is in the join only when the filters of the left side kept it.
         if (!leftIsJoinResult && leftTable is not null && leftKeyColumns.Count > 0
             && IsJoinKeyUnique(leftTable, leftKeyColumns))
         {
-            long rows = Math.Max(1, (long)(rightRows * rightKeyed));
+            double kept = KeptShare(leftRows, leftTable, database, stats);
+            long rows = Math.Max(1, (long)(rightRows * rightKeyed * kept));
             if (trace is not null)
             {
-                trace.Factors.Add(new EstimateFactor { Rule = EstimateRule.JoinUniqueLeft, Stage = EstimateStage.Join, Selectivity = rightKeyed, Raw = 1.0, Keyed = rightKeyed });
+                trace.Factors.Add(new EstimateFactor { Rule = EstimateRule.JoinUniqueLeft, Stage = EstimateStage.Join, Selectivity = rightKeyed * kept, Raw = kept, Keyed = rightKeyed });
                 trace.Complete(EstimateFormula.JoinUniqueLeft, leftRows, rows);
             }
             return rows;
@@ -800,6 +806,22 @@ internal static class CardinalityEstimator
             trace.Complete(EstimateFormula.JoinProduct, leftRows, fallbackRows);
         }
         return fallbackRows;
+    }
+
+    /// <summary>
+    /// The share of the rows of <paramref name="table"/> that a join input of <paramref name="rows"/>
+    /// rows holds, when the input reads that one table: its filters, its index bounds and a LIMIT
+    /// keep this share. A row of the other join input finds its one match in a unique key of the
+    /// table with this probability, which is the estimate
+    /// <c>otherRows × rows / tableRows</c> the join-order search gives a unique side. 1 when the
+    /// table has no row count, so the estimate is then the one made without the share.
+    /// </summary>
+    private static double KeptShare(long rows, TableDescriptor table, DatabaseDescriptor database, StatisticsManager? stats)
+    {
+        if (stats?.GetRowCountEstimate(database, table) is not { } tableRows || tableRows <= 0 || rows >= tableRows)
+            return 1.0;
+
+        return (double)Math.Max(0L, rows) / tableRows;
     }
 
     /// <summary>

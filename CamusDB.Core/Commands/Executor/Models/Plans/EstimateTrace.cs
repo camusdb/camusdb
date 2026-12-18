@@ -193,10 +193,10 @@ public enum EstimateRule
     /// <summary>A join step that adds a table with no conjunct to the tables before it: a cross product.</summary>
     JoinCross,
 
-    /// <summary>The plan annotation of a join whose right key is unique: the keyed left rows.</summary>
+    /// <summary>The plan annotation of a join whose right key is unique: the keyed left rows, times the share of the right table that reaches the join.</summary>
     JoinUniqueRight,
 
-    /// <summary>The plan annotation of a join whose left key is unique: the keyed right rows.</summary>
+    /// <summary>The plan annotation of a join whose left key is unique: the keyed right rows, times the share of the left table that reaches the join.</summary>
     JoinUniqueLeft,
 
     /// <summary>A grouped aggregate: the fixed group-by selectivity.</summary>
@@ -268,10 +268,16 @@ public enum EstimateFormula
     /// <summary>A join of the join-order search: the product of the leaf rows, the group selectivities and the class factors of its table subset.</summary>
     JoinSearch,
 
-    /// <summary>A join annotation with a unique right key: <c>max(1, trunc(left × leftKeyed))</c>.</summary>
+    /// <summary>
+    /// A join annotation with a unique right key: <c>max(1, trunc(left × leftKeyed × kept))</c>, where
+    /// <c>kept</c> is the share of the right table that reaches the join, the factor's raw value.
+    /// </summary>
     JoinUniqueRight,
 
-    /// <summary>A join annotation with a unique left key: <c>max(1, trunc(right × rightKeyed))</c>.</summary>
+    /// <summary>
+    /// A join annotation with a unique left key: <c>max(1, trunc(right × rightKeyed × kept))</c>, where
+    /// <c>kept</c> is the share of the left table that reaches the join, the factor's raw value.
+    /// </summary>
     JoinUniqueLeft,
 
     /// <summary>A join annotation: <c>max(1, trunc(left × leftKeyed × right × rightKeyed × selectivity))</c>.</summary>
@@ -417,7 +423,7 @@ public sealed class EstimateTrace
     /// <summary>The input rows of the formula: the table rows of a leaf, the input rows of a filter or a node constant, the left rows of an annotated join.</summary>
     public double BaseRows { get; set; }
 
-    /// <summary>The right input rows of an annotated join.</summary>
+    /// <summary>The right input rows of an annotated join, after the filter of that side.</summary>
     public double RightRows { get; set; }
 
     /// <summary>The non-null share of the left key of an annotated join; 1 when unknown.</summary>

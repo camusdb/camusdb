@@ -73,7 +73,9 @@ wrong, [`SHOW STATISTICS FOR <table>`](show-statistics.md) shows the inputs that
 whether they were collected at all. `estimated_cost` also
 includes a network term (`NetworkFactor`) for range-sharded deployments; it is 0 on a single node.
 Hash, merge and nested-loop join estimates use the distinct-value counts and unique keys of the
-join-key tables; an index-nested-loop join estimates one row for each outer row. For a join over a
+join-key tables, and count the rows of each side that pass its filter (`build-filter=`,
+`probe-filter=`, `right-filter=` and the filter of the left scan); an index-nested-loop join
+estimates one row for each outer row. For a join over a
 join, the alias qualifier of the left key names its table, and the key's distinct count in that table
 is used. A key that is unique in its table is not taken as unique there. An earlier join can
 repeat it. These estimates come from the plan annotation. The join-order search uses separate
