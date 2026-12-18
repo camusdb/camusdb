@@ -17,8 +17,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 /// <see cref="DateTimeScalarFunctions"/>, next to <c>EXTRACT</c> from a datetime.
 /// </summary>
 /// <remarks>
-/// <para><b>Arguments.</b> A date, a datetime, or a string with an explicit offset is a point in time,
-/// as in the other date functions. A date is midnight UTC. An interval argument must be an interval
+/// <para><b>Arguments.</b> A date, a datetime, or datetime text is a point in time, as in the other
+/// date functions. Datetime text takes the forms of a cast, and text with no zone is UTC. A date is
+/// midnight UTC. An interval argument must be an interval
 /// value: write <c>INTERVAL '1 day'</c> or <c>CAST('1 day' AS interval)</c>. A NULL argument gives
 /// NULL.</para>
 /// <para><b><c>age</c> is volatile.</b> With one argument it reads the current date of the statement,

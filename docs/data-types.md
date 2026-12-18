@@ -522,7 +522,8 @@ can group its digits with underscores, `200_000`; see
 #### Datetime text
 
 A `datetime` string has a date, an optional time and an optional zone. `INSERT`, `UPDATE`, `CAST`, the
-typed literals, column defaults and comparisons accept the same forms.
+typed literals, column defaults, comparisons and a string argument of a
+[temporal function](#temporal-functions) accept the same forms.
 
 | Part | Forms |
 |------|-------|
@@ -544,10 +545,6 @@ SELECT TIMESTAMP '2026-03-15T12:00:00Z',
 
 A `date` string takes only the `yyyy-MM-dd` form. PostgreSQL drops the time from text such as
 `DATE '2026-03-15 12:00:00'`. CamusDB raises `InvalidInput`.
-
-The date functions, such as `DATE_TRUNC` and `DATE_ADD`, have a stricter rule for a string argument: the
-text must be a bare date, or have a `T`, seconds, and `Z` or an offset with minutes. To use another form,
-write a typed literal: `DATE_TRUNC('day', TIMESTAMP '2026-03-15 12:00')`.
 
 #### Comparing dates, datetimes and strings
 
@@ -1005,6 +1002,18 @@ JSON wire representation is unchanged (ISO-8601 string via the `isoValue` field)
 type is `date` or `datetime`, function results work with typed columns. For example, you can compare
 them with a typed column, insert them with no `CAST`, and use them in an indexed comparison.
 
+A `temporal` argument is a `date`, a `datetime`, or a string in one of the
+[datetime text](#datetime-text) forms, the same forms that `CAST` accepts. A string with no zone is UTC,
+and a bare date is midnight UTC. A string that does not parse raises `InvalidInput`. The message names
+the field that is out of range, or lists the accepted forms. These calls give the same value:
+
+```sql
+SELECT DATE_TRUNC('day', '2026-11-29 03:30:00Z'),
+       DATE_TRUNC('day', '2026-11-29T03:30:00Z'),
+       DATE_TRUNC('day', '2026-11-29 03:30'),
+       DATE_TRUNC('day', TIMESTAMP '2026-11-29 03:30:00Z');
+```
+
 | Function | Return type | Notes |
 |----------|-------------|-------|
 | `NOW()` / `CURRENT_TIMESTAMP` / `LOCALTIMESTAMP` / `TRANSACTION_TIMESTAMP()` | `datetime` | Start of the transaction, UTC. See [Current time](#current-time) |
@@ -1435,6 +1444,9 @@ SELECT TO_CHAR(created, 'YYYY-MM-DD HH24:MI TZ OF', 'America/New_York') FROM eve
 - A `date` argument is midnight UTC of that day, as in the other date functions. For example,
   `DATE_PART('day', DATE '2026-03-15', 'America/Bogota')` is `14`: midnight UTC is 19:00 of March 14
   in Bogota.
+- The zone argument does not change how a string argument is read. A string with no zone is UTC, so
+  `DATE_PART('hour', '2026-03-15 20:10', 'Asia/Kolkata')` is `1`: 20:10 UTC is 01:40 of March 16 in
+  India. To give a local time, write its offset in the text: `'2026-03-15 20:10+05:30'`.
 - PostgreSQL 16 has the zone argument for `date_trunc` only. The zone argument of `date_part` and
   `to_char` is a CamusDB extension.
 

@@ -7,7 +7,6 @@
  */
 
 using System.Globalization;
-using System.Text.RegularExpressions;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 
@@ -21,8 +20,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 /// build a date from its parts are in <see cref="DateConstructorScalarFunctions"/>.
 /// </summary>
 /// <remarks>
-/// <para>Every unit is computed on the UTC value. A string argument must carry an explicit offset,
-/// so a part never depends on the server time zone. <c>date_trunc</c> and <c>date_part</c> take an
+/// <para>Every unit is computed on the UTC value. A string argument takes the same text forms as a
+/// cast to datetime (<see cref="TemporalTextFields"/>), and text with no zone is UTC, so a part never
+/// depends on the server time zone. <c>date_trunc</c> and <c>date_part</c> take an
 /// optional IANA zone name as a third argument, and then compute the unit on the wall clock of that
 /// zone (<see cref="TimeZoneRules"/>). The result of <c>date_trunc</c> is still a UTC instant.</para>
 /// <para>A part is always <c>Integer64</c>, because return-type inference sees the argument types and
@@ -36,24 +36,6 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 /// </remarks>
 internal static class DateTimeScalarFunctions
 {
-    private const string DateOnlyFormat = "yyyy-MM-dd";
-
-    private static readonly string[] IsoUtcDateTimeFormats =
-    [
-        "yyyy-MM-dd'T'HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF",
-    ];
-
-    private static readonly string[] IsoDateTimeOffsetFormats =
-    [
-        "yyyy-MM-dd'T'HH:mm:sszzz",
-        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz",
-    ];
-
-    private static readonly Regex LocalDateTimeWithoutOffsetPattern = new(
-        @"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     public static void Register(ScalarFunctionRegistry registry)
     {
         // date_add always infers DateTime: the Date-vs-DateTime promotion rule (Date+subday→DateTime,
@@ -796,51 +778,22 @@ internal static class DateTimeScalarFunctions
         return new DateTimeOffset(year, 1, 1, 0, 0, 0, TimeSpan.Zero);
     }
 
+    /// <summary>
+    /// Reads a string argument with the parse that <c>CAST</c>, typed literals, assignment and
+    /// comparison use (<see cref="CastScalarFunctions.TryParseTemporalText"/>), so text that is a valid
+    /// datetime in one part of a statement is valid in a date function too. Text with no zone is UTC,
+    /// as in a cast, and a bare date is midnight UTC. The error names the field that is out of range,
+    /// or the accepted forms.
+    /// </summary>
     private static DateTimeOffset ParseDateTimeValue(string calledName, string value)
     {
-        if (DateTime.TryParseExact(
-                value,
-                DateOnlyFormat,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.None,
-                out DateTime dateOnly))
-        {
-            return new DateTimeOffset(DateTime.SpecifyKind(dateOnly, DateTimeKind.Utc));
-        }
+        if (CastScalarFunctions.TryParseTemporalText(value, ColumnType.DateTime, out ColumnValue parsed))
+            return new DateTimeOffset(parsed.LongValue, TimeSpan.Zero);
 
-        if (LocalDateTimeWithoutOffsetPattern.IsMatch(value))
-        {
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput,
-                $"Function '{calledName}' expects a UTC date/time string with an explicit offset but received '{value}'");
-        }
-
-        // Hour 24 is refused on every runtime: from .NET 11 the parse reads it as midnight of the next
-        // day (see CastScalarFunctions.HasHour24).
-        if (DateTimeOffset.TryParseExact(
-                value,
-                IsoDateTimeOffsetFormats,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.RoundtripKind,
-                out DateTimeOffset parsedWithOffset)
-            && !CastScalarFunctions.HasHour24(value))
-        {
-            return parsedWithOffset.ToUniversalTime();
-        }
-
-        if (value.EndsWith("Z", StringComparison.OrdinalIgnoreCase)
-            && DateTimeOffset.TryParseExact(
-                value[..^1],
-                IsoUtcDateTimeFormats,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                out DateTimeOffset parsedUtc)
-            && !CastScalarFunctions.HasHour24(value))
-        {
-            return parsedUtc.ToUniversalTime();
-        }
-
-        throw InvalidDate(calledName, value);
+        throw new CamusDBException(
+            CamusDBErrorCodes.InvalidInput,
+            $"Function '{calledName}' could not parse date/time value '{value}' — " +
+            CastScalarFunctions.TemporalParseFailure(value, ColumnType.DateTime));
     }
 
     private static DateTimeUnit ParseUnit(string calledName, string unit)
@@ -868,11 +821,6 @@ internal static class DateTimeScalarFunctions
             _ => throw InvalidUnit(calledName, unit),
         };
     }
-
-    private static CamusDBException InvalidDate(string calledName, string value)
-        => new(
-            CamusDBErrorCodes.InvalidInput,
-            $"Function '{calledName}' could not parse date/time value '{value}'");
 
     private static CamusDBException InvalidUnit(string calledName, string unit)
         => new(
