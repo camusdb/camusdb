@@ -807,10 +807,11 @@ public sealed class ExecuteSQLController : CommandsController
 
             // Clients route no-rows statements to whichever endpoint they use for non-SELECT SQL,
             // so a database-scoped statement can arrive here as easily as at /execute-sql-ddl. It
-            // returns no descriptor, so it must bypass both the transaction and the commit below. A GRANT on
-            // a function, sent in an open transaction, takes the path of that transaction.
+            // returns no descriptor, so it must bypass both the transaction and the commit below. Sent in an
+            // open transaction, it takes the path of that transaction: the engine runs a GRANT on a function
+            // there and refuses the others, which commit at once and which a ROLLBACK could not undo.
             if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
-                && !(request.TxnIdPT > 0 && StatementScope.JoinsOpenTransaction(executor.ParseSql(resolved.Sql))))
+                && !(request.TxnIdPT > 0 && StatementScope.TakesOpenTransaction(resolved.RootType)))
             {
                 ExecuteSQLTicket dbScopedTicket = new(
                     txnState: null!,
@@ -972,10 +973,11 @@ public sealed class ExecuteSQLController : CommandsController
 
                 // Database-scoped statements need neither a context database nor a transaction:
                 // CommandExecutor handles them before databaseOpener.Open and returns no descriptor,
-                // so starting a transaction here would hand a null descriptor to the commit below. A GRANT on
-                // a function resumes a transaction that is open, and starts none.
+                // so starting a transaction here would hand a null descriptor to the commit below. Sent in an
+                // open transaction, one resumes it and starts none: the engine runs a GRANT on a function there
+                // and refuses the others, which commit at once and which a ROLLBACK could not undo.
                 if (!StatementScope.IsDatabaseScopedMutation(ast.nodeType)
-                    || (request.TxnIdPT > 0 && StatementScope.JoinsOpenTransaction(ast)))
+                    || (request.TxnIdPT > 0 && StatementScope.TakesOpenTransaction(ast.nodeType)))
                 {
                     (CamusIsolationLevel? reqLevel3, CamusTransactionMode? reqMode3, KeyValueTransactionLocking? reqLocking3, TransactionPriority? reqPriority3) = ParseRequestLevelMode(request);
                     (newTransaction, txnState, statement) = await BeginOrResumeAsync(

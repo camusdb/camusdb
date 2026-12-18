@@ -153,6 +153,14 @@ internal sealed class ServerLevelStatementDispatcher
     /// </summary>
     internal async Task<ServerLevelOutcome> TryExecuteAsync(ExecuteSQLTicket ticket, NodeAst ast)
     {
+        // A statement here commits at once in transactions of its own, so a ROLLBACK of the client's open
+        // transaction could not undo it. Sent in such a transaction, it is refused, and the caller marks the
+        // transaction rollback-only, as for any failed statement. A GRANT on a function joins the transaction, and a
+        // cancel, a kill or a flush runs beside it. The transports send every other one in with the transaction
+        // (StatementScope.TakesOpenTransaction), so this check is the one place of the rule.
+        if (ticket.TxnState is { IsSessionOwned: true } && IsServerLevel(ast.nodeType))
+            StatementScope.RefuseInOpenTransaction(ast);
+
         switch (ast.nodeType)
         {
             case NodeType.CreateDatabase:

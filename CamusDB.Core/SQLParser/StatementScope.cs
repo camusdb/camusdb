@@ -27,7 +27,8 @@ public static class StatementScope
     /// <c>DatabaseDescriptor</c>.
     ///
     /// <para>A transport must not begin a transaction for these, and must not pass the returned
-    /// (default, descriptor-less) result to a commit.</para>
+    /// (default, descriptor-less) result to a commit. A request that sends one with an open transaction
+    /// is the exception: see <see cref="TakesOpenTransaction"/>.</para>
     /// </summary>
     public static bool IsDatabaseScopedMutation(NodeType nodeType) => nodeType is
         NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists or
@@ -69,6 +70,74 @@ public static class StatementScope
     /// </summary>
     public static bool JoinsOpenTransaction(NodeAst ast) =>
         ast.nodeType is NodeType.Grant or NodeType.Revoke && ast.yytext is "extension" or "function" or "procedure";
+
+    /// <summary>
+    /// True for the statements of <see cref="IsDatabaseScopedMutation"/> that run beside an open transaction of the
+    /// client: <c>FLUSH PRIVILEGES</c>, <c>FLUSH SESSIONS</c>, <c>CANCEL QUERY</c> and <c>KILL TRANSACTION</c>. They
+    /// act on caches, sessions and running work, and change no data that a <c>ROLLBACK</c> could restore. A client
+    /// can need to cancel a statement or end a transaction while its own transaction is open.
+    /// </summary>
+    public static bool RunsBesideOpenTransaction(NodeType nodeType) => nodeType is
+        NodeType.FlushPrivileges or NodeType.FlushSessions or NodeType.CancelQuery or NodeType.KillTransaction;
+
+    /// <summary>
+    /// True when a transport sends a statement of <see cref="IsDatabaseScopedMutation"/> into the client's open
+    /// transaction: every one except <see cref="RunsBesideOpenTransaction"/>. The engine then runs it in that
+    /// transaction (<see cref="JoinsOpenTransaction"/>) or refuses it (<see cref="RefuseInOpenTransaction"/>), so the
+    /// transports carry no copy of that rule.
+    /// </summary>
+    public static bool TakesOpenTransaction(NodeType nodeType) =>
+        IsDatabaseScopedMutation(nodeType) && !RunsBesideOpenTransaction(nodeType);
+
+    /// <summary>
+    /// Refuses a statement of <see cref="IsDatabaseScopedMutation"/> that runs in an explicit transaction of the
+    /// client, with <see cref="CamusDBErrorCodes.StatementNotAllowedInTransaction"/>. A <c>GRANT</c> or <c>REVOKE</c>
+    /// that joins the transaction (<see cref="JoinsOpenTransaction"/>) and a statement that runs beside it
+    /// (<see cref="RunsBesideOpenTransaction"/>) pass.
+    ///
+    /// <para>Every other one commits at once in transactions of its own, so a later <c>ROLLBACK</c> of the client's
+    /// transaction cannot undo it. Without this check, <c>BEGIN; DROP DATABASE x; ROLLBACK</c> dropped <c>x</c> and
+    /// reported success. PostgreSQL refuses <c>CREATE DATABASE</c> and <c>DROP DATABASE</c> in a transaction block in
+    /// the same way. A server-level statement added later is refused by default.</para>
+    ///
+    /// <para>The refusal is a failed statement: it aborts the transaction, and the transports roll the transaction
+    /// back, as for any other failed statement. The client's <c>ROLLBACK</c> then succeeds.</para>
+    /// </summary>
+    public static void RefuseInOpenTransaction(NodeAst ast)
+    {
+        if (JoinsOpenTransaction(ast) || RunsBesideOpenTransaction(ast.nodeType))
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.StatementNotAllowedInTransaction,
+            $"{ServerLevelCommandName(ast.nodeType)} cannot run inside an explicit transaction: it commits at once, and " +
+            "a later ROLLBACK cannot undo it. Commit or roll back first, then run it.");
+    }
+
+    /// <summary>
+    /// The command that the refusal of <see cref="RefuseInOpenTransaction"/> names, as the client wrote it. The
+    /// forms of one command share one name: <c>CREATE DATABASE … BRANCH FROM</c> is <c>CREATE DATABASE</c>.
+    /// </summary>
+    private static string ServerLevelCommandName(NodeType nodeType) => nodeType switch
+    {
+        NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists or NodeType.CreateDatabaseBranch or
+        NodeType.CreateDatabaseBranchIfNotExists or NodeType.CreateDatabaseRelink => "CREATE DATABASE",
+        NodeType.DropDatabase or NodeType.DropDatabaseIfExists => "DROP DATABASE",
+        NodeType.RenameDatabase => "RENAME DATABASE",
+        NodeType.DropDatabaseAlias => "ALTER DATABASE ... DROP ALIAS",
+        NodeType.CommentOnDatabase => "COMMENT ON DATABASE",
+        NodeType.CompleteEdition => "ALTER DATABASE ... COMPLETE EDITION",
+        NodeType.RollbackEdition => "ALTER DATABASE ... ROLLBACK EDITION",
+        NodeType.AlterEditionSet => "ALTER DATABASE ... ALTER EDITION",
+        NodeType.CreateUser or NodeType.CreateUserIfNotExists => "CREATE USER",
+        NodeType.AlterUser => "ALTER USER",
+        NodeType.DropUser or NodeType.DropUserIfExists => "DROP USER",
+        NodeType.Grant => "GRANT",
+        NodeType.Revoke => "REVOKE",
+        NodeType.SetClusterSetting => "SET CLUSTER SETTING",
+        NodeType.ResetClusterSetting => "RESET CLUSTER SETTING",
+        _ => nodeType.ToString(),
+    };
 
     /// <summary>
     /// True for schema DDL: statements that change what objects a database contains, run inside their

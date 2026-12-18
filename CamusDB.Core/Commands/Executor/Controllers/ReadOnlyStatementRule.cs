@@ -33,8 +33,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// <para>Other statements are checked where more is known. <c>CREATE TABLE … AS</c> is checked by its
 /// executor, which knows whether it loads rows. <c>nextval()</c> and <c>setval()</c> are checked by
 /// the sequence binder. Database-scoped statements (<c>CREATE DATABASE</c>, <c>CREATE USER</c>,
-/// <c>GRANT</c>, cluster settings) get no transaction on any transport, so no access mode applies to
-/// them.</para>
+/// <c>GRANT</c>, cluster settings) run in no transaction: in an explicit one they are refused
+/// (<see cref="StatementScope.RefuseInOpenTransaction"/>), so no access mode applies to them. A
+/// <c>GRANT</c> on a function joins the transaction, and the routine grant service checks its access
+/// mode.</para>
 /// </summary>
 internal static class ReadOnlyStatementRule
 {

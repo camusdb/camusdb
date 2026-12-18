@@ -276,20 +276,17 @@ internal sealed class TestAccountStatementTransports : BaseTest
     }
 
     /// <summary>
-    /// An account statement sent inside an explicit batched transaction. The bypass must be decided
-    /// before the transaction handle is consulted: the statement writes the shared auth keyspace
-    /// through its own machinery, so the caller's transaction is neither used nor spent, and the
-    /// caller can still commit it afterwards.
+    /// An account statement sent inside an explicit batched transaction is refused with <c>CADB0538</c>. It writes
+    /// the shared auth keyspace in a transaction of its own and commits at once, so a <c>ROLLBACK</c> of the
+    /// caller's transaction could not undo it. The refusal aborts the transaction as any failed statement does, the
+    /// caller's <c>ROLLBACK</c> succeeds, and the stream keeps serving: the same statement outside a transaction then
+    /// runs, with its bound password.
     /// </summary>
     [Test]
-    public async Task AnAccountStatementInsideAnExplicitBatchTransactionLeavesItUsable()
+    public async Task AnAccountStatementInsideAnExplicitBatchTransactionIsRefused()
     {
         string db = await CreateDatabaseAsync();
         string user = "u" + Guid.NewGuid().ToString("n")[..8];
-
-        await grpc.ExecuteDdl(
-            Request(db, "CREATE TABLE items (id oid PRIMARY KEY, name string(100))", null),
-            new TestServerCallContext());
 
         ChannelAsyncStreamReader<BatchExecuteRequest> reader = new();
         ObservingStreamWriter<BatchExecuteResponse> writer = new();
@@ -310,32 +307,29 @@ internal sealed class TestAccountStatementTransports : BaseTest
         reader.Push(new BatchExecuteRequest { RequestId = 2, Kind = BatchStatementKind.NonQuery, Request = account });
 
         BatchExecuteResponse accountReply = await writer.WaitFor(m => m.RequestId == 2 && IsTerminal(m));
-        Assert.AreNotEqual(
-            BatchExecuteResponse.PayloadOneofCase.Error, accountReply.PayloadCase,
-            $"CREATE USER in a transaction failed: {accountReply.Error?.Code} {accountReply.Error?.Message}");
-
-        // The caller's transaction was never touched, so it still carries its own work to a commit.
-        SqlRequest insert = Request(db, "INSERT INTO items (id, name) VALUES (gen_id(), 'a')", null);
-        insert.TxnHandle = handle;
-        reader.Push(new BatchExecuteRequest { RequestId = 3, Kind = BatchStatementKind.NonQuery, Request = insert });
-        await writer.WaitFor(m => m.RequestId == 3 && IsTerminal(m));
+        Assert.AreEqual(BatchExecuteResponse.PayloadOneofCase.Error, accountReply.PayloadCase, "CREATE USER ran in the transaction");
+        Assert.AreEqual(CamusDBErrorCodes.StatementNotAllowedInTransaction, accountReply.Error.Code, accountReply.Error.Message);
+        Assert.IsFalse(await UserExistsAsync(user), "the refused CREATE USER created the account");
 
         reader.Push(new BatchExecuteRequest
         {
-            RequestId = 4,
-            Kind = BatchStatementKind.Commit,
+            RequestId = 3,
+            Kind = BatchStatementKind.Rollback,
             Request = new SqlRequest { Database = db, TxnHandle = handle },
         });
-        BatchExecuteResponse commitReply = await writer.WaitFor(m => m.RequestId == 4 && IsTerminal(m));
+        BatchExecuteResponse rollbackReply = await writer.WaitFor(m => m.RequestId == 3 && IsTerminal(m));
+        Assert.AreEqual(BatchExecuteResponse.PayloadOneofCase.RollbackReply, rollbackReply.PayloadCase, rollbackReply.Error?.Message);
+
+        SqlRequest outside = Request(db, $"CREATE USER {user} IDENTIFIED WITH sha256_password BY @pw",
+            Password("outside-transaction-1"));
+        reader.Push(new BatchExecuteRequest { RequestId = 4, Kind = BatchStatementKind.NonQuery, Request = outside });
+        BatchExecuteResponse outsideReply = await writer.WaitFor(m => m.RequestId == 4 && IsTerminal(m));
+
         reader.Complete();
         await server;
 
-        Assert.AreEqual(
-            BatchExecuteResponse.PayloadOneofCase.CommitReply, commitReply.PayloadCase,
-            $"the transaction was not usable after the account statement: {commitReply.Error?.Message}");
-
-        Assert.IsTrue(await UserExistsAsync(user));
-        Assert.IsNotNull(await executor.LoginAsync(user, "in-transaction-1"));
+        Assert.AreNotEqual(BatchExecuteResponse.PayloadOneofCase.Error, outsideReply.PayloadCase, outsideReply.Error?.Message);
+        Assert.IsNotNull(await executor.LoginAsync(user, "outside-transaction-1"));
     }
 
     // ─── The shared routing list ──────────────────────────────────────────────

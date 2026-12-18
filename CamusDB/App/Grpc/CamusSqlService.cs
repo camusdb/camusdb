@@ -537,12 +537,13 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                 ParseLevelMode(request);
 
             // Mirrors the REST non-query path: a database-scoped statement returns no descriptor, so
-            // it must bypass both the transaction and the commit rather than be handed a null. A GRANT on a
-            // function, sent in an open transaction, takes the path of that transaction.
+            // it must bypass both the transaction and the commit rather than be handed a null. Sent in an open
+            // transaction, it takes the path of that transaction: the engine runs a GRANT on a function there and
+            // refuses the others, which commit at once and which a ROLLBACK could not undo.
             NodeAst root = executor.ParseSql(request.Sql ?? "");
 
             if (StatementScope.IsDatabaseScopedMutation(root.nodeType)
-                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(root)))
+                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(root.nodeType)))
             {
                 ExecuteSQLTicket dbScopedTicket = new(
                     txnState: null!,
@@ -669,9 +670,10 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             string sql = request.Sql ?? "";
             NodeAst ast = executor.ParseSql(sql);
 
-            // A GRANT on a function resumes a transaction that is open, and starts none.
+            // Sent in an open transaction, a database-scoped statement resumes it and starts none: the engine runs a
+            // GRANT on a function there and refuses the others, which commit at once and which a ROLLBACK could not undo.
             bool isDbManagement = StatementScope.IsDatabaseScopedMutation(ast.nodeType)
-                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(ast));
+                && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(ast.nodeType));
 
             KvTransaction? txnState = null;
             bool newTransaction = false;
@@ -1792,13 +1794,12 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         // keyspace, and returns no descriptor. It takes neither a transaction nor a commit, the
         // same rule the unary non-query path applies.
         //
-        // The check precedes the transaction handle deliberately. One of these sent inside an
-        // explicit transaction must bypass it too: the statement does not write through the
-        // caller's transaction, so consuming it here would spend a transaction the statement never
-        // used and leave the caller's own work in an inconsistent state. A GRANT on a function is the
-        // exception: it belongs to the caller's transaction.
+        // One of these sent inside an explicit transaction takes the path of that transaction below. The
+        // engine runs a GRANT on a function there, and refuses the others: they commit at once, so a later
+        // ROLLBACK could not undo them. The refusal rolls the transaction back as any failed statement does.
+        // A cancel, a kill or a flush runs beside the transaction, on this path.
         if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
-            && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.JoinsOpenTransaction(executor.ParseSql(resolved.Sql))))
+            && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(resolved.RootType)))
         {
             ExecuteSQLTicket dbScopedTicket = new(
                 txnState: null!, database: resolved.Database, sql: resolved.Sql,

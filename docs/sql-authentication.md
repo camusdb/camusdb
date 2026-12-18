@@ -495,8 +495,9 @@ The rules below complete the description.
   COMMIT;
   ```
 
-- A grant to a user is not a part of the transaction. It commits at once, as each other grant does. Section 5a
-  describes when it takes effect.
+- A grant to a user is not a part of the transaction. It commits at once. Section 5a describes when it takes
+  effect. A grant on a table or a database, and every user statement, is refused inside an explicit transaction
+  with `CADB0538` ([transactions-locking-and-isolation.md](transactions-locking-and-isolation.md) §9.8).
 - A new branch has the state for `PUBLIC` of its source. It has no grants to users, as for tables.
 - `PUBLIC` is not an account. `CREATE USER public` is refused, and so is a bootstrap superuser of that name.
   Only `EXECUTE` can be granted to `PUBLIC`.

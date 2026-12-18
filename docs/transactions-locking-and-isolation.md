@@ -891,8 +891,10 @@ rollback of its empty Kahuna transaction, so a write in it would be discarded wh
 that it committed. As a second guard, the commit of a read-only transaction that staged a write fails
 with `CADB0849` and rolls the transaction back.
 
-Database-scoped statements (`CREATE DATABASE`, `CREATE USER`, `GRANT`, `SET CLUSTER SETTING`) are not
-affected: every transport runs them with no transaction, so no access mode applies to them.
+Server-level statements (`CREATE DATABASE`, `CREATE USER`, `GRANT`, `SET CLUSTER SETTING`) never run in the
+client's transaction, so no access mode applies to them. Inside an explicit transaction, read-only or
+read-write, they are refused with `CADB0538` (§9.8). A `GRANT` or `REVOKE` on a function, a procedure or an
+extension runs in the transaction, and a read-only transaction refuses it.
 `CREATE TABLE … AS … WITH NO DATA` loads no rows and is DDL, so it is in the second group.
 
 `SET TRANSACTION` and the access mode:
@@ -1056,8 +1058,8 @@ What the transaction meets:
   cannot be confirmed on every live node, for example during a leader change. Retry `COMMIT` on the same
   transaction; it waits for the schema change and does not run the transaction again.
 
-Database-scoped statements (`CREATE DATABASE`, users, grants, `SET CLUSTER SETTING`) do not join the
-transaction, with the setting on or off.
+Server-level statements (`CREATE DATABASE`, users, grants, `SET CLUSTER SETTING`) do not join the
+transaction, with the setting on or off. Inside a transaction they are refused (§9.8).
 
 **Edition blocks.** A transaction whose first schema statement is `BEGIN EDITION` is an edition block (see
 [schema-editions.md](schema-editions.md)). It uses the mechanism of this section, with more rules: the
@@ -1073,6 +1075,39 @@ its commit, when the block committed first.
 
 The commit protocol, the recovery of a commit whose node fails, and the DDL lock are described in
 [distributed-schema-architecture.md](distributed-schema-architecture.md) §9.2.
+
+### 9.8 Server-level statements inside an explicit transaction
+
+Some statements change a whole database, the users, the grants or the cluster settings. They commit at
+once, in transactions of their own, before they return. A `ROLLBACK` of the client's transaction cannot
+undo them. So inside an explicit transaction they are refused with `CADB0538`
+(`StatementNotAllowedInTransaction`), with `transactional_ddl_enabled` on or off:
+
+- `CREATE DATABASE` (every form), `DROP DATABASE`, `RENAME DATABASE`, `ALTER DATABASE … DROP ALIAS` and
+  `COMMENT ON DATABASE`.
+- `ALTER DATABASE … COMPLETE EDITION`, `ALTER DATABASE … ROLLBACK EDITION` and
+  `ALTER DATABASE … ALTER EDITION … SET`.
+- `CREATE USER`, `ALTER USER` and `DROP USER`.
+- `GRANT` and `REVOKE`, except on a function, a procedure or an extension.
+- `SET CLUSTER SETTING` and `RESET CLUSTER SETTING`.
+
+PostgreSQL refuses `CREATE DATABASE` and `DROP DATABASE` in a transaction block in the same way. The
+refusal is a failed statement (§9.4): it aborts the transaction, and the client's `ROLLBACK` then
+succeeds. Run the statement before `BEGIN` or after `COMMIT`:
+
+```text
+BEGIN;
+DROP DATABASE scratch;   -- CADB0538: DROP DATABASE cannot run inside an explicit transaction
+ROLLBACK;                -- ok; scratch is still there
+```
+
+Other server-level statements are not refused:
+
+- A `GRANT` or `REVOKE` on a function, a procedure or an extension runs in the transaction. A change for
+  `PUBLIC` is part of the transaction, so `COMMIT` and `ROLLBACK` apply to it. A grant to a user commits at
+  once ([sql-authentication.md](sql-authentication.md) §4).
+- `FLUSH PRIVILEGES`, `FLUSH SESSIONS`, `CANCEL QUERY` and `KILL TRANSACTION` change no data that a
+  `ROLLBACK` could restore. They run at once, beside the transaction, and the transaction stays open.
 
 ---
 

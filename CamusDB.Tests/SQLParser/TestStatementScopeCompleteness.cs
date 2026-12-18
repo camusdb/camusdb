@@ -11,6 +11,7 @@ using System.Linq;
 
 using NUnit.Framework;
 
+using CamusDB.Core;
 using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Tests.SQLParser;
@@ -128,5 +129,44 @@ public sealed class TestStatementScopeCompleteness
 
         Assert.IsEmpty(overlapping, "Classified as both schema DDL and a database-scoped mutation: " +
             string.Join(", ", overlapping));
+    }
+
+    /// <summary>
+    /// A server-level statement sent with an open transaction is refused by default, also one added later. Its
+    /// refusal must name the command as the client wrote it, which needs an entry in the name list of
+    /// <see cref="StatementScope.RefuseInOpenTransaction"/>. Without one, the message starts with the name of the
+    /// node type.
+    /// </summary>
+    [Test]
+    public void EveryServerLevelStatementThatTakesTheTransaction_IsRefusedWithItsCommandName()
+    {
+        List<string> unnamed = [];
+
+        foreach (NodeType nodeType in Enum.GetValues<NodeType>())
+        {
+            if (!StatementScope.TakesOpenTransaction(nodeType))
+                continue;
+
+            CamusDBException refused = Assert.Throws<CamusDBException>(() =>
+                StatementScope.RefuseInOpenTransaction(new NodeAst(nodeType, null, null, null, null, null, null, null, null)))!;
+
+            Assert.AreEqual(CamusDBErrorCodes.StatementNotAllowedInTransaction, refused.Code, nodeType.ToString());
+
+            if (refused.Message.StartsWith(nodeType.ToString(), StringComparison.Ordinal))
+                unnamed.Add(nodeType.ToString());
+        }
+
+        Assert.IsEmpty(unnamed, "These server-level statements have no command name for their refusal: " + string.Join(", ", unnamed));
+    }
+
+    /// <summary>The statements that run beside an open transaction are a part of the server-level ones.</summary>
+    [Test]
+    public void TheStatementsThatRunBesideATransaction_AreServerLevel()
+    {
+        foreach (NodeType nodeType in Enum.GetValues<NodeType>())
+        {
+            if (StatementScope.RunsBesideOpenTransaction(nodeType))
+                Assert.IsTrue(StatementScope.IsDatabaseScopedMutation(nodeType), nodeType.ToString());
+        }
     }
 }
