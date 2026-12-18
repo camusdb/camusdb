@@ -452,18 +452,20 @@ public sealed class TestJoinSerializableLocks : SharedNodeBaseTest
 
     /// <summary>
     /// Runs <paramref name="reader"/> twice in one Serializable read-write transaction around a write that
-    /// would change its answer. With <paramref name="throughIndex"/> the anti join probes an index on
-    /// <c>target</c> for each register row, and the equality lock of each probe fences the write; without
-    /// it, the anti join scans the reference table once, and the row-range lock fences it.
+    /// would change its answer. With <paramref name="indexDefinition"/> the anti join probes that index,
+    /// which starts with <c>target</c>, for each register row, and the equality lock of each probe fences
+    /// the write; without it, the anti join scans the reference table once, and the row-range lock fences
+    /// it. An index with a second key column holds the new row as an entry that starts with the probed
+    /// value, so the lock of a probe must cover those entries.
     /// </summary>
-    private async Task AssertAntiJoinFencesInsert(string reader, bool throughIndex)
+    private async Task AssertAntiJoinFencesInsert(string reader, string? indexDefinition)
     {
         Fixture fixture = await Setup();
 
         string hint = "";
-        if (throughIndex)
+        if (indexDefinition is not null)
         {
-            await NonQuery(fixture, $"CREATE INDEX {TargetIndex} ON elle_rw_i64_ref (target)");
+            await NonQuery(fixture, string.Format(indexDefinition, TargetIndex));
             hint = $"@{{FORCE_INDEX={TargetIndex}}}";
         }
 
@@ -480,11 +482,21 @@ public sealed class TestJoinSerializableLocks : SharedNodeBaseTest
         await fixture.Database.Transactions.CommitAsync(txA);
     }
 
-    [TestCase(false, TestName = "NotExistsRead_Scan_ConcurrentInsertIsFenced")]
-    [TestCase(true, TestName = "NotExistsRead_IndexLookup_ConcurrentInsertIsFenced")]
-    public Task NotExistsRead_ConcurrentInsertIsFenced(bool throughIndex) => AssertAntiJoinFencesInsert(NotExistsRead, throughIndex);
+    private const string SingleColumnIndex = "CREATE INDEX {0} ON elle_rw_i64_ref (target)";
 
-    [TestCase(false, TestName = "NotInRead_Scan_ConcurrentInsertIsFenced")]
-    [TestCase(true, TestName = "NotInRead_IndexLookup_ConcurrentInsertIsFenced")]
-    public Task NotInRead_ConcurrentInsertIsFenced(bool throughIndex) => AssertAntiJoinFencesInsert(NotInRead, throughIndex);
+    private const string CompositeIndex = "CREATE INDEX {0} ON elle_rw_i64_ref (target, k)";
+
+    private const string UniqueCompositeIndex = "CREATE UNIQUE INDEX {0} ON elle_rw_i64_ref (target, k)";
+
+    [TestCase(null, TestName = "NotExistsRead_Scan_ConcurrentInsertIsFenced")]
+    [TestCase(SingleColumnIndex, TestName = "NotExistsRead_IndexLookup_ConcurrentInsertIsFenced")]
+    [TestCase(CompositeIndex, TestName = "NotExistsRead_CompositeIndexLookup_ConcurrentInsertIsFenced")]
+    [TestCase(UniqueCompositeIndex, TestName = "NotExistsRead_UniqueCompositeIndexLookup_ConcurrentInsertIsFenced")]
+    public Task NotExistsRead_ConcurrentInsertIsFenced(string? indexDefinition) => AssertAntiJoinFencesInsert(NotExistsRead, indexDefinition);
+
+    [TestCase(null, TestName = "NotInRead_Scan_ConcurrentInsertIsFenced")]
+    [TestCase(SingleColumnIndex, TestName = "NotInRead_IndexLookup_ConcurrentInsertIsFenced")]
+    [TestCase(CompositeIndex, TestName = "NotInRead_CompositeIndexLookup_ConcurrentInsertIsFenced")]
+    [TestCase(UniqueCompositeIndex, TestName = "NotInRead_UniqueCompositeIndexLookup_ConcurrentInsertIsFenced")]
+    public Task NotInRead_ConcurrentInsertIsFenced(string? indexDefinition) => AssertAntiJoinFencesInsert(NotInRead, indexDefinition);
 }

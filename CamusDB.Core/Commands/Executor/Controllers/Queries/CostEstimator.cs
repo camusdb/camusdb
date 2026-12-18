@@ -726,14 +726,15 @@ internal static class CostEstimator
     /// none does: with <c>r</c> rows for the key and a share <c>p</c> of rows that pass, that is
     /// <c>(1 − (1 − p)^r) / p</c>, from one row with no filter to <c>r</c> under a filter that passes
     /// nothing. A key the inner side does not hold reads no row. The residual condition is not priced.
-    /// Without a distinct count for the inner key, one row.
+    /// A point lookup (<paramref name="point"/>) has one row for its key. Without a distinct count for
+    /// the inner key, one row.
     ///
     /// <para>Counting one row for each probe priced <c>NOT IN (SELECT store_id FROM orders WHERE total
     /// &gt; 4990)</c> at 150 reads for 150 stores, where each probe read the 40 orders of its store.</para>
     /// </summary>
     private static double SemiJoinRowsPerProbe(
         SemiJoinNode node,
-        bool unique,
+        bool point,
         long innerRows,
         Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
@@ -750,7 +751,7 @@ internal static class CostEstimator
         long? outerNdv = stats.GetColumnNdv(database, key.OuterTable, key.Outer.Column);
         double keyShare = outerNdv is > 0 ? Math.Min(1.0, (double)innerNdv.Value / outerNdv.Value) : 1.0;
 
-        double rowsPerKey = unique ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
+        double rowsPerKey = point ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
         double pass = node.Spec.InnerFilter is { } filter
             ? CardinalityEstimator.EstimateFilterSelectivity(filter, parameters, database, node.InnerTable, stats)
             : 1.0;
@@ -823,8 +824,9 @@ internal static class CostEstimator
     /// The cost of a semi or anti join node by the method it runs: a hash join reads the inner table once
     /// and holds its keys in memory; an index lookup probes the inner index once for each outer row, and
     /// reads inner rows (<see cref="SemiJoinRowsPerProbe"/>) when the index cannot answer alone
-    /// (<see cref="SemiJoinExecutor.ProbeReadsRow"/>). A non-unique probe reads an index entry and then the
-    /// row for each row it reads.
+    /// (<see cref="SemiJoinExecutor.ProbeReadsRow"/>). A probe that scans (<see cref="SemiJoinExecutor.IsPointProbe"/>
+    /// is false: a non-unique index, or a unique index with more key columns) reads an index entry and
+    /// then the row for each row it reads.
     /// </summary>
     internal static PlanCost SemiJoinCost(
         SemiJoinNode node,
@@ -838,10 +840,10 @@ internal static class CostEstimator
 
         if (node.Method == SemiJoinMethod.IndexLookup && node.InnerIndex is { } index)
         {
-            bool unique = index.Type == IndexType.Unique;
+            bool point = SemiJoinExecutor.IsPointProbe(index);
             bool readsRow = SemiJoinExecutor.ProbeReadsRow(node);
             long rowsRead = readsRow
-                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, unique, innerRows, parameters, database, stats))
+                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, point, innerRows, parameters, database, stats))
                 : 0;
 
             // NOT IN over a nullable inner column first reads the inner side for a NULL key.
@@ -852,7 +854,7 @@ internal static class CostEstimator
                 EstimatedRows        = outputRows,
                 KvPointLookups       = outerRows,
                 RowFetchesAfterIndex = rowsRead,
-                KvRangeScanEntries   = (unique ? 0 : rowsRead) + (searchesNull ? innerRows : 0),
+                KvRangeScanEntries   = (point ? 0 : rowsRead) + (searchesNull ? innerRows : 0),
             };
         }
 

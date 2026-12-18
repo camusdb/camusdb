@@ -130,7 +130,8 @@ internal static class ExistsSemiJoinLift
         }
         else if (forcedIndex is not null)
         {
-            // A lookup probes one column, so a hint over a body with more keys keeps the per-row path.
+            // A lookup probes the first key column of an index with one value, so a hint over a body
+            // with more keys keeps the per-row path.
             return null;
         }
 

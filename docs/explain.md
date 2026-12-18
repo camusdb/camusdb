@@ -344,8 +344,9 @@ Several of these nodes follow rules that the tables do not show.
   `function-scan(*single_row*(), …)`.
 - A top-level `AND` conjunct that is an uncorrelated `IN`/`NOT IN`, or a correlated `EXISTS`/`NOT EXISTS`
   with an equality key, becomes a semi or anti join that reads the inner table once. `hash` reads the
-  inner table into a hash table; `index` probes an index on the inner key for each outer row. The planner
-  chooses by cost, and `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
+  inner table into a hash table; `index` probes an index for each outer row. The index must start with
+  the inner key column, and it can hold more key columns. The planner chooses by cost, and
+  `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
   detail adds `ran=<method>`, the method the node used: `hash`, `grace-hash` (the hash table spilled),
   `nested-loop-fallback` or `index`. A conjunct under `OR`, `NOT` or `CASE`, and a subquery that does not
   qualify, keeps the general path: no join node appears, and the subquery is materialized or evaluated

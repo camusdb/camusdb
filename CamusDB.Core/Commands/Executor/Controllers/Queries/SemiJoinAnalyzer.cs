@@ -20,8 +20,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// Semi/anti-join rewrite: detects eligible IN / NOT IN subquery predicates in the WHERE of a SELECT and
 /// converts them to <see cref="SemiJoinSpec"/> descriptors before <see cref="SubqueryRewriter"/>
 /// materialises them. The planner runs each spec as a <see cref="CamusDB.Core.CommandsExecutor.Models.Plans.SemiJoinNode"/>
-/// and chooses by cost between a hash join and an index lookup, so an index on the inner column is no
-/// longer a condition.
+/// and chooses by cost between a hash join and an index lookup. The lookup needs an index whose first
+/// key column is the inner column (<see cref="CanProbe"/>); without one the node is a hash join.
 ///
 /// Eligibility:
 /// <list type="bullet">
@@ -322,26 +322,22 @@ internal sealed class SemiJoinAnalyzer
     }
 
     /// <summary>
-    /// The index a lookup of <paramref name="column"/> would probe. With no hint, any readable
-    /// single-column index on the column, or null. With <c>@{FORCE_INDEX=...}</c>, the named index,
-    /// which must be such an index; false when it is not, and the predicate keeps the general path,
-    /// whose scan honors the hint.
+    /// The index a lookup of <paramref name="column"/> would probe. With no hint, the index
+    /// <see cref="FindLeadingColumnIndex"/> prefers, or null. With <c>@{FORCE_INDEX=...}</c>, the named
+    /// index, which a lookup must be able to probe (<see cref="CanProbe"/>); false when it cannot, and
+    /// the predicate keeps the general path, whose scan honors the hint.
     /// </summary>
     internal static bool TryInnerIndex(TableDescriptor table, string column, string? forcedName, out TableIndexSchema? index)
     {
         if (forcedName is null)
         {
-            index = FindSingleColumnIndex(table, column);
+            index = FindLeadingColumnIndex(table, column);
             return true;
         }
 
         index = null;
 
-        if (!table.Indexes.TryGetValue(forcedName, out TableIndexSchema? forced)
-            || forced.Columns.Length != 1
-            || forced.HasExpressions
-            || !forced.Columns[0].Equals(column, StringComparison.OrdinalIgnoreCase)
-            || !SchemaElementStateRules.IsReadableIndex(table.Schema, forced))
+        if (!table.Indexes.TryGetValue(forcedName, out TableIndexSchema? forced) || !CanProbe(table, forced, column))
             return false;
 
         index = forced;
@@ -553,18 +549,47 @@ internal sealed class SemiJoinAnalyzer
         return false;
     }
 
-    internal static TableIndexSchema? FindSingleColumnIndex(TableDescriptor table, string columnName)
+    /// <summary>
+    /// The index a lookup of <paramref name="columnName"/> probes, or null when no index can serve it
+    /// (<see cref="CanProbe"/>). The index with the fewest key columns wins, because its entries are the
+    /// shortest. Among indexes with the same number of key columns a unique index wins: over one key
+    /// column it answers with a point lookup.
+    /// </summary>
+    internal static TableIndexSchema? FindLeadingColumnIndex(TableDescriptor table, string columnName)
     {
+        TableIndexSchema? best = null;
+
         foreach ((string _, TableIndexSchema index) in table.Indexes)
         {
-            if (index.Columns.Length == 1
-                && !index.HasExpressions
-                && index.Columns[0].Equals(columnName, StringComparison.OrdinalIgnoreCase)
-                && SchemaElementStateRules.IsReadableIndex(table.Schema, index))
-                return index;
+            if (!CanProbe(table, index, columnName))
+                continue;
+
+            if (best is null
+                || index.Columns.Length < best.Columns.Length
+                || (index.Columns.Length == best.Columns.Length && index.Type == IndexType.Unique && best.Type != IndexType.Unique))
+                best = index;
         }
-        return null;
+
+        return best;
     }
+
+    /// <summary>
+    /// True when a lookup of <paramref name="columnName"/> can probe <paramref name="index"/>: the column
+    /// is the first key column, so the entries of one value are one range of the index. The index must be
+    /// readable and hold no expression key part.
+    ///
+    /// <para>A unique index has no entry for a row with a NULL in a key column. A probe of its first
+    /// column alone would miss a row whose later key column holds NULL, and that row still has the key.
+    /// Such an index serves the lookup only when each later key column is NOT NULL
+    /// (<see cref="IndexScanSelector.UniqueIndexHoldsEveryQualifyingRow"/>). A non-unique index stores
+    /// every row.</para>
+    /// </summary>
+    internal static bool CanProbe(TableDescriptor table, TableIndexSchema index, string columnName)
+        => index.Columns.Length >= 1
+            && !index.HasExpressions
+            && index.Columns[0].Equals(columnName, StringComparison.OrdinalIgnoreCase)
+            && SchemaElementStateRules.IsReadableIndex(table.Schema, index)
+            && IndexScanSelector.UniqueIndexHoldsEveryQualifyingRow(table, index, byColumn: null, constrainedPrefixLength: 1);
 
     internal static bool IsColumnNotNull(TableDescriptor table, string columnName)
     {

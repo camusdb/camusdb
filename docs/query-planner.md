@@ -755,15 +755,22 @@ never probed. A plan with a semi or anti join pushes no `LIMIT` into its scan. T
 from the ticket on each execution, so the plan caches keep only the scan decision and the join order.
 The inner table is a schema dependency of the plan.
 
-**Method (`SemiJoinMethodChooser`, after `CostEstimator.AnnotatePlan`).** With no single-column index on
-the inner key, the node is a hash join. With one, it compares two costs: a hash join reads the inner
-table once and holds its keys in memory; an index lookup probes the index once for each estimated outer
-row. A probe that must read rows (a filter or a residual needs them, or the key type is not one the
+**Method (`SemiJoinMethodChooser`, after `CostEstimator.AnnotatePlan`).** An index serves the node when
+its first key column is the inner key, it is readable, and it has no expression key part
+(`SemiJoinAnalyzer.CanProbe`). The index can hold more key columns: the entries of one key value are one
+range of it. A unique index has no entry for a row with a NULL in a key column, so a unique index with
+more key columns serves the node only when each later key column is NOT NULL. Among the usable indexes
+the node takes the one with the fewest key columns, and a unique one before a non-unique one of the same
+width. A node with one inner key can use an index; a lifted `EXISTS` with more keys is a hash join.
+
+With no usable index, the node is a hash join. With one, it compares two costs: a hash join reads the
+inner table once and holds its keys in memory; an index lookup probes the index once for each estimated
+outer row. A probe that must read rows (a filter or a residual needs them, or the key type is not one the
 index can answer from its entry) reads the rows of its key until one passes the filter: with `r` rows
 for each key and a share `p` of rows that pass, `(1 − (1 − p)^r) / p` rows, from one row with no filter
 to `r` rows under a filter that passes almost nothing. Without a row count for the inner table, a node
 with an index keeps the index lookup. `@{FORCE_INDEX=…}` on the inner table of the subquery forces the
-index lookup; a hint that names another index keeps the general path.
+index lookup; a hint that names an index the node cannot use keeps the general path.
 
 The row estimate uses the containment rule when both key columns have a distinct count: `Semi` keeps
 `min(1, ndv(inner) / ndv(outer))` of the outer rows, and `Anti` keeps the rest. `ndv(inner)` counts the
@@ -789,13 +796,15 @@ estimate of that join.
   (two levels), and then runs a nested loop over that partition. With spilling off, past
   `HashJoinMaxBuildRows` or `HashJoinMaxBuildBytes`, it uses the index lookup when an index exists, and
   a nested loop over the inner table otherwise.
-- **Index lookup:** a unique index through a point lookup, a non-unique index through an equality scan
-  with its equality lock. A NULL outer key is not probed; its answer follows the table above. Without a
-  filter or a residual, a probe answers from the index alone, as a covering read does: the lookup for a
-  unique index, the decoded key of the first entry for a non-unique one. A non-unique probe does this
-  only for a key type whose index key decodes to an equal value under `=`
-  (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key encoding today). Otherwise
-  it reads the rows of the key, resolving only the out-of-line cells of the columns it decodes.
+- **Index lookup:** a unique index over the one key column through a point lookup
+  (`SemiJoinExecutor.IsPointProbe`). Every other index, a non-unique one or one with more key columns,
+  through a scan of the entries that start with the probe value, with the equality lock of that value.
+  A NULL outer key is not probed; its answer follows the table above. Without a filter or a residual, a
+  probe answers from the index alone, as a covering read does: the point lookup, or for a scan the
+  decoded key of the first entry. A scan does this only for a key type whose index key decodes to an
+  equal value under `=` (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key
+  encoding today). Otherwise it reads the rows of the key, resolving only the out-of-line cells of the
+  columns it decodes.
 
 `EXPLAIN` names the method and the kind, such as `hash-anti-join`, `index-semi-join` or
 `hash-null-aware-anti-join`, with `outer=`, `inner=`, `inner-filter=`, `residual=` and `index=`.

@@ -28,8 +28,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <param name="InnerTable">The one table the subquery reads.</param>
 /// <param name="Keys">The equality keys, at least one: an outer column and the inner column equal to it.</param>
 /// <param name="InnerIndex">
-/// A readable single-column index on the inner column of the one key, or null. It makes the index
-/// lookup method possible; the planner chooses between it and the hash method by cost.
+/// A readable index whose first key column is the inner column of the one key
+/// (<see cref="SemiJoinAnalyzer.CanProbe"/>), or null. It makes the index lookup method possible; the
+/// planner chooses between it and the hash method by cost.
 /// </param>
 /// <param name="InnerFilter">The conjuncts of the subquery's WHERE that read only the inner table, or null.</param>
 /// <param name="InnerResolver">

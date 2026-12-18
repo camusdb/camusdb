@@ -374,8 +374,10 @@ internal sealed class KvRangeLockManager
     /// predicate lock of an equality probe of a non-unique index, the read an index nested-loop join
     /// runs once per outer key and a semi-join runs once per outer row: the bounded lock
     /// <c>[key, key]</c> of <see cref="AcquireBoundedIndexRangeLockAsync"/>, which for a non-unique
-    /// index spans every row-id suffix of the value. A unique index is probed with a point lock by
-    /// <see cref="KvIndexAccessor.LookupUnique"/> instead.
+    /// index spans every row-id suffix of the value. A unique index probed with its whole key takes a
+    /// point lock in <see cref="KvIndexAccessor.LookupUnique"/> instead. A unique index probed with
+    /// its leading columns only takes this lock with <paramref name="unique"/> true: the key is then
+    /// shorter than <paramref name="keyColumnCount"/>, and the lock spans every entry that starts with it.
     ///
     /// <para><b>Escalation:</b> a join probes a page of outer keys at a time and a semi-join one key
     /// per outer row, so a large outer side would take one lock per distinct key. Once the transaction
