@@ -588,7 +588,9 @@ With auth enabled, each statement is checked before it is executed.
   [cluster-health.md](cluster-health.md). `/v1/cluster/membership`, `/v1/cluster/placement`,
   `/v1/cluster/backfill-status` and `/v1/cluster/snapshot-status` require a superuser. They name peer
   endpoints, partitions and leaders. `/v1/cluster/leave` and `/v1/cluster/replication-factor` require
-  a superuser, and are loopback-only when authentication is off.
+  a superuser, and are loopback-only when authentication is off. A standalone node refuses
+  `/v1/cluster/leave` with HTTP 409 and the outcome `RefusedInsufficientVoters`, because it is the only
+  voter of its data. To retire a standalone node, stop the process.
 - **Database visibility** — a database you have no grant on is reported as `DatabaseDoesntExist`
   (`CADB0010`, HTTP 404, gRPC `NotFound`), with exactly the message an unregistered name gets. This
   applies to all statements executed in that database, `FROM`-less `SELECT` and `SHOW TABLES`
