@@ -542,6 +542,121 @@ public sealed class TestPlanRenderer
         Assert.AreEqual(expected, rendered);
     }
 
+    // ── hash join build side ──────────────────────────────────────────────
+
+    private static BoundTableSource Source(string table, string alias) =>
+        new(new TableSource(table, alias), context!.Table, alias);
+
+    private static NodeAst Equality(string left, string right) => new(
+        NodeType.ExprEquals,
+        new NodeAst(NodeType.Identifier, null, null, null, null, null, null, null, left),
+        new NodeAst(NodeType.Identifier, null, null, null, null, null, null, null, right),
+        null, null, null, null, null, null);
+
+    /// <summary>The hash-join line of a plan whose root joins <paramref name="left"/> with reviews <c>r</c>.</summary>
+    private string HashJoinLine(PhysicalPlanNode left, HashJoinBuildSide buildSide, bool rightFilter = true)
+    {
+        HashJoinNode join = new(left, BoundJoinRightSource.FromTable(Source("reviews", "r")), Equality("p.id", "r.product_id"), ["p.id"], ["product_id"])
+        {
+            BuildSide = buildSide,
+            BuildExecutionFilter = rightFilter ? Equality("r.stars", "r.top") : null,
+        };
+
+        string rendered = PlanRenderer.Render(BuildJoinPlan(join, context!.Table));
+        return rendered.Split('\n')[0];
+    }
+
+    private static TableScanNode Scan(string table, string alias) =>
+        new(TableScanSource.PrimaryRows) { BoundSource = Source(table, alias) };
+
+    /// <summary>
+    /// A left build names its left input, whatever scan reads the one table of that input. The alias
+    /// of the right table <c>r</c> is the probe and must not print as the build.
+    /// </summary>
+    [Test]
+    public void Render_HashJoinLeftBuild_OverASingleTable_NamesItsAlias()
+    {
+        TableIndexSchema index = new("products_brand_idx", ["brand_id"], IndexType.Multi);
+        CompositeColumnValue bound = new([new ColumnValue(ColumnType.Integer64, 7)]);
+
+        PhysicalPlanNode range = new IndexRangeScanNode(index, bound, true, bound, true) { BoundSource = Source("products", "p") };
+        PhysicalPlanNode inList = new IndexInListScanNode(index, "brand_id", [new ColumnValue(ColumnType.Integer64, 7)]) { BoundSource = Source("products", "p") };
+        PhysicalPlanNode forced = new TableScanNode(TableScanSource.ForcedIndex, index) { BoundSource = Source("products", "p") };
+        PhysicalPlanNode sorted = new SortNode(Scan("products", "p"));
+        PhysicalPlanNode filtered = new FilterNode(Equality("p.id", "p.brand_id"), range);
+
+        const string expected = "hash-join(on=p.id=product_id, build=p, probe-filter=r.stars = r.top)";
+
+        Assert.AreEqual(expected, HashJoinLine(Scan("products", "p"), HashJoinBuildSide.Left), "table scan");
+        Assert.AreEqual(expected, HashJoinLine(range, HashJoinBuildSide.Left), "index range scan");
+        Assert.AreEqual(expected, HashJoinLine(inList, HashJoinBuildSide.Left), "IN-list scan");
+        Assert.AreEqual(expected, HashJoinLine(forced, HashJoinBuildSide.Left), "forced index scan");
+        Assert.AreEqual(expected, HashJoinLine(sorted, HashJoinBuildSide.Left), "sort over a scan");
+        Assert.AreEqual(expected, HashJoinLine(filtered, HashJoinBuildSide.Left), "filter over an index range scan");
+    }
+
+    /// <summary>
+    /// A left build over a join subtree names the tables of the subtree in join order, for each join
+    /// operator the subtree can hold.
+    /// </summary>
+    [Test]
+    public void Render_HashJoinLeftBuild_OverAJoinSubtree_NamesItsTablesInJoinOrder()
+    {
+        TableIndexSchema index = new("products_brand_idx", ["brand_id"], IndexType.Multi);
+        NodeAst on = Equality("b.id", "p.brand_id");
+        BoundJoinRightSource products = BoundJoinRightSource.FromTable(Source("products", "p"));
+
+        PhysicalPlanNode indexLoop = new IndexNestedLoopJoinNode(Scan("brands", "b"), Source("products", "p"), on, index, "b.id", "brand_id");
+        PhysicalPlanNode nestedLoop = new NestedLoopJoinNode(Scan("brands", "b"), products, on);
+        PhysicalPlanNode hash = new HashJoinNode(Scan("brands", "b"), products, on, ["b.id"], ["brand_id"]);
+        PhysicalPlanNode merge = new MergeJoinNode(Scan("brands", "b"), products, on, ["b.id"], ["brand_id"]);
+
+        const string expected = "hash-join(on=p.id=product_id, build=(b, p), probe-filter=r.stars = r.top)";
+
+        Assert.AreEqual(expected, HashJoinLine(indexLoop, HashJoinBuildSide.Left), "index nested-loop join");
+        Assert.AreEqual(expected, HashJoinLine(nestedLoop, HashJoinBuildSide.Left), "nested-loop join");
+        Assert.AreEqual(expected, HashJoinLine(hash, HashJoinBuildSide.Left), "hash join");
+        Assert.AreEqual(expected, HashJoinLine(merge, HashJoinBuildSide.Left), "merge join");
+
+        // Three tables: a join over the join above, with a sort between the two.
+        PhysicalPlanNode three = new NestedLoopJoinNode(
+            new SortNode(indexLoop), BoundJoinRightSource.FromTable(Source("categories", "c")), Equality("p.category_id", "c.id"));
+
+        Assert.AreEqual(
+            "hash-join(on=p.id=product_id, build=(b, p, c), probe-filter=r.stars = r.top)",
+            HashJoinLine(three, HashJoinBuildSide.Left));
+    }
+
+    /// <summary>A right build names the right table, whatever the left input is.</summary>
+    [Test]
+    public void Render_HashJoinRightBuild_NamesTheRightTable()
+    {
+        TableIndexSchema index = new("products_brand_idx", ["brand_id"], IndexType.Multi);
+        PhysicalPlanNode subtree = new IndexNestedLoopJoinNode(
+            Scan("brands", "b"), Source("products", "p"), Equality("b.id", "p.brand_id"), index, "b.id", "brand_id");
+
+        Assert.AreEqual(
+            "hash-join(on=p.id=product_id, build=r, build-filter=r.stars = r.top)",
+            HashJoinLine(subtree, HashJoinBuildSide.Right));
+        Assert.AreEqual(
+            "hash-join(on=p.id=product_id, build=r)",
+            HashJoinLine(Scan("products", "p"), HashJoinBuildSide.Right, rightFilter: false));
+    }
+
+    /// <summary>
+    /// A left input that names no table prints <c>build=left</c>. The alias of the right table is the
+    /// probe, so it is never the fallback.
+    /// </summary>
+    [Test]
+    public void Render_HashJoinLeftBuild_OverAnInputWithNoTable_PrintsLeft()
+    {
+        PhysicalPlanNode unbound = new TableScanNode(TableScanSource.PrimaryRows);
+
+        Assert.AreEqual(
+            "hash-join(on=p.id=product_id, build=left, probe-filter=r.stars = r.top)",
+            HashJoinLine(unbound, HashJoinBuildSide.Left));
+    }
+
     // ── expression grouping ───────────────────────────────────────────────
 
     // The rendered text must read as the expression the tree holds. The tree has no parentheses

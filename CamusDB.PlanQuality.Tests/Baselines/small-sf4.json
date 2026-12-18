@@ -209,7 +209,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
-        "hash-join(on=p.id=product_id, build=r, probe-filter=r.stars = 5)",
+        "hash-join(on=p.id=product_id, build=(b, p), probe-filter=r.stars = 5)",
         "index-nested-loop-join(on=b.id = p.brand_id, index=products_brand_idx, left=b.id, right=brand_id, probe-batches=1)",
         "table-scan(table=brands)"
       ]
@@ -231,8 +231,8 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 12,
       "plan": [
-        "hash-join(on=ci.id=city_id, build=c)",
-        "hash-join(on=co.id=country_id, build=ci)",
+        "hash-join(on=ci.id=city_id, build=(r, co, ci))",
+        "hash-join(on=co.id=country_id, build=(r, co))",
         "hash-join(on=r.id=region_id, build=r)",
         "table-scan(table=regions)"
       ]
@@ -253,8 +253,8 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 12,
       "plan": [
-        "hash-join(on=ci.id=city_id, build=c)",
-        "hash-join(on=co.id=country_id, build=ci)",
+        "hash-join(on=ci.id=city_id, build=(r, co, ci))",
+        "hash-join(on=co.id=country_id, build=(r, co))",
         "hash-join(on=r.id=region_id, build=r)",
         "table-scan(table=regions)"
       ]
@@ -276,7 +276,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 20,
       "plan": [
-        "hash-join(on=c.id=customer_id, build=o)",
+        "hash-join(on=c.id=customer_id, build=(r, co, ci, c))",
         "index-nested-loop-join(on=c.city_id = ci.id, index=customers_city_idx, left=ci.id, right=city_id, probe-batches=1)",
         "index-nested-loop-join(on=ci.country_id = co.id, index=cities_country_idx, left=co.id, right=country_id, probe-batches=1)",
         "index-nested-loop-join(on=co.region_id = r.id, index=countries_region_idx, left=r.id, right=region_id, probe-batches=1)",
@@ -402,7 +402,7 @@
         "index-nested-loop-join(on=co.region_id = r.id, index=~pk, left=co.region_id, right=id, probe-memo-hits=4460, probe-batches=5)",
         "index-nested-loop-join(on=ci.country_id = co.id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=4438, probe-batches=23)",
         "index-nested-loop-join(on=c.city_id = ci.id, index=~pk, left=c.city_id, right=id, probe-memo-hits=4246, probe-batches=57)",
-        "hash-join(on=o.customer_id=id, build=c)",
+        "hash-join(on=o.customer_id=id, build=(b, p, i, o))",
         "index-nested-loop-join(on=i.order_id = o.id, index=~pk, left=i.order_id, right=id, probe-memo-hits=389, probe-batches=72)",
         "index-nested-loop-join(on=p.id = i.product_id, index=order_items_product_idx, left=p.id, right=product_id, probe-batches=7)",
         "index-nested-loop-join(on=b.id = p.brand_id, index=products_brand_idx, left=b.id, right=brand_id, probe-batches=1)",
@@ -599,7 +599,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
-        "hash-join(on=o.id=order_id, build=i)",
+        "hash-join(on=o.id=order_id, build=(c, o))",
         "hash-join(on=c.id=customer_id, build=c, probe-filter=o.status = @status)",
         "table-scan(table=customers)"
       ]
@@ -667,8 +667,8 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 12,
       "plan": [
-        "hash-join(on=o.id=order_id, build=p)",
-        "hash-join(on=c.id=customer_id, build=o, probe-filter=o.status IN (...))",
+        "hash-join(on=o.id=order_id, build=(ci, c, o))",
+        "hash-join(on=c.id=customer_id, build=(ci, c), probe-filter=o.status IN (...))",
         "index-nested-loop-join(on=c.city_id = ci.id, index=customers_city_idx, left=ci.id, right=city_id, probe-batches=2)",
         "index-range-scan(index=cities_country_idx, from>=1, to<2)"
       ]
@@ -692,7 +692,7 @@
       "joinStepsCosted": 12,
       "plan": [
         "hash-join(on=i.product_id=id, build=p)",
-        "hash-join(on=o.id=order_id, build=i)",
+        "hash-join(on=o.id=order_id, build=(c, o))",
         "hash-join(on=c.id=customer_id, build=c, probe-filter=o.status LIKE @pattern)",
         "table-scan(table=customers)"
       ]
@@ -801,7 +801,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
-        "hash-join(on=m.id=manager_id, build=e)",
+        "hash-join(on=m.id=manager_id, build=(st, m))",
         "index-nested-loop-join(on=st.id = m.store_id, index=employees_store_idx, left=st.id, right=store_id, probe-batches=1)",
         "index-range-scan(index=~pk, to<=5)"
       ]
@@ -823,7 +823,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 2,
       "plan": [
-        "hash-join(on=ref.id=referred_by, build=c)",
+        "hash-join(on=ref.id=referred_by, build=ref)",
         "index-range-scan(index=customers_tier_idx, from>='gold', to<='gold')"
       ]
     },
@@ -959,7 +959,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 6,
       "plan": [
-        "hash-join(on=c.id=customer_id, build=r)",
+        "hash-join(on=c.id=customer_id, build=(seg, c))",
         "hash-join(on=seg.id=segment_id, build=seg)",
         "table-scan(table=segments)"
       ]
@@ -1009,7 +1009,7 @@
         "hash-join(on=c.city_id=id, build=ci)",
         "index-nested-loop-join(on=c.id = o.customer_id, index=~pk, left=o.customer_id, right=id, probe-memo-hits=358, probe-batches=11)",
         "index-nested-loop-join(on=cat.id = p.category_id, index=~pk, left=p.category_id, right=id, right-filter=cat.parent_id = 1, probe-memo-hits=2405, probe-batches=20)",
-        "hash-join(on=i.product_id=id, build=p)",
+        "hash-join(on=i.product_id=id, build=(d, o, i))",
         "index-nested-loop-join(on=o.id = i.order_id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=16)",
         "index-nested-loop-join(on=d.id = o.day_id, index=orders_day_idx, left=d.id, right=day_id, probe-batches=1)",
         "table-scan(table=days)"
@@ -1033,7 +1033,7 @@
       "plan": [
         "index-nested-loop-join(on=b.id = p.brand_id, index=~pk, left=p.brand_id, right=id, probe-memo-hits=2696, probe-batches=33)",
         "index-nested-loop-join(on=cat.id = p.category_id, index=~pk, left=p.category_id, right=id, probe-memo-hits=2773, probe-batches=23)",
-        "hash-join(on=i.product_id=id, build=p)",
+        "hash-join(on=i.product_id=id, build=(e, o, d, c, ci, co, r, st, i))",
         "index-nested-loop-join(on=o.id = i.order_id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=19)",
         "hash-join(on=o.store_id=id, build=st)",
         "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=1169, probe-batches=1)",
@@ -1164,13 +1164,13 @@
         "index-nested-loop-join(on=p.id = i.product_id, index=~pk, left=i.product_id, right=id, probe-memo-hits=459, probe-batches=13)",
         "index-nested-loop-join(on=o.id = i.order_id, index=order_items_order_idx, left=o.id, right=order_id, probe-batches=5)",
         "hash-join(on=o.store_id=id, build=st)",
-        "hash-join(on=o.day_id=id, build=d)",
+        "hash-join(on=o.day_id=id, build=(seg, c, o, pr, e, ci, co, r))",
         "index-nested-loop-join(on=r.id = co.region_id, index=~pk, left=co.region_id, right=id, probe-memo-hits=314, probe-batches=2)",
         "index-nested-loop-join(on=co.id = ci.country_id, index=~pk, left=ci.country_id, right=id, probe-memo-hits=303, probe-batches=4)",
         "hash-join(on=c.city_id=id, build=ci)",
         "index-nested-loop-join(on=e.id = o.employee_id, index=~pk, left=o.employee_id, right=id, probe-memo-hits=26, probe-batches=5)",
         "index-nested-loop-join(on=pr.id = o.promotion_id, index=~pk, left=o.promotion_id, right=id, right-filter=pr.discount_pct >= 45, probe-memo-hits=1630, probe-batches=21)",
-        "hash-join(on=c.id=customer_id, build=o)",
+        "hash-join(on=c.id=customer_id, build=(seg, c))",
         "index-nested-loop-join(on=seg.id = c.segment_id, index=customers_segment_idx, left=seg.id, right=segment_id, probe-batches=1)",
         "table-scan(table=segments)"
       ]
@@ -1276,7 +1276,7 @@
       "joinStepsCosted": 20,
       "plan": [
         "index-nested-loop-join(on=st.id = o.store_id AND ci.id = st.city_id, index=~pk, left=o.store_id, right=id, probe-memo-hits=23139, probe-batches=20)",
-        "hash-join(on=c.id=customer_id, build=o)",
+        "hash-join(on=c.id=customer_id, build=(ci, c))",
         "hash-join(on=ci.id=city_id, build=ci)",
         "table-scan(table=cities)"
       ]
@@ -1298,8 +1298,8 @@
       "joinStepsCosted": 35,
       "plan": [
         "hash-join(on=i.order_id=id, st.id=store_id, build=o)",
-        "hash-join(on=p.id=product_id, build=i)",
-        "hash-join(on=su.id=supplier_id, build=p)",
+        "hash-join(on=p.id=product_id, build=(st, su, p))",
+        "hash-join(on=su.id=supplier_id, build=(st, su))",
         "hash-join(on=st.city_id=city_id, build=st)",
         "table-scan(table=stores)"
       ]
@@ -1590,7 +1590,7 @@
       "joinStepsCosted": 6,
       "plan": [
         "index-nested-loop-join(on=i.product_id = ap.id, index=order_items_product_idx, left=ap.id, right=product_id, probe-batches=29)",
-        "hash-join(on=b.id=brand_id, build=ap)",
+        "hash-join(on=b.id=brand_id, build=b)",
         "derived-table-scan(alias=ap)",
         "project",
         "filter(discontinued = false)",

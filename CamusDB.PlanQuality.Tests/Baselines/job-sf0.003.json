@@ -152,7 +152,7 @@
         "index-nested-loop-join(on=mk.movie_id = mc.movie_id AND ml.movie_id = mk.movie_id AND t.id = mk.movie_id, index=movie_id_movie_keyword, left=mc.movie_id, right=movie_id, probe-memo-hits=3, probe-batches=1)",
         "index-nested-loop-join(on=ml.movie_id = t.id AND t.id = mc.movie_id, index=~pk, left=ml.movie_id, right=id, right-filter=t.production_year > 1950, probe-memo-hits=3, probe-batches=1)",
         "hash-join(on=mc.company_type_id=id, build=ct, build-filter=ct.kind <> 'production companies' AND ct.kind IS NOT NULL)",
-        "hash-join(on=mc.movie_id=movie_id, build=ml)",
+        "hash-join(on=mc.movie_id=movie_id, build=(cn, mc))",
         "index-nested-loop-join(on=mc.company_id = cn.id, index=company_id_movie_companies, left=cn.id, right=company_id, right-filter=mc.note IS NOT NULL, probe-batches=1)",
         "table-scan(table=company_name)"
       ]
@@ -550,7 +550,7 @@
         "index-nested-loop-join(on=it1.id = mi.info_type_id, index=~pk, left=mi.info_type_id, right=id, right-filter=it1.info = 'release dates', probe-memo-hits=19142, probe-batches=19)",
         "index-nested-loop-join(on=mi.movie_id = mc.movie_id AND mi.movie_id = at.movie_id AND t.id = mi.movie_id, index=movie_id_movie_info, left=mc.movie_id, right=movie_id, right-filter=mi.note LIKE '%internet%', probe-memo-hits=215, probe-batches=5)",
         "index-nested-loop-join(on=t.id = at.movie_id AND t.id = mc.movie_id, index=~pk, left=at.movie_id, right=id, right-filter=t.production_year > 1990, probe-memo-hits=252, probe-batches=6)",
-        "hash-join(on=mc.movie_id=movie_id, build=at)",
+        "hash-join(on=mc.movie_id=movie_id, build=(cn, mc))",
         "index-nested-loop-join(on=cn.id = mc.company_id, index=company_id_movie_companies, left=cn.id, right=company_id, probe-batches=2)",
         "table-scan(table=company_name)"
       ]
@@ -572,7 +572,7 @@
       "joinStepsCosted": 258,
       "plan": [
         "index-nested-loop-join(on=an.person_id = n.id AND n.id = ci.person_id, index=~pk, left=an.person_id, right=id, probe-memo-hits=119, probe-batches=4)",
-        "hash-join(on=ci.person_id=person_id, build=an)",
+        "hash-join(on=ci.person_id=person_id, build=(k, mk, t, mc, cn, ci))",
         "index-nested-loop-join(on=ci.movie_id = mc.movie_id AND ci.movie_id = mk.movie_id AND ci.movie_id = t.id, index=movie_id_cast_info, left=mc.movie_id, right=movie_id, probe-memo-hits=1, probe-batches=1)",
         "index-nested-loop-join(on=mc.company_id = cn.id, index=~pk, left=mc.company_id, right=id, right-filter=cn.country_code = '[us]', probe-memo-hits=3, probe-batches=1)",
         "index-nested-loop-join(on=mc.movie_id = mk.movie_id AND t.id = mc.movie_id, index=movie_id_movie_companies, left=mk.movie_id, right=movie_id, probe-batches=1)",
@@ -624,7 +624,7 @@
       "joinStepsCosted": 258,
       "plan": [
         "index-nested-loop-join(on=an.person_id = n.id AND n.id = ci.person_id, index=~pk, left=an.person_id, right=id, probe-memo-hits=12335, probe-batches=185)",
-        "hash-join(on=ci.person_id=person_id, build=an)",
+        "hash-join(on=ci.person_id=person_id, build=(k, mk, t, mc, cn, ci))",
         "index-nested-loop-join(on=ci.movie_id = mc.movie_id AND ci.movie_id = mk.movie_id AND ci.movie_id = t.id, index=movie_id_cast_info, left=mc.movie_id, right=movie_id, probe-memo-hits=36, probe-batches=1)",
         "hash-join(on=mc.company_id=id, build=cn, build-filter=cn.country_code = '[us]')",
         "index-nested-loop-join(on=mc.movie_id = mk.movie_id AND t.id = mc.movie_id, index=movie_id_movie_companies, left=mk.movie_id, right=movie_id, probe-memo-hits=5, probe-batches=1)",
@@ -650,7 +650,7 @@
       "joinStepsCosted": 258,
       "plan": [
         "index-nested-loop-join(on=an.person_id = n.id AND n.id = ci.person_id, index=~pk, left=an.person_id, right=id, probe-memo-hits=12335, probe-batches=185)",
-        "hash-join(on=ci.person_id=person_id, build=an)",
+        "hash-join(on=ci.person_id=person_id, build=(k, mk, t, mc, cn, ci))",
         "index-nested-loop-join(on=ci.movie_id = mc.movie_id AND ci.movie_id = mk.movie_id AND ci.movie_id = t.id, index=movie_id_cast_info, left=mc.movie_id, right=movie_id, probe-memo-hits=36, probe-batches=1)",
         "hash-join(on=mc.company_id=id, build=cn, build-filter=cn.country_code = '[us]')",
         "index-nested-loop-join(on=mc.movie_id = mk.movie_id AND t.id = mc.movie_id, index=movie_id_movie_companies, left=mk.movie_id, right=movie_id, probe-memo-hits=5, probe-batches=1)",
@@ -750,7 +750,7 @@
       "joinOrder": "cost-based",
       "joinStepsCosted": 134,
       "plan": [
-        "hash-join(on=mc.company_id=id, build=cn)",
+        "hash-join(on=mc.company_id=id, build=(k, mk, ci, n, t, mc))",
         "index-nested-loop-join(on=ci.movie_id = mc.movie_id AND mc.movie_id = mk.movie_id AND t.id = mc.movie_id, index=movie_id_movie_companies, left=ci.movie_id, right=movie_id, probe-memo-hits=169, probe-batches=4)",
         "index-nested-loop-join(on=ci.movie_id = t.id AND t.id = mk.movie_id, index=~pk, left=ci.movie_id, right=id, probe-memo-hits=169, probe-batches=4)",
         "hash-join(on=ci.person_id=id, build=n, build-filter=n.name LIKE '%Bert%')",
@@ -988,7 +988,7 @@
         "index-nested-loop-join(on=mc.movie_id = mi.movie_id AND mi.movie_id = ci.movie_id AND t.id = mi.movie_id, index=movie_id_movie_info, left=mc.movie_id, right=movie_id, probe-memo-hits=50, probe-batches=1)",
         "index-nested-loop-join(on=n.id = ci.person_id AND n.id = an.person_id, index=~pk, left=ci.person_id, right=id, right-filter=n.gender = 'f', probe-memo-hits=130, probe-batches=3)",
         "index-nested-loop-join(on=chn.id = ci.person_role_id, index=~pk, left=ci.person_role_id, right=id, probe-memo-hits=129, probe-batches=4)",
-        "hash-join(on=ci.person_id=person_id, build=an)",
+        "hash-join(on=ci.person_id=person_id, build=(cn, mc, t, ci, rt))",
         "index-nested-loop-join(on=rt.id = ci.role_id, index=~pk, left=ci.role_id, right=id, right-filter=rt.role = 'actress', probe-memo-hits=2821, probe-batches=1)",
         "index-nested-loop-join(on=mc.movie_id = ci.movie_id AND t.id = ci.movie_id, index=movie_id_cast_info, left=mc.movie_id, right=movie_id, right-filter=ci.note IN (...), probe-memo-hits=27, probe-batches=5)",
         "index-nested-loop-join(on=t.id = mc.movie_id, index=~pk, left=mc.movie_id, right=id, right-filter=t.production_year > 2000, probe-memo-hits=74, probe-batches=12)",
@@ -1622,7 +1622,7 @@
         "index-nested-loop-join(on=t.id = cc.movie_id AND t.id = mi_idx.movie_id, index=~pk, left=cc.movie_id, right=id, right-filter=t.production_year > 2000, probe-memo-hits=11, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'cast', probe-memo-hits=44, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind LIKE '%complete%', probe-memo-hits=44, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, right-filter=mi_idx.info > '7.0', probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -1652,7 +1652,7 @@
         "index-nested-loop-join(on=t.id = cc.movie_id AND t.id = mi_idx.movie_id, index=~pk, left=cc.movie_id, right=id, right-filter=t.production_year > 2005, probe-memo-hits=11, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'cast', probe-memo-hits=41, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind LIKE '%complete%', probe-memo-hits=41, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, right-filter=mi_idx.info > '8.0', probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -1682,7 +1682,7 @@
         "index-nested-loop-join(on=t.id = cc.movie_id AND t.id = mi_idx.movie_id, index=~pk, left=cc.movie_id, right=id, right-filter=t.production_year > 2000, probe-memo-hits=22, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'cast', probe-memo-hits=67, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind LIKE '%complete%', probe-memo-hits=67, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -1838,7 +1838,7 @@
         "index-nested-loop-join(on=t.id = mi_idx.movie_id AND t.id = cc.movie_id, index=~pk, left=mi_idx.movie_id, right=id, right-filter=t.production_year > 2005, probe-memo-hits=9, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind <> 'complete+verified', probe-memo-hits=25, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'crew', probe-memo-hits=44, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, right-filter=mi_idx.info > '6.5', probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -1979,7 +1979,7 @@
         "index-nested-loop-join(on=t.id = mk.movie_id AND t.id = cc.movie_id, index=~pk, left=mk.movie_id, right=id, right-filter=t.production_year BETWEEN 2000 AND 2010, probe-memo-hits=7, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind = 'complete+verified', probe-memo-hits=22, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'cast', probe-memo-hits=49, probe-batches=1)",
-        "hash-join(on=mk.movie_id=movie_id, build=cc)",
+        "hash-join(on=mk.movie_id=movie_id, build=(k, mk))",
         "index-nested-loop-join(on=k.id = mk.keyword_id, index=keyword_id_movie_keyword, left=k.id, right=keyword_id, probe-batches=1)",
         "table-scan(table=keyword)"
       ]
@@ -2101,7 +2101,7 @@
         "index-nested-loop-join(on=mi.movie_id = cc.movie_id AND mi.movie_id = mi_idx.movie_id AND t.id = mi.movie_id, index=movie_id_movie_info, left=cc.movie_id, right=movie_id, right-filter=mi.info IN (...), probe-memo-hits=5, probe-batches=1)",
         "index-nested-loop-join(on=t.id = mi_idx.movie_id AND t.id = cc.movie_id, index=~pk, left=mi_idx.movie_id, right=id, right-filter=t.production_year > 2000, probe-memo-hits=9, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind = 'complete+verified', probe-memo-hits=47, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -2161,7 +2161,7 @@
         "index-nested-loop-join(on=ci.movie_id = cc.movie_id AND ci.movie_id = mi_idx.movie_id, index=movie_id_cast_info, left=cc.movie_id, right=movie_id, right-filter=ci.note IN (...), probe-memo-hits=3, probe-batches=1)",
         "index-nested-loop-join(on=cct2.id = cc.status_id, index=~pk, left=cc.status_id, right=id, right-filter=cct2.kind = 'complete+verified', probe-memo-hits=22, probe-batches=1)",
         "index-nested-loop-join(on=cct1.id = cc.subject_id, index=~pk, left=cc.subject_id, right=id, right-filter=cct1.kind = 'cast', probe-memo-hits=47, probe-batches=1)",
-        "hash-join(on=mi_idx.movie_id=movie_id, build=cc)",
+        "hash-join(on=mi_idx.movie_id=movie_id, build=(it2, mi_idx))",
         "index-nested-loop-join(on=it2.id = mi_idx.info_type_id, index=info_type_id_movie_info_idx, left=it2.id, right=info_type_id, probe-batches=1)",
         "table-scan(table=info_type)"
       ]
@@ -2812,7 +2812,7 @@
       "plan": [
         "index-nested-loop-join(on=t.id = ci.movie_id AND ml.linked_movie_id = t.id, index=~pk, left=ci.movie_id, right=id, right-filter=t.production_year BETWEEN 1980 AND 2010, probe-batches=1)",
         "hash-join(on=ml.link_type_id=id, build=lt, build-filter=lt.link IN (...))",
-        "hash-join(on=ci.movie_id=linked_movie_id, build=ml)",
+        "hash-join(on=ci.movie_id=linked_movie_id, build=(it, pi, n, an, ci))",
         "index-nested-loop-join(on=an.person_id = ci.person_id AND ci.person_id = n.id AND pi.person_id = ci.person_id, index=person_id_cast_info, left=an.person_id, right=person_id, probe-batches=1)",
         "index-nested-loop-join(on=n.id = an.person_id AND pi.person_id = an.person_id, index=person_id_aka_name, left=n.id, right=person_id, right-filter=an.name IS NOT NULL AND (an.name LIKE '%a%' OR an.name LIKE 'A%'), probe-batches=1)",
         "index-nested-loop-join(on=n.id = pi.person_id, index=~pk, left=pi.person_id, right=id, right-filter=n.name_pcode_cf BETWEEN 'A' AND 'F' AND (n.gender = 'm' OR n.gender = 'f' AND n.name LIKE 'A%'), probe-memo-hits=2, probe-batches=5)",
@@ -2914,7 +2914,7 @@
         "index-nested-loop-join(on=ci.movie_id = t.id AND t.id = mc.movie_id, index=~pk, left=ci.movie_id, right=id, probe-memo-hits=393, probe-batches=9)",
         "index-nested-loop-join(on=an1.person_id = n1.id AND n1.id = ci.person_id, index=~pk, left=an1.person_id, right=id, probe-memo-hits=324, probe-batches=9)",
         "hash-join(on=mc.company_id=id, build=cn, build-filter=cn.country_code = '[us]')",
-        "hash-join(on=ci.movie_id=movie_id, build=mc)",
+        "hash-join(on=ci.movie_id=movie_id, build=(rt, ci, an1))",
         "hash-join(on=ci.person_id=person_id, build=an1)",
         "index-nested-loop-join(on=ci.role_id = rt.id, index=role_id_cast_info, left=rt.id, right=role_id, probe-batches=1)",
         "table-scan(table=role_type)"
