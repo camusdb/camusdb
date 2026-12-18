@@ -46,9 +46,12 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// cancellation or an abandoned enumeration deletes them.</para>
 ///
 /// <para><b>Index lookup.</b> One lookup in the inner index for each outer row, with the row read when
-/// the filter or the residual condition needs it. <see cref="SemiJoinMode.NullAwareAnti"/> over a
-/// column that can hold a NULL first scans the inner table once for a NULL key, which is why the
-/// planner prefers the hash method for it.</para>
+/// the filter or the residual condition needs it. The inner key is the first key column of the index.
+/// A unique index over that one column answers with a point lookup (<see cref="IsPointProbe"/>). Every
+/// other index, a non-unique one or one with more key columns, answers with a scan of the entries that
+/// start with the probe value. <see cref="SemiJoinMode.NullAwareAnti"/> over a column that can hold a
+/// NULL first scans the inner table once for a NULL key, which is why the planner prefers the hash
+/// method for it.</para>
 ///
 /// <para><b>Fallback with spill off.</b> A build that passes <see cref="CamusDBOptions.HashJoinMaxBuildRows"/>
 /// or <see cref="CamusDBOptions.HashJoinMaxBuildBytes"/> with spill off continues as an index lookup
@@ -57,8 +60,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <para><b>Locks.</b> Under Serializable read-write a scan of the inner table first takes the lock
 /// over its whole row range, exclusive when the statement drives a write
 /// (<see cref="QueryTicket.ExclusivePredicateLocks"/>), so an insert into the inner table that would
-/// change the answer waits or conflicts. An index lookup takes the point lock of a unique key or the
-/// equality lock of a non-unique key. Other isolation levels and read-only snapshots take no lock.</para>
+/// change the answer waits or conflicts. An index lookup takes the point lock of the key for a point
+/// lookup, and the equality lock of the probe value for a scan, which covers every entry that starts
+/// with the value. Other isolation levels and read-only snapshots take no lock.</para>
 ///
 /// <para>The residual condition of a lifted EXISTS evaluates against the row
 /// <see cref="CorrelatedRowMerger.MergeForEvaluation"/> builds from the inner and the outer row, with
@@ -878,6 +882,12 @@ internal sealed class SemiJoinExecutor
         // One fetch for the whole run: it caches which out-of-line cells each stored layout needs.
         LargeValueFetch? largeValues = LargeValueFetch.Columns(node.InnerTable.Schema, node.Spec.InnerRequiredColumns, node.Spec.InnerLayout.Version);
 
+        // The types of every key column of the index, which a scan needs to decode its entries. Fixed
+        // for the run; a point lookup decodes no entry.
+        ColumnType[]? scanKeyTypes = IsPointProbe(node.InnerIndex!)
+            ? null
+            : JoinAliasMetadata.GetIndexColumnTypes(node.InnerTable, node.InnerIndex!, node.Spec.InnerLayout);
+
         await foreach (QueryResultRow outerRow in outerCursor.WithCancellation(token).ConfigureAwait(false))
         {
             if (!TryOuterKey(outerRow.Row, node.OuterKeys, probeKey))
@@ -891,7 +901,7 @@ internal sealed class SemiJoinExecutor
                 continue;
             }
 
-            bool matched = await ProbeIndexAsync(node, plan, probeKey[0], outerRow.Row, largeValues, token).ConfigureAwait(false);
+            bool matched = await ProbeIndexAsync(node, plan, probeKey[0], outerRow.Row, largeValues, scanKeyTypes, token).ConfigureAwait(false);
 
             if (Emit(node.Mode, matched))
                 yield return outerRow;
@@ -912,11 +922,22 @@ internal sealed class SemiJoinExecutor
     }.ToFrozenSet();
 
     /// <summary>
+    /// True when a probe of <paramref name="index"/> is one point lookup: the index is unique and the
+    /// inner key is its whole key, so one value has at most one entry. A probe of every other index
+    /// scans the entries that start with the value: a non-unique index holds any number of them, and so
+    /// does a unique index with more key columns. The executor and the cost model must agree on this,
+    /// so both ask here.
+    /// </summary>
+    internal static bool IsPointProbe(TableIndexSchema index)
+        => index.Type == IndexType.Unique && index.Columns.Length == 1;
+
+    /// <summary>
     /// True when an index probe of <paramref name="node"/> reads inner rows. A probe with an inner filter
-    /// or a residual reads them to test the condition. A unique probe without either answers from the
-    /// lookup. A non-unique probe without either answers from the decoded key of the first entry, as a
-    /// covering index read does, when the key type is one of <see cref="IndexOnlyProbeTypes"/>. Like every
-    /// covering read, it then skips the comparison of the row with its entry (<see cref="IndexEntryCheck"/>).
+    /// or a residual reads them to test the condition. A point lookup without either answers from the
+    /// lookup. A scan without either answers from the decoded key of the first entry, as a covering
+    /// index read does, when the type of the first key column is one of <see cref="IndexOnlyProbeTypes"/>.
+    /// Like every covering read, it then skips the comparison of the row with its entry
+    /// (<see cref="IndexEntryCheck"/>).
     /// </summary>
     internal static bool ProbeReadsRow(SemiJoinNode node)
     {
@@ -924,7 +945,7 @@ internal sealed class SemiJoinExecutor
             return true;
 
         TableIndexSchema index = node.InnerIndex!;
-        if (index.Type == IndexType.Unique)
+        if (IsPointProbe(index))
             return false;
 
         return !IndexOnlyProbeTypes.Contains(node.InnerTable.IndexKeyType(index, 0, node.Spec.InnerLayout) ?? ColumnType.String);
@@ -936,12 +957,17 @@ internal sealed class SemiJoinExecutor
     /// same as a row of an index nested-loop join; a probe that needs no row (<see cref="ProbeReadsRow"/>)
     /// reads none.
     /// </summary>
+    /// <param name="scanKeyTypes">
+    /// The types of every key column of the index, for a probe that scans; null for a point lookup
+    /// (<see cref="IsPointProbe"/>).
+    /// </param>
     private static async Task<bool> ProbeIndexAsync(
         SemiJoinNode node,
         QueryPlan plan,
         ColumnValue probeValue,
         IReadOnlyDictionary<string, ColumnValue> outerRow,
         LargeValueFetch? largeValues,
+        ColumnType[]? scanKeyTypes,
         CancellationToken token)
     {
         TableDescriptor inner = node.InnerTable;
@@ -956,7 +982,7 @@ internal sealed class SemiJoinExecutor
         if (stats is not null)
             stats.KvPointLookups++;
 
-        if (index.Type == IndexType.Unique)
+        if (scanKeyTypes is null)
         {
             Diagnostics.IndexUsageCounters? usage = inner.Store.IndexUsage?.BeginRead(index.KvId);
 
@@ -981,21 +1007,23 @@ internal sealed class SemiJoinExecutor
             return InnerRowMatches(node, innerRow, outerRow, ticket.Parameters);
         }
 
-        // Non-unique: an equality range scan over the probe value, with the same direction-aware
-        // bounds as every other single-value index seek.
-        ColumnType keyType = inner.IndexKeyType(index, 0, node.Spec.InnerLayout) ?? ColumnType.String;
+        // A scan of the entries that start with the probe value, with the same direction-aware bounds as
+        // every other single-value index seek. The value is the first key column, so the entries of an
+        // index with more key columns are one range too. A unique index keeps the row id in the entry
+        // value and a non-unique one in the key, so the scan must know which it reads.
+        bool unique = index.Type == IndexType.Unique;
         (CompositeColumnValue upperBound, bool toInclusive) = IndexScanSelector.EqualitySeekUpperBound(inner, index, key);
 
         // The predicate lock of the probed value under Serializable read-write: an entry another
         // transaction inserts for it is held back until this one ends, so the existence answer holds
-        // for the whole transaction. The unique probe above gets the same from LookupUnique's point lock.
+        // for the whole transaction. The point lookup above gets the same from LookupUnique's point lock.
         await inner.Store.AcquireIndexEqualityLockAsync(
-            ticket.TxnState, index.KvId, key, unique: false, index.Columns.Length, token).ConfigureAwait(false);
+            ticket.TxnState, index.KvId, key, unique, index.Columns.Length, token).ConfigureAwait(false);
 
         await foreach ((CompositeColumnValue entryKey, ObjectIdValue rowId, ReadOnlyMemory<byte> _) in Diagnostics.TableIndexUsage.Count(inner.Store.IndexUsage, index.KvId, inner.Store.ScanIndex(
-            ticket.TxnState, index.KvId, new[] { keyType },
+            ticket.TxnState, index.KvId, scanKeyTypes,
             key, upperBound,
-            unique: false, fromInclusive: true, toInclusive: toInclusive,
+            unique, fromInclusive: true, toInclusive: toInclusive,
             maxRows: null, cancellationToken: token)))
         {
             if (stats is not null)

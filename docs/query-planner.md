@@ -755,15 +755,22 @@ never probed. A plan with a semi or anti join pushes no `LIMIT` into its scan. T
 from the ticket on each execution, so the plan caches keep only the scan decision and the join order.
 The inner table is a schema dependency of the plan.
 
-**Method (`SemiJoinMethodChooser`, after `CostEstimator.AnnotatePlan`).** With no single-column index on
-the inner key, the node is a hash join. With one, it compares two costs: a hash join reads the inner
-table once and holds its keys in memory; an index lookup probes the index once for each estimated outer
-row. A probe that must read rows (a filter or a residual needs them, or the key type is not one the
+**Method (`SemiJoinMethodChooser`, after `CostEstimator.AnnotatePlan`).** An index serves the node when
+its first key column is the inner key, it is readable, and it has no expression key part
+(`SemiJoinAnalyzer.CanProbe`). The index can hold more key columns: the entries of one key value are one
+range of it. A unique index has no entry for a row with a NULL in a key column, so a unique index with
+more key columns serves the node only when each later key column is NOT NULL. Among the usable indexes
+the node takes the one with the fewest key columns, and a unique one before a non-unique one of the same
+width. A node with one inner key can use an index; a lifted `EXISTS` with more keys is a hash join.
+
+With no usable index, the node is a hash join. With one, it compares two costs: a hash join reads the
+inner table once and holds its keys in memory; an index lookup probes the index once for each estimated
+outer row. A probe that must read rows (a filter or a residual needs them, or the key type is not one the
 index can answer from its entry) reads the rows of its key until one passes the filter: with `r` rows
 for each key and a share `p` of rows that pass, `(1 − (1 − p)^r) / p` rows, from one row with no filter
 to `r` rows under a filter that passes almost nothing. Without a row count for the inner table, a node
 with an index keeps the index lookup. `@{FORCE_INDEX=…}` on the inner table of the subquery forces the
-index lookup; a hint that names another index keeps the general path.
+index lookup; a hint that names an index the node cannot use keeps the general path.
 
 The row estimate uses the containment rule when both key columns have a distinct count: `Semi` keeps
 `min(1, ndv(inner) / ndv(outer))` of the outer rows, and `Anti` keeps the rest. `ndv(inner)` counts the
@@ -789,13 +796,15 @@ estimate of that join.
   (two levels), and then runs a nested loop over that partition. With spilling off, past
   `HashJoinMaxBuildRows` or `HashJoinMaxBuildBytes`, it uses the index lookup when an index exists, and
   a nested loop over the inner table otherwise.
-- **Index lookup:** a unique index through a point lookup, a non-unique index through an equality scan
-  with its equality lock. A NULL outer key is not probed; its answer follows the table above. Without a
-  filter or a residual, a probe answers from the index alone, as a covering read does: the lookup for a
-  unique index, the decoded key of the first entry for a non-unique one. A non-unique probe does this
-  only for a key type whose index key decodes to an equal value under `=`
-  (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key encoding today). Otherwise
-  it reads the rows of the key, resolving only the out-of-line cells of the columns it decodes.
+- **Index lookup:** a unique index over the one key column through a point lookup
+  (`SemiJoinExecutor.IsPointProbe`). Every other index, a non-unique one or one with more key columns,
+  through a scan of the entries that start with the probe value, with the equality lock of that value.
+  A NULL outer key is not probed; its answer follows the table above. Without a filter or a residual, a
+  probe answers from the index alone, as a covering read does: the point lookup, or for a scan the
+  decoded key of the first entry. A scan does this only for a key type whose index key decodes to an
+  equal value under `=` (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key
+  encoding today). Otherwise it reads the rows of the key, resolving only the out-of-line cells of the
+  columns it decodes.
 
 `EXPLAIN` names the method and the kind, such as `hash-anti-join`, `index-semi-join` or
 `hash-null-aware-anti-join`, with `outer=`, `inner=`, `inner-filter=`, `residual=` and `index=`.
@@ -1232,6 +1241,12 @@ value counts the rows at or below the end of its run.
 |A ⋈ B| ≈ |A| · |B| / max(NDV_A.key, NDV_B.key)
 ```
 
+`|A|` and `|B|` are the rows that each side gives to the join. A hash, merge or nested-loop join reads
+its right table with the filter pushed to that side, so the right count is the rows that pass the
+filter (`CostEstimator.FilteredRightRows`): the rows of the index leaf when the right side has one,
+else the table rows times the selectivity of the filter. The join-order search counts a leaf the same
+way, so `estimated_rows` and `join-order-est-rows` agree on the right side.
+
 The estimator refines this formula in four ways.
 
 - **NULL keys do not match**: `ANALYZE` counts the share of each column's rows that are NULL
@@ -1244,7 +1259,10 @@ The estimator refines this formula in four ways.
 - **FK-aware uniqueness**: if the join key *contains all columns* of a unique index
   on one side (`IsJoinKeyUnique`, set-containment), that side is unique. A prefix match does not count:
   a join on `tenant_id` alone of a `UNIQUE(tenant_id, email)` is *not* unique. For a unique side, that side contributes ≤1 match per row, and the result is the
-  other side's keyed row count. Multi-column join keys use `KeyNdv`; single-column keys use `ColumnNdv`.
+  other side's keyed row count, times the share of the unique side's table that reaches the join
+  (`CardinalityEstimator.KeptShare`). A row finds its one match only when the filter of the unique
+  side kept that match: 4,000 items joined with the 100 of 400 players that pass a filter give
+  1,000 rows. Multi-column join keys use `KeyNdv`; single-column keys use `ColumnNdv`.
 - **Skew-aware keys** (`JoinKeyDistribution`): a single-column key that is unique on neither side and has
   a histogram on both is estimated from the two value distributions, `|A| · |B| · Σ_v f_A(v) · f_B(v)`.
   The textbook formula assumes that all values are equally common. When both sides concentrate on

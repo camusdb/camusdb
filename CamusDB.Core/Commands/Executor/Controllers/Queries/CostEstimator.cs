@@ -301,6 +301,47 @@ internal static class CostEstimator
     }
 
     /// <summary>
+    /// The rows the right side of a join gives to the join, and whether an index leaf reads them.
+    /// <paramref name="tableRows"/> is the row count of the right table. A hash, merge or nested-loop
+    /// join reads its right table with the filter pushed to that side, so the join sees the rows that
+    /// pass the filter. An estimate from the table rows printed 20,000 rows for a join of 898.
+    ///
+    /// <para>The count follows the read the plan makes, as the join-order search does for a leaf
+    /// (<see cref="JoinEnumerator"/>), so that EXPLAIN and the search agree on the right side: the rows
+    /// of the index leaf when the planner gave the side one (<paramref name="rightInput"/>), else the
+    /// table rows times the selectivity of <paramref name="filter"/>. A derived table keeps the
+    /// estimate of its plan, and without statistics the count is the table rows.</para>
+    /// </summary>
+    private static (long Rows, bool IndexLeaf) FilteredRightRows(
+        BoundJoinRightSource rightSource,
+        NodeAst? filter,
+        PhysicalPlanNode? rightInput,
+        long tableRows,
+        DatabaseDescriptor database,
+        StatisticsManager? stats,
+        CamusDBOptions options,
+        Dictionary<string, ColumnValue>? parameters)
+    {
+        if (stats is null || rightSource.Table is not { } bound)
+            return (tableRows, false);
+
+        switch (rightInput)
+        {
+            case IndexRangeScanNode range:
+                return (EstimateRangeScanRows(range, tableRows, options, stats, database, bound.Table), true);
+
+            case IndexInListScanNode inList:
+                return (EstimateInListScanRows(inList, tableRows, database, bound.Table, stats), true);
+        }
+
+        if (filter is null)
+            return (tableRows, false);
+
+        double selectivity = CardinalityEstimator.EstimateFilterSelectivity(filter, parameters, database, bound.Table, stats);
+        return (Math.Max(1L, (long)(tableRows * selectivity)), false);
+    }
+
+    /// <summary>
     /// Resolves the table descriptor for a scan node.
     /// Single-table plans pass <paramref name="primaryTable"/> directly.
     /// Join plans pass null and each leaf resolves its own table from <c>BoundSource</c>.
@@ -567,8 +608,10 @@ internal static class CostEstimator
 
             case NestedLoopJoinNode nlj:
             {
-                long innerRows = ResolveRightTableRowCount(nlj.RightSource, database, stats)
+                long innerTableRows = ResolveRightTableRowCount(nlj.RightSource, database, stats)
                               ?? DefaultTableRowCount;
+                (long innerRows, bool innerIndexLeaf) = FilteredRightRows(
+                    nlj.RightSource, nlj.RightExecutionFilter, nlj.RightPhysicalNode, innerTableRows, database, stats, options, parameters);
 
                 // Extract equi-key columns from the ON predicate so NDV/FK formula applies.
                 (IReadOnlyList<string> nljLeftCols, IReadOnlyList<string> nljRightCols, IReadOnlyList<string> nljLeftKeys) =
@@ -586,13 +629,15 @@ internal static class CostEstimator
 
                 return (rows, new PlanCost
                 {
-                    // The right side is read once (NestedLoopInnerSpool) and every left × right
-                    // pair is compared in memory. Saturating multiply: deep join trees can each
-                    // carry multi-billion-row estimates, and a raw long multiply wraps negative —
-                    // poisoning the annotated cost (and any cost-driven join choice) silently.
-                    KvRangeScanEntries = innerRows,
-                    InMemoryRows       = SaturatingMultiply(inputCardinality, innerRows),
-                    EstimatedRows      = rows,
+                    // The right side is read once (NestedLoopInnerSpool): the whole table, or the
+                    // entries and rows of its index leaf. Every left row is then compared in memory
+                    // with each right row that passed the filter. Saturating multiply: deep join
+                    // trees can each carry multi-billion-row estimates, and a raw long multiply wraps
+                    // negative — poisoning the annotated cost (and any cost-driven join choice) silently.
+                    KvRangeScanEntries   = innerIndexLeaf ? innerRows : innerTableRows,
+                    RowFetchesAfterIndex = innerIndexLeaf ? innerRows : 0,
+                    InMemoryRows         = SaturatingMultiply(inputCardinality, innerRows),
+                    EstimatedRows        = rows,
                 });
             }
 
@@ -618,22 +663,17 @@ internal static class CostEstimator
                 // Build side:  scan once + materialise into in-memory hash table.
                 // Probe side:  scan once + O(1) hash lookup per row.
                 //
-                // Total KV cost ≈ buildRows + probeRows   (vs NLJ's buildRows × probeRows)
-                // In-memory cost = buildRows               (hash table)
-                long rightRows = ResolveRightTableRowCount(hj.BuildSource, database, stats)
+                // Total KV cost ≈ left rows + right read   (vs NLJ's buildRows × probeRows)
+                // In-memory cost = buildRows                (hash table)
+                //
+                // The right table is read with its pushed filter, whichever role it has, so the
+                // join and the hash table see the rows that pass the filter.
+                long rightTableRows = ResolveRightTableRowCount(hj.BuildSource, database, stats)
                                  ?? DefaultTableRowCount;
+                (long rightRows, bool rightIndexLeaf) = FilteredRightRows(
+                    hj.BuildSource, hj.BuildExecutionFilter, hj.RightPhysicalNode, rightTableRows, database, stats, options, parameters);
 
-                long probeRows, buildRows;
-                if (hj.BuildSide == HashJoinBuildSide.Right)
-                {
-                    probeRows = inputCardinality;
-                    buildRows = rightRows;
-                }
-                else
-                {
-                    buildRows = inputCardinality;
-                    probeRows = rightRows;
-                }
+                long buildRows = hj.BuildSide == HashJoinBuildSide.Right ? rightRows : inputCardinality;
 
                 // NDV/FK-aware cardinality — same formula as NLJ and merge join.
                 // Use the LOGICAL join order (Input=left, BuildSource=right) for cardinality;
@@ -652,9 +692,10 @@ internal static class CostEstimator
 
                 return (rows, new PlanCost
                 {
-                    EstimatedRows      = rows,
-                    KvRangeScanEntries = buildRows + probeRows,
-                    InMemoryRows       = buildRows,
+                    EstimatedRows        = rows,
+                    KvRangeScanEntries   = inputCardinality + (rightIndexLeaf ? rightRows : rightTableRows),
+                    RowFetchesAfterIndex = rightIndexLeaf ? rightRows : 0,
+                    InMemoryRows         = buildRows,
                 });
             }
 
@@ -664,8 +705,13 @@ internal static class CostEstimator
                 // No in-memory hash table → no build-side memory vs hash join.
                 // Sort memory is charged when a side is not free-ordered (i.e. the planner
                 // wrapped it in a SortNode); free-ordered sides (ForcedIndex scan) pay nothing.
-                long rightRows = ResolveRightTableRowCount(mj.RightSource, database, stats)
+                long rightTableRows = ResolveRightTableRowCount(mj.RightSource, database, stats)
                                  ?? DefaultTableRowCount;
+
+                // The scan of the right table applies the pushed filter, so the join, and a sort of
+                // the right side, see the rows that pass it.
+                (long rightRows, bool _) = FilteredRightRows(
+                    mj.RightSource, mj.RightExecutionFilter, rightInput: null, rightTableRows, database, stats, options, parameters);
 
                 long sortMemory = 0;
                 if (!mj.LeftIsOrdered)  sortMemory += inputCardinality;
@@ -687,7 +733,7 @@ internal static class CostEstimator
                 return (rows, new PlanCost
                 {
                     EstimatedRows      = rows,
-                    KvRangeScanEntries = inputCardinality + rightRows,
+                    KvRangeScanEntries = inputCardinality + rightTableRows,
                     InMemoryRows       = sortMemory,
                 });
             }
@@ -726,14 +772,15 @@ internal static class CostEstimator
     /// none does: with <c>r</c> rows for the key and a share <c>p</c> of rows that pass, that is
     /// <c>(1 − (1 − p)^r) / p</c>, from one row with no filter to <c>r</c> under a filter that passes
     /// nothing. A key the inner side does not hold reads no row. The residual condition is not priced.
-    /// Without a distinct count for the inner key, one row.
+    /// A point lookup (<paramref name="point"/>) has one row for its key. Without a distinct count for
+    /// the inner key, one row.
     ///
     /// <para>Counting one row for each probe priced <c>NOT IN (SELECT store_id FROM orders WHERE total
     /// &gt; 4990)</c> at 150 reads for 150 stores, where each probe read the 40 orders of its store.</para>
     /// </summary>
     private static double SemiJoinRowsPerProbe(
         SemiJoinNode node,
-        bool unique,
+        bool point,
         long innerRows,
         Dictionary<string, ColumnValue>? parameters,
         DatabaseDescriptor database,
@@ -750,7 +797,7 @@ internal static class CostEstimator
         long? outerNdv = stats.GetColumnNdv(database, key.OuterTable, key.Outer.Column);
         double keyShare = outerNdv is > 0 ? Math.Min(1.0, (double)innerNdv.Value / outerNdv.Value) : 1.0;
 
-        double rowsPerKey = unique ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
+        double rowsPerKey = point ? 1.0 : Math.Max(1.0, (double)innerRows / innerNdv.Value);
         double pass = node.Spec.InnerFilter is { } filter
             ? CardinalityEstimator.EstimateFilterSelectivity(filter, parameters, database, node.InnerTable, stats)
             : 1.0;
@@ -823,8 +870,9 @@ internal static class CostEstimator
     /// The cost of a semi or anti join node by the method it runs: a hash join reads the inner table once
     /// and holds its keys in memory; an index lookup probes the inner index once for each outer row, and
     /// reads inner rows (<see cref="SemiJoinRowsPerProbe"/>) when the index cannot answer alone
-    /// (<see cref="SemiJoinExecutor.ProbeReadsRow"/>). A non-unique probe reads an index entry and then the
-    /// row for each row it reads.
+    /// (<see cref="SemiJoinExecutor.ProbeReadsRow"/>). A probe that scans (<see cref="SemiJoinExecutor.IsPointProbe"/>
+    /// is false: a non-unique index, or a unique index with more key columns) reads an index entry and
+    /// then the row for each row it reads.
     /// </summary>
     internal static PlanCost SemiJoinCost(
         SemiJoinNode node,
@@ -838,10 +886,10 @@ internal static class CostEstimator
 
         if (node.Method == SemiJoinMethod.IndexLookup && node.InnerIndex is { } index)
         {
-            bool unique = index.Type == IndexType.Unique;
+            bool point = SemiJoinExecutor.IsPointProbe(index);
             bool readsRow = SemiJoinExecutor.ProbeReadsRow(node);
             long rowsRead = readsRow
-                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, unique, innerRows, parameters, database, stats))
+                ? (long)Math.Ceiling(outerRows * SemiJoinRowsPerProbe(node, point, innerRows, parameters, database, stats))
                 : 0;
 
             // NOT IN over a nullable inner column first reads the inner side for a NULL key.
@@ -852,7 +900,7 @@ internal static class CostEstimator
                 EstimatedRows        = outputRows,
                 KvPointLookups       = outerRows,
                 RowFetchesAfterIndex = rowsRead,
-                KvRangeScanEntries   = (unique ? 0 : rowsRead) + (searchesNull ? innerRows : 0),
+                KvRangeScanEntries   = (point ? 0 : rowsRead) + (searchesNull ? innerRows : 0),
             };
         }
 

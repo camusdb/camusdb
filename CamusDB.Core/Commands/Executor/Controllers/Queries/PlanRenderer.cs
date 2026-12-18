@@ -405,16 +405,15 @@ public static class PlanRenderer
     /// Renders a hash join line. <see cref="HashJoinNode.BuildExecutionFilter"/> always filters the
     /// right table, which is the build side for a right build and the probe side for a left build.
     /// The label follows that role (<c>build-filter=</c> or <c>probe-filter=</c>) so it agrees with
-    /// the <c>build=</c> alias printed before it.
+    /// the <c>build=</c> name printed before it: the alias of the right table for a right build, the
+    /// tables of the left input for a left build (<see cref="RenderLeftBuild"/>).
     /// </summary>
     private static string RenderHashJoin(HashJoinNode node)
     {
         string keys = string.Join(", ", node.ProbeKeyColumns.Select((p, i) =>
             $"{RenderKey(node.ProbeKeyColumns, i)}={RenderKey(node.BuildKeyColumns, i)}"));
         bool buildIsLeft = node.BuildSide == HashJoinBuildSide.Left;
-        string build = buildIsLeft
-            ? ResolveNodeAlias(node.Input) ?? node.BuildSource.Alias
-            : node.BuildSource.Alias;
+        string build = buildIsLeft ? RenderLeftBuild(node.Input) : node.BuildSource.Alias;
         string detail = $"on={keys}, build={build}";
         if (node.BuildExecutionFilter is not null)
             detail += $", {(buildIsLeft ? "probe-filter" : "build-filter")}={RenderExpr(node.BuildExecutionFilter)}";
@@ -436,12 +435,48 @@ public static class PlanRenderer
         _ => "",
     };
 
-    private static string? ResolveNodeAlias(PhysicalPlanNode? node) => node switch
+    /// <summary>
+    /// The <c>build=</c> name of a hash join that builds its left input: the alias of each table the
+    /// input reads. One table prints as its alias, whatever scan reads it and whatever filter, sort or
+    /// limit sits above the scan. A join subtree prints its tables in join order, as <c>(b, p)</c>.
+    /// An input that names no table prints as <c>left</c>.
+    ///
+    /// <para>The alias of the right table is never the answer here: for a left build the right table
+    /// is the probe, and its alias next to <c>probe-filter=</c> made the line contradict itself.</para>
+    /// </summary>
+    private static string RenderLeftBuild(PhysicalPlanNode? input)
     {
-        TableScanNode ts       => ts.BoundSource?.Alias,
-        DerivedTableScanNode d => d.BoundSource.Alias,
-        _                      => null,
-    };
+        List<string> aliases = [];
+
+        // The walk goes down the left spine, so it meets the last joined table first.
+        for (PhysicalPlanNode? current = input; current is not null; current = current.Input)
+        {
+            string? alias = current switch
+            {
+                TableScanNode scan => scan.BoundSource?.Alias,
+                IndexRangeScanNode range => range.BoundSource?.Alias,
+                IndexInListScanNode inList => inList.BoundSource?.Alias,
+                DerivedTableScanNode derived => derived.BoundSource.Alias,
+                NestedLoopJoinNode nestedLoop => nestedLoop.RightSource.Alias,
+                IndexNestedLoopJoinNode indexLoop => indexLoop.RightSource.Alias,
+                HashJoinNode hash => hash.BuildSource.Alias,
+                MergeJoinNode merge => merge.RightSource.Alias,
+                _ => null,
+            };
+
+            if (alias is not null)
+                aliases.Add(alias);
+        }
+
+        if (aliases.Count == 0)
+            return "left";
+
+        if (aliases.Count == 1)
+            return aliases[0];
+
+        aliases.Reverse();
+        return $"({string.Join(", ", aliases)})";
+    }
 
     private static string RenderMergeJoin(MergeJoinNode node)
     {

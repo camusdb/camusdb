@@ -73,7 +73,9 @@ wrong, [`SHOW STATISTICS FOR <table>`](show-statistics.md) shows the inputs that
 whether they were collected at all. `estimated_cost` also
 includes a network term (`NetworkFactor`) for range-sharded deployments; it is 0 on a single node.
 Hash, merge and nested-loop join estimates use the distinct-value counts and unique keys of the
-join-key tables; an index-nested-loop join estimates one row for each outer row. For a join over a
+join-key tables, and count the rows of each side that pass its filter (`build-filter=`,
+`probe-filter=`, `right-filter=` and the filter of the left scan); an index-nested-loop join
+estimates one row for each outer row. For a join over a
 join, the alias qualifier of the left key names its table, and the key's distinct count in that table
 is used. A key that is unique in its table is not taken as unique there. An earlier join can
 repeat it. These estimates come from the plan annotation. The join-order search uses separate
@@ -326,7 +328,7 @@ An index with expression key parts ([expression-indexes.md](expression-indexes.m
 | `<method>-null-aware-anti-join` | `NOT IN (subquery)` with SQL three-valued semantics | as for the semi join |
 | `nested-loop-join`       | Join where no index on the right side can be used | `on=<expr>, right=<alias>` |
 | `index-nested-loop-join` | Join where the right side's join key is indexed | `on=<expr>, index=<name>, left=<col>, right=<col>` |
-| `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` (a pushed-down filter on the right table is appended as `build-filter=` when the right table is the build, or `probe-filter=` when the left side is the build) |
+| `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` or `build=(<alias>, <alias>, …)` when the build is a join of two or more tables (a pushed-down filter on the right table is appended as `build-filter=` when the right table is the build, or `probe-filter=` when the left side is the build) |
 | `merge-join`             | Equi-join using a streaming two-pointer merge; chosen when both sides have free index ordering on the join key | `on=<left>=<right>, right-order=forced-index=<name>\|sort` (right-filter appended when present) |
 | `derived-table-scan`     | Subquery in the `FROM` clause | `alias=<alias>` |
 | `window`                 | The window functions of a `SELECT`, one entry per distinct `(PARTITION BY, ORDER BY)`. Under `ANALYZE`, the detail adds `partitions=<n> rows=<n> spilled=<n>` ([window-functions.md](./window-functions.md#explain)) | `partition=[…] order=[…] functions=[…]` |
@@ -344,8 +346,9 @@ Several of these nodes follow rules that the tables do not show.
   `function-scan(*single_row*(), …)`.
 - A top-level `AND` conjunct that is an uncorrelated `IN`/`NOT IN`, or a correlated `EXISTS`/`NOT EXISTS`
   with an equality key, becomes a semi or anti join that reads the inner table once. `hash` reads the
-  inner table into a hash table; `index` probes an index on the inner key for each outer row. The planner
-  chooses by cost, and `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
+  inner table into a hash table; `index` probes an index for each outer row. The index must start with
+  the inner key column, and it can hold more key columns. The planner chooses by cost, and
+  `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
   detail adds `ran=<method>`, the method the node used: `hash`, `grace-hash` (the hash table spilled),
   `nested-loop-fallback` or `index`. A conjunct under `OR`, `NOT` or `CASE`, and a subquery that does not
   qualify, keeps the general path: no join node appears, and the subquery is materialized or evaluated
@@ -355,6 +358,19 @@ Several of these nodes follow rules that the tables do not show.
 - `hash-join` `build=<alias>` names the side materialised into the in-memory hash table; the
   planner picks the smaller estimated side as the build side to minimise memory. For a left outer
   join, the build side is always the right table. This means that the preserved side is the probe.
+- When the right table is the build, `build=` is the alias of that table. When the left side is the
+  build, `build=` names the tables of the left input. One table prints as its alias, for a table
+  scan and for an index scan. A join of two or more tables prints each alias in join order, in
+  parentheses. In the following plan, the join of `brands` and `products` is the build, and the
+  `reviews` rows with five stars probe it.
+
+  ```text
+  hash-join(on=p.id=product_id, build=(b, p), probe-filter=r.stars = 5)
+    index-nested-loop-join(on=b.id = p.brand_id, index=products_brand_idx, left=b.id, right=brand_id)
+      table-scan(table=brands)
+  ```
+
+  A left input that names no table prints `build=left`.
 - A filter pushed down to the right table of a `hash-join` is named by the role of that table.
   It is `build-filter=` when the right table is the build, and `probe-filter=` when the left side
   is the build. In the following plan, `players` is the build and the filter applies to the
