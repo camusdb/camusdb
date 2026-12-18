@@ -185,7 +185,16 @@ public static class IntervalMath
     /// microseconds. All values are UTC, so a day is always 24 hours. The ticks are UTC
     /// <see cref="DateTime.Ticks"/>.
     /// </summary>
-    public static long AddToTicks(long ticks, IntervalParts interval)
+    public static long AddToTicks(long ticks, IntervalParts interval) =>
+        TryAddToTicks(ticks, interval, out long result)
+            ? result
+            : throw new CamusDBException(CamusDBErrorCodes.InvalidInput, TimestampOutOfRangeMessage);
+
+    /// <summary>
+    /// <see cref="AddToTicks"/> with the same rules, for a caller that stops at the end of the range
+    /// instead of failing. Returns false when the result is before year 1 or after year 9999.
+    /// </summary>
+    public static bool TryAddToTicks(long ticks, IntervalParts interval, out long result)
     {
         try
         {
@@ -200,11 +209,13 @@ public static class IntervalMath
             if (interval.Micros != 0)
                 value = value.AddTicks(checked(interval.Micros * TimeSpan.TicksPerMicrosecond));
 
-            return value.Ticks;
+            result = value.Ticks;
+            return true;
         }
         catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException)
         {
-            throw new CamusDBException(CamusDBErrorCodes.InvalidInput, TimestampOutOfRangeMessage);
+            result = 0;
+            return false;
         }
     }
 

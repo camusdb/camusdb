@@ -34,8 +34,33 @@ internal abstract class TableFunction
 
     public abstract int MaxArguments { get; }
 
-    /// <summary>The declared type of the output column, which the binder reports before any row exists.</summary>
+    /// <summary>
+    /// The declared type of the output column, which the binder reports before any row exists. A function
+    /// with more than one variant (see <see cref="ForArgumentTypes"/>) gives the type of the variant that
+    /// runs when no argument type selects another.
+    /// </summary>
     public abstract ColumnType OutputType { get; }
+
+    /// <summary>
+    /// The variant of this function that runs a call whose arguments have the static types
+    /// <paramref name="argumentTypes"/>, as PostgreSQL picks an overload. <c>generate_series</c> has two:
+    /// an integer series, and a timestamp series when an argument is a timestamp, a date or an interval.
+    /// <see cref="ColumnType.Null"/> stands for an argument whose type the statement does not show, such
+    /// as a NULL or a bare parameter. The default is this function.
+    ///
+    /// <para>The binder calls it and declares the column with the <see cref="OutputType"/> of the result,
+    /// so the choice depends on the statement only, never on parameter values, and a cached binding stays
+    /// valid. The leaf scan and the planner find the same variant again from that declared type through
+    /// <see cref="ForOutputType"/>, so <c>ForOutputType(ForArgumentTypes(t).OutputType)</c> must return
+    /// <c>ForArgumentTypes(t)</c>.</para>
+    /// </summary>
+    public virtual TableFunction ForArgumentTypes(ReadOnlySpan<ColumnType> argumentTypes) => this;
+
+    /// <summary>
+    /// The variant whose output column has the type <paramref name="outputType"/> that the binder declared
+    /// (see <see cref="ForArgumentTypes"/>). The default is this function.
+    /// </summary>
+    public virtual TableFunction ForOutputType(ColumnType outputType) => this;
 
     /// <summary>The element type of an array output column, or null for a scalar output.</summary>
     public virtual ColumnType? OutputElementType => null;

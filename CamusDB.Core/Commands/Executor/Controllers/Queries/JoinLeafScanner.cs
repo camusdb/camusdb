@@ -590,7 +590,7 @@ internal sealed class JoinLeafScanner
         QueryPlan plan,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        TableFunction function = TableFunctionRegistry.Resolve(call.FunctionName, call.Arguments.Count);
+        TableFunction function = TableFunctionEvaluation.Resolve(source, call);
 
         ColumnValue[] arguments = TableFunctionEvaluation.EvaluateArguments(call, plan.Ticket.Parameters);
 

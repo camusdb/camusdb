@@ -13,7 +13,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 
 /// <summary>
 /// <c>generate_series(start, stop [, step])</c> over <see cref="ColumnType.Integer64"/>, with
-/// PostgreSQL's results:
+/// PostgreSQL's results. A call with a datetime, date or interval argument runs the timestamp series
+/// instead (<see cref="GenerateSeriesTimestampTableFunction"/>, picked in <see cref="ForArgumentTypes"/>).
+/// The integer series:
 /// <list type="bullet">
 /// <item>The default step is 1. The series includes <c>stop</c> when a step lands on it exactly.</item>
 /// <item>A negative step counts down. A series whose direction never reaches <c>stop</c> is empty.</item>
@@ -37,6 +39,26 @@ internal sealed class GenerateSeriesTableFunction : TableFunction
     public override int MaxArguments => 3;
 
     public override ColumnType OutputType => ColumnType.Integer64;
+
+    /// <summary>
+    /// The timestamp series when an argument type is a datetime, a date or an interval, and this integer
+    /// series otherwise. One such type is enough, as in PostgreSQL, where a timestamp start with an
+    /// untyped stop resolves to the timestamp overload. A mismatched argument, such as an integer start
+    /// with an interval step, fails in the variant that runs.
+    /// </summary>
+    public override TableFunction ForArgumentTypes(ReadOnlySpan<ColumnType> argumentTypes)
+    {
+        foreach (ColumnType type in argumentTypes)
+        {
+            if (type is ColumnType.DateTime or ColumnType.Date or ColumnType.Interval)
+                return GenerateSeriesTimestampTableFunction.Instance;
+        }
+
+        return this;
+    }
+
+    public override TableFunction ForOutputType(ColumnType outputType) =>
+        outputType == ColumnType.DateTime ? GenerateSeriesTimestampTableFunction.Instance : this;
 
     public override IEnumerable<ColumnValue> Generate(IReadOnlyList<ColumnValue> arguments)
     {
@@ -112,6 +134,15 @@ internal sealed class GenerateSeriesTableFunction : TableFunction
 
             if (argument.Type == ColumnType.Null)
                 return false;
+
+            // A temporal value reaches the integer series only through an argument whose type the
+            // statement does not show, such as a parameter, because a shown type picks the timestamp series.
+            if (argument.Type is ColumnType.DateTime or ColumnType.Date or ColumnType.Interval)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    $"generate_series argument {i + 1} must be an integer, got {argument.Type}. The statement shows no " +
+                    "datetime, date or interval argument, so it runs the integer series; cast an argument to its type, " +
+                    "as in CAST(@step AS interval)");
 
             if (argument.Type != ColumnType.Integer64)
                 throw new CamusDBException(
