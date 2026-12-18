@@ -229,7 +229,10 @@ internal sealed class TestQueryResultCacheLiveSettings : BaseTest
         await NonQueryAsync(executor, db, "SET CLUSTER SETTING query_result_cache_default_ttl_ms = 50");
         await NonQueryAsync(executor, db, "SET CLUSTER SETTING query_result_cache_sweep_interval_ms = 50");
 
-        await WarmAsync(executor, db, database.Id, "swept");
+        // The status shows the store. A lookup after the query would race the sweep: the entry can
+        // expire and be swept 50 ms after the store, before the lookup runs on a slow runner.
+        QueryCacheStatus status = await CachedQueryAsync(executor, db, "swept");
+        Assert.AreEqual(QueryCacheStatus.Miss, status, "the 'swept' query must publish an entry");
 
         // EntryCount does not probe, so only the background sweep can remove the expired entry. With
         // the boot interval of 60 s it stays resident for the whole wait.
