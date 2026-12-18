@@ -1154,6 +1154,11 @@ stale value does not throw, and a default is used in its place. Everything descr
 SQL console with [`SHOW STATISTICS FOR <table>`](show-statistics.md). Some statistics are maintained by
 DML, and the others are built by `ANALYZE`.
 
+A node reads the persisted statistics of a table the first time it opens the table, and the open waits up
+to 50 ms for that read, so the first plan after a restart uses them. When the read is slower or fails, the
+statement is planned with the defaults above and the read goes on in the background. A failed read is tried
+again at most once a second. A plan cached without the statistics is dropped when they arrive.
+
 - **Incrementally maintained on DML** (cheap, always current-ish): `RowCount`, per-index entry counts,
   per-column min/max (`ColumnMinMax` of typed `ScalarBound`). Flushed on a debounced cadence
   (`stats_flush_interval_ms`) and on database close.

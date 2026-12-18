@@ -68,10 +68,14 @@ public sealed class StatisticsManager
         // 1 while a flush cycle owns this table; 0 otherwise.
         public int FlushPending;
 
-        // Environment.TickCount64 of the last background-load attempt fired by
-        // GetRowCountEstimate. Rate-limits load retries: without it, a persistently failing
-        // Kahuna load (all attempts serialized on LoadLock) becomes a per-query task storm.
-        public long LastLoadAttemptTicks;
+        // The last background load started for this entry, with its start time (see StartLoadIfDue).
+        // Rate-limits load retries: without it, a persistently failing Kahuna load (all attempts
+        // serialized on LoadLock) becomes a per-query task storm. A caller that waits for the load
+        // joins this one instead of starting another. Written under LoadStartLock.
+        public volatile LoadAttempt? LastLoadAttempt;
+
+        // Elects the one caller that starts the next background load.
+        public readonly object LoadStartLock = new();
 
         // Per-index entry counts. Same Loaded/delta semantics as RowCount.
         // Key = index name; value = entry count (or pending delta if !Loaded).
@@ -176,8 +180,10 @@ public sealed class StatisticsManager
     /// a bare row count engages the cost model with fixed fallback selectivities, which is enough
     /// to wrongly abandon a correct index or covered path on small, never-analyzed tables (and
     /// auto-analyze staleness thresholds mean a small table may never earn histograms at all).
-    /// Returns false while the background stats load is still pending — the caller's preceding
-    /// <see cref="GetRowCountEstimate"/> call fires that load, so the answer converges.
+    /// Returns false while the load of the persisted statistics is still pending. The first open of a
+    /// table waits for that load (<see cref="WaitForLoadAsync"/>), so this happens only when the load
+    /// ran past the wait or failed; the caller's preceding <see cref="GetRowCountEstimate"/> call then
+    /// starts the load again, and the answer converges.
     /// </summary>
     public bool HasAnalyzedStatistics(DatabaseDescriptor database, TableDescriptor table)
     {
@@ -188,11 +194,19 @@ public sealed class StatisticsManager
             return entry.Histograms is { Count: > 0 } || !entry.LastAnalyzedAt.IsNull();
     }
 
-    // Minimum interval between background-load attempts fired by GetRowCountEstimate for one
-    // table. Purely a retry-storm guard; a successful load makes the check moot (Loaded=true).
+    // Minimum interval between the starts of two background loads for one table. It guards against
+    // retry storms; a successful load makes the check moot (Loaded=true).
     private const int LoadRetryBackoffMs = 1_000;
 
-    /// <summary>Returns the estimated row count, or null if no statistics have been collected.</summary>
+    /// <summary>A background load of one table's persisted statistics and the time it started.</summary>
+    private sealed record LoadAttempt(Task Load, long StartedTicks);
+
+    /// <summary>
+    /// Returns the estimated row count, or null while this node has not loaded the table's persisted
+    /// statistics. A null answer starts a background load (<see cref="StartLoadIfDue"/>). The first
+    /// open of a table waits for that load (<see cref="WaitForLoadAsync"/>), so the planner gets null
+    /// only when the load ran past the wait or failed.
+    /// </summary>
     public long? GetRowCountEstimate(DatabaseDescriptor database, TableDescriptor table)
     {
         string key = CacheKey(database.Id, table.Id);
@@ -201,19 +215,90 @@ public sealed class StatisticsManager
         if (entry.Loaded)
             return entry.RowCount >= 0 ? entry.RowCount : null;
 
-        // Fire at most one background load attempt per backoff window: every planner call lands
-        // here while the entry is unloaded, and an unconditional Task.Run per call piles up
-        // tasks serialized on the entry's LoadLock — a per-query retry storm when the load
-        // keeps failing. CAS on the attempt timestamp elects a single firer per window.
-        long now = Environment.TickCount64;
-        long last = Interlocked.Read(ref entry.LastLoadAttemptTicks);
-        if ((last == 0 || now - last >= LoadRetryBackoffMs)
-            && Interlocked.CompareExchange(ref entry.LastLoadAttemptTicks, now, last) == last)
-        {
-            _ = Task.Run(() => LoadAndCacheAsync(database, table));
-        }
+        _ = StartLoadIfDue(entry, database, table);
 
         return null;
+    }
+
+    /// <summary>
+    /// Starts the load of the persisted statistics of <paramref name="table"/> on this node and waits
+    /// for it, for at most <paramref name="limit"/> counted from the start of the load. Returns true
+    /// when the statistics are loaded on return.
+    ///
+    /// <para>The first open of a table calls this, so the first plan after a restart uses the
+    /// persisted statistics instead of the planner's defaults. The wait is bounded because the load is
+    /// a Kahuna read that can be slow or fail: the caller then plans with the defaults, and the load
+    /// goes on in the background. When it ends it bumps <see cref="GetAnalyzeGeneration"/>, which
+    /// drops the plans cached without the statistics.</para>
+    ///
+    /// <para>The limit counts from the start of the load, so callers that join a slow load wait for
+    /// what is left of the limit, and none waits once the limit has passed. A load that failed is not
+    /// started again within <see cref="LoadRetryBackoffMs"/>, and a caller in that window does not
+    /// wait.</para>
+    /// </summary>
+    public async ValueTask<bool> WaitForLoadAsync(DatabaseDescriptor database, TableDescriptor table, TimeSpan limit)
+    {
+        Entry entry = _cache.GetOrAdd(CacheKey(database.Id, table.Id), static _ => new Entry());
+
+        if (entry.Loaded)
+            return true;
+
+        if (StartLoadIfDue(entry, database, table) is not { Load.IsCompleted: false } attempt)
+            return entry.Loaded;
+
+        long remainingMs = (long)limit.TotalMilliseconds - (Environment.TickCount64 - attempt.StartedTicks);
+        if (remainingMs <= 0)
+            return entry.Loaded;
+
+        using CancellationTokenSource timeout = new();
+        Task delay = Task.Delay(TimeSpan.FromMilliseconds(remainingMs), timeout.Token);
+
+        // The load task does not fault (EnsureLoadedAsync logs and swallows a failure), and the delay is
+        // never awaited, so neither can throw here.
+        if (await Task.WhenAny(attempt.Load, delay).ConfigureAwait(false) == attempt.Load)
+            timeout.Cancel();
+
+        return entry.Loaded;
+    }
+
+    /// <summary>
+    /// Starts a background load of the persisted statistics of <paramref name="table"/>, unless the
+    /// entry is loaded, a load is running, or the last load started less than
+    /// <see cref="LoadRetryBackoffMs"/> ago. Returns the load that is running or was just started, the
+    /// last finished load while the retry interval runs, or null when the entry is loaded.
+    ///
+    /// <para>Every path that starts a background load comes through here. Each planner call on an
+    /// unloaded table does, so a load started on every call would pile up tasks serialized on the
+    /// entry's <see cref="Entry.LoadLock"/>, a per-query storm when the load keeps failing. The checks
+    /// run first without the lock, so a running load or a failed one inside its retry interval costs
+    /// no lock; the lock elects one caller to start the next load.</para>
+    /// </summary>
+    private LoadAttempt? StartLoadIfDue(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        if (entry.Loaded)
+            return null;
+
+        LoadAttempt? last = entry.LastLoadAttempt;
+        if (last is not null && !IsLoadDue(last, Environment.TickCount64))
+            return last;
+
+        lock (entry.LoadStartLock)
+        {
+            if (entry.Loaded)
+                return null;
+
+            long now = Environment.TickCount64;
+            last = entry.LastLoadAttempt;
+            if (last is not null && !IsLoadDue(last, now))
+                return last;
+
+            LoadAttempt attempt = new(Task.Run(() => LoadAndCacheAsync(database, table)), now);
+            entry.LastLoadAttempt = attempt;
+            return attempt;
+        }
+
+        static bool IsLoadDue(LoadAttempt last, long now) =>
+            last.Load.IsCompleted && now - last.StartedTicks >= LoadRetryBackoffMs;
     }
 
     /// <summary>
@@ -1228,7 +1313,7 @@ public sealed class StatisticsManager
         }
 
         if (isFirstEntry)
-            _ = Task.Run(() => LoadAndCacheAsync(database, table));
+            _ = StartLoadIfDue(entry, database, table);
     }
 
     private Entry GetOrCreateEntry(DatabaseDescriptor database, TableDescriptor table, string key) =>
@@ -1835,6 +1920,9 @@ public sealed class StatisticsManager
             if (entry.Loaded)
                 return;
 
+            if (LoadGateForTesting is { } gate)
+                await gate.ConfigureAwait(false);
+
             long liveGeneration = LiveContentsGeneration(database, tableId);
             entry.ContentsGeneration = liveGeneration;
 
@@ -2057,6 +2145,13 @@ public sealed class StatisticsManager
     /// commit, so a test can prove a failed publish leaves the persisted blob atomically unchanged.
     /// </summary>
     internal volatile bool FailFlushForTesting;
+
+    /// <summary>
+    /// Test-only: when set, every load of persisted statistics awaits this task before it reads
+    /// Kahuna. A task that does not complete stands for a slow read, and a faulted task for a failed
+    /// one. Null in production.
+    /// </summary>
+    internal volatile Task? LoadGateForTesting;
 
     /// <summary>
     /// When true, the join planner emits <c>MergeJoinNode</c> for any inner equi-join instead

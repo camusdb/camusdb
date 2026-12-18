@@ -42,11 +42,29 @@ internal sealed class TableOpener
     /// </summary>
     private readonly Diagnostics.IndexUsageRegistry? indexUsage;
 
-    public TableOpener(CatalogsManager catalogs, ILogger<ICamusDB> logger, Diagnostics.IndexUsageRegistry? indexUsage = null)
+    /// <summary>
+    /// The node's statistics, or null for an opener built without them (unit tests that bind a query
+    /// by hand). The first open of a table waits for its persisted statistics through it.
+    /// </summary>
+    private readonly Statistics.StatisticsManager? statistics;
+
+    /// <summary>
+    /// How long the first open of a table on this node waits for the load of its persisted statistics.
+    /// The load is one Kahuna point read, so this is far above its usual time, and short enough that a
+    /// slow read costs the statement little.
+    /// </summary>
+    private static readonly TimeSpan StatisticsLoadWait = TimeSpan.FromMilliseconds(50);
+
+    public TableOpener(
+        CatalogsManager catalogs,
+        ILogger<ICamusDB> logger,
+        Diagnostics.IndexUsageRegistry? indexUsage = null,
+        Statistics.StatisticsManager? statistics = null)
     {
         this.catalogs = catalogs;
         this.logger = logger;
         this.indexUsage = indexUsage;
+        this.statistics = statistics;
     }
 
     public ValueTask<TableDescriptor> Open(DatabaseDescriptor database, string tableName) =>
@@ -452,6 +470,14 @@ internal sealed class TableOpener
         // follow the view across a refresh that swaps its storage.
         if (indexUsage is not null)
             store.IndexUsage = indexUsage.Track(database.Id, tableSchema.Id ?? "", indexSource.Select(static ix => ix.KvId));
+
+        // The planner reads statistics synchronously, and a node loads a table's persisted statistics
+        // on first use. Without this wait, the first statement on each table after a restart is planned
+        // with the default row counts, which can pick a much slower plan. The wait is bounded: past it
+        // the statement plans with the defaults, and the load goes on in the background. This runs once
+        // per descriptor, and a later descriptor of the same table finds the statistics loaded.
+        if (statistics is not null && !string.IsNullOrEmpty(tableSchema.Id))
+            await statistics.WaitForLoadAsync(database, tableDescriptor, StatisticsLoadWait).ConfigureAwait(false);
 
         Log.LogTableOpened(logger, tableSchema.Name!);
 
