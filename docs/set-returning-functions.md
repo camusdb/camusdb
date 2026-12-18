@@ -15,7 +15,8 @@ SELECT COUNT(*) FROM generate_series(1, 1000000);
 ## generate_series(start, stop [, step])
 
 The arguments are integers (`int64`). The default step is 1. The output column type is `int64`.
-The results are the same as in PostgreSQL.
+The results are the same as in PostgreSQL. A call with a `datetime`, `date` or `interval` argument is a
+[series over timestamps](#generate_seriesstart-stop-step-over-timestamps) instead.
 
 | Call | Rows |
 |------|------|
@@ -50,7 +51,74 @@ the `FROM` of a statement can name no column.
 Two kinds of argument return an error.
 
 - A subquery, as in `generate_series(1, (SELECT MAX(n) FROM t))`.
-- A non-integer value, such as `1.5` or `'x'`.
+- A value of the wrong type, such as `1.5` or `'x'` in an integer series, or an integer start in a
+  series over timestamps.
+
+## generate_series(start, stop, step) over timestamps
+
+`start` and `stop` are `datetime` or `date` values, and `step` is an [interval](./data-types.md#intervals).
+The output column type is `datetime`. The results are the same as in PostgreSQL for `timestamp`
+arguments. All values are UTC.
+
+```sql
+-- One row for each day of 2026.
+SELECT d::date AS day
+FROM generate_series(timestamp '2026-01-01', timestamp '2026-12-31', interval '1 day') AS d;
+
+-- The last day of each month of 2024.
+SELECT LAST_DAY(m) AS month_end
+FROM generate_series(timestamp '2024-01-01', timestamp '2024-12-01', interval '1 month') AS m;
+```
+
+| Call | Rows |
+|------|------|
+| `generate_series(timestamp '2012-09-01', timestamp '2012-09-03', interval '1 day')` | 2012-09-01, 2012-09-02, 2012-09-03, each at 00:00 |
+| `generate_series(timestamp '2008-03-01 00:00', timestamp '2008-03-04 12:00', interval '10 hours')` | 9 rows: 2008-03-01 00:00, 10:00, 20:00, and so on to 2008-03-04 08:00 |
+| `generate_series(timestamp '2024-01-31', timestamp '2024-04-30', interval '1 month')` | 2024-01-31, 2024-02-29, 2024-03-29, 2024-04-29 |
+| `generate_series(timestamp '2012-09-03', timestamp '2012-09-01', interval '-1 day')` | 2012-09-03, 2012-09-02, 2012-09-01 |
+| `generate_series(date '2012-09-01', date '2012-09-03', interval '1 day')` | three `datetime` rows, each at 00:00 |
+| `generate_series(NULL, timestamp '2012-09-03', interval '1 day')` | no rows |
+| `generate_series(timestamp '2012-09-01', timestamp '2012-09-03', interval '0 days')` | error: `generate_series step size cannot equal zero` |
+| `generate_series(timestamp '2012-09-01', timestamp '2012-09-03')` | error: the step is required |
+
+- **Each value is the value before it plus the step.** The step is added by the rules of
+  `datetime + interval`: the months, then the days, then the time. A month step from January 31
+  therefore goes to the last day of February and then stays on that day, as in PostgreSQL. For the
+  last day of each month, use `LAST_DAY`, as in the example above.
+- **Direction.** The sign of the step, compared with a zero interval, sets the direction. A month
+  counts as 30 days in that comparison, so `interval '1 month -30 days'` is a zero step and an error.
+- **Dates.** A `date` is midnight UTC of its day. The output column is `datetime` for a series over
+  dates too, as PostgreSQL returns a timestamp. Cast the column to get dates: `d::date`.
+- **Text.** A string `start` or `stop` is read as `CAST(text AS datetime)` reads it, so
+  `generate_series('2026-01-01', '2026-12-31', interval '1 day')` is a calendar of 2026.
+- **The range ends the series.** When the next value would be after the year 9999 or before the year
+  1, the series stops. It does not return an error.
+- **A step can bring a value back.** A step with months and days of opposite signs can return a value
+  to where it was: `interval '1 month -29 days'` takes 2024-01-31 to 2024-02-29 and back to 2024-01-31.
+  PostgreSQL then repeats the value without end. CamusDB repeats it until `max_table_function_rows`
+  stops the read with `CADB0561`.
+
+### Choice between the two series
+
+The type of the output column must be known before the first row is made, so the statement must show
+it. The series is over timestamps when the statement shows a `datetime`, `date` or `interval` type for
+an argument: a typed literal (`timestamp '…'`, `interval '1 day'`), a cast, a column, or an expression
+of those, such as `INTERVAL @n DAY`. A bare parameter shows no type, because a cached plan runs again
+with other values.
+
+```sql
+-- The interval step shows the type. The parameters give the bounds.
+SELECT d FROM generate_series(@from, @to, interval '1 day') AS d;
+
+-- INTERVAL @n DAY is an interval for every @n.
+SELECT d FROM generate_series(@from, @to, INTERVAL @n DAY) AS d;
+
+-- Nothing shows a timestamp type, so this is the integer series, and datetime values are an error.
+SELECT d FROM generate_series(@from, @to, @step) AS d;
+
+-- A cast shows the type.
+SELECT d FROM generate_series(@from, @to, CAST(@step AS interval)) AS d;
+```
 
 ## Names: the alias rule
 
@@ -102,8 +170,10 @@ A view over a series survives a restart. `SHOW CREATE VIEW` prints the call as i
   adds no keys to a Serializable read set. A table joined to it needs `SELECT` on that table as
   usual. See [`sql-authentication.md`](./sql-authentication.md).
 - **Row estimate.** When all arguments are literals, the planner uses the exact row count
-  `(stop - start) / step + 1`. When an argument is a parameter or a function call, the planner uses
-  its default table estimate. `EXPLAIN` shows the source as a `function-scan` node. See
+  `(stop - start) / step + 1`. A typed literal such as `timestamp '2026-01-01'` counts as a literal.
+  A series over timestamps whose step has months gets the default estimate, because a month has no
+  fixed length. When an argument is a parameter or a function call, the planner uses its default
+  table estimate. `EXPLAIN` shows the source as a `function-scan` node. See
   [`explain.md`](./explain.md).
 - **Distributed execution.** The function is evaluated on the node that executes the statement. It
   is not sent to another node as a query fragment. When it is the build side of a broadcast hash
@@ -119,7 +189,7 @@ A view over a series survives a restart. `SHOW CREATE VIEW` prints the call as i
 | Form | Result |
 |------|--------|
 | `SELECT generate_series(1, 3)` (a set-returning function in the select list) | error `CADB0533`: the function is supported only in `FROM` |
-| A timestamp, date or `numeric` series | error: the arguments must be integers |
+| A `numeric` series | error: the arguments must be integers |
 | `WITH ORDINALITY` | parse error |
 | `unnest`, `generate_subscripts`, `regexp_matches`, `regexp_split_to_table` in `FROM` | error `CADB0533`: not supported in `FROM` yet |
 | A scalar function in `FROM`, such as `FROM upper('a')` | error `CADB0400`: it is a scalar function |

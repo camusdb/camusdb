@@ -1202,6 +1202,10 @@ through the primary key.
   PostgreSQL returns a `numeric` with the fraction. `week`, `dow`, `isodow`, `doy` and `isoyear` name a
   position in a calendar and are errors for an interval (`CADB0400`).
 
+`generate_series(start, stop, step)` with an interval step returns one `datetime` row for each step,
+such as a calendar of days or months. See
+[set-returning functions](set-returning-functions.md#generate_seriesstart-stop-step-over-timestamps).
+
 **Not supported yet:** `SUM` and `AVG` of intervals, a string literal compared with an interval without
 the `INTERVAL` keyword (`x > '1 day'`), and the MySQL compound units (`'1:30' HOUR_MINUTE`).
 

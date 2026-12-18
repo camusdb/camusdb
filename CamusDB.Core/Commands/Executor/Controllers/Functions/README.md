@@ -37,7 +37,7 @@ The date units (`'week'`, `'quarter'`, `'dow'`, `'epoch'`, ...) and the function
 
 ## Table functions
 
-A function that returns rows, not one value, is a table function. It is valid only as a relation in `FROM`, and it is not in the scalar registry above: `TableFunctionRegistry` resolves it. The only one is `generate_series` (`GenerateSeriesTableFunction`). A `TableFunction` yields its output lazily and must be pure, because the join leaf scanner streams it and generates it again when a join reads it again. A scalar name in `FROM`, or a table function in the select list, is an error that says so. See `docs/set-returning-functions.md`.
+A function that returns rows, not one value, is a table function. It is valid only as a relation in `FROM`, and it is not in the scalar registry above: `TableFunctionRegistry` resolves it. `generate_series` (`GenerateSeriesTableFunction`) is one; it hands a call with a datetime, date or interval argument to its timestamp variant (`GenerateSeriesTimestampTableFunction`) through `TableFunction.ForArgumentTypes`, and the binder declares the column with that variant's type. A `TableFunction` yields its output lazily and must be pure, because the join leaf scanner streams it and generates it again when a join reads it again. A scalar name in `FROM`, or a table function in the select list, is an error that says so. See `docs/set-returning-functions.md`.
 
 `ScalarFunctionDescriptor` carries the function name(s), arity constraints, and the delegate that implements the function.
 `ScalarFunctionArguments` is the helper that evaluates argument expressions before passing them to the function delegate.
