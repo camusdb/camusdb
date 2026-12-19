@@ -121,6 +121,13 @@ public sealed class TestBackupCommandExecutor
         await node.FlushAsync();
     }
 
+    /// <summary>Sets a POSIX mode. Windows has no file modes; the tests that need one are ignored there.</summary>
+    private static void SetDirectoryMode(string path, UnixFileMode mode)
+    {
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(path, mode);
+    }
+
     private static string FreshTarget(Ctx c) => Path.Combine(c.RestoreRoot, "r-" + Guid.NewGuid().ToString("n"));
 
     // ── Happy path through the executor ──────────────────────────────────────
@@ -261,6 +268,74 @@ public sealed class TestBackupCommandExecutor
         // Fail closed: no usable restored data root is published.
         bool published = Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any();
         Assert.IsFalse(published, "a corrupt-artifact restore must not publish a usable target");
+    }
+
+    // ── A backup directory that becomes unsafe while the node runs ─────────────
+
+    [Test]
+    public async Task BackupDirMadeGroupWritableWhileTheNodeRuns_EveryOperationIsBackupInsecureRoot()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("File modes apply to POSIX systems only.");
+
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+        Ctx c = await NewExecutorAsync();
+        await WriteKeyAsync(c.Node, "t21/k1", "v1");
+        BackupInfo full = await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Full, null));
+        int entriesBefore = Directory.GetFileSystemEntries(c.BackupDir).Length;
+
+        // What the operator's chmod 775 does: the group can now write to the directory.
+        SetDirectoryMode(
+            c.BackupDir,
+            ownerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+        string target = FreshTarget(c);
+        Func<Task>[] operations =
+        [
+            async () => await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Full, null)),
+            async () => await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Incremental, full.BackupId)),
+            async () => await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Coordinated, null)),
+            async () => await c.Executor.RunBackupGarbageCollection(dryRun: false, principal: null),
+            async () => await c.Executor.RunBackupGarbageCollection(dryRun: true, principal: null),
+            async () => await c.Executor.RestoreBackup(new RestoreBackupTicket(full.BackupId, target, 0)),
+        ];
+
+        foreach (Func<Task> operation in operations)
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () => await operation())!;
+            Assert.AreEqual(CamusDBErrorCodes.BackupInsecureRoot, ex.Code);
+            // The client gets no server path; the node's log has the directory and its mode.
+            StringAssert.DoesNotContain(c.BackupDir, ex.Message);
+        }
+
+        Assert.AreEqual(entriesBefore, Directory.GetFileSystemEntries(c.BackupDir).Length, "a refused operation must write and delete nothing");
+        Assert.IsFalse(Directory.Exists(target), "a refused restore must not publish a target");
+
+        // The same node takes backups again once the directory is safe: no restart is needed.
+        SetDirectoryMode(c.BackupDir, ownerOnly);
+        BackupInfo next = await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Full, null));
+        Assert.AreNotEqual(Guid.Empty, next.BackupId);
+    }
+
+    [Test]
+    public async Task BackupDirReplacedBySymbolicLinkWhileTheNodeRuns_TakeBackupIsBackupInsecureRoot()
+    {
+        if (OperatingSystem.IsWindows())
+            Assert.Ignore("The link check needs a symbolic link the test user can create.");
+
+        Ctx c = await NewExecutorAsync();
+        await WriteKeyAsync(c.Node, "t21/k1", "v1");
+
+        string moved = c.BackupDir + "-moved";
+        Directory.Move(c.BackupDir, moved);
+        Directory.CreateSymbolicLink(c.BackupDir, moved);
+
+        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(
+            async () => await c.Executor.TakeBackup(new TakeBackupTicket(BackupKind.Full, null)))!;
+        Assert.AreEqual(CamusDBErrorCodes.BackupInsecureRoot, ex.Code);
+        Assert.IsEmpty(Directory.GetFileSystemEntries(moved), "a refused backup must write nothing through the link");
     }
 
     // ── Garbage collection ────────────────────────────────────────────────────

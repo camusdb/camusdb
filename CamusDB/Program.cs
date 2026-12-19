@@ -155,6 +155,19 @@ if (camusOptions.MemoryProfile == MemoryProfile.Dev)
 
 Console.WriteLine();
 
+// A backup directory other users can change stops the start here, with the directory, its mode and
+// the repair command. Building the node applies the same rule with an exception that names none of
+// them. See BackupDirectoryStartupCheck.
+try
+{
+    BackupDirectoryStartupCheck.Validate(config.Kahuna.BackupDir);
+}
+catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.BackupInsecureRoot)
+{
+    Console.Error.WriteLine($"Startup failed: {ex.Code} BackupInsecureRoot: {ex.Message}");
+    return 1;
+}
+
 Directory.CreateDirectory(camusOptions.DataDirectory);
 
 // Authentication policy is resolved here, before anything is registered or the socket is bound, so no
@@ -760,36 +773,59 @@ app.UseAuthorization();
 
 app.MapRazorPages();
 
-// Start Kestrel first so the gRPC Raft port is bound before the cluster node
-// begins leader election and tries to reach peers.
-await app.StartAsync();
-
-EmbeddedKahuna sharedNode = app.Services.GetRequiredService<EmbeddedKahuna>();
-
-if (config.IsClusterMode)
-{
-    // Wire the ack transport so follower applies are delivered to the leader's tracker.
-    ISchemaDdlForwarder ddlForwarder = app.Services.GetRequiredService<ISchemaDdlForwarder>();
-    sharedNode.SetSchemaAckForwarder(ddlForwarder);
-}
-
-// A joining node configured with pitr_bootstrap_from seeds its store and WAL from the backup chain
-// now, before Raft reads the WAL, so it joins at the restored index and the leader sends only the
-// entries after it instead of a full snapshot.
-if (config.PitrBootstrapLeafBackupId is Guid pitrBootstrapLeaf)
-    await sharedNode.BootstrapFromBackupAsync(pitrBootstrapLeaf, config.PitrBootstrapTargetTimeMs);
-
 // The node's startup proper. It can wait for as long as the cluster takes to elect leaders — the
 // embedded Kahuna node keeps waiting through undecided election rounds rather than giving up, since
 // a node that exits also withdraws the vote its peers may need — so the wait is bound to the host's
 // shutdown: a stop signal that arrives meanwhile ends the start as a clean exit. Any other startup
 // failure is logged as one and exits non-zero instead of escaping as an unhandled exception (and a
-// crash dump) as if the process had faulted.
+// crash dump) as if the process had faulted. That covers the host's own start, which builds the
+// embedded node: a node that cannot be built (a store another process holds, a setting Kahuna
+// refuses) ends the start the same way.
 ILogger<ICamusDB> startupLogger = app.Services.GetRequiredService<ILogger<ICamusDB>>();
 CancellationToken hostStopping = app.Lifetime.ApplicationStopping;
 
+// Null until the node is built, so a start that fails before then has no node to stop.
+EmbeddedKahuna? sharedNode = null;
+
+// False until the host's own start returns. A host whose start failed is left as it is: its StopAsync
+// throws when the start ended before the host listed its hosted services, and its disposal closes the
+// databases, which waits for a node that never started. The process exits next, so only the log is
+// flushed, because the console logger writes on its own thread.
+bool hostStarted = false;
+
+async Task StopHostAsync()
+{
+    if (hostStarted)
+    {
+        await app.StopAsync();
+        return;
+    }
+
+    app.Services.GetRequiredService<ILoggerFactory>().Dispose();
+}
+
 try
 {
+    // Start Kestrel first so the gRPC Raft port is bound before the cluster node
+    // begins leader election and tries to reach peers.
+    await app.StartAsync();
+    hostStarted = true;
+
+    sharedNode = app.Services.GetRequiredService<EmbeddedKahuna>();
+
+    if (config.IsClusterMode)
+    {
+        // Wire the ack transport so follower applies are delivered to the leader's tracker.
+        ISchemaDdlForwarder ddlForwarder = app.Services.GetRequiredService<ISchemaDdlForwarder>();
+        sharedNode.SetSchemaAckForwarder(ddlForwarder);
+    }
+
+    // A joining node configured with pitr_bootstrap_from seeds its store and WAL from the backup chain
+    // now, before Raft reads the WAL, so it joins at the restored index and the leader sends only the
+    // entries after it instead of a full snapshot.
+    if (config.PitrBootstrapLeafBackupId is Guid pitrBootstrapLeaf)
+        await sharedNode.BootstrapFromBackupAsync(pitrBootstrapLeaf, config.PitrBootstrapTargetTimeMs);
+
     await sharedNode.StartAsync(hostStopping);
 
     // Fix the routing mode before anything is built from the boot configuration: an explicit
@@ -831,8 +867,9 @@ catch (OperationCanceledException) when (hostStopping.IsCancellationRequested)
     startupLogger.LogInformation("Shutdown requested before the node finished starting; exiting");
 
     SpillFileManager.ReleaseInstanceLock();
-    await sharedNode.DisposeAsync();
-    await app.StopAsync();
+    if (sharedNode is not null)
+        await sharedNode.DisposeAsync();
+    await StopHostAsync();
     return 0;
 }
 catch (Exception ex)
@@ -841,8 +878,9 @@ catch (Exception ex)
         startupLogger.LogCritical(ex, "Startup failed: {Message}", ex.Message);
 
     SpillFileManager.ReleaseInstanceLock();
-    await sharedNode.DisposeAsync();
-    await app.StopAsync();
+    if (sharedNode is not null)
+        await sharedNode.DisposeAsync();
+    await StopHostAsync();
     return 1;
 }
 

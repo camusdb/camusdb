@@ -24,6 +24,46 @@ kahuna:
 When `backup_dir` is unset, all the endpoints below return **HTTP 503** (`BackupNotConfigured`). The
 catalog manifests and the per-backup artifacts are both stored in this directory.
 
+### Backup directory permissions
+
+A backup holds the data of all databases. The backup directory must belong to the server's user, and
+other users must not be able to change it. The server examines the directory when it starts.
+
+| Directory at start | Result |
+|--------------------|--------|
+| Does not exist | The server creates it with mode `0700`. |
+| Mode `0700` | The server uses it. |
+| The group or other users can read it but cannot write to it (for example `0755`) | The server changes the mode to `0700` and uses it. |
+| The group or other users can write to it (for example `0775`) | The server does not start. |
+| A symbolic link | The server does not start. |
+
+When the server does not start, it writes one line to standard error and exits with code 1. The line
+has the code `CADB070F` (`BackupInsecureRoot`), the directory, its mode, and the command that repairs it.
+
+```text
+Startup failed: CADB070F BackupInsecureRoot: 'kahuna.backup_dir' (/opt/camusdb/backups) has mode 0775: its group or other users can write to it, so another user could change or replace a backup. Restrict it to the server's user with "chmod 700 '/opt/camusdb/backups'" and start the server again.
+```
+
+For a symbolic link, set `backup_dir` to the directory that the link points to. On Windows the server
+refuses a link only. Access there comes from the ACL that the directory inherits.
+
+The server examines the directory again at the start of each backup, restore, and garbage collection.
+If the directory became writable by the group or other users, or became a symbolic link, the request
+returns `CADB070F` (`BackupInsecureRoot`, HTTP 500). The server then writes and deletes nothing in
+the directory.
+
+```json
+{ "status": "failed", "code": "CADB070F", "message": "The configured backup or restore directory is unsafe (a symlink, or group/world-writable). Restrict it to the server's user and retry. (operation 27856b1f79e8)" }
+```
+
+The response has no server path. The server log has a line with the same operation id, the
+directory, and its mode. The automatic garbage collection writes an error to the log at each run
+until the directory is repaired. `GET /v1/backups` and `GET /v1/backups/{id}/chain` continue to work.
+
+To repair the directory, run `chmod 700` on it and send the request again. A restart is not
+necessary. The server examines the directory at the start of an operation only. A change made during
+an operation applies to the subsequent operation.
+
 **Restore is disabled by default.** `POST /v1/restore` returns **HTTP 403** (`RemoteRestoreDisabled`)
 until you set `restore_root` to a server-owned directory that all restore targets must live under
 (destinations are confined to it). `allow_unconfined_remote_restore: true` lifts the confinement and is
@@ -90,8 +130,8 @@ HTTP status: `BackupNotConfigured` → 503, `RemoteRestoreDisabled` → 403, `Ba
   topology. Listings surface `clusterId` / `coordinatorNode`.
 - **Authenticity.** Set `kahuna.backup_mac_key_file` to sign manifests. Use the same HMAC-SHA-256 key
   file on all nodes, and store it outside `backup_dir`. A node with a key then returns an error for an
-  unsigned or tampered manifest. The backup/restore root must be owner-only (0700) and not a symlink,
-  or operations fail with `BackupInsecureRoot`.
+  unsigned or tampered manifest. The backup directory must not be a symbolic link, and its group and
+  other users must not have write access. See [Backup directory permissions](#backup-directory-permissions).
 - **Confidentiality.** There is **no encryption at rest** — artifacts are plaintext protected by
   filesystem permissions and the integrity MAC. Keep `backup_dir` on an access-controlled, ideally
   encrypted, volume.

@@ -956,7 +956,10 @@ public static class CamusDBErrorCodes
     /// <summary>
     /// The configured backup or restore root is unsafe (a symlink/reparse point, or group/world-writable
     /// on POSIX), so backups are refused before anything is written. Restrict the directory to the
-    /// server's user and retry. A server misconfiguration — maps to HTTP 500.
+    /// server's user and retry. A server misconfiguration — maps to HTTP 500. The directory is examined
+    /// at the start of each backup, restore and garbage-collection pass. A node whose backup directory
+    /// is unsafe at start does not start: <see cref="Config.BackupDirectoryStartupCheck"/> reports this
+    /// code with the directory and its mode.
     /// </summary>
     public const string BackupInsecureRoot = "CADB070F";
 
