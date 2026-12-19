@@ -524,11 +524,13 @@ public class TestDateTimeScalarFunctions : SharedNodeBaseTest
 
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
         StringAssert.Contains("Function 'date_add' could not parse date/time value", ex.Message);
+        StringAssert.Contains("expected yyyy-MM-dd or yyyy-MM-dd HH:mm[:ss[.fffffff]]", ex.Message);
     }
 
+    /// <summary>Text with a valid form and a field out of range names the field, as a cast does.</summary>
     [Test]
     [NonParallelizable]
-    public async Task DateFunctions_AmbiguousLocalDateTime_Throws()
+    public async Task DateFunctions_FieldOutOfRange_NamesTheField()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
 
@@ -536,26 +538,33 @@ public class TestDateTimeScalarFunctions : SharedNodeBaseTest
             executor,
             database,
             dbname,
-            "SELECT date_add(\"2024-06-15T10:30:00\", 1, \"day\") FROM robots LIMIT 1");
+            "SELECT date_trunc('day', '2026-11-29 24:00:00Z') FROM robots LIMIT 1");
 
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
-        StringAssert.Contains("expects a UTC date/time string with an explicit offset", ex.Message);
+        StringAssert.Contains("Function 'date_trunc' could not parse date/time value '2026-11-29 24:00:00Z'", ex.Message);
+        StringAssert.Contains("hour 24 is out of range (0-23)", ex.Message);
     }
 
-    [Test]
+    /// <summary>
+    /// Text with no zone is UTC in a date function, as in a cast, with a 'T' or a space before the
+    /// time and with or without seconds.
+    /// </summary>
+    [TestCase("2024-06-15T10:30:00")]
+    [TestCase("2024-06-15 10:30:00")]
+    [TestCase("2024-06-15 10:30")]
     [NonParallelizable]
-    public async Task DateFunctions_SpaceSeparatedLocalDateTime_Throws()
+    public async Task DateFunctions_TextWithNoZone_IsUtc(string text)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupBasicTable();
 
-        CamusDBException ex = await AssertSelectThrows(
+        List<QueryResultRow> result = await ExecuteSelect(
             executor,
             database,
             dbname,
-            "SELECT date_add(\"2024-06-15 10:30:00\", 1, \"day\") FROM robots LIMIT 1");
+            $"SELECT date_add('{text}', 1, 'day'), date_part('hour', '{text}') FROM robots LIMIT 1");
 
-        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code);
-        StringAssert.Contains("expects a UTC date/time string with an explicit offset", ex.Message);
+        Assert.AreEqual("2024-06-16T10:30:00.0000000Z", result[0].Row["0"].IsoValue);
+        Assert.AreEqual(10, result[0].Row["1"].LongValue);
     }
 
     [Test]
