@@ -603,8 +603,9 @@ internal static class CastScalarFunctions
 
     /// <summary>
     /// Parses the text form of a <see cref="ColumnType.Date"/> or <see cref="ColumnType.DateTime"/>
-    /// value, the one parse that CAST, assignment and comparison share (see
-    /// <see cref="TemporalComparison"/>). <see cref="TemporalTextFields"/> defines the accepted forms.
+    /// value, the one parse that CAST, assignment, comparison (see <see cref="TemporalComparison"/>) and
+    /// a string argument of a date function (see <see cref="DateTimeScalarFunctions.ReadTemporal"/>)
+    /// share. <see cref="TemporalTextFields"/> defines the accepted forms.
     /// Returns false, without an exception, when the text is not a valid value of
     /// <paramref name="target"/>. A date takes only the date form: text with a time is refused, so the
     /// time is never dropped without notice. A datetime also takes a bare date, which is midnight UTC
@@ -632,9 +633,9 @@ internal static class CastScalarFunctions
     /// True when <paramref name="text"/> holds a time with hour 24, as in '2019-01-01 24:00:00Z'. From
     /// .NET 11 the date and time parse of the framework reads that time as midnight of the next day
     /// (the end of day of ISO 8601), and .NET 10 refuses it. CamusDB refuses it on every runtime, so a
-    /// value does not depend on the runtime of the node that parses it. The callers are the two parses
-    /// that use the framework: <see cref="DateTimeScalarFunctions"/> and the <c>AS OF SYSTEM TIME</c>
-    /// resolver. <see cref="TemporalTextFields"/> checks the hour itself. Call it only on text that a
+    /// value does not depend on the runtime of the node that parses it. The caller is the parse that
+    /// uses the framework: the <c>AS OF SYSTEM TIME</c> resolver.
+    /// <see cref="TemporalTextFields"/> checks the hour itself. Call it only on text that a
     /// parse accepted: there, '24:' that does not come after a digit, ':', '.', '+' or '-' can only be
     /// the hour.
     /// </summary>

@@ -21,7 +21,7 @@ Two one-argument forms have a different meaning from the pattern forms.
 - `to_date(x)` is the cast to `date`, the same as `CAST(x AS date)`.
 - `to_timestamp(seconds)` is the PostgreSQL spelling of `from_unixtime(seconds)`.
 
-A `temporal` argument is a `date`, a `datetime`, or an ISO-8601 string with an explicit offset. This is the same rule as the other date functions. A `NULL` argument gives `NULL`.
+A `temporal` argument is a `date`, a `datetime`, or a string in one of the [datetime text](data-types.md#datetime-text) forms that `CAST` accepts. A string with no zone is UTC. This is the same rule as the other date functions. A `NULL` argument gives `NULL`.
 
 ```sql
 SELECT to_char(created, 'FMDay, DD Mon YYYY HH12:MI AM') FROM events;
