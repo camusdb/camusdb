@@ -1565,12 +1565,17 @@ internal sealed class QueryBinder
 
                 NodeAst projectionExpr = QueryExpressionClassifier.UnwrapAlias(projection.Expression);
 
-                if (!IsExpressionListedInGroupBy(projectionExpr, query.GroupBy!))
-                {
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.InvalidInput,
-                        "Non-aggregate projection must appear in GROUP BY");
-                }
+                if (IsExpressionListedInGroupBy(projectionExpr, query.GroupBy!))
+                    continue;
+
+                // An item that reads no column has the same value in every group, so it needs no
+                // group key. The aggregator computes it from the first row of each group.
+                if (QueryExpressionClassifier.ReadsNoColumn(projectionExpr))
+                    continue;
+
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInput,
+                    "Non-aggregate projection must appear in GROUP BY");
             }
 
             return;

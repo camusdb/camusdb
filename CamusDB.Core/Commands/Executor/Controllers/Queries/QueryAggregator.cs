@@ -1071,6 +1071,14 @@ internal sealed class QueryAggregator
         public required NodeAst[][] CompoundFreeColumns { get; init; }
 
         /// <summary>
+        /// True when a compound projection reads a column whose name is also the row key of a
+        /// projection, as in <c>SELECT 'x' AS region, region || COUNT(*) … GROUP BY region</c>. The
+        /// output cell and the column then have one name and two values, so each group keeps the
+        /// column values apart from its output cells (<see cref="GroupAccumulator"/>).
+        /// </summary>
+        public required bool FreeColumnsShadowed { get; init; }
+
+        /// <summary>
         /// Estimated heap bytes of one group's state, without its key: the group-table entry, the
         /// accumulator with its captured-value dictionary, and one state per distinct aggregate. A
         /// spilling GROUP BY charges this plus the key (<see cref="GroupBytes"/>) when it admits a
@@ -1119,11 +1127,16 @@ internal sealed class QueryAggregator
             }
 
             int capturedValues = 0;
+            int freeColumnValues = 0;
             for (int i = 0; i < projections.Count; i++)
             {
                 if (!projections[i].IsAggregate)
                     capturedValues += projections[i].IsCompound ? freeColumns[i].Length : 1;
+
+                freeColumnValues += freeColumns[i].Length;
             }
+
+            bool shadowed = IsFreeColumnShadowed(projections, freeColumns);
 
             return new AggregateLayout
             {
@@ -1132,12 +1145,32 @@ internal sealed class QueryAggregator
                 ProjectionAggregate = projectionAggregate,
                 CompoundSlots = compoundSlots,
                 CompoundFreeColumns = freeColumns,
+                FreeColumnsShadowed = shadowed,
                 GroupStateBytes = GroupTableEntryBytes
                     + AccumulatorBytes
                     + CapturedDictionaryBytes + (long)capturedValues * (CapturedEntryBytes + RowMemoryEstimator.ColumnValueBytes)
+                    + (shadowed ? CapturedDictionaryBytes + (long)freeColumnValues * (CapturedEntryBytes + RowMemoryEstimator.ColumnValueBytes) : 0)
                     + RowMemoryEstimator.ArrayHeaderBytes + (long)aggregates.Count * (RowMemoryEstimator.ReferenceBytes + AggregateStateBytes)
                     + ExtensionStateBytes(aggregates),
             };
+        }
+
+        /// <summary>True when a column that a compound projection reads has the name of a projection's row key.</summary>
+        private static bool IsFreeColumnShadowed(List<AnalyzedProjection> projections, NodeAst[][] freeColumns)
+        {
+            foreach (NodeAst[] columns in freeColumns)
+            {
+                foreach (NodeAst column in columns)
+                {
+                    foreach (AnalyzedProjection projection in projections)
+                    {
+                        if (string.Equals(projection.OutputName, column.yytext, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -1301,6 +1334,11 @@ internal sealed class QueryAggregator
         private readonly AggregateLayout layout;
         private readonly Dictionary<string, ColumnValue> outputValues = new(StringComparer.OrdinalIgnoreCase);
         private readonly AggregateMetricState[] states;
+
+        // The values of the columns that the compound projections read, kept apart from the output
+        // cells. Only set when a column and an output cell share a name (AggregateLayout.FreeColumnsShadowed).
+        private Dictionary<string, ColumnValue>? freeColumnValues;
+
         private bool capturedGroupValues;
 
         public GroupAccumulator(AggregateLayout layout)
@@ -1339,11 +1377,25 @@ internal sealed class QueryAggregator
                         foreach (NodeAst colRef in layout.CompoundFreeColumns[i])
                         {
                             string colName = colRef.yytext!;
-                            if (outputValues.ContainsKey(colName))
+
+                            // An output cell of the same name takes the slot in outputValues, so the
+                            // column value also goes to its own map, which the compound reads first.
+                            bool keepApart = layout.FreeColumnsShadowed
+                                && !(freeColumnValues ??= new(StringComparer.OrdinalIgnoreCase)).ContainsKey(colName);
+                            bool capture = !outputValues.ContainsKey(colName);
+
+                            if (!keepApart && !capture)
                                 continue;
-                            outputValues[colName] = qr is not null
+
+                            ColumnValue value = qr is not null
                                 ? SqlExecutor.EvalExpr(colRef, qr, ticket.Parameters, ticket.RowNameResolver)
                                 : SqlExecutor.EvalExpr(colRef, row, ticket.Parameters, ticket.RowNameResolver);
+
+                            if (keepApart)
+                                freeColumnValues![colName] = value;
+
+                            if (capture)
+                                outputValues[colName] = value;
                         }
                         continue;
                     }
@@ -1377,6 +1429,8 @@ internal sealed class QueryAggregator
         /// in <c>bucket + SUM(amount)</c>) are pre-captured into <see cref="outputValues"/> by
         /// <see cref="AddRow"/> on the first row of each group, keyed by their unqualified
         /// identifier name — the same key the rewritten expression looks up at evaluation time.
+        /// When an output cell has the name of such a column, the column value comes from
+        /// <see cref="freeColumnValues"/>, so the expression reads the column and not the cell.
         /// </summary>
         public QueryResultRow ToResultRow(QueryTicket ticket)
         {
@@ -1395,6 +1449,15 @@ internal sealed class QueryAggregator
                     // Build a synthetic row that merges the already-captured group-key values
                     // with the finalized placeholder values for this projection's sub-aggregates.
                     Dictionary<string, ColumnValue> syntheticRow = new(row, StringComparer.OrdinalIgnoreCase);
+
+                    // A column the expression reads wins over an output cell of the same name: a
+                    // select-list expression reads the columns of the input, never an alias.
+                    if (freeColumnValues is not null)
+                    {
+                        foreach (KeyValuePair<string, ColumnValue> column in freeColumnValues)
+                            syntheticRow[column.Key] = column.Value;
+                    }
+
                     foreach ((string placeholder, int aggregate) in layout.CompoundSlots[i])
                         syntheticRow[placeholder] = Finalized(aggregate);
 

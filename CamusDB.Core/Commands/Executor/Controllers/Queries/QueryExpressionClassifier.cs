@@ -314,11 +314,26 @@ internal static class QueryExpressionClassifier
     }
 
     /// <summary>
+    /// True when a select-list item with no aggregate reads no column of the query: a literal, a
+    /// parameter, <c>1 + 1</c>, a call over constants. Such an item has one value for every row, so
+    /// it has one value for a group, and a query that groups or aggregates accepts it with no group
+    /// key, as PostgreSQL and MySQL do. A <c>*</c> reads every column.
+    ///
+    /// <para>Pass only an item for which <see cref="ContainsAggregate"/> is false and that the binder
+    /// already checked: the walk refuses a node it does not know.</para>
+    /// </summary>
+    public static bool ReadsNoColumn(NodeAst projection)
+    {
+        NodeAst expression = UnwrapAlias(projection);
+
+        return expression.nodeType != NodeType.ExprAllFields && FirstColumnRead(expression) is null;
+    }
+
+    /// <summary>
     /// Refuses a select-list item with no aggregate that reads a column, in a query that aggregates
     /// without <c>GROUP BY</c>. Such a query has one group and no group key, so a column has no single
-    /// value for the output row. An item that reads no column (a literal, a parameter, <c>1 + 1</c>,
-    /// a call over constants) has the same value for the whole group and is accepted, as PostgreSQL
-    /// and MySQL accept it; the projector computes it over the aggregated row.
+    /// value for the output row. An item that reads no column (<see cref="ReadsNoColumn"/>) is
+    /// accepted; the projector computes it over the aggregated row.
     ///
     /// <para>Pass only an item for which <see cref="ContainsAggregate"/> is false. The binder and
     /// <see cref="QueryPostScanPipeline.HasAggregation"/> both call this, so a ticket that skips the
@@ -335,15 +350,21 @@ internal static class QueryExpressionClassifier
                 "SELECT * cannot be used with an aggregate function without GROUP BY");
         }
 
-        List<NodeAst> columns = [];
-        QueryExpressionWalker.CollectColumnReferenceNodes(expression, columns);
-
-        if (columns.Count > 0)
+        if (FirstColumnRead(expression) is { } column)
         {
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
-                $"Column '{columns[0].yytext}' must appear in the GROUP BY clause or be used in an aggregate function");
+                $"Column '{column.yytext}' must appear in the GROUP BY clause or be used in an aggregate function");
         }
+    }
+
+    /// <summary>The first column reference of <paramref name="expression"/> in the order the binder walks it, or null.</summary>
+    private static NodeAst? FirstColumnRead(NodeAst expression)
+    {
+        List<NodeAst> columns = [];
+        QueryExpressionWalker.CollectColumnReferenceNodes(expression, columns);
+
+        return columns.Count > 0 ? columns[0] : null;
     }
 
     /// <summary>
