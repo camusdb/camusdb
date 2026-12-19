@@ -419,7 +419,7 @@ public class TestQueryBinder : BaseTest
             async () => await new QueryBinder(new TableOpener(catalogs, logger)).BindAsync(database, query))!;
 
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, exception.Code);
-        StringAssert.Contains("Aggregations cannot be accompanied", exception.Message);
+        StringAssert.Contains("Column 'name' must appear in the GROUP BY clause", exception.Message);
     }
 
     [Test]

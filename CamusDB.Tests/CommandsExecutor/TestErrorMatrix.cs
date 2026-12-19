@@ -204,8 +204,8 @@ public sealed class TestErrorMatrix : BaseTest
 
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code,
             "Mixed aggregate/non-aggregate must use InvalidInput code");
-        Assert.That(ex.Message, Does.Contain("Aggregations cannot be accompanied"),
-            "Message must describe the mixing restriction");
+        Assert.That(ex.Message, Does.Contain("Column 'name' must appear in the GROUP BY clause"),
+            "Message must name the column that has no group");
     }
 
     // ─────────────────────────────────────────────────────────────────────────

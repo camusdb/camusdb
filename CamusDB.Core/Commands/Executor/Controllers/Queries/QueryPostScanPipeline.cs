@@ -140,9 +140,10 @@ internal static class QueryPostScanPipeline
 
     /// <summary>
     /// True when the projection aggregates. Without <c>GROUP BY</c> every projection must then be an
-    /// aggregate or a compound over aggregates — any number of them, all computed over the same
-    /// single group — because a bare column has no group key to bind to. The binder rejects that
-    /// shape first; this check is the guard for tickets that do not come through the binder.
+    /// aggregate, a compound over aggregates, or an item that reads no column — any number of them,
+    /// all computed over the same single group — because a column has no group key to bind to
+    /// (<see cref="QueryExpressionClassifier.RequireNoColumnBesideGlobalAggregate"/>). The binder
+    /// rejects that shape first; this check is the guard for tickets that do not come through the binder.
     /// </summary>
     internal static bool HasAggregation(List<NodeAst> projection, QueryTicket ticket)
     {
@@ -160,9 +161,11 @@ internal static class QueryPostScanPipeline
 
         if (hasAggregation && hasNonAggregate && ticket.GroupBy is not { Count: > 0 })
         {
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput,
-                "Aggregations cannot be accompanied by other projections or expressions.");
+            foreach (NodeAst nodeAst in projection)
+            {
+                if (!QueryExpressionClassifier.ContainsAggregate(nodeAst))
+                    QueryExpressionClassifier.RequireNoColumnBesideGlobalAggregate(nodeAst);
+            }
         }
 
         return hasAggregation;

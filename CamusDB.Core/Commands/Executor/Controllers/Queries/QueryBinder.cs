@@ -1596,13 +1596,15 @@ internal sealed class QueryBinder
             }
         }
 
-        // Several aggregates are fine: without GROUP BY they all reduce the same single group. A bare
-        // column or other non-aggregate projection is not, because there is no group key to bind it to.
-        if (hasNonAggregateProjection)
+        if (!hasNonAggregateProjection)
+            return;
+
+        // Several aggregates are fine: without GROUP BY they all reduce the same single group. An item
+        // with no aggregate must read no column, because there is no group key to bind a column to.
+        foreach (ProjectionItem projection in query.Projections)
         {
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput,
-                "Aggregations cannot be accompanied by other projections or expressions.");
+            if (!QueryExpressionClassifier.ContainsAggregate(projection.Expression))
+                QueryExpressionClassifier.RequireNoColumnBesideGlobalAggregate(projection.Expression);
         }
     }
 

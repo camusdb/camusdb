@@ -170,7 +170,7 @@ public sealed class TestGlobalMultipleAggregates : SharedNodeBaseTest
         CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
             await Query(database, executor, dbname, "SELECT COUNT(*), SUM(amount), region FROM sales"))!;
 
-        Assert.AreEqual("Aggregations cannot be accompanied by other projections or expressions.", ex.Message);
+        Assert.AreEqual("Column 'region' must appear in the GROUP BY clause or be used in an aggregate function", ex.Message);
     }
 
     [Test]

@@ -401,8 +401,22 @@ group, in one pass over the rows.
 SELECT COUNT(*) AS total, COUNT(amount) AS present, MIN(amount), MAX(amount) FROM sales;
 ```
 
-However, a bare column next to an aggregate is an error when the query omits `GROUP BY`. There is no
-group for the column to take its value from.
+An item that reads no column can stand next to the aggregates: a literal, a parameter, or an expression
+such as `1 + 1`. It has one value for the single group. The query returns one row, also when the table is
+empty. A report can use this form for a total row:
+
+```sql
+SELECT region, COUNT(*) AS players FROM players GROUP BY region
+UNION ALL
+SELECT 'all', COUNT(*) FROM players;
+```
+
+A column next to an aggregate is an error when the query omits `GROUP BY`. There is no group for the
+column to take its value from. The error names the column:
+
+```text
+CADB0400 Column 'region' must appear in the GROUP BY clause or be used in an aggregate function
+```
 
 ## The `::` cast
 

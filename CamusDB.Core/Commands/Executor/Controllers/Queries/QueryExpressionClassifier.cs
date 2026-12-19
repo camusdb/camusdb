@@ -314,6 +314,39 @@ internal static class QueryExpressionClassifier
     }
 
     /// <summary>
+    /// Refuses a select-list item with no aggregate that reads a column, in a query that aggregates
+    /// without <c>GROUP BY</c>. Such a query has one group and no group key, so a column has no single
+    /// value for the output row. An item that reads no column (a literal, a parameter, <c>1 + 1</c>,
+    /// a call over constants) has the same value for the whole group and is accepted, as PostgreSQL
+    /// and MySQL accept it; the projector computes it over the aggregated row.
+    ///
+    /// <para>Pass only an item for which <see cref="ContainsAggregate"/> is false. The binder and
+    /// <see cref="QueryPostScanPipeline.HasAggregation"/> both call this, so a ticket that skips the
+    /// binder gets the same error.</para>
+    /// </summary>
+    public static void RequireNoColumnBesideGlobalAggregate(NodeAst projection)
+    {
+        NodeAst expression = UnwrapAlias(projection);
+
+        if (expression.nodeType == NodeType.ExprAllFields)
+        {
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                "SELECT * cannot be used with an aggregate function without GROUP BY");
+        }
+
+        List<NodeAst> columns = [];
+        QueryExpressionWalker.CollectColumnReferenceNodes(expression, columns);
+
+        if (columns.Count > 0)
+        {
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"Column '{columns[0].yytext}' must appear in the GROUP BY clause or be used in an aggregate function");
+        }
+    }
+
+    /// <summary>
     /// Validates that no aggregate argument itself contains another aggregate call
     /// (<c>SUM(SUM(x))</c>, <c>SUM(COUNT(*))</c> — not supported).
     /// Throws <see cref="CamusDBException"/> with <see cref="CamusDBErrorCodes.InvalidInput"/>
