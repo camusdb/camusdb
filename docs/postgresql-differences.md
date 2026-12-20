@@ -308,7 +308,6 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT id, v FROM d GROUP BY id`, where `id` is the primary key | `CADB0400` | Both rows |
 | `SELECT * FROM d GROUP BY 1`, where `id` is the primary key | `CADB0400` | Both rows |
 | `SELECT v AS q FROM d GROUP BY q` | `CADB0404` | `10`, `20` |
-| `SELECT id, (SELECT 5) FROM d GROUP BY id` | `CADB0400` | Both rows |
 | `SELECT v FROM d GROUP BY v ORDER BY COUNT(*), v` | `CADB0400` | `10`, `20` |
 | `SELECT 1 FROM em HAVING COUNT(*) = 0` | `CADB0400` | `1` |
 | `SELECT v, COUNT(*) FROM d GROUP BY ROLLUP (v)`, and `CUBE (v)` | `CADB0533`: GROUP BY ROLLUP is not supported | `10, 1`, `20, 1` and `NULL, 2` |

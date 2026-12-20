@@ -411,7 +411,8 @@ CADB0400 Column 'region' must appear in the GROUP BY clause or be used in an agg
 ## Constants in a query that groups or aggregates
 
 A select-list item that reads no column can stand next to aggregates and group keys: a literal, a
-parameter, or an expression such as `1 + 1`. It needs no entry in `GROUP BY`.
+parameter, or an expression such as `1 + 1`. It needs no entry in `GROUP BY`. An uncorrelated scalar
+subquery is such an item too, because its value takes its place before the statement reads a row.
 
 Without `GROUP BY`, the item has one value for the single group. The query returns one row, also when the
 table is empty. With `GROUP BY`, each group gets the same value. A report can use the two forms for the

@@ -143,6 +143,38 @@ public sealed class TestConstantInGroupedQuery : SharedNodeBaseTest
         Assert.AreEqual(0, (await Query(database, executor, dbname, "SELECT 'x' AS k, region, COUNT(*) AS n FROM nobody GROUP BY region")).Count, mode);
     }
 
+    /// <summary>
+    /// An uncorrelated scalar subquery reads no column of the grouped query. The statement
+    /// evaluates it once, and each group gets its value.
+    /// </summary>
+    [TestCase("default")]
+    [TestCase("spill")]
+    [TestCase("nospill")]
+    public async Task UncorrelatedScalarSubqueryNextToGroupKey(string mode)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupAsync(mode);
+
+        CollectionAssert.AreEqual(
+            new[] { "north|5|2", "south|5|1", "west|5|1" },
+            Lines(await Query(database, executor, dbname,
+                "SELECT region, (SELECT 5) AS five, COUNT(*) AS n FROM players GROUP BY region ORDER BY region")),
+            mode);
+
+        // The subquery reads another table, and the group key has no index.
+        CollectionAssert.AreEquivalent(
+            new[] { "10|2|2", "20|2|1", "NULL|2|1" },
+            Lines(await Query(database, executor, dbname,
+                "SELECT score, (SELECT MAX(zone) FROM zones) AS top, COUNT(*) AS n FROM players GROUP BY score")),
+            mode);
+
+        // No row in the subquery gives NULL in each group.
+        CollectionAssert.AreEquivalent(
+            new[] { "north|NULL", "south|NULL", "west|NULL" },
+            Lines(await Query(database, executor, dbname,
+                "SELECT region, (SELECT zone FROM zones WHERE zone = 99) AS none FROM players GROUP BY region")),
+            mode);
+    }
+
     [Test]
     public async Task StreamingPath_IsTheOneTheIndexedGroupKeyTakes()
     {
