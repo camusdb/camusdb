@@ -140,6 +140,17 @@ for (let i = 0; i < 10; i++) {
     }
 }
 
+// Stopping the last server leaves the node list available but no source for topology.
+for (const index of status.nodes.map(node => node.index))
+    status = JSON.parse(await engine.StopNodeAsync(index));
+
+for (const snapshot of [status, JSON.parse(await engine.ClusterStatusAsync())]) {
+    assert.deepEqual(snapshot.nodes.map(node => node.running), [false, false, false]);
+    assert.equal(snapshot.membershipVersion, 0);
+    assert.deepEqual(snapshot.members, []);
+    assert.deepEqual(snapshot.partitions, []);
+}
+
 await engine.StopClusterAsync();
 
 clearTimeout(deadline);

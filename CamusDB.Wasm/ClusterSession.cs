@@ -261,6 +261,9 @@ internal sealed class ClusterSession : IAsyncDisposable
     /// leads, and which links out of it are blocked. A leader claim is the member's own belief —
     /// right after a failover the old leader can still claim the partition until it hears the new
     /// term — so the page shows it as a hint, not as the truth.
+    ///
+    /// Reports topology from a running member. An empty topology and version zero
+    /// indicate that no member is available to report it.
     /// </summary>
     public async Task<string> StatusJsonAsync(CancellationToken cancellationToken = default)
     {
@@ -318,6 +321,14 @@ internal sealed class ClusterSession : IAsyncDisposable
                     writer.WriteEndArray();
                     writer.WriteEndObject();
                 }
+                writer.WriteEndArray();
+            }
+            else
+            {
+                writer.WriteNumber("membershipVersion", 0);
+                writer.WriteStartArray("members");
+                writer.WriteEndArray();
+                writer.WriteStartArray("partitions");
                 writer.WriteEndArray();
             }
 
