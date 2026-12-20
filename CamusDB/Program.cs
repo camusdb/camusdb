@@ -743,8 +743,12 @@ if (!app.Environment.IsDevelopment())
     app.UseHsts();
 }
 
-if (!config.IsClusterMode && !string.IsNullOrEmpty(config.HttpsCertificate))
-    app.UseHttpsRedirection();
+// The HTTP port serves its requests in both modes and never redirects them to https_port. The
+// redirect middleware sits in the shared pipeline, so it would also answer the plaintext gRPC port
+// with 307s that gRPC clients do not follow. In cluster mode it would also break the node-to-node
+// HTTP channels, which call http_port. With two TLS listeners it cannot tell which port to name and
+// fails every request with a 500. Credentials sent over plaintext are refused by
+// require_tls_when_auth_enabled, except from loopback.
 
 // Before the static files, so the dashboard's script and stylesheet carry nosniff as well. It sets the
 // page policy (CSP and framing) on the dashboard's pages and no-store on every dashboard route.
