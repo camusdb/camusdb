@@ -556,7 +556,7 @@ public static class IntervalMath
                 continue;
             }
 
-            if (!TryReadNumber(span, ref i, out decimal number) || i >= span.Length)
+            if (!TryReadNumber(span, ref i, spaceAfterSign: false, out decimal number) || i >= span.Length)
                 return false;
 
             char designator = char.ToUpperInvariant(span[i++]);
@@ -585,6 +585,11 @@ public static class IntervalMath
         return any && (!timePart || anyTime);
     }
 
+    /// <summary>
+    /// Reads the PostgreSQL form. As in PostgreSQL, spaces may sit between a <c>+</c> or <c>-</c> and the
+    /// number or time field it signs: <c>'1 month - 1 day'</c> is 1 month -1 day, and
+    /// <c>'1 day - 02:00'</c> is 1 day -02:00:00. A sign with no number after it is an error.
+    /// </summary>
     private static bool ParseVerbose(ReadOnlySpan<char> span, ref Accumulator accumulator)
     {
         int i = 0;
@@ -618,7 +623,7 @@ public static class IntervalMath
             }
 
             int numberStart = i;
-            if (!TryReadNumber(span, ref i, out decimal number))
+            if (!TryReadNumber(span, ref i, spaceAfterSign: true, out decimal number))
                 return false;
 
             // A time field: [+-]hh:mm[:ss[.ffffff]]. Its sign applies to all of it.
@@ -677,6 +682,7 @@ public static class IntervalMath
         {
             negative = span[i] == '-';
             i++;
+            SkipSpaces(span, ref i);
         }
 
         if (!TryReadDigits(span, ref i, out decimal hours) || i >= span.Length || span[i] != ':')
@@ -715,13 +721,22 @@ public static class IntervalMath
         return i > start && decimal.TryParse(span[start..i], NumberStyles.None, CultureInfo.InvariantCulture, out value);
     }
 
-    /// <summary>Reads <c>[+-]digits[.digits]</c> or <c>[+-].digits</c>.</summary>
-    private static bool TryReadNumber(ReadOnlySpan<char> span, ref int i, out decimal value)
+    /// <summary>
+    /// Reads <c>[+-]digits[.digits]</c> or <c>[+-].digits</c>. With <paramref name="spaceAfterSign"/>, spaces
+    /// may sit between the sign and the digits, as the PostgreSQL form allows; the ISO-8601 form keeps the
+    /// sign next to its number, as PostgreSQL requires there.
+    /// </summary>
+    private static bool TryReadNumber(ReadOnlySpan<char> span, ref int i, bool spaceAfterSign, out decimal value)
     {
-        int start = i;
-
+        bool negative = false;
         if (i < span.Length && span[i] is '+' or '-')
+        {
+            negative = span[i] == '-';
             i++;
+
+            if (spaceAfterSign)
+                SkipSpaces(span, ref i);
+        }
 
         int digitsStart = i;
         bool point = false;
@@ -736,8 +751,11 @@ public static class IntervalMath
         if (i == digitsStart || (i == digitsStart + 1 && point))
             return false;
 
-        if (!decimal.TryParse(span[start..i], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value))
+        if (!decimal.TryParse(span[digitsStart..i], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value))
             throw new OverflowException();
+
+        if (negative)
+            value = -value;
 
         return true;
     }

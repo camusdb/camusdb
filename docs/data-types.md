@@ -1099,8 +1099,9 @@ separately, as in PostgreSQL. The length of a month or a day depends on the date
 - The units are `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`,
   `quarter`, `year`, `decade`, `century` and `millennium`, with their plurals and the PostgreSQL short
   forms (`mons`, `hrs`, `us`). Case does not matter.
-- The text can have signs and `ago`: `'-1 day +2 hours'`, `'3 hours ago'`. A number with no unit is a
-  number of seconds.
+- The text can have signs and `ago`: `'-1 day +2 hours'`, `'3 hours ago'`. A space can follow a sign, as
+  in PostgreSQL: `'1 month - 1 day'` is 1 month -1 day, and `'1 day - 02:00'` is 1 day -2 hours. ISO-8601
+  text keeps each sign next to its number. A number with no unit is a number of seconds.
 - A fraction moves to the smaller parts, as in PostgreSQL: `'1.5 days'` is 1 day 12 hours, and
   `'1.5 months'` is 1 month 15 days. A fraction of a year rounds to whole months: `'1.1 years'` is 1 year
   1 month.
