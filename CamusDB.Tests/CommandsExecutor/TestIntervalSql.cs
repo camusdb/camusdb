@@ -138,6 +138,11 @@ internal sealed class TestIntervalSql : BaseTest
     [TestCase("INTERVAL 'P1W'", "P7D")]
     [TestCase("INTERVAL '1 year 2 mons 3 days 04:05:06.5'", "P1Y2M3DT4H5M6.5S")]
     [TestCase("INTERVAL '3 hours ago'", "PT-3H")]
+    [TestCase("INTERVAL '1 month - 1 day'", "P1M-1D")]
+    [TestCase("INTERVAL '- 1 day'", "P-1D")]
+    [TestCase("INTERVAL '+ 2 hours'", "PT2H")]
+    [TestCase("INTERVAL '1 day - 02:00'", "P1DT-2H")]
+    [TestCase("CAST('1 month - 1 day' AS interval)", "P1M-1D")]
     [TestCase("INTERVAL '3' HOUR", "PT3H")]
     [TestCase("INTERVAL '2' year", "P2Y")]
     [TestCase("INTERVAL '-1' DAY", "P-1D")]
@@ -180,6 +185,8 @@ internal sealed class TestIntervalSql : BaseTest
     [TestCase("INTERVAL 3 fortnight")]
     [TestCase("INTERVAL '1 day' HOUR")]
     [TestCase("INTERVAL '2147483648 months'")]
+    [TestCase("INTERVAL '-'")]
+    [TestCase("INTERVAL '1 month - day'")]
     [TestCase("CAST(1 AS interval)")]
     [TestCase("CAST(INTERVAL '1 day' AS int64)")]
     [TestCase("CAST(CAST('2024-01-01' AS date) AS interval)")]
@@ -188,6 +195,35 @@ internal sealed class TestIntervalSql : BaseTest
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
 
         Assert.That(await Run(database, executor, dbname, $"SELECT {expression}"), Is.EqualTo(CamusDBErrorCodes.InvalidInput), expression);
+    }
+
+    /// <summary>
+    /// The PostgreSQL last-day-of-month recipe, copied as PostgreSQL users write it: the space between the
+    /// minus and <c>1 day</c> is part of the interval text, which PostgreSQL reads as 1 month -1 day.
+    /// </summary>
+    [TestCase("2012-12-31T12:36:30Z", "2012-12-31")]
+    [TestCase("2024-02-10T08:00:00Z", "2024-02-29")]
+    [TestCase("2023-02-10T00:00:00Z", "2023-02-28")]
+    [TestCase("2024-04-01T00:00:00Z", "2024-04-30")]
+    public async Task TheLastDayOfMonthRecipe_WithASpaceAfterTheMinus_GivesTheLastDay(string ts, string expected)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
+
+        string sql = $"SELECT (date_trunc('month', CAST('{ts}' AS datetime)) + INTERVAL '1 month - 1 day')::date";
+        Assert.That(await Run(database, executor, dbname, sql), Is.EqualTo(expected), ts);
+    }
+
+    [Test]
+    public async Task TheLastDayOfMonthRecipe_OverATableColumn_GivesTheLastDayOfEachRow()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateTables();
+
+        await Commit(database, executor, dbname, "INSERT INTO ev (id, ts, d, n) VALUES (4, '2023-11-05T23:59:59Z', NULL, NULL)");
+
+        string rows = await Run(database, executor, dbname,
+            "SELECT id, (date_trunc('month', ts) + INTERVAL '1 month - 1 day')::date FROM ev ORDER BY id");
+
+        Assert.That(rows, Is.EqualTo("1|2024-01-31 ; 2|2024-02-29 ; 3| ; 4|2023-11-30"));
     }
 
     // ── Operators ────────────────────────────────────────────────────────────
