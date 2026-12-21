@@ -1546,31 +1546,31 @@ internal sealed class QueryBinder
 
                 if (QueryExpressionClassifier.IsCompoundAggregateProjection(projection.Expression))
                 {
-                    // Validate that every non-aggregate column reference in the compound
-                    // expression is listed in GROUP BY. Column refs inside aggregate calls are
-                    // exempt — they are consumed by the accumulator, not by the outer evaluator.
-                    List<NodeAst> colRefs = [];
-                    QueryExpressionClassifier.CollectNonAggregateColumnRefs(projection.Expression, colRefs);
-                    foreach (NodeAst colRef in colRefs)
+                    // The accumulators read the columns inside the aggregate calls. Every other
+                    // column must be grouped.
+                    if (FirstUngroupedColumn(projection.Expression, query.GroupBy!) is { } colRef)
                     {
-                        if (!IsExpressionListedInGroupBy(colRef, query.GroupBy!))
-                        {
-                            throw new CamusDBException(
-                                CamusDBErrorCodes.InvalidInput,
-                                $"Column '{colRef.yytext}' must appear in the GROUP BY clause or be used in an aggregate function");
-                        }
+                        throw new CamusDBException(
+                            CamusDBErrorCodes.InvalidInput,
+                            $"Column '{colRef.yytext}' must appear in the GROUP BY clause or be used in an aggregate function");
                     }
                     continue;
                 }
 
                 NodeAst projectionExpr = QueryExpressionClassifier.UnwrapAlias(projection.Expression);
 
-                if (IsExpressionListedInGroupBy(projectionExpr, query.GroupBy!))
-                    continue;
+                // A * reads every column, and the walk below does not count it as a column.
+                if (projectionExpr.nodeType == NodeType.ExprAllFields)
+                {
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.InvalidInput,
+                        "Non-aggregate projection must appear in GROUP BY");
+                }
 
-                // An item that reads no column has the same value in every group, so it needs no
-                // group key. The aggregator computes it from the first row of each group.
-                if (QueryExpressionClassifier.ReadsNoColumn(projectionExpr))
+                // A group key, an expression over group keys (v + 1 with GROUP BY v), and an item
+                // that reads no column each have one value in a group. The aggregator computes the
+                // item from the first row of each group.
+                if (FirstUngroupedColumn(projectionExpr, query.GroupBy!) is null)
                     continue;
 
                 throw new CamusDBException(
@@ -1624,6 +1624,68 @@ internal sealed class QueryBinder
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// The first column that a select-list item of a grouped query reads outside its group keys, or
+    /// null when it reads none. This is the PostgreSQL rule. A part of the item that matches a
+    /// <c>GROUP BY</c> expression has one value in a group, so the columns inside it are grouped:
+    /// <c>v + 1</c> with <c>GROUP BY v</c>, and <c>to_char(date_trunc('month', ts), 'YYYY-MM')</c> with
+    /// <c>GROUP BY date_trunc('month', ts)</c>. The columns inside an aggregate call are read by the
+    /// accumulator, so they are grouped too. Any other column has many values in a group.
+    ///
+    /// <para>The columns come from <see cref="QueryExpressionWalker"/>, the same walk that binds the item,
+    /// so a node kind it does not know fails the bind and is never accepted by mistake. A column inside a
+    /// subquery belongs to the subquery and is not counted. A part matches a group key by its shape
+    /// (<see cref="QueryAstComparer"/>), so <c>d.v</c> does not match <c>GROUP BY v</c>.</para>
+    ///
+    /// <para>The aggregator evaluates such an item on the first row of each group
+    /// (<see cref="QueryAggregator"/>), which gives the value of every row of the group.</para>
+    /// </summary>
+    private static NodeAst? FirstUngroupedColumn(NodeAst expression, IReadOnlyList<NodeAst> groupBy)
+    {
+        List<NodeAst> columns = [];
+        QueryExpressionWalker.CollectColumnReferenceNodes(expression, columns);
+
+        if (columns.Count == 0)
+            return null;
+
+        // The column nodes inside each part that is a group key or an aggregate call. The walk visits
+        // every child, also a function name or a cast type: a node there is never a column of the
+        // item, so marking it changes nothing.
+        HashSet<NodeAst> grouped = new(ReferenceEqualityComparer.Instance);
+        Stack<(NodeAst Node, bool Covered)> pending = new();
+        pending.Push((expression, false));
+
+        while (pending.TryPop(out (NodeAst Node, bool Covered) entry))
+        {
+            NodeAst node = entry.Node;
+            bool covered = entry.Covered
+                || IsExpressionListedInGroupBy(node, groupBy)
+                || (node.nodeType == NodeType.ExprFuncCall
+                    && node.leftAst?.yytext is { } name
+                    && QueryExpressionClassifier.IsAggregateName(name));
+
+            if (covered && node.nodeType == NodeType.Identifier)
+                grouped.Add(node);
+
+            foreach (NodeAst? child in (ReadOnlySpan<NodeAst?>)[
+                node.leftAst, node.rightAst,
+                node.extendedOne, node.extendedTwo, node.extendedThree, node.extendedFour,
+                node.extendedFive, node.extendedSix, node.extendedSeven])
+            {
+                if (child is not null)
+                    pending.Push((child, covered));
+            }
+        }
+
+        foreach (NodeAst column in columns)
+        {
+            if (!grouped.Contains(column))
+                return column;
+        }
+
+        return null;
     }
 
     /// <summary>
