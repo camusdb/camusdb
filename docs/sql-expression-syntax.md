@@ -424,6 +424,39 @@ UNION ALL
 SELECT 'all', NULL, COUNT(*) FROM players;
 ```
 
+## Expressions over group keys
+
+A select-list item of a grouped query can be an expression over the group keys. Each group has one
+value for each key, so it has one value for the expression. This is the PostgreSQL rule.
+
+```sql
+SELECT upper(region) AS r, COUNT(*) FROM players GROUP BY region;
+
+SELECT m::date AS month, COUNT(o.ts) AS total
+FROM generate_series(timestamp '2012-09-01', timestamp '2012-11-01', interval '1 month') AS m
+LEFT JOIN events o ON date_trunc('month', o.ts) = m
+GROUP BY m ORDER BY m;
+```
+
+A `GROUP BY` entry can itself be an expression. An item that contains the whole expression can use it:
+
+```sql
+SELECT to_char(date_trunc('month', ts), 'YYYY-MM') AS month, COUNT(*)
+FROM events GROUP BY date_trunc('month', ts);
+```
+
+The same rule applies next to an aggregate, as in `(score + 1) * COUNT(*)` with `GROUP BY score + 1`.
+
+An item that reads a column outside the group keys is an error, because the column has many values in a
+group. With `GROUP BY score + 1`, the item `score` is an error, and so is `score * 2`.
+
+```text
+CADB0400 Non-aggregate projection must appear in GROUP BY
+```
+
+A part of the item matches a `GROUP BY` entry only when the two are written the same way. With
+`GROUP BY v`, the item `d.v + 1` is an error. Write the column the same way in both places.
+
 ## The `::` cast
 
 `x::type` is a shorter way to write `CAST(x AS type)`. You can use the same type names as with `CAST`,
