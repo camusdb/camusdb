@@ -428,11 +428,6 @@ public static class DecidedDivergences
             CamusDBErrorCodes.InvalidInput, "2",
             "ORDER BY holds no subquery in any SELECT, and an aggregate query follows that rule."),
 
-        new("An expression over a group key is not supported", RowTable,
-            "SELECT v + 1 FROM d GROUP BY v",
-            CamusDBErrorCodes.InvalidInput, "11",
-            NotSupportedYet),
-
         new("A column that the primary key fixes must be in GROUP BY", RowTable,
             "SELECT id, v FROM d GROUP BY id",
             CamusDBErrorCodes.InvalidInput, "1",

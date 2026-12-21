@@ -304,7 +304,6 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 
 | Statement | CamusDB | PostgreSQL |
 |---|---|---|
-| `SELECT v + 1 FROM d GROUP BY v` | `CADB0400` | `11`, `21` |
 | `SELECT id, v FROM d GROUP BY id`, where `id` is the primary key | `CADB0400` | Both rows |
 | `SELECT * FROM d GROUP BY 1`, where `id` is the primary key | `CADB0400` | Both rows |
 | `SELECT v AS q FROM d GROUP BY q` | `CADB0404` | `10`, `20` |
