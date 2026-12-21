@@ -563,7 +563,10 @@ public sealed class DashboardStatementStatsResponse
     /// <summary>The node these totals belong to.</summary>
     public string Node { get; set; } = "";
 
-    /// <summary>Shapes the node holds at most. Nothing is evicted, so a full table admits no new shape.</summary>
+    /// <summary>
+    /// Shapes the node holds at most. A new shape evicts an old one when the table is full, unless every
+    /// shape held is in use.
+    /// </summary>
     public int Capacity { get; set; }
 
     /// <summary>Shapes the node holds now, including the ones the row cap left out.</summary>
@@ -576,8 +579,9 @@ public sealed class DashboardStatementStatsResponse
     public double TotalMs { get; set; }
 
     /// <summary>
-    /// Executions that were not counted because their shape arrived when the table was full. The
-    /// counter moves once per execution, so it says nothing about how many distinct shapes are missing.
+    /// Executions that were not counted because their shape arrived when the table was full of shapes in
+    /// use. The counter moves once per execution, so it says nothing about how many distinct shapes are
+    /// missing.
     /// Null when the node cannot report it: the counter is read from <c>SHOW ENGINE STATS</c>, which
     /// returns nothing with <c>engine_metrics_enabled</c> off.
     /// </summary>

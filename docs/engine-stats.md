@@ -146,13 +146,14 @@ export. You can enable either one alone, and both can read the same meters.
 
 ### Statement statistics
 
-When [statement statistics](statement-stats.md) have been enabled on the node, two `camusdb` rows
+When [statement statistics](statement-stats.md) have been enabled on the node, three `camusdb` rows
 describe the state of their table.
 
 | metric | tells you |
 |---|---|
 | `statement_stats.shapes` | shapes held now (gauge) |
-| `statement_stats.dropped` | executions that were not counted because their shape is new and the table was full (counter, one per execution); a value that moves means `SHOW STATEMENT STATS` is incomplete |
+| `statement_stats.evicted` | shapes removed, with their totals, to make room for new ones (counter, one per shape) |
+| `statement_stats.dropped` | executions that were not counted because their shape is new and the table was full of shapes in use (counter, one per execution); a value that moves means the workload has more shapes than `statement_stats_max_shapes` |
 
 ### Join fallbacks
 

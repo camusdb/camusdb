@@ -32,9 +32,10 @@ namespace CamusDB.Core.Diagnostics;
 /// options. Turning the log off stops new entries and keeps the ring and what it holds.</para>
 ///
 /// <para><b>Statement statistics.</b> The table follows the same rules: it is built when
-/// <see cref="CamusDBOptions.StatementStatsEnabled"/> is first on, its capacity
-/// (<see cref="CamusDBOptions.StatementStatsMaxShapes"/>) is latched from the construction-time
-/// options, and turning the feature off stops recording and keeps the totals.</para>
+/// <see cref="CamusDBOptions.StatementStatsEnabled"/> is first on, and turning the feature off stops
+/// recording and keeps the totals. Its capacity
+/// (<see cref="CamusDBOptions.StatementStatsMaxShapes"/>) follows each published snapshot, because the
+/// table can evict shapes and so can become smaller.</para>
 /// </summary>
 public sealed class StatementRecorder
 {
@@ -43,9 +44,6 @@ public sealed class StatementRecorder
     /// enable uses this value rather than the live snapshot's, because the setting is restart-class.
     /// </summary>
     private readonly int slowLogCapacity;
-
-    /// <summary>Statement statistics capacity, latched for the same reason as <see cref="slowLogCapacity"/>.</summary>
-    private readonly int statsCapacity;
 
     /// <summary>
     /// Null until the log is first enabled, then fixed. Written before the enabling snapshot is
@@ -74,19 +72,19 @@ public sealed class StatementRecorder
     {
         this.options = options;
         slowLogCapacity = options.SlowQueryLogMaxEntries;
-        statsCapacity = options.StatementStatsMaxShapes;
 
         if (options.SlowQueryLogEnabled)
             log = new SlowQueryLog(slowLogCapacity, options.SlowQueryLogMaxSqlLength);
 
         if (options.StatementStatsEnabled)
-            stats = new StatementStatsTable(statsCapacity, options.SlowQueryLogMaxSqlLength);
+            stats = new StatementStatsTable(options.StatementStatsMaxShapes, options.SlowQueryLogMaxSqlLength);
     }
 
     /// <summary>
     /// Adopts a newly published configuration snapshot. The enabled flags and the threshold take
     /// effect on the next statement; the truncation length is handed to the log and the table, which
-    /// apply it to the next entry they create. Capacities are deliberately not adopted.
+    /// apply it to the next entry they create. The table also adopts its capacity; the capacity of the
+    /// log is deliberately not adopted.
     ///
     /// <para>The first snapshot that enables a consumer creates its store, and the store is published
     /// before the snapshot is: <see cref="Begin"/> reads the snapshot first, so it never sees a
@@ -109,7 +107,7 @@ public sealed class StatementRecorder
 
         if (currentStats is null && next.StatementStatsEnabled)
         {
-            StatementStatsTable created = new(statsCapacity, next.SlowQueryLogMaxSqlLength);
+            StatementStatsTable created = new(next.StatementStatsMaxShapes, next.SlowQueryLogMaxSqlLength);
             currentStats = Interlocked.CompareExchange(ref stats, created, null) ?? created;
         }
 

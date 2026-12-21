@@ -143,6 +143,39 @@ internal sealed class TestDiagnosticsLiveSettings : BaseTest
             "turning it off stops recording and keeps the totals");
     }
 
+    /// <summary>
+    /// A table created by a live enable takes the live capacity, and a later change of the capacity
+    /// holds in both directions without a restart.
+    /// </summary>
+    [Test]
+    public async Task TheStatementStatsCapacityChangesLive()
+    {
+        (string db, CommandExecutor executor) = await CreateEngineWithTable();
+
+        await SetAsync(executor, db, "SET CLUSTER SETTING statement_stats_max_shapes = 2");
+        await SetAsync(executor, db, "SET CLUSTER SETTING statement_stats_enabled = true");
+
+        async Task RunTwiceAsync(string sql)
+        {
+            await SelectAsync(executor, db, sql);
+            await SelectAsync(executor, db, sql);
+        }
+
+        async Task<int> ShapesAsync() => (await QueryAsync(executor, "", "SHOW STATEMENT STATS", null)).Count;
+
+        await RunTwiceAsync("SELECT id FROM robots WHERE id = 1");
+        await RunTwiceAsync("SELECT year FROM robots WHERE id = 1");
+        await RunTwiceAsync("SELECT * FROM robots WHERE id = 1");
+        Assert.AreEqual(2, await ShapesAsync(), "both shapes held are in use");
+
+        await SetAsync(executor, db, "SET CLUSTER SETTING statement_stats_max_shapes = 3");
+        await RunTwiceAsync("SELECT * FROM robots WHERE id = 1");
+        Assert.AreEqual(3, await ShapesAsync());
+
+        await SetAsync(executor, db, "SET CLUSTER SETTING statement_stats_max_shapes = 1");
+        Assert.AreEqual(1, await ShapesAsync());
+    }
+
     [Test]
     public async Task DisablingIndexUsageLiveStopsTheCountsOnTheNextStatement()
     {

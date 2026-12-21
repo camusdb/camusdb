@@ -396,7 +396,8 @@ row.
 - **Every value is a total since the statement was first seen on this node.** The share compares a row
   with all the statements the node holds, including the ones that are not shown.
 - **The view shows 200 rows**, the ones with the highest total time, and counts the rest.
-- **A full table counts no new statement.** The view then shows how many executions were not counted.
+- **A full table replaces old statements with new ones.** When every statement it holds is in use, a
+  new one is not counted, and the view shows how many executions were not counted.
   The number comes from [`SHOW ENGINE STATS`](engine-stats.md), so it is absent when
   `engine_metrics_enabled` is off.
 

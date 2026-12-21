@@ -418,14 +418,16 @@ public sealed record CamusDBOptions
     public bool StatementStatsEnabled { get; init; } = false;
 
     /// <summary>
-    /// Statement shapes statement statistics hold at most. A shape that arrives when the table is
-    /// full is not admitted, and each of its executions is counted in <c>statement_stats.dropped</c>;
-    /// the shapes already held keep counting.
+    /// Statement shapes statement statistics hold at most. A new shape that arrives when the table is
+    /// full evicts an old one: first the shapes with one call, then the ones that are idle the longest
+    /// for their number of calls. A shape with more calls that ran in the last hour is not evicted.
+    /// When every shape is like that, the new one is not admitted and each of its executions is counted
+    /// in <c>statement_stats.dropped</c>.
     ///
-    /// <para>Restart-class: the recorder latches the capacity when it is constructed, and a table
-    /// created later by a live enable still uses the boot value.</para>
+    /// <para>Runtime-mutable: the table adopts the value of each published snapshot. A higher value
+    /// admits new shapes from the next statement, and a lower one evicts the excess at once.</para>
     /// </summary>
-    [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int StatementStatsMaxShapes { get; init; } = 2000;
 
     /// <summary>

@@ -274,32 +274,73 @@ internal sealed class TestStatementStatsStatements : BaseTest
         StringAssert.Contains("year > 2010", rows[0].Row["sample_sql"].StrValue);
     }
 
+    private static async Task<(long Dropped, long Evicted, long Shapes)> TableCountersAsync(CommandExecutor executor)
+    {
+        List<QueryResultRow> engine = await ServerQueryAsync(executor, "SHOW ENGINE STATS LIKE 'statement_stats.%'");
+        Assert.IsTrue(engine.All(r => r.Row["source"].StrValue == "camusdb"));
+
+        QueryResultRow Metric(string name) => engine.Single(r => r.Row["metric"].StrValue == name);
+
+        return (
+            Number(Metric("statement_stats.dropped"), "count"),
+            Number(Metric("statement_stats.evicted"), "count"),
+            (long)Metric("statement_stats.shapes").Row["last"].FloatValue);
+    }
+
     /// <summary>
-    /// A full table admits no new shape, counts it in <c>statement_stats.dropped</c>, and keeps
-    /// counting the shapes it already holds.
+    /// Statements that run once each, more of them than the table holds, take each other's place. The
+    /// statement in regular use keeps its totals, and a new statement is recorded afterwards.
     /// </summary>
     [Test]
-    public async Task AFullTableDropsNewShapesAndKeepsCountingOldOnes()
+    public async Task OneOffStatementsDoNotFillTheTable()
     {
-        // Three slots: the setup's INSERT takes one, the first two SELECT shapes take the rest.
         (string db, _, CommandExecutor executor) = await SetupAsync(Recording(maxShapes: 3));
 
         await QueryAsync(executor, db, "SELECT * FROM robots WHERE id = 1");
-        await QueryAsync(executor, db, "SELECT name FROM robots WHERE id = 1");
+        await QueryAsync(executor, db, "SELECT * FROM robots WHERE id = 2");
+
+        foreach (string column in new[] { "id", "name", "year" })
+        {
+            await QueryAsync(executor, db, $"SELECT {column} FROM robots");
+            await QueryAsync(executor, db, $"SELECT {column} FROM robots ORDER BY {column}");
+        }
+
+        await QueryAsync(executor, db, "SELECT name FROM robots WHERE year > 2010");
+
+        List<QueryResultRow> rows = await StatsAsync(executor);
+        Assert.AreEqual(3, rows.Count);
+        Assert.AreEqual(2, Number(WithSql(rows, "SELECT * FROM robots").Single(), "calls"));
+        Assert.AreEqual(1, Number(WithSql(rows, "year > 2010").Single(), "calls"));
+
+        // Nine shapes with the setup's INSERT, and room for three.
+        Assert.AreEqual((0, 6, 3), await TableCountersAsync(executor));
+    }
+
+    /// <summary>
+    /// With every held statement in use, a new one is not admitted, <c>statement_stats.dropped</c>
+    /// counts it, and the held ones keep counting.
+    /// </summary>
+    [Test]
+    public async Task AFullTableOfStatementsInUseDropsNewOnesAndKeepsCounting()
+    {
+        (string db, _, CommandExecutor executor) = await SetupAsync(Recording(maxShapes: 2));
+
+        for (int id = 1; id <= 2; id++)
+        {
+            await QueryAsync(executor, db, $"SELECT * FROM robots WHERE id = {id}");
+            await QueryAsync(executor, db, $"SELECT name FROM robots WHERE id = {id}");
+        }
+
+        // The setup's INSERT ran once and the second SELECT shape took its place.
+        Assert.AreEqual((0, 1, 2), await TableCountersAsync(executor));
+
         await QueryAsync(executor, db, "SELECT year FROM robots WHERE id = 1");
         await QueryAsync(executor, db, "SELECT * FROM robots WHERE id = 2");
 
         List<QueryResultRow> rows = await StatsAsync(executor);
-        Assert.AreEqual(3, rows.Count);
+        Assert.AreEqual(2, rows.Count);
         Assert.IsEmpty(WithSql(rows, "SELECT year"));
-        Assert.AreEqual(2, Number(WithSql(rows, "SELECT * FROM robots").Single(), "calls"));
-
-        List<QueryResultRow> engine = await ServerQueryAsync(executor, "SHOW ENGINE STATS LIKE 'statement_stats.%'");
-        QueryResultRow dropped = engine.Single(r => r.Row["metric"].StrValue == "statement_stats.dropped");
-        QueryResultRow shapes = engine.Single(r => r.Row["metric"].StrValue == "statement_stats.shapes");
-
-        Assert.AreEqual("camusdb", dropped.Row["source"].StrValue);
-        Assert.AreEqual(1, Number(dropped, "count"));
-        Assert.AreEqual(3, (long)shapes.Row["last"].FloatValue);
+        Assert.AreEqual(3, Number(WithSql(rows, "SELECT * FROM robots").Single(), "calls"));
+        Assert.AreEqual((1, 1, 2), await TableCountersAsync(executor));
     }
 }

@@ -2504,7 +2504,7 @@
             ' These totals were taken before statement_stats_enabled was turned off.'),
           // Null means the node cannot say, which is different from none.
           body.uncountedExecutions > 0 ? box(number(body.uncountedExecutions) + ' executions were not counted',
-            ' The node holds ' + number(body.capacity) + ' statements and admits no new one. Raise statement_stats_max_shapes and restart it.') : null,
+            ' More than ' + number(body.capacity) + ' statements were in use at one time. Raise statement_stats_max_shapes with SET CLUSTER SETTING to count all of them.') : null,
           body.omitted > 0 ? box(number(body.omitted) + ' more not shown',
             ' They have the lowest total time. Run SHOW STATEMENT STATS for the rest.') : null,
         ]);

@@ -237,13 +237,15 @@ internal sealed class SelectStatementExecutor
             ? DistributedQueryMetricsReporter.Build(queryExecutor.DistributedMetrics)
             : null;
 
-        // Statement statistics publish how full their table is, and how many shapes it refused, so a
-        // reader of SHOW STATEMENT STATS can tell a complete view from a truncated one. Absent while
-        // the feature has never been enabled, by the statement's all-or-nothing rule.
+        // Statement statistics publish how full their table is, how many executions it refused and how
+        // many shapes it evicted, so a reader of SHOW STATEMENT STATS can tell a complete view from a
+        // truncated one. Absent while the feature has never been enabled, by the statement's
+        // all-or-nothing rule.
         IReadOnlyList<EngineMetricRow>? statsRows = statementRecorder.Stats is { } stats
             ?
             [
                 new EngineMetricRow("camusdb", "statement_stats.dropped", "", EngineMetricKind.Counter, stats.Dropped, stats.Dropped, null, null, null),
+                new EngineMetricRow("camusdb", "statement_stats.evicted", "", EngineMetricKind.Counter, stats.Evicted, stats.Evicted, null, null, null),
                 new EngineMetricRow("camusdb", "statement_stats.shapes", "", EngineMetricKind.Gauge, 1, null, null, null, stats.Count),
             ]
             : null;

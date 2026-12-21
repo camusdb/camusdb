@@ -202,13 +202,18 @@ internal sealed class TestDashboardStatementStats : BaseTest
     [Test]
     public async Task AFullTableReportsTheExecutionsItDidNotCount()
     {
-        // Two slots: the setup's INSERT takes one and the first SELECT takes the other.
+        // Two slots, held by two shapes that ran twice a moment ago. Neither can be evicted.
         CamusDBOptions options = Recording with { StatementStatsMaxShapes = 2 };
         (string db, CommandExecutor executor) = await SetupAsync(options);
 
-        await RunDistinctShapeAsync(executor, db, 1);
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 2; i++)
+        {
+            await RunDistinctShapeAsync(executor, db, 1);
             await RunDistinctShapeAsync(executor, db, 2);
+        }
+
+        for (int i = 0; i < 3; i++)
+            await RunDistinctShapeAsync(executor, db, 3);
 
         DashboardStatementStatsResponse body = await ReadAsync(executor, options);
 

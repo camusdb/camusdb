@@ -66,15 +66,15 @@ statement_stats_max_shapes: 2000
 | Setting | Default | What it does |
 |---|---|---|
 | `statement_stats_enabled` | `false` | Master switch. Runtime-mutable: `SET CLUSTER SETTING statement_stats_enabled = true` affects the next statement. Turning it off stops recording, and the totals are kept. |
-| `statement_stats_max_shapes` | `2000` | Shapes held at most. Restart-class: the table is sized when the engine starts. |
+| `statement_stats_max_shapes` | `2000` | Shapes held at most. Runtime-mutable: a higher value admits new shapes from the next statement, and a lower value evicts the excess at once. See [Eviction](#eviction). |
 
 The sample text of each shape is cut to `slow_query_log_max_sql_length`. This means that one setting
 bounds the statement text that both features store. Both settings are node-scoped.
 
 ## Result columns
 
-Each additive column is a **running total** since the shape was first seen on this node. To measure
-a window, read the statement twice and subtract.
+Each additive column is a **running total** since `first_seen_at`. To measure a window, read the
+statement twice and subtract. See [Reading the window correctly](#reading-the-window-correctly).
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -96,7 +96,7 @@ a window, read the statement twice and subtract.
 | `retries` | `INT64` | Failed executions whose error code means "replay from `BEGIN`": `CADB0502`, `CADB0504`, `CADB0505`. See [the retry contract](serializable-retry-contract.md). |
 | `plan_changes` | `INT64` | Executions whose plan was different from the plan of the execution before. |
 | `last_plan` | `STRING` | A hash of the last plan, or `NULL` for a shape that never built a plan (an `INSERT … VALUES`). |
-| `first_seen_at`, `last_seen_at` | `STRING` | ISO-8601 UTC. |
+| `first_seen_at`, `last_seen_at` | `STRING` | ISO-8601 UTC. `first_seen_at` is the start of the totals: a new value means that the shape was evicted and the totals started again. |
 
 Rows come back sorted by `cv`, highest first. A statement whose duration has two regimes — a plan that
 changes, a cache that is sometimes cold — has a high `cv`, and it is the statement to look at first.
@@ -139,13 +139,52 @@ the comments removed, and the `LIKE` filter matches that masked text.
 
 - **Totals are cumulative since the shape was first seen.** A shape appears with zero totals the first
   time it is executed. Subtract two readings for a rate.
-- **The table never evicts.** An eviction would reset a shape's totals, and a reader that subtracts two
-  readings would see a negative window. When the table is full, a new shape is not admitted, and its
-  executions are not counted. The counter `statement_stats.dropped` (source `camusdb`) in
-  [`SHOW ENGINE STATS`](engine-stats.md) increases by one for each such execution. It is not the number
-  of shapes refused: one refused shape that is executed 100 times adds 100. `statement_stats.shapes` is
-  the number of shapes held. A `dropped` counter that moves is the signal to raise
-  `statement_stats_max_shapes`.
+- **Totals can start again.** A shape that was evicted and then runs again starts from zero, with a new
+  `first_seen_at`. A restart of the node does the same to all shapes. When `first_seen_at` is different
+  in the two readings, the second reading is the whole change. Do not subtract the first one.
+- **A shape in use keeps its totals.** A shape with two or more calls is not evicted in the hour after
+  its last call. A reader that polls more often than once an hour sees each window of such a shape.
+
+## Eviction
+
+The table holds at most `statement_stats_max_shapes` shapes. When it is full, a new shape takes the
+place of an old one. This keeps the table useful after a job that runs many statements once, such as a
+logical dump that reads each table of each database.
+
+- **A shape with one call can be evicted at any time.**
+- **A shape with more calls can be evicted when it has been idle for one hour.**
+- **The shape with the lowest score is evicted first.** The score is the time of the last call plus one
+  day for each doubling of the calls. A shape with 2 calls is kept like a shape with one call that ran
+  one day later, and a shape with 1,000 calls like one that ran about ten days later. The one-call
+  shapes of a dump therefore replace each other before they replace regular work.
+
+One eviction removes 5 % of the capacity, so the number of shapes held moves between 95 % and 100 % of
+the capacity on a node that sees new shapes.
+
+When no shape can be evicted, the new shape is not admitted and its executions are not counted. The
+workload then has more shapes in use than the table holds.
+
+[`SHOW ENGINE STATS`](engine-stats.md) reports the state of the table, with the source `camusdb`.
+
+| Metric | Meaning |
+|---|---|
+| `statement_stats.shapes` | Shapes held now. |
+| `statement_stats.evicted` | Shapes evicted since the node started. A value that moves is normal on a node that runs one-off statements. |
+| `statement_stats.dropped` | Executions that were not counted because no shape could be evicted. It adds one per execution: one refused shape that is executed 100 times adds 100. A value that moves is the signal to raise `statement_stats_max_shapes`. |
+
+### Memory
+
+One shape uses about 0.4 KB plus 2 bytes for each character of its sample text. Memory is used only for
+the shapes held, not for the configured capacity. This table gives the memory of a full table.
+
+| `statement_stats_max_shapes` | Samples of 200 characters | Samples of 4,096 characters, the default cut |
+|---|---|---|
+| 2,000 | 2 MB | 17 MB |
+| 25,000 | 20 MB | 215 MB |
+| 60,000 | 48 MB | 520 MB |
+
+A lower `slow_query_log_max_sql_length` makes the samples shorter. It applies to the samples taken after
+the change.
 
 ## Limits
 
@@ -153,7 +192,7 @@ the comments removed, and the `LIKE` filter matches that masked text.
    need history.
 2. **It is one node's view.** The result describes the node that answered the statement. Inspect a cluster one
    node at a time, and sum the rows if you need a cluster total.
-3. **It is bounded.** At most `statement_stats_max_shapes` shapes; see `statement_stats.dropped`.
+3. **It is bounded.** At most `statement_stats_max_shapes` shapes; see [Eviction](#eviction).
 4. **The sample is the first text seen.** A slower or later text does not replace it.
 
 ## Related

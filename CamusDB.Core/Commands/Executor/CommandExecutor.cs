@@ -305,10 +305,10 @@ public sealed class CommandExecutor : IAsyncDisposable
     /// pays one options read here.
     ///
     /// <para>Turning either off at runtime stops recording without discarding what was already
-    /// recorded. The capacities are the boot values of
-    /// <see cref="CamusDBOptions.SlowQueryLogMaxEntries"/> and
-    /// <see cref="CamusDBOptions.StatementStatsMaxShapes"/> whenever a store is created, which is what
-    /// those settings being restart-class means in practice.</para>
+    /// recorded. The ring's capacity is the boot value of
+    /// <see cref="CamusDBOptions.SlowQueryLogMaxEntries"/> whenever the ring is created, which is what
+    /// that setting being restart-class means in practice. The statistics table follows
+    /// <see cref="CamusDBOptions.StatementStatsMaxShapes"/> live.</para>
     /// </summary>
     private readonly Diagnostics.StatementRecorder statementRecorder;
 

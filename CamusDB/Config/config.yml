@@ -559,7 +559,7 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #
 # Per-shape statement totals: SHOW STATEMENT STATS. See docs/statement-stats.md.
 # statement_stats_enabled: false          # record SELECT/INSERT/UPDATE/DELETE totals per literal-free shape
-# statement_stats_max_shapes: 2000        # shapes held (>= 1); restart to change
+# statement_stats_max_shapes: 2000        # shapes held (>= 1); a new shape evicts an old one when full
 #
 # Per-index read and write counts: SHOW INDEX USAGE. See docs/index-usage.md.
 # index_usage_enabled: true               # count index reads, constraint reads and index writes
