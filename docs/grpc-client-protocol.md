@@ -246,8 +246,13 @@ Each request type takes the token in a specific place.
 - `StartTxnRequest`: top-level `causal_token_n/_l/_c`, and the `SqlRequest` of a batch `START`. Send
   the token of your last commit here. Each `SELECT` of a Read Committed transaction reads at one
   statement timestamp, taken from the clock of the node the statement is executed on, and that
-  timestamp is at least this token. If you leave the token out, a transaction on a node whose clock
+  timestamp is at least this token. The one snapshot of a Serializable read-only transaction is also at
+  least this token. If you leave the token out, a transaction on a node whose clock
   is behind can miss your last commit (see `transactions-locking-and-isolation.md` §9.2).
+
+**Limit.** Send a token exactly as the server returned it. A node refuses a token that is more than 5 s
+ahead of its clock with the retryable `CADB0504` (`ABORTED`), before it starts anything. A token whose
+`causal_token_l` is zero or negative, with another component set, gets `CADB0400` (`INVALID_ARGUMENT`).
 
 ### 4.3 Isolation, mode, and locking
 

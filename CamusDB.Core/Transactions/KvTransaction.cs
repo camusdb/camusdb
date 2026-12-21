@@ -1686,7 +1686,8 @@ public sealed class KvTransaction
     /// takes no read lock, so at Serializable each read would see the latest committed value. When the
     /// change leaves the transaction Serializable and read-only, it therefore pins one snapshot, as a
     /// transaction begun that way has. A transaction whose Kahuna session is open reads at its own
-    /// identity, which is how <see cref="KvTransactionsManager.BeginAsync"/> builds a Serializable
+    /// identity, or at <paramref name="mintSnapshot"/>'s value when its <see cref="CausalFloor"/> is later,
+    /// which is how <see cref="KvTransactionsManager.BeginAsync"/> builds a Serializable
     /// read-only transaction. A deferred transaction reads at <paramref name="mintSnapshot"/>'s value,
     /// and never opens a session: it is then the same as the snapshot of an autocommit SELECT, and its
     /// commit is the zero-identity no-op. With no <paramref name="mintSnapshot"/>, or when it returns
@@ -1695,8 +1696,8 @@ public sealed class KvTransaction
     /// </summary>
     /// <param name="level">The isolation level to apply.</param>
     /// <param name="mode">The access mode to apply, or null to keep the current one.</param>
-    /// <param name="mintSnapshot">Returns the read timestamp of a deferred transaction that becomes
-    /// Serializable and read-only; see above.</param>
+    /// <param name="mintSnapshot">Returns a read timestamp at or above <see cref="CausalFloor"/> for a
+    /// transaction that becomes Serializable and read-only; see above.</param>
     public void ApplyIsolationLevel(
         CamusIsolationLevel level, CamusTransactionMode? mode, Func<HLCTimestamp>? mintSnapshot = null)
     {
@@ -1724,7 +1725,9 @@ public sealed class KvTransaction
             {
                 if (TransactionId != HLCTimestamp.Zero)
                 {
-                    ReadTimestamp = TransactionId;
+                    ReadTimestamp = CausalFloor > TransactionId && mintSnapshot?.Invoke() is { } floored && !floored.IsNull()
+                        ? floored
+                        : TransactionId;
                 }
                 else if (mintSnapshot?.Invoke() is { } snapshot && !snapshot.IsNull())
                 {

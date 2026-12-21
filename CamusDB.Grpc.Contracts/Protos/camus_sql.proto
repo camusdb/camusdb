@@ -479,8 +479,9 @@ message StartTxnRequest {
   TransactionPriority priority         = 5;
 
   // Optional causal token of the client's last commit. Every Read Committed SELECT of the
-  // transaction reads at a statement timestamp at least this value, so it sees that commit even
-  // on a node whose clock is behind. (N, L, C) mirror HLCTimestamp — see TxnHandle.
+  // transaction reads at a statement timestamp at least this value, and so does the snapshot of a
+  // Serializable read-only transaction, so it sees that commit even on a node whose clock is
+  // behind. (N, L, C) mirror HLCTimestamp — see TxnHandle.
   int64 causal_token_l = 6;
   int64 causal_token_c = 7;
   int32 causal_token_n = 8;

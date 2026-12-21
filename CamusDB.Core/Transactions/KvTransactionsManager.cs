@@ -123,6 +123,58 @@ public sealed class KvTransactionsManager : IDisposable
     private readonly Func<Kommander.Time.HLCTimestamp?, Kommander.Time.HLCTimestamp>? mintLocalT;
 
     /// <summary>
+    /// How far, in milliseconds, a client's causal token may be ahead of the wall clock of this node. See
+    /// <see cref="EnsureCausalTokenWithinBound"/>. The value is the one Kahuna uses for a snapshot read: a
+    /// partition leader refuses a read whose timestamp leads its own clock by more. It is a constant,
+    /// because the two bounds must agree.
+    /// </summary>
+    internal const int MaxCausalTokenLeadMs = 5_000;
+
+    /// <summary>
+    /// Refuses a causal token that would move the clock of this node too far ahead. Call it on every
+    /// token that a client sends, before the token reaches <see cref="mintLocalT"/> and before a Kahuna
+    /// session starts, so that a refused begin leaves nothing behind.
+    ///
+    /// <para><b>Why a bound is necessary.</b> The mint folds the token into the node's hybrid logical
+    /// clock, which never goes back, and Raft messages carry the new value to every node. The TTL sweep
+    /// and the retention of dropped objects measure age on that clock. Without a bound, one token from
+    /// the future makes every node delete rows that did not expire.</para>
+    ///
+    /// <para><b>The rule.</b> A token at or below the node's clock is always accepted, because it moves
+    /// nothing. This covers a cluster whose clock already leads the wall clock. Any other token may lead
+    /// the wall clock by <see cref="MaxCausalTokenLeadMs"/>. The reference is the wall clock and not the
+    /// node's clock: each accepted token would raise the second one, and a sequence of tokens could then
+    /// move it without limit.</para>
+    ///
+    /// <para>The refusal is <see cref="CamusDBErrorCodes.TransactionMustRetry"/>. A valid token can be
+    /// past the bound for a short time, when the node that made it has a clock that leads by more than
+    /// the bound and this node did not hear from it yet. A retry then succeeds.</para>
+    /// </summary>
+    private void EnsureCausalTokenWithinBound(Kommander.Time.HLCTimestamp? causalToken)
+    {
+        if (causalToken is not { } token || token.IsNull())
+            return;
+
+        if (token.L <= 0)
+            throw new CamusDBException(
+                CamusDBErrorCodes.InvalidInput,
+                $"The causal token {token} is not valid: its time component must be positive");
+
+        if (token.L - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() <= MaxCausalTokenLeadMs)
+            return;
+
+        Kommander.Time.HLCTimestamp local = mintLocalT?.Invoke(null) ?? Kommander.Time.HLCTimestamp.Zero;
+        if (token <= local)
+            return;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.TransactionMustRetry,
+            $"The causal token {token} is more than {MaxCausalTokenLeadMs} ms ahead of the clock of this node, " +
+            "and nothing was started. Retry the operation. If the refusal continues, the token does not come " +
+            "from this cluster, or the clock of a node is wrong");
+    }
+
+    /// <summary>
     /// Optional cache reference. When non-null, <see cref="CommitAsync"/> drives the
     /// <see cref="CachePublishGate"/> write protocol (mark in-flight → commit/abort) and
     /// calls <see cref="IQueryResultCache.InvalidateByModifiedKeys"/> after a successful commit
@@ -357,7 +409,9 @@ public sealed class KvTransactionsManager : IDisposable
     /// Committed SELECT, and the read phase of each Read Committed write statement, at one statement
     /// timestamp (<see cref="TryMintStatementTimestamp"/>).
     /// <paramref name="causalToken"/> is the lowest such timestamp: a client passes the causal token of
-    /// its last commit so that a statement on a node whose clock is behind still sees that commit.</para>
+    /// its last commit so that a statement on a node whose clock is behind still sees that commit. The
+    /// snapshot of a Serializable read-only transaction is also at least the token. A token too far ahead
+    /// of the clock is refused (<see cref="EnsureCausalTokenWithinBound"/>).</para>
     /// </summary>
     public async Task<KvTransaction> BeginAsync(
         CamusIsolationLevel? isolationLevel = null,
@@ -374,11 +428,13 @@ public sealed class KvTransactionsManager : IDisposable
         CamusIsolationLevel level = isolationLevel ?? options.DefaultIsolationLevel;
         CamusTransactionMode mode = transactionMode ?? CamusTransactionMode.ReadWrite;
 
+        EnsureCausalTokenWithinBound(causalToken);
+
         // Serializable + ReadOnly: mint a server HLC timestamp T and return a stateless
         // zero-identity transaction that carries T as its read snapshot.
         if (level == CamusIsolationLevel.Serializable && mode == CamusTransactionMode.ReadOnly)
             return await BeginSerializableReadOnlyAsync(
-                priority ?? options.DefaultTransactionPriority, cancellationToken).ConfigureAwait(false);
+                priority ?? options.DefaultTransactionPriority, causalToken, cancellationToken).ConfigureAwait(false);
 
         // Concurrency strategy: caller-chosen, defaulting to pessimistic (acquire-then-write, block on
         // conflict). Optimistic defers conflict detection to the coordinator's read-set validation at
@@ -491,6 +547,11 @@ public sealed class KvTransactionsManager : IDisposable
     /// Serializable read-only transaction whose <see cref="KvTransaction.ReadTimestamp"/> is pinned
     /// to <c>T</c> for the lifetime of the transaction.
     ///
+    /// <para>The node that leads the session's partition mints <c>T</c>, and its clock can be behind
+    /// <paramref name="causalToken"/>. The snapshot is then a local HLC reading above the token, so the
+    /// transaction sees the commit that the client passed the token of. The two timestamps can differ:
+    /// Kahuna reads at the snapshot, and uses the transaction id only to track the session.</para>
+    ///
     /// <para>Unlike the old approach (start + immediately rollback → zero-identity), the Kahuna
     /// transaction is kept alive so the caller receives a real, registerable
     /// <see cref="KvTransaction.TransactionId"/>. This allows the HTTP layer to track and resume the
@@ -505,6 +566,7 @@ public sealed class KvTransactionsManager : IDisposable
     /// </summary>
     private async Task<KvTransaction> BeginSerializableReadOnlyAsync(
         TransactionPriority priority, 
+        Kommander.Time.HLCTimestamp? causalToken,
         CancellationToken cancellationToken
     )
     {
@@ -524,16 +586,21 @@ public sealed class KvTransactionsManager : IDisposable
         
         Kommander.Time.HLCTimestamp t = handle.TransactionId;
 
-        // Keep the Kahuna transaction alive as the tracking handle — its HLC timestamp T doubles as
-        // the snapshot read timestamp. Reads go out with readTimestamp=T (no Kahuna write intents);
-        // the empty transaction is finalized (rolled back) by CommitAsync / RollbackAsync.
+        Kommander.Time.HLCTimestamp snapshot = t;
+        if (causalToken is { } token && token > t)
+            snapshot = mintLocalT?.Invoke(token) ?? token;
+
+        // Keep the Kahuna transaction alive as the tracking handle — its HLC timestamp T is also the
+        // snapshot read timestamp, unless the causal token is later. Reads go out with the snapshot as
+        // readTimestamp (no Kahuna write intents); the empty transaction is finalized (rolled back) by
+        // CommitAsync / RollbackAsync.
         KvTransaction tx = new(
             transactionId:   t,
             uniqueId:        uniqueId,
             isReadOnly:      true,
             isolationLevel:  CamusIsolationLevel.Serializable,
             transactionMode: CamusTransactionMode.ReadOnly,
-            readTimestamp:   t,
+            readTimestamp:   snapshot,
             clientId:        MintTrackingId(t),
             priority:        priority
         );
@@ -764,7 +831,8 @@ public sealed class KvTransactionsManager : IDisposable
     /// not wait for an open transaction: Kahuna serves the committed value and puts that transaction's
     /// commit above <c>T</c>. And a node
     /// whose clock is behind does not show a commit that another node made at a later clock time, so a
-    /// client that reads its own commit through another node passes that commit's causal token.</para>
+    /// client that reads its own commit through another node passes that commit's causal token. A token
+    /// too far ahead of the clock is refused (<see cref="EnsureCausalTokenWithinBound"/>).</para>
     ///
     /// <para>A manager built without a local clock returns the latest-value transaction
     /// (<see cref="KvTransaction.CreateReadOnly"/>). Every manager the engine builds has one.</para>
@@ -783,6 +851,8 @@ public sealed class KvTransactionsManager : IDisposable
     /// </summary>
     public KvTransaction BeginReadOnly(Kommander.Time.HLCTimestamp? causalToken = null, bool declaredReadOnly = false)
     {
+        EnsureCausalTokenWithinBound(causalToken);
+
         if (mintLocalT is not null)
             return KvTransaction.CreateSnapshotReadOnly(mintLocalT(causalToken), options.DefaultIsolationLevel, declaredReadOnly)
                 .WithStatementLocalSnapshot();

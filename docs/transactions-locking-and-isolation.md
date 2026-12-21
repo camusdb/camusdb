@@ -653,9 +653,16 @@ This is the lock-free behavior described in §4/§5. What it does **not** promis
   miss your own last commit. Pass the causal token of that commit when you begin the transaction
   (`causal_token_*` on gRPC `StartTxnRequest` or on the batch `START`, `causalToken` on HTTP
   `/start-transaction`). Every statement timestamp of the transaction is then at least that token.
+  The snapshot of a Serializable read-only transaction is also at least that token.
   A commit returns its token: gRPC `CommitReply`, and `causalToken` in the HTTP `/commit-transaction`
   response and in the HTTP autocommit query and write responses (not in the DDL response). The token
   is not the commit timestamp, which a commit also reports (§9.5).
+- ⚠️ **A causal token has a limit.** A token moves the clock of the node forward, and that clock also
+  decides when a row expires. A node accepts a token that is at or below its own clock, or at most 5 s
+  ahead of its wall clock. It refuses any other token with the retryable `CADB0504`, and nothing starts.
+  A token of a commit on a node whose clock is more than 5 s fast can get this refusal. A retry succeeds
+  when the two nodes exchange a Raft message. If the refusal continues, the token does not come from this
+  cluster, or the clock of a node is wrong.
 - ✅ **An autocommit `SELECT` reads one snapshot under a Read Committed default too.** It reads at
   one timestamp, which the node takes from its clock when the statement starts, as under the
   Serializable default. Every page, partition and sub-read (a join, a subquery, an index lookup) of

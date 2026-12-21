@@ -134,8 +134,10 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
     /// </param>
     /// <param name="causalToken">
     /// The causal token of the client's last commit, or null. Every Read Committed SELECT of the
-    /// transaction reads at a statement timestamp at least this value; see
-    /// <see cref="KvTransaction.CausalFloor"/>.
+    /// transaction reads at a statement timestamp at least this value (see
+    /// <see cref="KvTransaction.CausalFloor"/>), and the snapshot of a Serializable read-only transaction
+    /// is at least this value. A token too far ahead of the clock of this node is refused with the
+    /// retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/>.
     /// </param>
     public async Task<KvTransaction> StartAsync(
         string databaseName,

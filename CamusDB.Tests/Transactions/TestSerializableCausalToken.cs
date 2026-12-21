@@ -189,4 +189,42 @@ public sealed class TestSerializableCausalToken : SharedNodeBaseTest
         Assert.That(readToken.CompareTo(writeToken), Is.GreaterThanOrEqualTo(0),
             "token returned from a read must be >= the token supplied to that read");
     }
+
+    /// An explicit Serializable read-only transaction whose token is later than its session id reads at one
+    /// snapshot above the token. It sees the commit of the token, and it keeps that view when a later commit
+    /// changes the row.
+    [Test]
+    public async Task ExplicitSerializableReadOnly_ReadsOneSnapshotAboveItsToken()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupDbAsync();
+        (string id, HLCTimestamp writeToken) = await InsertAccount(dbname, db, executor, 800);
+
+        // The token of a commit on a node whose clock is two seconds ahead of this one.
+        KvTransaction reader = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadOnly, causalToken: writeToken + 2_000);
+        Assert.That(reader.ReadTimestamp > writeToken + 2_000, Is.True);
+        Assert.That(reader.TransactionId < reader.ReadTimestamp, Is.True, "the session id must be behind the token in this test");
+
+        Assert.That(await BalanceInAsync(reader), Is.EqualTo(800));
+
+        KvTransaction writer = await db.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(writer, dbname, "UPDATE accounts SET balance = 801 WHERE balance = 800", null));
+        await db.Transactions.CommitAsync(writer);
+        Assert.That(writer.CommitTimestamp > reader.ReadTimestamp, Is.True, "the read must hold later commits above its snapshot");
+
+        Assert.That(await BalanceInAsync(reader), Is.EqualTo(800), "the snapshot must not move");
+        await db.Transactions.CommitAsync(reader);
+
+        Assert.That((await ReadBalance(dbname, db, executor, id)).balance, Is.EqualTo(801));
+
+        async Task<long> BalanceInAsync(KvTransaction tx)
+        {
+            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
+                new ExecuteSQLTicket(tx, dbname, "SELECT balance FROM accounts", null));
+            long balance = -1;
+            await foreach (QueryResultRow row in cursor)
+                balance = row.Row["balance"].LongValue;
+            return balance;
+        }
+    }
 }
