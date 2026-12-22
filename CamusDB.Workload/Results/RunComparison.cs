@@ -12,8 +12,16 @@ using CamusDB.Workload.Cluster;
 
 namespace CamusDB.Workload.Results;
 
+/// <summary>The correctness verdict a run wrote to <c>reconciliation.json</c>.</summary>
+/// <param name="Passed">The run's own verdict: every invariant held and every TPC-C transaction type or
+/// TPC-H query it checks was covered.</param>
+/// <param name="FirstFailure">The first failure the run recorded, or null when it recorded none.</param>
+public sealed record RunCorrectness(bool Passed, string? FirstFailure);
+
 /// <summary>Everything one run wrote that a comparison reads.</summary>
-public sealed record RunBundle(string Directory, RunManifest Manifest, RunSummary Summary, ClusterFacts? Facts)
+/// <param name="Correctness">The run's correctness verdict, or null for a directory without
+/// <c>reconciliation.json</c>.</param>
+public sealed record RunBundle(string Directory, RunManifest Manifest, RunSummary Summary, ClusterFacts? Facts, RunCorrectness? Correctness = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -35,7 +43,31 @@ public sealed record RunBundle(string Directory, RunManifest Manifest, RunSummar
         string factsPath = Path.Combine(directory, "cluster-facts.json");
         ClusterFacts? facts = File.Exists(factsPath) ? ClusterProbe.Deserialize(File.ReadAllText(factsPath)) : null;
 
-        return new RunBundle(directory, manifest, summary, facts);
+        string reconciliationPath = Path.Combine(directory, "reconciliation.json");
+        RunCorrectness? correctness = File.Exists(reconciliationPath) ? ReadCorrectness(File.ReadAllText(reconciliationPath)) : null;
+
+        return new RunBundle(directory, manifest, summary, facts, correctness);
+    }
+
+    /// <summary>
+    /// Reads the top-level <c>Passed</c> and the first entry of <c>Failures</c>. The file's other fields
+    /// depend on the workload shape, so only these two are read.
+    /// </summary>
+    public static RunCorrectness? ReadCorrectness(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+        if (!root.TryGetProperty("Passed", out JsonElement passed) || passed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return null;
+
+        string? first = null;
+        if (root.TryGetProperty("Failures", out JsonElement failures) && failures.ValueKind == JsonValueKind.Array)
+            foreach (JsonElement failure in failures.EnumerateArray())
+            {
+                first = failure.GetString();
+                break;
+            }
+        return new RunCorrectness(passed.GetBoolean(), first);
     }
 }
 
@@ -77,6 +109,10 @@ public sealed record ComparisonResult(
 /// <para>The build and durability equality comes from <see cref="ClusterFacts.DurabilityFingerprint"/>.
 /// When either run has no cluster facts the comparison still proceeds, but reports that the equality
 /// was never verified — a silent dependency bump is the most common way two "identical" runs differ.</para>
+///
+/// <para>A run that is INVALID, or that failed its own correctness check (see <see cref="RunCorrectness"/>),
+/// fails the gates whatever the ratio. A run that broke an invariant did different work from one that kept
+/// it: a database that loses updates skips the conflicts the other one resolved.</para>
 /// </summary>
 public static class RunComparison
 {
@@ -99,6 +135,7 @@ public static class RunComparison
 
         // Blocking: the workload's shape and the data it ran against. A difference here changes what
         // was measured, so no ratio computed across it means anything.
+        Check("backend", m1.Backend, m2.Backend, blocking: true);
         Check("mode", m1.Mode, m2.Mode, blocking: true);
         Check("workload", m1.WorkloadKind, m2.WorkloadKind, blocking: true);
         Check("protocol", m1.Protocol, m2.Protocol, blocking: true);
@@ -133,6 +170,7 @@ public static class RunComparison
         Check("routing-mode", m1.RoutingMode, m2.RoutingMode, blocking: false);
         Check("connection-options", m1.ConnectionOptions, m2.ConnectionOptions, blocking: false);
         Check("pipeline", m1.Pipeline, m2.Pipeline, blocking: false);
+        Check("begin-with-first-statement", m1.BeginWithFirstStatement, m2.BeginWithFirstStatement, blocking: false);
         Check("txnMode", m1.TxnMode, m2.TxnMode, blocking: false);
         Check("tpch-scale", m1.TpchScale, m2.TpchScale, blocking: true);
         Check("tpch-queries", m1.TpchQueries, m2.TpchQueries, blocking: true);
@@ -182,10 +220,18 @@ public static class RunComparison
         }
         else
         {
-            warnings.Add(
-                "build and durability equality was NOT verified: " +
-                $"{(baseline.Facts is null ? "baseline" : "candidate")} has no cluster-facts.json. " +
-                "Re-run with --node-endpoint so a dependency or WAL-setting difference cannot pass unnoticed.");
+            RunBundle missing = baseline.Facts is null ? baseline : candidate;
+            string side = ReferenceEquals(missing, baseline) ? "baseline" : "candidate";
+
+            // Only a CamusDB node answers the facts probe, so a run against another backend never has
+            // them, and re-running it cannot help.
+            warnings.Add(missing.Manifest.Backend == "camus"
+                ? "build and durability equality was NOT verified: " +
+                  $"{side} has no cluster-facts.json. " +
+                  "Re-run with --node-endpoint so a dependency or WAL-setting difference cannot pass unnoticed."
+                : "build and durability equality was NOT verified: " +
+                  $"{side} ran against the {missing.Manifest.Backend} backend, which records no cluster facts. " +
+                  "Compare the two clusters' durability and replication settings by hand.");
         }
 
         List<ComparisonField> blockers = checks
@@ -212,6 +258,12 @@ public static class RunComparison
             gateFailures.Add("the baseline run is INVALID; it cannot anchor a speedup claim.");
         if (!candidate.Summary.Valid)
             gateFailures.Add("the candidate run is INVALID; its throughput does not count.");
+        // Validity covers the measurement; correctness covers the results. Throughput from a run that broke
+        // an invariant, such as a lost update, is not comparable to throughput from a run that kept it.
+        if (baseline.Correctness is { Passed: false } baseFailed)
+            gateFailures.Add($"the baseline run failed its correctness check, so it cannot anchor a ratio: {baseFailed.FirstFailure ?? "see reconciliation.json"}");
+        if (candidate.Correctness is { Passed: false } candFailed)
+            gateFailures.Add($"the candidate run failed its correctness check; its throughput does not count: {candFailed.FirstFailure ?? "see reconciliation.json"}");
 
         if (comparable)
         {
@@ -247,9 +299,9 @@ public static class RunComparison
         StringBuilder sb = new();
         sb.AppendLine("# Run comparison").AppendLine();
         sb.AppendLine($"- Baseline : `{baseline.Directory}` — {N(result.BaselineOpsPerSec)} completed ops/s" +
-                      $" ({(baseline.Summary.Valid ? "VALID" : "INVALID")})");
+                      $" ({(baseline.Summary.Valid ? "VALID" : "INVALID")}{CorrectnessLabel(baseline)})");
         sb.AppendLine($"- Candidate: `{candidate.Directory}` — {N(result.CandidateOpsPerSec)} completed ops/s" +
-                      $" ({(candidate.Summary.Valid ? "VALID" : "INVALID")})");
+                      $" ({(candidate.Summary.Valid ? "VALID" : "INVALID")}{CorrectnessLabel(candidate)})");
         sb.AppendLine();
 
         if (!result.Comparable)
@@ -337,6 +389,13 @@ public static class RunComparison
     /// verdicts differ as text.
     /// </summary>
     private static string N(double value, string format = "F1") => value.ToString(format, CultureInfo.InvariantCulture);
+
+    private static string CorrectnessLabel(RunBundle run) => run.Correctness switch
+    {
+        null => "",
+        { Passed: true } => ", correctness PASS",
+        _ => ", correctness FAIL",
+    };
 
     private static void AppendMetric(StringBuilder sb, string name, double a, double b)
         => sb.AppendLine($"| {name} | {a.ToString("F2", CultureInfo.InvariantCulture)} | {b.ToString("F2", CultureInfo.InvariantCulture)} |");

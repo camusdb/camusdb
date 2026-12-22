@@ -6,6 +6,7 @@
  */
 
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -85,6 +86,7 @@ public sealed class TpccOperation : IWriteOperation
     private readonly int _lastNames;
     private readonly CamusTransactionOptions _readWrite;
     private readonly CamusTransactionOptions _snapshot;
+    private readonly bool _beginWithFirstStatement;
     private readonly ConcurrentQueue<TpccExecution> _executions = new();
     private readonly ConcurrentQueue<TpccAnomaly> _anomalies = new();
     private long _sequence;
@@ -98,7 +100,8 @@ public sealed class TpccOperation : IWriteOperation
         ConnectionSet connections, TpccScale scale, TpccLedger ledger, ulong seed,
         CamusLocking locking = CamusLocking.Optimistic,
         CamusIsolationLevel isolationLevel = CamusIsolationLevel.ReadCommitted,
-        int maxRetries = 30)
+        int maxRetries = 30,
+        bool beginWithFirstStatement = false)
     {
         _connections = connections;
         _scale = scale;
@@ -106,13 +109,21 @@ public sealed class TpccOperation : IWriteOperation
         _seed = seed;
         _maxRetries = Math.Max(1, maxRetries);
         _lastNames = Math.Min(1_000, scale.Customers);
+        _beginWithFirstStatement = beginWithFirstStatement;
         _readWrite = new CamusTransactionOptions
         {
             IsolationLevel = isolationLevel,
             Mode = CamusTransactionMode.ReadWrite,
             Locking = locking,
+            DeferBegin = beginWithFirstStatement,
         };
-        _snapshot = TokenOperation.SnapshotRead;
+        CamusTransactionOptions snapshot = TokenOperation.SnapshotRead;
+        _snapshot = new CamusTransactionOptions
+        {
+            IsolationLevel = snapshot.IsolationLevel,
+            Mode = snapshot.Mode,
+            DeferBegin = beginWithFirstStatement,
+        };
     }
 
     public IReadOnlyCollection<TpccExecution> Executions => _executions;
@@ -166,24 +177,34 @@ public sealed class TpccOperation : IWriteOperation
         public static Body Anomaly(string code, string what) => new(Step.Failed, code, what);
     }
 
+    /// <summary>
+    /// One attempt's connection, transaction and exchange count. Every statement runs through
+    /// <see cref="ReaderAsync"/> or <see cref="NonQueryAsync"/>, so <see cref="Run"/> can send
+    /// <c>BEGIN</c> with whichever statement comes first in the transaction type.
+    /// </summary>
     private sealed class Session
     {
-        public required CamusConnection Conn { get; init; }
-        public required CamusTransaction Tx { get; init; }
+        public required DbConnection Conn { get; init; }
+        public required DbTransaction Tx { get; init; }
+        public required DeferredBegin Run { get; init; }
         public required CancellationToken Ct { get; init; }
         public int Exchanges;
 
-        public CamusCommand Write(string sql)
+        public Task<DbDataReader> ReaderAsync(DbCommand cmd) => Run.ReaderAsync(cmd, Ct);
+
+        public Task<int> NonQueryAsync(DbCommand cmd) => Run.NonQueryAsync(cmd, Ct);
+
+        public DbCommand Write(string sql)
         {
-            CamusCommand cmd = Conn.CreateCamusCommand(sql);
+            DbCommand cmd = Conn.WriteCommand(sql);
             cmd.Transaction = Tx;
             Exchanges++;
             return cmd;
         }
 
-        public CamusCommand Read(string sql)
+        public DbCommand Read(string sql)
         {
-            CamusCommand cmd = Conn.CreateSelectCommand(sql);
+            DbCommand cmd = Conn.ReadCommand(sql);
             cmd.Transaction = Tx;
             Exchanges++;
             return cmd;
@@ -340,16 +361,20 @@ public sealed class TpccOperation : IWriteOperation
     private async Task<(Step Step, OperationResult Result, TpccOutcome Outcome)> TryOnceAsync(Input input, CancellationToken ct)
     {
         bool writes = input.Type is TpccTransaction.NewOrder or TpccTransaction.Payment or TpccTransaction.Delivery;
-        CamusConnection conn = writes ? _connections.NextWrite() : _connections.NextRead();
         long ts = Stopwatch.GetTimestamp();
 
-        CamusTransaction tx;
+        // On the postgres backend the lease is a pooled connection held for this attempt, and the begin
+        // stage times taking it, since the driver sends BEGIN with the first statement.
+        DbLease lease = default;
+        DbTransaction tx;
         try
         {
-            tx = await conn.BeginTransactionAsync(writes ? _readWrite : _snapshot, ct).ConfigureAwait(false);
+            lease = await (writes ? _connections.LeaseWriteAsync(ct) : _connections.LeaseReadAsync(ct)).ConfigureAwait(false);
+            tx = await lease.Connection.BeginAsync(writes ? _readWrite : _snapshot, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            await lease.DisposeAsync().ConfigureAwait(false);
             // A begin that failed touched nothing.
             (OperationStatus status, string code) = ErrorClassifier.Classify(ex);
             OperationResult failure = OperationResult.Failure(OperationKind.Write, status, code, ErrorClassifier.MessageOf(ex));
@@ -359,7 +384,10 @@ public sealed class TpccOperation : IWriteOperation
         }
         double beginMs = Lap(ref ts);
 
-        Session session = new() { Conn = conn, Tx = tx, Ct = ct, Exchanges = 1 };
+        await using DbLease held = lease;
+        DbConnection conn = lease.Connection;
+        DeferredBegin run = DeferredBegin.For(conn, tx, _beginWithFirstStatement);
+        Session session = new() { Conn = conn, Tx = tx, Run = run, Ct = ct, Exchanges = run.BeginExchanges };
         bool commitSubmitted = false;
         try
         {
@@ -453,7 +481,7 @@ public sealed class TpccOperation : IWriteOperation
         }
     }
 
-    private static async Task RollbackAsync(CamusTransaction tx, CancellationToken ct)
+    private static async Task RollbackAsync(DbTransaction tx, CancellationToken ct)
     {
         try { await tx.RollbackAsync(ct).ConfigureAwait(false); }
         catch { /* abandoned; the server reaper resolves it */ }
@@ -473,47 +501,47 @@ public sealed class TpccOperation : IWriteOperation
         long w = input.Warehouse, d = input.District;
 
         // The warehouse is read before the district is written, the order Payment takes them in.
-        using (CamusCommand warehouse = s.Read("SELECT w_tax FROM warehouse WHERE w_id = @w"))
+        using (DbCommand warehouse = s.Read("SELECT w_tax FROM warehouse WHERE w_id = @w"))
         {
             I(warehouse, "@w", w);
-            if (await ScalarAsync(warehouse, s.Ct).ConfigureAwait(false) is null)
+            if (await ScalarAsync(s, warehouse).ConfigureAwait(false) is null)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"warehouse {w} has no row");
         }
 
-        using (CamusCommand next = s.Write("UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = @w AND d_id = @d"))
+        using (DbCommand next = s.Write("UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = @w AND d_id = @d"))
         {
             I(next, "@w", w);
             I(next, "@d", d);
-            int modified = await next.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            int modified = await s.NonQueryAsync(next).ConfigureAwait(false);
             if (modified != 1)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"the update of district {w}/{d} matched {modified} row(s)");
         }
 
         long orderId;
-        using (CamusCommand district = s.Read("SELECT d_next_o_id, d_tax FROM district WHERE d_w_id = @w AND d_id = @d"))
+        using (DbCommand district = s.Read("SELECT d_next_o_id, d_tax FROM district WHERE d_w_id = @w AND d_id = @d"))
         {
             I(district, "@w", w);
             I(district, "@d", d);
-            using CamusDataReader reader = await district.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(district).ConfigureAwait(false);
             if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"district {w}/{d} has no row after its update");
             orderId = reader.GetInt64(0) - 1;
         }
 
-        using (CamusCommand customer = s.Read(
+        using (DbCommand customer = s.Read(
             "SELECT c_discount, c_last, c_credit FROM customer WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
         {
             I(customer, "@w", w);
             I(customer, "@d", d);
             I(customer, "@c", input.Customer);
-            if (await ScalarAsync(customer, s.Ct).ConfigureAwait(false) is null)
+            if (await ScalarAsync(s, customer).ConfigureAwait(false) is null)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"customer {w}/{d}/{input.Customer} has no row");
         }
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         bool allLocal = Array.TrueForAll(input.Lines, l => l.SupplyWarehouse == w);
 
-        using (CamusCommand order = s.Write(
+        using (DbCommand order = s.Write(
             $"INSERT INTO orders ({TpccSchema.OrdersColumns}) VALUES (@w, @d, @o, @c, @now, NULL, @cnt, @local)"))
         {
             I(order, "@w", w);
@@ -523,15 +551,15 @@ public sealed class TpccOperation : IWriteOperation
             I(order, "@now", now);
             I(order, "@cnt", input.Lines.Length);
             I(order, "@local", allLocal ? 1 : 0);
-            await order.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            await s.NonQueryAsync(order).ConfigureAwait(false);
         }
 
-        using (CamusCommand newOrder = s.Write($"INSERT INTO new_order ({TpccSchema.NewOrderColumns}) VALUES (@w, @d, @o)"))
+        using (DbCommand newOrder = s.Write($"INSERT INTO new_order ({TpccSchema.NewOrderColumns}) VALUES (@w, @d, @o)"))
         {
             I(newOrder, "@w", w);
             I(newOrder, "@d", d);
             I(newOrder, "@o", orderId);
-            await newOrder.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            await s.NonQueryAsync(newOrder).ConfigureAwait(false);
         }
 
         // Stock rows are taken in key order so two orders that share items cannot wait on each other in a
@@ -544,10 +572,10 @@ public sealed class TpccOperation : IWriteOperation
         foreach (OrderLineInput line in byStock)
         {
             decimal price;
-            using (CamusCommand item = s.Read("SELECT i_price, i_name, i_data FROM item WHERE i_id = @i"))
+            using (DbCommand item = s.Read("SELECT i_price, i_name, i_data FROM item WHERE i_id = @i"))
             {
                 I(item, "@i", line.Item);
-                using CamusDataReader reader = await item.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+                using DbDataReader reader = await s.ReaderAsync(item).ConfigureAwait(false);
                 if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                 {
                     return input.Rollback && line.Item > _scale.Items
@@ -557,18 +585,18 @@ public sealed class TpccOperation : IWriteOperation
                 price = reader.GetDecimal(0);
             }
 
-            using (CamusCommand stock = s.Read(
+            using (DbCommand stock = s.Read(
                 $"SELECT s_quantity, s_data, {distColumn} FROM stock WHERE s_w_id = @w AND s_i_id = @i"))
             {
                 I(stock, "@w", line.SupplyWarehouse);
                 I(stock, "@i", line.Item);
-                using CamusDataReader reader = await stock.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+                using DbDataReader reader = await s.ReaderAsync(stock).ConfigureAwait(false);
                 if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                     return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"stock {line.SupplyWarehouse}/{line.Item} has no row");
                 distInfo[line.Number - 1] = reader.GetString(2);
             }
 
-            using (CamusCommand update = s.Write(
+            using (DbCommand update = s.Write(
                 "UPDATE stock SET s_quantity = CASE WHEN s_quantity >= @q + 10 THEN s_quantity - @q ELSE s_quantity - @q + 91 END, " +
                 "s_ytd = s_ytd + @q, s_order_cnt = s_order_cnt + 1, s_remote_cnt = s_remote_cnt + @r WHERE s_w_id = @w AND s_i_id = @i"))
             {
@@ -576,7 +604,7 @@ public sealed class TpccOperation : IWriteOperation
                 I(update, "@r", line.SupplyWarehouse == w ? 0 : 1);
                 I(update, "@w", line.SupplyWarehouse);
                 I(update, "@i", line.Item);
-                int modified = await update.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+                int modified = await s.NonQueryAsync(update).ConfigureAwait(false);
                 if (modified != 1)
                     return Body.Anomaly("TPCC_ANOMALY_LOST_ROW",
                         $"the update of stock {line.SupplyWarehouse}/{line.Item} matched {modified} row(s) right after the row was read");
@@ -592,7 +620,7 @@ public sealed class TpccOperation : IWriteOperation
                 sql.Append(", ");
             sql.Append(CultureInfo.InvariantCulture, $"(@w, @d, @o, @n{i}, @i{i}, @s{i}, NULL, @q{i}, @a{i}, @x{i})");
         }
-        using (CamusCommand lines = s.Write(sql.ToString()))
+        using (DbCommand lines = s.Write(sql.ToString()))
         {
             I(lines, "@w", w);
             I(lines, "@d", d);
@@ -606,9 +634,9 @@ public sealed class TpccOperation : IWriteOperation
                 I(lines, "@s" + n, line.SupplyWarehouse);
                 I(lines, "@q" + n, line.Quantity);
                 N(lines, "@a" + n, amounts[i]);
-                lines.Parameters.Add("@x" + n, ColumnType.String, distInfo[i]);
+                lines.Bind("@x" + n, ColumnType.String, distInfo[i]);
             }
-            int inserted = await lines.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            int inserted = await s.NonQueryAsync(lines).ConfigureAwait(false);
             if (inserted != input.Lines.Length)
                 return Body.Anomaly("TPCC_ANOMALY_LOST_ROW",
                     $"the insert of {input.Lines.Length} order line(s) of {w}/{d}/{orderId} reported {inserted} row(s)");
@@ -624,38 +652,38 @@ public sealed class TpccOperation : IWriteOperation
         long w = input.Warehouse, d = input.District;
         decimal amount = input.AmountCents / 100m;
 
-        using (CamusCommand warehouse = s.Write("UPDATE warehouse SET w_ytd = w_ytd + @a WHERE w_id = @w"))
+        using (DbCommand warehouse = s.Write("UPDATE warehouse SET w_ytd = w_ytd + @a WHERE w_id = @w"))
         {
             N(warehouse, "@a", amount);
             I(warehouse, "@w", w);
-            int modified = await warehouse.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            int modified = await s.NonQueryAsync(warehouse).ConfigureAwait(false);
             if (modified != 1)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"the update of warehouse {w} matched {modified} row(s)");
         }
 
         string warehouseName;
-        using (CamusCommand name = s.Read("SELECT w_name FROM warehouse WHERE w_id = @w"))
+        using (DbCommand name = s.Read("SELECT w_name FROM warehouse WHERE w_id = @w"))
         {
             I(name, "@w", w);
-            warehouseName = await ScalarAsync(name, s.Ct).ConfigureAwait(false) as string ?? "";
+            warehouseName = await ScalarAsync(s, name).ConfigureAwait(false) as string ?? "";
         }
 
-        using (CamusCommand district = s.Write("UPDATE district SET d_ytd = d_ytd + @a WHERE d_w_id = @w AND d_id = @d"))
+        using (DbCommand district = s.Write("UPDATE district SET d_ytd = d_ytd + @a WHERE d_w_id = @w AND d_id = @d"))
         {
             N(district, "@a", amount);
             I(district, "@w", w);
             I(district, "@d", d);
-            int modified = await district.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            int modified = await s.NonQueryAsync(district).ConfigureAwait(false);
             if (modified != 1)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"the update of district {w}/{d} matched {modified} row(s)");
         }
 
         string districtName;
-        using (CamusCommand name = s.Read("SELECT d_name FROM district WHERE d_w_id = @w AND d_id = @d"))
+        using (DbCommand name = s.Read("SELECT d_name FROM district WHERE d_w_id = @w AND d_id = @d"))
         {
             I(name, "@w", w);
             I(name, "@d", d);
-            districtName = await ScalarAsync(name, s.Ct).ConfigureAwait(false) as string ?? "";
+            districtName = await ScalarAsync(s, name).ConfigureAwait(false) as string ?? "";
         }
 
         long cw = input.CustomerWarehouse, cd = input.CustomerDistrict;
@@ -665,7 +693,7 @@ public sealed class TpccOperation : IWriteOperation
         if (customer == 0)
             return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"no customer of {cw}/{cd} has the last name {input.LastName}");
 
-        using (CamusCommand pay = s.Write(
+        using (DbCommand pay = s.Write(
             "UPDATE customer SET c_balance = c_balance - @a, c_ytd_payment = c_ytd_payment + @a, c_payment_cnt = c_payment_cnt + 1 " +
             "WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
         {
@@ -673,18 +701,18 @@ public sealed class TpccOperation : IWriteOperation
             I(pay, "@w", cw);
             I(pay, "@d", cd);
             I(pay, "@c", customer);
-            int modified = await pay.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            int modified = await s.NonQueryAsync(pay).ConfigureAwait(false);
             if (modified != 1)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"the update of customer {cw}/{cd}/{customer} matched {modified} row(s)");
         }
 
         string credit, data;
-        using (CamusCommand read = s.Read("SELECT c_credit, c_data FROM customer WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
+        using (DbCommand read = s.Read("SELECT c_credit, c_data FROM customer WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
         {
             I(read, "@w", cw);
             I(read, "@d", cd);
             I(read, "@c", customer);
-            using CamusDataReader reader = await read.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(read).ConfigureAwait(false);
             if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                 return Body.Anomaly("TPCC_ANOMALY_LOST_ROW", $"customer {cw}/{cd}/{customer} has no row right after its update");
             credit = reader.GetString(0);
@@ -695,18 +723,18 @@ public sealed class TpccOperation : IWriteOperation
         {
             string entry = string.Create(CultureInfo.InvariantCulture, $"{customer} {cd} {cw} {d} {w} {amount:0.00}|");
             string updated = entry + data;
-            using CamusCommand note = s.Write("UPDATE customer SET c_data = @data WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c");
-            note.Parameters.Add("@data", ColumnType.String, updated.Length > 500 ? updated[..500] : updated);
+            using DbCommand note = s.Write("UPDATE customer SET c_data = @data WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c");
+            note.Bind("@data", ColumnType.String, updated.Length > 500 ? updated[..500] : updated);
             I(note, "@w", cw);
             I(note, "@d", cd);
             I(note, "@c", customer);
-            await note.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            await s.NonQueryAsync(note).ConfigureAwait(false);
         }
 
-        using (CamusCommand history = s.Write(
+        using (DbCommand history = s.Write(
             $"INSERT INTO history ({TpccSchema.HistoryColumns}) VALUES (@h, @c, @cd, @cw, @d, @w, @now, @a, @data)"))
         {
-            history.Parameters.Add("@h", ColumnType.String, input.HistoryId);
+            history.Bind("@h", ColumnType.String, input.HistoryId);
             I(history, "@c", customer);
             I(history, "@cd", cd);
             I(history, "@cw", cw);
@@ -714,8 +742,8 @@ public sealed class TpccOperation : IWriteOperation
             I(history, "@w", w);
             I(history, "@now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             N(history, "@a", amount);
-            history.Parameters.Add("@data", ColumnType.String, warehouseName + "    " + districtName);
-            await history.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+            history.Bind("@data", ColumnType.String, warehouseName + "    " + districtName);
+            await s.NonQueryAsync(history).ConfigureAwait(false);
         }
 
         return Body.Commit();
@@ -725,14 +753,14 @@ public sealed class TpccOperation : IWriteOperation
     /// 2.5.2.2); 0 when there is none.</summary>
     private static async Task<long> CustomerByNameAsync(Session s, long warehouse, long district, string lastName)
     {
-        using CamusCommand byName = s.Read(
+        using DbCommand byName = s.Read(
             "SELECT c_id FROM customer WHERE c_w_id = @w AND c_d_id = @d AND c_last = @l ORDER BY c_first");
         I(byName, "@w", warehouse);
         I(byName, "@d", district);
-        byName.Parameters.Add("@l", ColumnType.String, lastName);
+        byName.Bind("@l", ColumnType.String, lastName);
 
         List<long> ids = [];
-        using CamusDataReader reader = await byName.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+        using DbDataReader reader = await s.ReaderAsync(byName).ConfigureAwait(false);
         while (await reader.ReadAsync(s.Ct).ConfigureAwait(false))
             ids.Add(reader.GetInt64(0));
         return ids.Count == 0 ? 0 : ids[(ids.Count + 1) / 2 - 1];
@@ -749,26 +777,26 @@ public sealed class TpccOperation : IWriteOperation
         if (customer == 0)
             return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"no customer of {w}/{d} has the last name {input.LastName}");
 
-        using (CamusCommand read = s.Read(
+        using (DbCommand read = s.Read(
             "SELECT c_balance, c_first, c_middle, c_last FROM customer WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
         {
             I(read, "@w", w);
             I(read, "@d", d);
             I(read, "@c", customer);
-            if (await ScalarAsync(read, s.Ct).ConfigureAwait(false) is null)
+            if (await ScalarAsync(s, read).ConfigureAwait(false) is null)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"customer {w}/{d}/{customer} has no row");
         }
 
         long orderId, lineCount;
         bool delivered;
-        using (CamusCommand last = s.Read(
+        using (DbCommand last = s.Read(
             "SELECT o_id, o_entry_d, o_carrier_id, o_ol_cnt FROM orders WHERE o_w_id = @w AND o_d_id = @d AND o_c_id = @c " +
             "ORDER BY o_id DESC LIMIT 1"))
         {
             I(last, "@w", w);
             I(last, "@d", d);
             I(last, "@c", customer);
-            using CamusDataReader reader = await last.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(last).ConfigureAwait(false);
             if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"customer {w}/{d}/{customer} has no order; the load gives every customer one");
             orderId = reader.GetInt64(0);
@@ -777,14 +805,14 @@ public sealed class TpccOperation : IWriteOperation
         }
 
         long lines = 0, deliveredLines = 0;
-        using (CamusCommand read = s.Read(
+        using (DbCommand read = s.Read(
             "SELECT ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d FROM order_line " +
             "WHERE ol_w_id = @w AND ol_d_id = @d AND ol_o_id = @o"))
         {
             I(read, "@w", w);
             I(read, "@d", d);
             I(read, "@o", orderId);
-            using CamusDataReader reader = await read.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(read).ConfigureAwait(false);
             while (await reader.ReadAsync(s.Ct).ConfigureAwait(false))
             {
                 lines++;
@@ -815,74 +843,74 @@ public sealed class TpccOperation : IWriteOperation
 
         {
             long orderId;
-            using (CamusCommand oldest = s.Read("SELECT MIN(no_o_id) FROM new_order WHERE no_w_id = @w AND no_d_id = @d"))
+            using (DbCommand oldest = s.Read("SELECT MIN(no_o_id) FROM new_order WHERE no_w_id = @w AND no_d_id = @d"))
             {
                 I(oldest, "@w", w);
                 I(oldest, "@d", d);
                 // No undelivered order: the district is skipped, as specified.
-                if (await ScalarAsync(oldest, s.Ct).ConfigureAwait(false) is not long found)
+                if (await ScalarAsync(s, oldest).ConfigureAwait(false) is not long found)
                     return Body.Commit(0);
                 orderId = found;
             }
 
-            using (CamusCommand take = s.Write("DELETE FROM new_order WHERE no_w_id = @w AND no_d_id = @d AND no_o_id = @o"))
+            using (DbCommand take = s.Write("DELETE FROM new_order WHERE no_w_id = @w AND no_d_id = @d AND no_o_id = @o"))
             {
                 I(take, "@w", w);
                 I(take, "@d", d);
                 I(take, "@o", orderId);
                 // Another delivery took this order between the read and the delete. Start again.
-                if (await take.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false) != 1)
+                if (await s.NonQueryAsync(take).ConfigureAwait(false) != 1)
                     return new Body(Step.Retry, "TPCC_DELIVERY_RACE", $"new_order {w}/{d}/{orderId} was taken by another delivery");
             }
 
             long customer, lineCount;
-            using (CamusCommand order = s.Read("SELECT o_c_id, o_ol_cnt FROM orders WHERE o_w_id = @w AND o_d_id = @d AND o_id = @o"))
+            using (DbCommand order = s.Read("SELECT o_c_id, o_ol_cnt FROM orders WHERE o_w_id = @w AND o_d_id = @d AND o_id = @o"))
             {
                 I(order, "@w", w);
                 I(order, "@d", d);
                 I(order, "@o", orderId);
-                using CamusDataReader reader = await order.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+                using DbDataReader reader = await s.ReaderAsync(order).ConfigureAwait(false);
                 if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                     return Body.Anomaly("TPCC_ANOMALY_FRACTURED_ORDER", $"new_order {w}/{d}/{orderId} exists and its orders row does not");
                 customer = reader.GetInt64(0);
                 lineCount = reader.GetInt64(1);
             }
 
-            using (CamusCommand carrier = s.Write("UPDATE orders SET o_carrier_id = @carrier WHERE o_w_id = @w AND o_d_id = @d AND o_id = @o"))
+            using (DbCommand carrier = s.Write("UPDATE orders SET o_carrier_id = @carrier WHERE o_w_id = @w AND o_d_id = @d AND o_id = @o"))
             {
                 I(carrier, "@carrier", input.Carrier);
                 I(carrier, "@w", w);
                 I(carrier, "@d", d);
                 I(carrier, "@o", orderId);
-                int modified = await carrier.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+                int modified = await s.NonQueryAsync(carrier).ConfigureAwait(false);
                 if (modified != 1)
                     return Body.Anomaly("TPCC_ANOMALY_LOST_ROW",
                         $"the update of order {w}/{d}/{orderId} matched {modified} row(s) right after the row was read");
             }
 
-            using (CamusCommand lines = s.Write("UPDATE order_line SET ol_delivery_d = @now WHERE ol_w_id = @w AND ol_d_id = @d AND ol_o_id = @o"))
+            using (DbCommand lines = s.Write("UPDATE order_line SET ol_delivery_d = @now WHERE ol_w_id = @w AND ol_d_id = @d AND ol_o_id = @o"))
             {
                 I(lines, "@now", now);
                 I(lines, "@w", w);
                 I(lines, "@d", d);
                 I(lines, "@o", orderId);
-                int modified = await lines.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+                int modified = await s.NonQueryAsync(lines).ConfigureAwait(false);
                 if (modified != lineCount)
                     return Body.Anomaly("TPCC_ANOMALY_FRACTURED_ORDER",
                         $"order {w}/{d}/{orderId} has o_ol_cnt {lineCount} and the delivery updated {modified} order_line row(s)");
             }
 
             decimal total;
-            using (CamusCommand sum = s.Read("SELECT SUM(ol_amount) FROM order_line WHERE ol_w_id = @w AND ol_d_id = @d AND ol_o_id = @o"))
+            using (DbCommand sum = s.Read("SELECT SUM(ol_amount) FROM order_line WHERE ol_w_id = @w AND ol_d_id = @d AND ol_o_id = @o"))
             {
                 I(sum, "@w", w);
                 I(sum, "@d", d);
                 I(sum, "@o", orderId);
-                using CamusDataReader reader = await sum.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+                using DbDataReader reader = await s.ReaderAsync(sum).ConfigureAwait(false);
                 total = await reader.ReadAsync(s.Ct).ConfigureAwait(false) && !reader.IsDBNull(0) ? reader.GetDecimal(0) : 0m;
             }
 
-            using (CamusCommand credit = s.Write(
+            using (DbCommand credit = s.Write(
                 "UPDATE customer SET c_balance = c_balance + @a, c_delivery_cnt = c_delivery_cnt + 1 " +
                 "WHERE c_w_id = @w AND c_d_id = @d AND c_id = @c"))
             {
@@ -890,7 +918,7 @@ public sealed class TpccOperation : IWriteOperation
                 I(credit, "@w", w);
                 I(credit, "@d", d);
                 I(credit, "@c", customer);
-                int modified = await credit.ExecuteNonQueryAsync(s.Ct).ConfigureAwait(false);
+                int modified = await s.NonQueryAsync(credit).ConfigureAwait(false);
                 if (modified != 1)
                     return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"the update of customer {w}/{d}/{customer} matched {modified} row(s)");
             }
@@ -907,18 +935,18 @@ public sealed class TpccOperation : IWriteOperation
         long w = input.Warehouse, d = input.District;
 
         long nextOrder;
-        using (CamusCommand district = s.Read("SELECT d_next_o_id FROM district WHERE d_w_id = @w AND d_id = @d"))
+        using (DbCommand district = s.Read("SELECT d_next_o_id FROM district WHERE d_w_id = @w AND d_id = @d"))
         {
             I(district, "@w", w);
             I(district, "@d", d);
-            if (await ScalarAsync(district, s.Ct).ConfigureAwait(false) is not long found)
+            if (await ScalarAsync(s, district).ConfigureAwait(false) is not long found)
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"district {w}/{d} has no row");
             nextOrder = found;
         }
 
         // COUNT(DISTINCT) is not supported, so the distinct items are counted through a derived table. The
         // columns are qualified: a join equality on bare names is not taken as a join key.
-        using (CamusCommand low = s.Read(
+        using (DbCommand low = s.Read(
             "SELECT COUNT(*) FROM (SELECT DISTINCT ol.ol_i_id FROM order_line ol JOIN stock st ON st.s_i_id = ol.ol_i_id " +
             "WHERE ol.ol_w_id = @w AND ol.ol_d_id = @d AND ol.ol_o_id >= @lo AND ol.ol_o_id < @hi " +
             "AND st.s_w_id = @w AND st.s_quantity < @t) low_stock"))
@@ -928,24 +956,24 @@ public sealed class TpccOperation : IWriteOperation
             I(low, "@lo", nextOrder - 20);
             I(low, "@hi", nextOrder);
             I(low, "@t", input.Threshold);
-            await ScalarAsync(low, s.Ct).ConfigureAwait(false);
+            await ScalarAsync(s, low).ConfigureAwait(false);
         }
 
         // Not part of the specified transaction: the snapshot is also asked for the two sides of
         // consistency condition 1. A Payment moves both in one transaction, so they must agree here.
         decimal warehouseYtd, districtsYtd;
-        using (CamusCommand ytd = s.Read("SELECT w_ytd FROM warehouse WHERE w_id = @w"))
+        using (DbCommand ytd = s.Read("SELECT w_ytd FROM warehouse WHERE w_id = @w"))
         {
             I(ytd, "@w", w);
-            using CamusDataReader reader = await ytd.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(ytd).ConfigureAwait(false);
             if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false))
                 return Body.Anomaly("TPCC_ANOMALY_MISSING_ROW", $"warehouse {w} has no row");
             warehouseYtd = reader.GetDecimal(0);
         }
-        using (CamusCommand sum = s.Read("SELECT SUM(d_ytd) FROM district WHERE d_w_id = @w"))
+        using (DbCommand sum = s.Read("SELECT SUM(d_ytd) FROM district WHERE d_w_id = @w"))
         {
             I(sum, "@w", w);
-            using CamusDataReader reader = await sum.ExecuteReaderAsync(s.Ct).ConfigureAwait(false);
+            using DbDataReader reader = await s.ReaderAsync(sum).ConfigureAwait(false);
             districtsYtd = await reader.ReadAsync(s.Ct).ConfigureAwait(false) && !reader.IsDBNull(0) ? reader.GetDecimal(0) : 0m;
         }
         if (warehouseYtd != districtsYtd)
@@ -958,15 +986,15 @@ public sealed class TpccOperation : IWriteOperation
 
     // ---- helpers ----
 
-    private static void I(CamusCommand cmd, string name, long value) => cmd.Parameters.Add(name, ColumnType.Integer64, value);
+    private static void I(DbCommand cmd, string name, long value) => cmd.Bind(name, ColumnType.Integer64, value);
 
-    private static void N(CamusCommand cmd, string name, decimal value) => cmd.Parameters.Add(name, ColumnType.Numeric, value);
+    private static void N(DbCommand cmd, string name, decimal value) => cmd.Bind(name, ColumnType.Numeric, value);
 
     /// <summary>The first column of the first row; null when there is no row or the cell is NULL.</summary>
-    private static async Task<object?> ScalarAsync(CamusCommand cmd, CancellationToken ct)
+    private static async Task<object?> ScalarAsync(Session s, DbCommand cmd)
     {
-        using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        if (!await reader.ReadAsync(ct).ConfigureAwait(false) || reader.IsDBNull(0))
+        using DbDataReader reader = await s.ReaderAsync(cmd).ConfigureAwait(false);
+        if (!await reader.ReadAsync(s.Ct).ConfigureAwait(false) || reader.IsDBNull(0))
             return null;
         return reader.GetValue(0);
     }

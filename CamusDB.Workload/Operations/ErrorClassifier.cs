@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Client;
+using Npgsql;
 
 namespace CamusDB.Workload.Operations;
 
@@ -15,6 +16,14 @@ namespace CamusDB.Workload.Operations;
 /// non-conflicting baseline, invalidate a run; transport faults surface as <c>Transient</c> and are
 /// reported separately because retry time still counts toward user-visible latency but does not mean
 /// the workload contended for data.
+///
+/// <para>The postgres backend's errors map onto the same classes, so both backends' runs are counted
+/// alike. A server error carries a SQLSTATE and is reported as <c>PG</c> plus that code
+/// (<c>PG40001</c>): <c>40001</c> and <c>40P01</c> are retryable conflicts, as CamusDB's must-retry
+/// is; connection, shutdown and cancellation states are transient; and <c>40003</c>, CockroachDB's
+/// "result is ambiguous", is the outcome-unknown answer that makes a submitted commit indeterminate.
+/// An <see cref="NpgsqlException"/> that is not a <see cref="PostgresException"/> never reached a
+/// server verdict (an I/O error, a timeout, a refused connection).</para>
 /// </summary>
 public static class ErrorClassifier
 {
@@ -48,6 +57,10 @@ public static class ErrorClassifier
         (OperationStatus status, string code) = Classify(ex);
         if (!commitSubmitted)
             return (status, code);
+        // A PostgreSQL error is the server's answer, except for the states that say the outcome is
+        // unknown or that the connection went away under the commit.
+        if (ex is PostgresException pg)
+            return PostgresCarriesNoVerdict(pg.SqlState) ? (OperationStatus.Indeterminate, code) : (status, code);
         // The driver could not connect to the endpoint at all, so the commit request was never sent:
         // a definite non-commit even mid-finalize, and the one transport failure that is never
         // indeterminate. The client raises it only for connect-level failures (refused, no route,
@@ -220,6 +233,22 @@ public static class ErrorClassifier
     {
         string detail = $"{ex.GetType().Name}: {ex.Message}";
 
+        if (ex is PostgresException pg)
+        {
+            if (pg.SqlState == PostgresErrorCodes.QueryCanceled)
+                return $"the request exceeded the per-statement deadline after {lastAttempt.TotalSeconds:F1}s " +
+                       "(the aggregate is slower than the deadline; the cluster answered other requests) — " + detail;
+            return $"the server answered {pg.SqlState} — {pg.MessageText}";
+        }
+
+        if (ex is NpgsqlException npgsql)
+        {
+            if (npgsql.InnerException is TimeoutException)
+                return $"the request exceeded the per-statement deadline after {lastAttempt.TotalSeconds:F1}s " +
+                       "(the aggregate is slower than the deadline; the cluster answered other requests) — " + detail;
+            return $"the endpoint could not be reached (connection refused / no route / transport dropped) — {detail}";
+        }
+
         if (ex is CamusException camus)
         {
             if (!string.IsNullOrEmpty(camus.Code) && camus.Code != InternalUnmapped && camus.Code != CamusClientErrorCodes.EndpointUnreachable)
@@ -249,21 +278,99 @@ public static class ErrorClassifier
         string text = (ex.Message ?? "").Replace('\n', ' ').Replace('\r', ' ');
         if (text.Length > 200)
             text = text[..200] + "…";
-        return ex is CamusException ? text : $"{ex.GetType().Name}: {text}";
+        return ex is CamusException or PostgresException ? text : $"{ex.GetType().Name}: {text}";
     }
 
     /// <summary>
-    /// True when an exception is CamusDB's duplicate-unique-key error (CADB0300). The gRPC client does
-    /// not always carry the server code across the wire, so the message is checked when the code is
-    /// absent. What a duplicate means is the operation's call: a seed batch reads it as "already in",
-    /// the token and append shapes as a race that a fresh attempt resolves.
+    /// True when an exception is CamusDB's duplicate-unique-key error (CADB0300), or PostgreSQL's
+    /// unique violation (23505). The gRPC client does not always carry the server code across the
+    /// wire, so the message is checked when the code is absent. What a duplicate means is the
+    /// operation's call: a seed batch reads it as "already in", the token and append shapes as a race
+    /// that a fresh attempt resolves.
     /// </summary>
     public static bool IsDuplicateKey(Exception ex) =>
-        ex is CamusException camus
-        && (camus.Code == DuplicateKey || camus.Message.Contains("Duplicate entry", StringComparison.OrdinalIgnoreCase));
+        ex is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation }
+        || (ex is CamusException camus
+            && (camus.Code == DuplicateKey || camus.Message.Contains("Duplicate entry", StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>True when an exception says a table does not exist: CamusDB's CADB0011 or PostgreSQL's 42P01.</summary>
+    public static bool IsMissingTable(Exception ex)
+    {
+        if (ex is PostgresException pg)
+            return pg.SqlState == PostgresErrorCodes.UndefinedTable;
+        if (ex is not CamusException camus)
+            return false;
+        if (camus.Code == "CADB0011")
+            return true;
+        return camus.Message.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase)
+            && camus.Message.Contains("Table", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// True when a DDL failed because the object already exists. On CamusDB a table reports CADB0013 and
+    /// a database CADB0012; a duplicate index arrives as CADB0400 with an "already exists" message, so
+    /// the message is checked too — the gRPC client does not always carry the code. On PostgreSQL a
+    /// table or index reports 42P07, a database 42P04 and another object 42710.
+    /// </summary>
+    public static bool IsAlreadyExists(Exception ex)
+    {
+        if (ex is PostgresException pg)
+            return pg.SqlState is PostgresErrorCodes.DuplicateTable or PostgresErrorCodes.DuplicateDatabase
+                or PostgresErrorCodes.DuplicateObject;
+        if (ex is not CamusException camus)
+            return false;
+        if (camus.Code is "CADB0012" or "CADB0013")
+            return true;
+        return camus.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>A retryable PostgreSQL conflict: a serialization failure, a deadlock, or a lock wait that timed out.</summary>
+    private static bool IsPostgresConflict(string sqlState)
+        => sqlState is PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
+            or PostgresErrorCodes.LockNotAvailable;
+
+    /// <summary>
+    /// A PostgreSQL state that reports trouble reaching an answer rather than an answer: an unknown
+    /// statement outcome (40003), a connection exception (class 08), a server shutting down or starting
+    /// (57P01–57P03), a statement canceled by its deadline (57014), or no connection slot (53300).
+    /// </summary>
+    private static bool IsPostgresTransient(string sqlState)
+        => sqlState == PostgresErrorCodes.StatementCompletionUnknown
+            || sqlState.StartsWith("08", StringComparison.Ordinal)
+            || sqlState.StartsWith("57P0", StringComparison.Ordinal)
+            || sqlState == PostgresErrorCodes.QueryCanceled
+            || sqlState == PostgresErrorCodes.TooManyConnections;
+
+    /// <summary>
+    /// True when a PostgreSQL error raised by a submitted commit leaves the outcome unknown: every
+    /// transient state does, because each one can arrive after the commit applied. A conflict or a
+    /// domain error from <c>COMMIT</c> is a definite abort.
+    /// </summary>
+    private static bool PostgresCarriesNoVerdict(string sqlState)
+        => sqlState != PostgresErrorCodes.TooManyConnections && IsPostgresTransient(sqlState);
 
     public static (OperationStatus Status, string Code) Classify(Exception ex)
     {
+        if (ex is PostgresException pg)
+        {
+            string pgCode = "PG" + pg.SqlState;
+            if (IsPostgresConflict(pg.SqlState))
+                return (OperationStatus.Conflict, pgCode);
+            if (IsPostgresTransient(pg.SqlState))
+                return (OperationStatus.Transient, pgCode);
+            return (OperationStatus.DomainError, pgCode);
+        }
+
+        if (ex is NpgsqlException npgsql)
+        {
+            // No server verdict. A full pool and a statement past its deadline both surface with a
+            // timeout inside; the pool is named apart because it means the client, not the server,
+            // was the limit.
+            if (npgsql.Message.Contains("connection pool has been exhausted", StringComparison.OrdinalIgnoreCase))
+                return (OperationStatus.Transient, "PG_POOL_EXHAUSTED");
+            return (OperationStatus.Transient, npgsql.InnerException is TimeoutException ? "PG_TIMEOUT" : "PG_TRANSPORT");
+        }
+
         if (ex is CamusException camus)
         {
             string code = string.IsNullOrEmpty(camus.Code) ? "CADB_UNKNOWN" : camus.Code;

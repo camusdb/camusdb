@@ -5,9 +5,11 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using CamusDB.Client;
+using CamusDB.Workload.Client;
 using CamusDB.Workload.Operations;
 
 namespace CamusDB.Workload.Tpcc;
@@ -296,7 +298,7 @@ public sealed class TpccConsistency
 
     /// <summary>Reads the state of one warehouse with plain statements on a quiet database.</summary>
     public static async Task<TpccWarehouseState> ReadWarehouseAsync(
-        CamusConnection conn, long warehouse, TpccScale scale, TimeSpan retryBudget, CancellationToken ct)
+        DbConnection conn, long warehouse, TpccScale scale, TimeSpan retryBudget, CancellationToken ct)
     {
         Stopwatch waited = Stopwatch.StartNew();
         for (int attempt = 1; ; attempt++)
@@ -316,7 +318,7 @@ public sealed class TpccConsistency
         }
     }
 
-    private static async Task<TpccWarehouseState> ReadOnceAsync(CamusConnection conn, long w, TpccScale scale, CancellationToken ct)
+    private static async Task<TpccWarehouseState> ReadOnceAsync(DbConnection conn, long w, TpccScale scale, CancellationToken ct)
     {
         TpccWarehouseState s = new() { Warehouse = w };
 
@@ -356,9 +358,10 @@ public sealed class TpccConsistency
 
         await QueryAsync(conn, "SELECT SUM(s_ytd), SUM(s_order_cnt), SUM(s_remote_cnt) FROM stock WHERE s_w_id = @w", w, null, r =>
         {
-            s.StockYtd = r.IsDBNull(0) ? 0 : r.GetInt64(0);
-            s.StockOrders = r.IsDBNull(1) ? 0 : r.GetInt64(1);
-            s.StockRemote = r.IsDBNull(2) ? 0 : r.GetInt64(2);
+            // GetInt64Exact: on PostgreSQL a SUM of a BIGINT column comes back as NUMERIC.
+            s.StockYtd = r.IsDBNull(0) ? 0 : r.GetInt64Exact(0);
+            s.StockOrders = r.IsDBNull(1) ? 0 : r.GetInt64Exact(1);
+            s.StockRemote = r.IsDBNull(2) ? 0 : r.GetInt64Exact(2);
         }, ct).ConfigureAwait(false);
 
         // The lines this warehouse supplied since the load, for its own orders and for other warehouses'.
@@ -367,7 +370,7 @@ public sealed class TpccConsistency
             "GROUP BY ol_w_id", w, scale.Customers, r =>
         {
             long count = r.GetInt64(2);
-            s.SuppliedQuantity += r.GetInt64(1);
+            s.SuppliedQuantity += r.GetInt64Exact(1);
             s.SuppliedLines += count;
             if (r.GetInt64(0) != w)
                 s.SuppliedRemoteLines += count;
@@ -377,13 +380,13 @@ public sealed class TpccConsistency
     }
 
     private static async Task QueryAsync(
-        CamusConnection conn, string sql, long warehouse, long? first, Action<CamusDataReader> row, CancellationToken ct)
+        DbConnection conn, string sql, long warehouse, long? first, Action<DbDataReader> row, CancellationToken ct)
     {
-        using CamusCommand cmd = conn.CreateSelectCommand(sql);
-        cmd.Parameters.Add("@w", ColumnType.Integer64, warehouse);
+        using DbCommand cmd = conn.ReadCommand(sql);
+        cmd.Bind("@w", ColumnType.Integer64, warehouse);
         if (first is long firstValue)
-            cmd.Parameters.Add("@first", ColumnType.Integer64, firstValue);
-        using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            cmd.Bind("@first", ColumnType.Integer64, firstValue);
+        using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
             row(reader);
     }

@@ -14,8 +14,11 @@ namespace CamusDB.Workload.Cli;
 /// </summary>
 public abstract class CommonOptions
 {
-    [Option("endpoint", Required = true, HelpText = "Server endpoint, e.g. http://127.0.0.1:5096 (gRPC port). Comma-separated pool allowed.")]
+    [Option("endpoint", Required = true, HelpText = "Server endpoint, e.g. http://127.0.0.1:5096 (gRPC port). Comma-separated pool allowed. With --backend postgres: host:port list, port 26257 by default.")]
     public string Endpoint { get; set; } = "";
+
+    [Option("backend", Default = "camus", HelpText = "Database to drive: camus (default) or postgres, a PostgreSQL-compatible server such as CockroachDB, over Npgsql. The postgres backend runs accounts, bank, fanout, tpcc and tpch.")]
+    public string Backend { get; set; } = "camus";
 
     [Option("database", Required = true, HelpText = "Workload database name.")]
     public string Database { get; set; } = "";
@@ -47,7 +50,7 @@ public abstract class CommonOptions
     [Option("request-timeout", HelpText = "Per-request timeout in seconds appended to every connection string (client default when omitted).")]
     public int? RequestTimeout { get; set; }
 
-    [Option("connection-options", HelpText = "Extra connection-string pairs appended verbatim to every connection string (read, write, setup), e.g. 'CoalescingDelay=0;ChannelPoolSize=4'. Recorded in the run manifest; runs that differ here are not comparable.")]
+    [Option("connection-options", HelpText = "Extra connection-string pairs appended verbatim to every connection string (read, write, setup), e.g. 'CoalescingDelay=0;ChannelPoolSize=4'; with --backend postgres, Npgsql keys that override the defaults. Recorded in the run manifest; runs that differ here are not comparable.")]
     public string? ConnectionOptions { get; set; }
 }
 
@@ -181,6 +184,9 @@ public sealed class RunOptions : CommonOptions
 
     [Option("pipeline", Default = false, HelpText = "Send each write transaction as pipelined frames instead of one round trip per statement: [BEGIN, reads] then [updates, conditional COMMIT] — two exchanges per transaction instead of six on the bank shape. Applies to the accounts, bank and fanout shapes over gRPC against a server that reads the pipeline contract; elsewhere the client falls back to one exchange per step and summary.json's exchangesPerWriteTxn shows it. Recorded in manifest.json; runs that differ here are different clients.")]
     public bool Pipeline { get; set; }
+
+    [Option("begin-with-first-statement", Default = false, HelpText = "Send BEGIN in the same exchange as the transaction's first statement, as Npgsql does on PostgreSQL, instead of as an exchange of its own: five exchanges per bank transfer instead of six. Every later statement still costs one round trip. Applies to the accounts, bank, fanout and tpcc shapes over gRPC; the postgres backend always behaves this way. Recorded in manifest.json.")]
+    public bool BeginWithFirstStatement { get; set; }
 
     [Option("workload", Default = "accounts", HelpText = "Write shape: accounts (shard-disjoint read-modify-write, conflict-free), bank (contended transfers within the dataset with a conserved SUM(balance) invariant), fanout (bank transfers whose two legs always land in different tables; needs --tables >= 2), append (Elle list-append transactions on a separate table, recorded to history.edn for an Elle check; reads become read-only list-append transactions), rw (Elle rw-register transactions: blind writes and point reads of single rows, recorded to history.edn for the rw-register checker), predicate (group reads by predicate and single-row writes, recorded as register reads of every key the predicate can match, for the rw-register checker), or tokens (each write deletes a token row and inserts its successor in one transaction on a separate table of --tokens rows, checked per slot after the run; reads look a slot up in a read-only transaction and must find exactly one row), or tpch (read-only: every operation is one of the 22 TPC-H queries over the tables loaded by init --workload tpch, compared with a reference answer taken before the measured window; needs --read-percent 100 and --mode closed), or tpcc (every operation is one of the five TPC-C transactions in the standard mix over the tables loaded by init --workload tpcc, with no think time; the consistency conditions of the specification are checked before and after the run; needs --write-percent 100).")]
     public string Workload { get; set; } = "accounts";

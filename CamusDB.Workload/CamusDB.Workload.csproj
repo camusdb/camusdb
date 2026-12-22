@@ -13,12 +13,15 @@
     <PropertyGroup>
         <!-- The driver the workload runs on. A property or an environment variable of this name
              overrides it, to run against a driver build that is not published yet. -->
-        <CamusClientVersion Condition="'$(CamusClientVersion)' == ''">0.18.1</CamusClientVersion>
+        <CamusClientVersion Condition="'$(CamusClientVersion)' == ''">0.21.6</CamusClientVersion>
     </PropertyGroup>
 
     <ItemGroup>
         <PackageReference Include="CamusDB.Client" Version="$(CamusClientVersion)" />
         <PackageReference Include="CommandLineParser" Version="2.9.1" />
+        <!-- The PostgreSQL wire driver of the postgres backend, which runs the same shapes against a
+             PostgreSQL-compatible database (CockroachDB) for a like-for-like comparison. -->
+        <PackageReference Include="Npgsql" Version="11.0.0" />
     </ItemGroup>
 
 </Project>

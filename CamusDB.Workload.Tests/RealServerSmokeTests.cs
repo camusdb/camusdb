@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using CamusDB.Client;
 using CamusDB.Workload.Client;
 using CamusDB.Workload.Metrics;
@@ -51,7 +52,7 @@ public sealed class RealServerSmokeTests
 
         // Setup (outside measurement) and capture the version baseline for delta reconciliation.
         long baselineVersionSum;
-        await using (CamusConnection setup = await ConnectionSet.OpenSingleAsync(endpoint, database, protocol, ConnectionSettings.Default, ct))
+        await using (DbConnection setup = await ConnectionSet.OpenSingleAsync(endpoint, database, protocol, ConnectionSettings.Default, ct))
         {
             await dataset.EnsureSchemaAsync(setup, ct);
             await dataset.SeedAsync(setup, batchSize: 250, ct);
@@ -75,7 +76,7 @@ public sealed class RealServerSmokeTests
         Assert.That(metrics.Conflicts, Is.EqualTo(0), "baseline must be conflict-free");
 
         // Reopen and reconcile persisted effect.
-        await using CamusConnection verify = await ConnectionSet.OpenSingleAsync(endpoint, database, protocol, ConnectionSettings.Default, ct);
+        await using DbConnection verify = await ConnectionSet.OpenSingleAsync(endpoint, database, protocol, ConnectionSettings.Default, ct);
         ReconciliationResult reconciliation = await Reconciliation.VerifyAsync(
             verify, dataset, metrics, baselineVersionSum, writeOperation.CommittedRows,
             writeOperation.IndeterminateTxns, writesPerTx, expectFaults: false, rows, ct);

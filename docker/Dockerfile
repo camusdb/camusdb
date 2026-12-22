@@ -28,13 +28,16 @@ RUN find /src \( -type d -name obj -o -type d -name bin \) -prune -exec rm -rf {
 # the first requests after a node starts or rejoins. Tiered compilation stays on, so hot methods are
 # still recompiled with dynamic PGO and steady-state throughput is unchanged. R2R code is per-RID,
 # so the publish targets the image's architecture and carries only that RID's native assets.
+# The publish names CamusDB.csproj so a solution file in the folder cannot be published in its place: a
+# solution build compiles the projects it does not list, such as CamusDB.Core, in their default Debug
+# configuration.
 RUN case "$TARGETARCH" in \
       amd64) RID=linux-x64 ;; \
       arm64) RID=linux-arm64 ;; \
       *) echo "Unsupported TARGETARCH '$TARGETARCH' (build with BuildKit: amd64 or arm64)" >&2; exit 1 ;; \
     esac \
   && cd /src/CamusDB/ \
-  && dotnet publish --configuration Release --runtime "$RID" --no-self-contained \
+  && dotnet publish CamusDB.csproj --configuration Release --runtime "$RID" --no-self-contained \
        -p:PublishReadyToRun=true -p:RunAnalyzers=false -p:CamusDBTestFramework=net11.0 -o /app
 
 # The .NET 11 image is based on Ubuntu 26.04 (resolute).

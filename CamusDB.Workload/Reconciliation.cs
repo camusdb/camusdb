@@ -5,8 +5,10 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using CamusDB.Client;
+using CamusDB.Workload.Client;
 using CamusDB.Workload.Metrics;
 using CamusDB.Workload.Workload;
 
@@ -146,13 +148,13 @@ public static class Reconciliation
     /// reconciliation measures only this run's increments, not the accumulation of prior runs on the
     /// same seeded dataset.</summary>
     public static Task<long> ReadVersionSumAsync(
-        CamusConnection conn, Dataset dataset, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, Dataset dataset, CancellationToken ct, TimeSpan? retryBudget = null)
         => AggregateOverTablesAsync(conn, dataset, "SUM(version)", ct, retryBudget);
 
     /// <summary>Reads the current <c>SUM(balance)</c> baseline; captured once before a transfer run
     /// so the conservation invariant measures against the pre-run total.</summary>
     public static Task<long> ReadBalanceSumAsync(
-        CamusConnection conn, Dataset dataset, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, Dataset dataset, CancellationToken ct, TimeSpan? retryBudget = null)
         => AggregateOverTablesAsync(conn, dataset, "SUM(balance)", ct, retryBudget);
 
     /// <summary>
@@ -163,7 +165,7 @@ public static class Reconciliation
     /// slow (one node still draining) applies to every table equally.
     /// </summary>
     private static async Task<long> AggregateOverTablesAsync(
-        CamusConnection conn, Dataset dataset, string aggregate, CancellationToken ct, TimeSpan? retryBudget,
+        DbConnection conn, Dataset dataset, string aggregate, CancellationToken ct, TimeSpan? retryBudget,
         List<AggregateRead>? reads = null)
     {
         long total = 0;
@@ -250,7 +252,7 @@ public static class Reconciliation
     /// instead of quietly reporting one fewer check.
     /// </param>
     public static async Task<ReconciliationResult> VerifyAsync(
-        CamusConnection conn, Dataset dataset, RunMetrics metrics, long baselineVersionSum, long committedRowWrites,
+        DbConnection conn, Dataset dataset, RunMetrics metrics, long baselineVersionSum, long committedRowWrites,
         long indeterminateTxns, int writesPerTransaction, bool expectFaults,
         long expectedRows, CancellationToken ct,
         bool bankMode = false, long baselineBalanceSum = 0, TimeSpan? retryBudget = null,
@@ -315,7 +317,7 @@ public static class Reconciliation
     /// result, which does not pass but also does not discard the aggregate verdict alongside it.
     /// </summary>
     private static async Task<RowAttributionResult?> RunRowAttributionAsync(
-        CamusConnection conn, RunMetrics metrics, Metrics.RowAttribution? attribution,
+        DbConnection conn, RunMetrics metrics, Metrics.RowAttribution? attribution,
         RowAttributionResult? skip, CancellationToken ct, TimeSpan? retryBudget)
     {
         if (attribution is null)
@@ -419,7 +421,7 @@ public static class Reconciliation
     private const int MaxScalarAttempts = 10_000;
 
     private static async Task<long> ScalarAsync(
-        CamusConnection conn, string sql, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, string sql, CancellationToken ct, TimeSpan? retryBudget = null)
         => (await ScalarTimedAsync(conn, sql, ct, retryBudget).ConfigureAwait(false)).Value;
 
     /// <summary>
@@ -428,7 +430,7 @@ public static class Reconciliation
     /// message says <em>why</em> — see <see cref="DescribeGiveUp"/>.
     /// </summary>
     private static async Task<(long Value, double ElapsedMs, int Attempts)> ScalarTimedAsync(
-        CamusConnection conn, string sql, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, string sql, CancellationToken ct, TimeSpan? retryBudget = null)
     {
         TimeSpan budget = retryBudget ?? DefaultRetryBudget;
         long startedAt = Stopwatch.GetTimestamp();
@@ -438,9 +440,10 @@ public static class Reconciliation
             long attemptStart = Stopwatch.GetTimestamp();
             try
             {
-                using CamusCommand cmd = conn.CreateCamusCommand(sql);
-                using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-                long value = !await reader.ReadAsync(ct).ConfigureAwait(false) || reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                using DbCommand cmd = conn.WriteCommand(sql);
+                using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                // GetInt64Exact: on PostgreSQL a SUM of a BIGINT column comes back as NUMERIC.
+                long value = !await reader.ReadAsync(ct).ConfigureAwait(false) || reader.IsDBNull(0) ? 0 : reader.GetInt64Exact(0);
                 return (value, Stopwatch.GetElapsedTime(attemptStart).TotalMilliseconds, attempt);
             }
             catch (Exception ex)
@@ -490,7 +493,7 @@ public static class Reconciliation
     /// as "could not verify", not lost as "crashed".
     /// </summary>
     public static async Task<ReconciliationResult> VerifyOrInconclusiveAsync(
-        CamusConnection conn, Dataset dataset, RunMetrics metrics, long baselineVersionSum, long committedRowWrites,
+        DbConnection conn, Dataset dataset, RunMetrics metrics, long baselineVersionSum, long committedRowWrites,
         long indeterminateTxns, int writesPerTransaction, bool expectFaults,
         long expectedRows, CancellationToken ct, bool bankMode, long baselineBalanceSum,
         TimeSpan? retryBudget = null,

@@ -87,4 +87,15 @@ public sealed record RunManifest(
     string? TpchScale = null,
     string? TpchQueries = null,
     string? TpccWarehouses = null,
-    string? TpccScale = null);
+    string? TpccScale = null,
+
+    /// <summary>The database driven: <c>camus</c>, or <c>postgres</c> for a PostgreSQL-compatible server
+    /// over Npgsql (<c>--backend</c>). A manifest written before the option existed reads as <c>camus</c>.
+    /// Runs on different backends are a cross-database comparison, which <c>compare</c> refuses unless
+    /// asked with <c>--allow backend</c>.</summary>
+    string Backend = "camus",
+
+    /// <summary>Whether <c>BEGIN</c> travelled in the same exchange as each transaction's first statement:
+    /// set by <c>--begin-with-first-statement</c> on CamusDB, and always true on the postgres backend,
+    /// whose driver does it by itself. A manifest written before the field existed reads as false.</summary>
+    bool BeginWithFirstStatement = false);

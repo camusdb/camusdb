@@ -17,6 +17,10 @@ namespace CamusDB.Workload.Client;
 /// chaos run that kills nodes needs a bounded round-trip everywhere, not just on the measured path.
 /// The defaults reproduce the historical hardcoded strings byte-for-byte, so a run with no new flags
 /// is comparable to older results.
+///
+/// <para><see cref="Backend"/> picks the driver. On the postgres backend the CamusDB connection string
+/// is not used: <see cref="PostgresConnections.ConnectionString"/> maps auto-prepare, the request
+/// timeout and <see cref="ConnectionOptions"/> onto Npgsql's own keys, and routing does not apply.</para>
 /// </summary>
 public sealed record ConnectionSettings(
     CamusLocking Locking = CamusLocking.Optimistic,
@@ -25,7 +29,8 @@ public sealed record ConnectionSettings(
     int? RequestTimeoutSeconds = null,
     string? RoutingMode = null,
     string? RoutingNodes = null,
-    string? ConnectionOptions = null)
+    string? ConnectionOptions = null,
+    DatabaseBackend Backend = DatabaseBackend.Camus)
 {
     public static ConnectionSettings Default { get; } = new();
 

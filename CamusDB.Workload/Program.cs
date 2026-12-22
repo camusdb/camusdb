@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Reflection;
 using CamusDB.Client;
 using CamusDB.Workload.Cli;
@@ -75,6 +76,11 @@ public static class Program
                 $"init --workload must be accounts, tpch or tpcc (got '{o.Workload}'); every other shape sets its own table up during run.");
             return 2;
         }
+        if ((BackendSupport.Parse(o, out DatabaseBackend backend) ?? BackendSupport.CommonError(o, backend)) is string backendError)
+        {
+            Console.Error.WriteLine(backendError);
+            return 2;
+        }
         bool tpcc = o.Workload == "tpcc";
         if (tpcc && TpccScale.Error(o.TpccWarehouses, o.TpccScale) is string tpccError)
         {
@@ -89,7 +95,8 @@ public static class Program
         }
 
         Dataset dataset = new(o.Seed, o.Rows, o.PayloadBytes, o.Tables);
-        await using CamusConnection conn = await OpenSingleAsync(o, ct).ConfigureAwait(false);
+        await ConnectionSet.EnsureDatabaseAsync(o.Endpoint, o.Database, SetupSettings(o), ct).ConfigureAwait(false);
+        await using DbConnection conn = await OpenSingleAsync(o, ct).ConfigureAwait(false);
 
         Console.WriteLine($"Ensuring schema for database '{o.Database}' (fingerprint {dataset.Fingerprint()})...");
         await dataset.EnsureSchemaAsync(conn, ct).ConfigureAwait(false);
@@ -288,6 +295,14 @@ public static class Program
             Console.Error.WriteLine($"--workload must be accounts, bank, fanout, append, rw, predicate, tokens, tpch or tpcc (got '{o.Workload}').");
             return RunOutcome.Rejected;
         }
+        if ((BackendSupport.Parse(o, out DatabaseBackend backend) ?? BackendSupport.RunError(o, backend)) is string backendError)
+        {
+            Console.Error.WriteLine(backendError);
+            return RunOutcome.Rejected;
+        }
+        // A PostgreSQL connection runs one statement at a time, so that backend sizes its pool to the
+        // operations in flight; see BackendSupport.PostgresPoolSize.
+        int clientConnections = backend == DatabaseBackend.Postgres ? BackendSupport.PostgresPoolSize(o) : o.Connections;
         bool tpcc = o.Workload == "tpcc";
         if (tpcc)
         {
@@ -495,7 +510,9 @@ public static class Program
         // this run's increments, even when the dataset was already written by a previous run.
         long baselineVersionSum;
         long baselineBalanceSum = 0;
-        await using (CamusConnection setup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
+        if (o.InitIfMissing)
+            await ConnectionSet.EnsureDatabaseAsync(o.Endpoint, o.Database, SetupSettings(o), ct).ConfigureAwait(false);
+        await using (DbConnection setup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
         {
             if (o.InitIfMissing)
             {
@@ -544,9 +561,27 @@ public static class Program
         }
 
         ConnectionSettings settings = new(
-            locking, isolation, o.NoAutoPrepare, o.RequestTimeout, o.RoutingMode, o.RoutingNodes, o.ConnectionOptions);
+            locking, isolation, o.NoAutoPrepare, o.RequestTimeout, o.RoutingMode, o.RoutingNodes, o.ConnectionOptions, backend);
         await using ConnectionSet connections =
-            await ConnectionSet.OpenAsync(o.Endpoint, o.Database, o.Protocol, o.Connections, settings, ct).ConfigureAwait(false);
+            await ConnectionSet.OpenAsync(o.Endpoint, o.Database, o.Protocol, clientConnections, settings, ct).ConfigureAwait(false);
+
+        if (backend == DatabaseBackend.Postgres)
+        {
+            // CockroachDB runs READ COMMITTED as SERIALIZABLE unless a cluster setting allows it, and says
+            // so only in a notice. Measuring the wrong level would compare different isolation levels.
+            string wanted = PostgresConnections.IsolationName(isolation);
+            string effective;
+            await using (DbLease probe = await connections.LeaseWriteAsync(ct).ConfigureAwait(false))
+                effective = await PostgresConnections.EffectiveIsolationAsync(probe.Connection, isolation, ct).ConfigureAwait(false);
+            if (effective != wanted)
+            {
+                Console.Error.WriteLine(
+                    $"--isolation {o.Isolation}: the server runs a transaction that asks for {wanted} as {effective}. " +
+                    "On CockroachDB, enable read committed with " +
+                    "SET CLUSTER SETTING sql.txn.read_committed_isolation.enabled = true, or run with --isolation serializable.");
+                return RunOutcome.Rejected;
+            }
+        }
 
         // The transfer shapes contend across the whole keyspace and conserve SUM(balance); the accounts
         // write stays shard-disjoint and conflict-free. Both report as writes, so scheduling and metrics
@@ -564,7 +599,7 @@ public static class Program
         Metrics.TokenLedger? tokenLedger = null;
         if (tokens)
         {
-            await using (CamusConnection tokenSetup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
+            await using (CamusConnection tokenSetup = await OpenCamusSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
             {
                 Console.WriteLine($"Seeding {o.Tokens:N0} token(s) into {TokenOperation.TableName}...");
                 await TokenOperation.EnsureSeededAsync(tokenSetup, connections, o.Tokens, 500, TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
@@ -583,7 +618,7 @@ public static class Program
             string scaleText = TpchGenerator.ScaleText(o.TpchScale);
             try
             {
-                await using CamusConnection tpchSetup = await OpenSingleAsync(
+                await using DbConnection tpchSetup = await OpenSingleAsync(
                     o, ct, Math.Max(o.ReconcileRequestTimeout, o.RequestTimeout ?? 0)).ConfigureAwait(false);
 
                 TpchMeta? meta = await TpchLoader.ReadMetaAsync(tpchSetup, ct).ConfigureAwait(false);
@@ -651,7 +686,7 @@ public static class Program
             string seedText = o.Seed.ToString(System.Globalization.CultureInfo.InvariantCulture);
             try
             {
-                await using CamusConnection tpccSetup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
+                await using DbConnection tpccSetup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
 
                 TpccMeta? meta = await TpccLoader.ReadMetaAsync(tpccSetup, ct).ConfigureAwait(false);
                 if (meta is null)
@@ -690,7 +725,8 @@ public static class Program
             }
 
             tpccLedger = new TpccLedger(tpccScale.Warehouses);
-            tpccOperation = new TpccOperation(connections, tpccScale, tpccLedger, o.Seed, locking, isolation);
+            tpccOperation = new TpccOperation(connections, tpccScale, tpccLedger, o.Seed, locking, isolation,
+                beginWithFirstStatement: o.BeginWithFirstStatement);
         }
 
         // The in-window scan-visibility probe (see ScanProbe). Started here, before warm-up, and stopped
@@ -743,7 +779,7 @@ public static class Program
             // is one step long whatever the shape's own length setting says.
             int txnLengthCap = txnMode == ElleTxnMode.Autocommit ? 1 : int.MaxValue;
 
-            await using (CamusConnection elleSetup = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
+            await using (CamusConnection elleSetup = await OpenCamusSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false))
             {
                 if (append)
                 {
@@ -793,9 +829,11 @@ public static class Program
             writeOperation = tokenOperation;
         else if (transfers)
             writeOperation = new TransferOperation(
-                connections, dataset, o.Rows, locking, isolation, ledger: transferLedger, crossTable: crossTable, pipeline: o.Pipeline);
+                connections, dataset, o.Rows, locking, isolation, ledger: transferLedger, crossTable: crossTable, pipeline: o.Pipeline,
+                beginWithFirstStatement: o.BeginWithFirstStatement);
         else
-            writeOperation = new WriteOperation(connections, dataset, o.WritesPerTransaction, locking, isolation, pipeline: o.Pipeline);
+            writeOperation = new WriteOperation(connections, dataset, o.WritesPerTransaction, locking, isolation, pipeline: o.Pipeline,
+                beginWithFirstStatement: o.BeginWithFirstStatement);
 
         IReadOperation readOperation = tpchOperation as IReadOperation
             ?? appendOperation as IReadOperation
@@ -810,7 +848,8 @@ public static class Program
         TimeSpan drain = DurationParser.Parse(o.Drain);
 
         Console.WriteLine($"Running {o.Mode}-loop {o.Workload} workload: {o.ReadPercent}/{o.WritePercent} read/write, " +
-                          $"{o.Workers} workers over {o.Connections} connections, {o.Rows} rows over " +
+                          $"{o.Workers} workers over {clientConnections} connections" +
+                          (backend == DatabaseBackend.Postgres ? " (postgres backend)" : "") + $", {o.Rows} rows over " +
                           $"{dataset.Tables} table(s), warmup {warmup}, measure {measure}" +
                           (o.StopAfterCompleted > 0 ? $" or until {o.StopAfterCompleted:N0} operations completed" : "") +
                           (elleShape ? $", {ElleTxnModes.Name(txnMode)} transactions" : "") +
@@ -973,7 +1012,7 @@ public static class Program
         RunSummary summary = RunSummary.Build(
             metrics, o.Mode, o.TargetOps, measuredSeconds, o.ExpectFaults,
             writeOperation.RetryAttempts, writeOperation.RetriedTxns, writeOperation.MaxAttemptsUsed);
-        RunManifest manifest = BuildManifest(o, dataset, locking, isolation);
+        RunManifest manifest = BuildManifest(o, dataset, locking, isolation, backend, clientConnections);
 
         ResultWriter writer = new(o.Output);
         await writer.WriteAsync(manifest, summary, intervals, metrics.Errors, ct).ConfigureAwait(false);
@@ -1030,7 +1069,7 @@ public static class Program
 
         // The generator's own resource use over the measured window, and whether it was the limiter.
         ClientResources? clientResourceSummary = clientResources.Summarize(
-            metrics.MeasureStartUtc, summary.MeasuredSeconds, o.Mode, o.Workers, o.Connections,
+            metrics.MeasureStartUtc, summary.MeasuredSeconds, o.Mode, o.Workers, clientConnections,
             o.MaxInFlight, summary.AchievedOpsPerSec, MeanOperationLatencyMs(summary));
 
         if (clientResourceSummary is not null)
@@ -1053,7 +1092,7 @@ public static class Program
             try
             {
                 Cluster.ClusterProbe probe = new(nodeEndpoints, o.Database);
-                await using CamusConnection rangeReader = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
+                await using CamusConnection rangeReader = await OpenCamusSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
                 Cluster.ClusterFacts facts = await probe.CaptureAsync(rangeReader, dataset.TableNames, ct).ConfigureAwait(false);
                 clusterFacts = facts;
 
@@ -1114,7 +1153,7 @@ public static class Program
             // The verification connection carries its own, long per-request deadline: an aggregate over a
             // hot table takes seconds, and on the load deadline every attempt timed out and the verdict
             // read "unavailable" for a cluster that was answering point reads the whole time.
-            await using CamusConnection verify = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
+            await using DbConnection verify = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
             reconciliation = await Reconciliation
                 .VerifyOrInconclusiveAsync(
                     verify, dataset, metrics, baselineVersionSum, writeOperation.CommittedRows,
@@ -1140,7 +1179,7 @@ public static class Program
             Metrics.TokenResult tokenResult;
             try
             {
-                await using CamusConnection tokenVerify = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
+                await using CamusConnection tokenVerify = await OpenCamusSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
                 (IReadOnlyList<Metrics.TokenRow> rows, IReadOnlyList<string> indexIds) = await TokenOperation
                     .ReadFinalAsync(tokenVerify, TimeSpan.FromSeconds(Math.Max(1, o.ReconcileTimeout)), ct).ConfigureAwait(false);
                 tokenResult = tokenLedger.Judge(rows, indexIds);
@@ -1229,7 +1268,7 @@ public static class Program
             string? checkError = null;
             try
             {
-                await using CamusConnection tpccVerify = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
+                await using DbConnection tpccVerify = await OpenSingleAsync(o, ct, o.ReconcileRequestTimeout).ConfigureAwait(false);
                 after = await TpccCheck
                     .RunAsync(tpccVerify, tpccScale!, tpccBaselines, tpccLedger, TimeSpan.FromSeconds(Math.Max(1, o.ReconcileTimeout)), ct)
                     .ConfigureAwait(false);
@@ -1415,10 +1454,19 @@ public static class Program
             Console.Error.WriteLine("cleanup refused: --confirm must equal a non-empty, non-default --database.");
             return 2;
         }
+        if ((BackendSupport.Parse(o, out DatabaseBackend backend) ?? BackendSupport.CommonError(o, backend)) is string backendError)
+        {
+            Console.Error.WriteLine(backendError);
+            return 2;
+        }
+        if (backend == DatabaseBackend.Postgres && o.Database == PostgresConnections.AdminDatabase)
+        {
+            Console.Error.WriteLine($"cleanup refused: '{o.Database}' is the database the postgres backend administers from.");
+            return 2;
+        }
 
-        await using CamusConnection conn = await OpenSingleAsync(o, ct).ConfigureAwait(false);
         Console.WriteLine($"Dropping workload database '{o.Database}'...");
-        await conn.DropDatabaseAsync(o.Database, ct).ConfigureAwait(false);
+        await ConnectionSet.DropDatabaseAsync(o.Endpoint, o.Database, o.Protocol, SetupSettings(o), ct).ConfigureAwait(false);
         Console.WriteLine("Cleanup complete.");
         return 0;
     }
@@ -1517,10 +1565,32 @@ public static class Program
     /// overrides the per-request deadline: the <c>run</c> verb passes its reconciliation deadline for
     /// the connections that read aggregates and scan rows, which the load deadline is too short for.
     /// </summary>
-    private static Task<CamusConnection> OpenSingleAsync(CommonOptions o, CancellationToken ct, int? requestTimeout = null)
-        => ConnectionSet.OpenSingleAsync(
-            o.Endpoint, o.Database, o.Protocol,
-            new ConnectionSettings(NoAutoPrepare: o.NoAutoPrepare, RequestTimeoutSeconds: requestTimeout is > 0 ? requestTimeout : o.RequestTimeout), ct);
+    private static Task<DbConnection> OpenSingleAsync(CommonOptions o, CancellationToken ct, int? requestTimeout = null)
+        => ConnectionSet.OpenSingleAsync(o.Endpoint, o.Database, o.Protocol, SetupSettings(o, requestTimeout), ct);
+
+    /// <summary>
+    /// One CamusDB connection, for the setup and verification of the shapes that run on CamusDB only
+    /// (tokens, the Elle shapes, the cluster probe). <see cref="BackendSupport.RunError"/> refuses those
+    /// on the postgres backend before this is reached.
+    /// </summary>
+    private static Task<CamusConnection> OpenCamusSingleAsync(CommonOptions o, CancellationToken ct, int? requestTimeout = null)
+        => ConnectionSet.OpenCamusSingleAsync(o.Endpoint, o.Database, o.Protocol, SetupSettings(o, requestTimeout), ct);
+
+    /// <summary>
+    /// The settings of a setup, verification or maintenance connection. On CamusDB they keep the client
+    /// defaults apart from auto-prepare and the deadline. On the postgres backend they also carry
+    /// <c>--connection-options</c>, because that is where the user name, password and TLS settings of a
+    /// PostgreSQL connection go, and every connection needs them.
+    /// </summary>
+    private static ConnectionSettings SetupSettings(CommonOptions o, int? requestTimeout = null)
+    {
+        DatabaseBackend backend = DatabaseBackends.TryParse(o.Backend, out DatabaseBackend parsed) ? parsed : DatabaseBackend.Camus;
+        return new ConnectionSettings(
+            NoAutoPrepare: o.NoAutoPrepare,
+            RequestTimeoutSeconds: requestTimeout is > 0 ? requestTimeout : o.RequestTimeout,
+            ConnectionOptions: backend == DatabaseBackend.Postgres ? o.ConnectionOptions : null,
+            Backend: backend);
+    }
 
     /// <summary>Accepts the CLI spelling (snake_case, case-insensitive) for concurrency-control knobs.</summary>
     private static bool TryParseLocking(string value, out CamusLocking locking)
@@ -1544,12 +1614,15 @@ public static class Program
     }
 
     private static RunManifest BuildManifest(
-        RunOptions o, Dataset dataset, CamusLocking locking, CamusIsolationLevel isolation) => new(
+        RunOptions o, Dataset dataset, CamusLocking locking, CamusIsolationLevel isolation,
+        DatabaseBackend backend, int clientConnections) => new(
         ToolVersion: Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0",
         GitCommit: Environment.GetEnvironmentVariable("CAMUS_GIT_COMMIT"),
         Endpoint: o.Endpoint,
         Database: o.Database,
-        Protocol: o.Protocol,
+        // The postgres backend refuses --protocol rest, and its wire protocol is PostgreSQL's whatever
+        // the option says.
+        Protocol: backend == DatabaseBackend.Postgres ? "pgwire" : o.Protocol,
         Mode: o.Mode,
         Seed: o.Seed,
         Rows: o.Rows,
@@ -1557,7 +1630,7 @@ public static class Program
         Tables: dataset.Tables,
         WorkloadKind: o.Workload,
         Workers: o.Workers,
-        Connections: o.Connections,
+        Connections: clientConnections,
         TargetOps: o.TargetOps,
         ReadPercent: o.ReadPercent,
         WritePercent: o.WritePercent,
@@ -1577,7 +1650,7 @@ public static class Program
         Runtime: Environment.Version.ToString(),
         Os: Environment.OSVersion.ToString(),
         ProcessorCount: Environment.ProcessorCount,
-        ClientPackageVersion: ClientPackageVersion(),
+        ClientPackageVersion: backend == DatabaseBackend.Postgres ? PostgresConnections.DriverVersion() : ClientPackageVersion(),
         TpchScale: o.Workload == "tpch" ? TpchGenerator.ScaleText(o.TpchScale) : null,
         TpchQueries: o.Workload == "tpch"
             ? (TpchQueries.TryParseSelection(o.TpchQueries, out IReadOnlyList<TpchQuery> selected, out _)
@@ -1585,7 +1658,9 @@ public static class Program
                 : o.TpchQueries)
             : null,
         TpccWarehouses: o.Workload == "tpcc" ? o.TpccWarehouses.ToString(System.Globalization.CultureInfo.InvariantCulture) : null,
-        TpccScale: o.Workload == "tpcc" ? o.TpccScale.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) : null);
+        TpccScale: o.Workload == "tpcc" ? o.TpccScale.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture) : null,
+        Backend: DatabaseBackends.Name(backend),
+        BeginWithFirstStatement: backend == DatabaseBackend.Postgres || o.BeginWithFirstStatement);
 
     /// <summary>
     /// The client library version actually loaded, read from the assembly rather than written down.

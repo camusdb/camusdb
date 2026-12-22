@@ -6,6 +6,7 @@
  */
 
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using CamusDB.Client;
@@ -85,7 +86,9 @@ public sealed class TpchOperation : IReadOperation
 
         try
         {
-            TpchResultSet result = await RunQueryAsync(_connections.NextRead(), reference.Query, ct).ConfigureAwait(false);
+            TpchResultSet result;
+            await using (DbLease lease = await _connections.LeaseReadAsync(ct).ConfigureAwait(false))
+                result = await RunQueryAsync(lease.Connection, reference.Query, ct).ConfigureAwait(false);
             double ms = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
 
             string? difference = TpchResultComparer.Difference(reference.Result, result);
@@ -112,10 +115,10 @@ public sealed class TpchOperation : IReadOperation
     }
 
     /// <summary>Runs one query and returns its rows in canonical form.</summary>
-    public static async Task<TpchResultSet> RunQueryAsync(CamusConnection conn, TpchQuery query, CancellationToken ct)
+    public static async Task<TpchResultSet> RunQueryAsync(DbConnection conn, TpchQuery query, CancellationToken ct)
     {
-        using CamusCommand cmd = conn.CreateSelectCommand(query.Sql);
-        using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        using DbCommand cmd = conn.ReadCommand(query.Sql);
+        using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
 
         List<TpchCell[]> rows = new();
         int columns = reader.FieldCount;
@@ -129,9 +132,12 @@ public sealed class TpchOperation : IReadOperation
         return TpchResultComparer.Canonical(rows);
     }
 
-    private static TpchCell CellOf(CamusDataReader reader, int ordinal)
+    private static TpchCell CellOf(DbDataReader reader, int ordinal)
     {
-        ColumnValue value = reader.GetColumnValue(ordinal);
+        if (reader is not CamusDataReader camus)
+            return PortableCellOf(reader, ordinal);
+
+        ColumnValue value = camus.GetColumnValue(ordinal);
         switch (value.Type)
         {
             case ColumnType.Null:
@@ -152,12 +158,38 @@ public sealed class TpchOperation : IReadOperation
     }
 
     /// <summary>
+    /// A cell from a reader that has no CamusDB column type, by the CLR type the driver returns: integers,
+    /// floats, exact decimals and text map to the same cell kinds a CamusDB cell does, and a date is
+    /// written as <c>yyyy-MM-dd</c>. References are captured on the backend that is then measured, so a
+    /// cell is only ever compared with one read by the same driver.
+    /// </summary>
+    public static TpchCell PortableCellOf(DbDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+            return TpchCell.Null;
+
+        return reader.GetValue(ordinal) switch
+        {
+            long l => TpchCell.Integer(l),
+            int i => TpchCell.Integer(i),
+            short s => TpchCell.Integer(s),
+            double d => TpchCell.Float(d),
+            float f => TpchCell.Float(f),
+            decimal m => TpchCell.Exact(m.ToString(CultureInfo.InvariantCulture)),
+            string text => TpchCell.String(text),
+            DateTime date => TpchCell.String(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+            DateOnly day => TpchCell.String(day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+            object other => TpchCell.String(Convert.ToString(other, CultureInfo.InvariantCulture) ?? ""),
+        };
+    }
+
+    /// <summary>
     /// Runs every query once on a quiet cluster and keeps the answers. A transient failure is retried a
     /// few times; a query the server refuses, or cannot finish, fails the capture by name so it can be
     /// left out with <c>--tpch-queries</c>.
     /// </summary>
     public static async Task<List<TpchReference>> CaptureReferencesAsync(
-        CamusConnection conn, IReadOnlyList<TpchQuery> queries, Action<string> log, CancellationToken ct)
+        DbConnection conn, IReadOnlyList<TpchQuery> queries, Action<string> log, CancellationToken ct)
     {
         const int attempts = 3;
         List<TpchReference> references = new(queries.Count);
@@ -199,7 +231,7 @@ public sealed class TpchOperation : IReadOperation
     /// what keeps a reference taken from damaged data from becoming the truth.
     /// </summary>
     public static async Task<List<string>> VerifyLoadAsync(
-        CamusConnection conn, TpchFacts facts, IReadOnlyList<TpchReference> references, CancellationToken ct)
+        DbConnection conn, TpchFacts facts, IReadOnlyList<TpchReference> references, CancellationToken ct)
     {
         List<string> failures = new();
 

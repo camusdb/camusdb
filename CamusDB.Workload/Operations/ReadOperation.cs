@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using CamusDB.Client;
 using CamusDB.Workload.Client;
 using CamusDB.Workload.Workload;
@@ -18,6 +19,9 @@ namespace CamusDB.Workload.Operations;
 /// counted complete — a read that silently returned the wrong row or no row is a correctness failure,
 /// not a fast success. There is one constant SQL text per table and the id is bound as a parameter, so
 /// the server's parse/plan caches see one statement per table, not one per row.
+///
+/// <para>On the postgres backend the read is an autocommit statement on a pooled connection leased for
+/// the read; there is no read-only connection mode to put it in, and it opens no transaction.</para>
 /// </summary>
 public sealed class ReadOperation : IReadOperation
 {
@@ -40,14 +44,14 @@ public sealed class ReadOperation : IReadOperation
     public async Task<OperationResult> ExecuteAsync(long rowIndex, CancellationToken ct)
     {
         (string id, _, _, _) = _dataset.RowFor(rowIndex);
-        CamusConnection conn = _connections.NextRead();
 
         try
         {
-            using CamusCommand cmd = conn.CreateSelectCommand(_sqlByTable[_dataset.TableIndexOf(rowIndex)]);
-            cmd.Parameters.Add("@id", ColumnType.Id, id);
+            await using DbLease lease = await _connections.LeaseReadAsync(ct).ConfigureAwait(false);
+            using DbCommand cmd = lease.Connection.ReadCommand(_sqlByTable[_dataset.TableIndexOf(rowIndex)]);
+            cmd.Bind("@id", ColumnType.Id, id);
 
-            using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await reader.ReadAsync(ct).ConfigureAwait(false))
                 return OperationResult.Failure(OperationKind.Read, OperationStatus.InternalError, "READ_MISSING_ROW");
 

@@ -5,10 +5,12 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using CamusDB.Client;
+using CamusDB.Workload.Client;
 using CamusDB.Workload.Operations;
 using CamusDB.Workload.Tpch;
 using CamusDB.Workload.Workload;
@@ -39,14 +41,14 @@ public static class TpccLoader
     private static readonly TimeSpan RetryBudget = TimeSpan.FromMinutes(5);
 
     public static async Task LoadAsync(
-        Func<Task<CamusConnection>> open, TpccGenerator generator, ulong seed, int connections, Action<string> log,
+        Func<Task<DbConnection>> open, TpccGenerator generator, ulong seed, int connections, Action<string> log,
         CancellationToken ct)
     {
         connections = Math.Clamp(connections, 1, 64);
         TpccScale scale = generator.Scale;
         string seedText = seed.ToString(CultureInfo.InvariantCulture);
 
-        await using CamusConnection setup = await open().ConfigureAwait(false);
+        await using DbConnection setup = await open().ConfigureAwait(false);
 
         foreach ((string sql, string what) in TpccSchema.Ddl)
             await Dataset.EnsureDdlAsync(setup, sql, what, ct).ConfigureAwait(false);
@@ -95,7 +97,7 @@ public static class TpccLoader
         }
 
         long orderLines;
-        CamusConnection[] pool = new CamusConnection[connections];
+        DbConnection[] pool = new DbConnection[connections];
         try
         {
             for (int i = 0; i < pool.Length; i++)
@@ -112,7 +114,7 @@ public static class TpccLoader
         }
         finally
         {
-            foreach (CamusConnection c in pool)
+            foreach (DbConnection c in pool)
             {
                 if (c is not null)
                     await c.DisposeAsync().ConfigureAwait(false);
@@ -155,30 +157,30 @@ public static class TpccLoader
         {
             try
             {
-                // ANALYZE is served by the query path, not the non-query one.
-                using CamusCommand analyze = setup.CreateCamusCommand($"ANALYZE TABLE {table}");
-                using CamusDataReader analyzed = await analyze.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                // ANALYZE is served by CamusDB's query path, not the non-query one.
+                using DbCommand analyze = setup.WriteCommand(setup.AnalyzeStatement(table));
+                using DbDataReader analyzed = await analyze.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 while (await analyzed.ReadAsync(ct).ConfigureAwait(false))
                 {
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                log($"ANALYZE TABLE {table} failed ({ex.GetType().Name}: {ex.Message}); the automatic statistics will have to do.");
+                log($"{setup.AnalyzeStatement(table)} failed ({ex.GetType().Name}: {ex.Message}); the automatic statistics will have to do.");
             }
         }
     }
 
     /// <summary>The load marker, or null when the database holds no finished load.</summary>
-    public static async Task<TpccMeta?> ReadMetaAsync(CamusConnection conn, CancellationToken ct)
+    public static async Task<TpccMeta?> ReadMetaAsync(DbConnection conn, CancellationToken ct)
     {
         Stopwatch waited = Stopwatch.StartNew();
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                using CamusCommand cmd = conn.CreateCamusCommand($"SELECT seed, warehouses, scale FROM {TpccSchema.MetaTable} WHERE id = 1");
-                using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                using DbCommand cmd = conn.WriteCommand($"SELECT seed, warehouses, scale FROM {TpccSchema.MetaTable} WHERE id = 1");
+                using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 if (!await reader.ReadAsync(ct).ConfigureAwait(false))
                     return null;
                 return new TpccMeta(reader.GetString(0), (int)reader.GetInt64(1), reader.GetString(2));
@@ -199,7 +201,7 @@ public static class TpccLoader
     private delegate long ChunkBuilder(long from, long to, List<string> into);
 
     private static async Task<long> RunPhaseAsync(
-        CamusConnection[] pool, string what, long keys, int perChunk, Action<string> log, ChunkBuilder build, CancellationToken ct)
+        DbConnection[] pool, string what, long keys, int perChunk, Action<string> log, ChunkBuilder build, CancellationToken ct)
     {
         long chunks = (keys + perChunk - 1) / perChunk;
         long next = -1;
@@ -211,7 +213,7 @@ public static class TpccLoader
         Task[] workers = new Task[pool.Length];
         for (int w = 0; w < workers.Length; w++)
         {
-            CamusConnection conn = pool[w];
+            DbConnection conn = pool[w];
             workers[w] = Task.Run(async () =>
             {
                 try
@@ -398,14 +400,14 @@ public static class TpccLoader
     /// Runs one INSERT, retrying a transient failure. A duplicate key means an earlier attempt of this
     /// same statement committed, so it counts as done.
     /// </summary>
-    private static async Task ExecuteAsync(CamusConnection conn, string sql, CancellationToken ct)
+    private static async Task ExecuteAsync(DbConnection conn, string sql, CancellationToken ct)
     {
         Stopwatch waited = Stopwatch.StartNew();
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                using CamusCommand cmd = conn.CreateCamusCommand(sql);
+                using DbCommand cmd = conn.WriteCommand(sql);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                 return;
             }

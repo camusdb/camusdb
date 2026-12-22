@@ -6,12 +6,14 @@
  */
 
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Serialization;
 using CamusDB.Client;
+using CamusDB.Workload.Client;
 using CamusDB.Workload.Util;
 using CamusDB.Workload.Workload;
 
@@ -315,10 +317,10 @@ public sealed class RowAttribution
     /// falls back to the aggregate baselines and marks the row check unavailable.</para>
     /// </summary>
     public Task<RowScanTotals> CaptureBaselineAsync(
-        CamusConnection conn, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, CancellationToken ct, TimeSpan? retryBudget = null)
         => CaptureBaselineAsync(RowsFrom(conn), ct, retryBudget);
 
-    /// <inheritdoc cref="CaptureBaselineAsync(CamusConnection, CancellationToken, TimeSpan?)"/>
+    /// <inheritdoc cref="CaptureBaselineAsync(DbConnection, CancellationToken, TimeSpan?)"/>
     public async Task<RowScanTotals> CaptureBaselineAsync(
         TableRowSource source, CancellationToken ct, TimeSpan? retryBudget = null)
     {
@@ -380,10 +382,10 @@ public sealed class RowAttribution
     /// predicts for it. Throws if the scan cannot complete; the caller reports "could not verify".
     /// </summary>
     public Task<RowAttributionResult> VerifyAsync(
-        CamusConnection conn, CancellationToken ct, TimeSpan? retryBudget = null)
+        DbConnection conn, CancellationToken ct, TimeSpan? retryBudget = null)
         => VerifyAsync(RowsFrom(conn), ct, retryBudget);
 
-    /// <inheritdoc cref="VerifyAsync(CamusConnection, CancellationToken, TimeSpan?)"/>
+    /// <inheritdoc cref="VerifyAsync(DbConnection, CancellationToken, TimeSpan?)"/>
     public async Task<RowAttributionResult> VerifyAsync(
         TableRowSource source, CancellationToken ct, TimeSpan? retryBudget = null)
     {
@@ -601,13 +603,13 @@ public sealed class RowAttribution
     /// verification after the last one finishes), so an autocommit read sees a settled table and needs
     /// no snapshot transaction of its own.
     /// </summary>
-    public static TableRowSource RowsFrom(CamusConnection conn) => (table, ct) => StreamTableAsync(conn, table, ct);
+    public static TableRowSource RowsFrom(DbConnection conn) => (table, ct) => StreamTableAsync(conn, table, ct);
 
     private static async IAsyncEnumerable<ScannedRow> StreamTableAsync(
-        CamusConnection conn, string table, [EnumeratorCancellation] CancellationToken ct)
+        DbConnection conn, string table, [EnumeratorCancellation] CancellationToken ct)
     {
-        using CamusCommand cmd = conn.CreateCamusCommand($"SELECT id, balance, version FROM {table}");
-        using CamusDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        using DbCommand cmd = conn.WriteCommand($"SELECT id, balance, version FROM {table}");
+        using DbDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
             yield return new ScannedRow(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2));
     }

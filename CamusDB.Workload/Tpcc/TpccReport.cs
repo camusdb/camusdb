@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using CamusDB.Client;
 using CamusDB.Workload.Metrics;
 
@@ -74,7 +75,7 @@ public sealed record TpccCheck(TpccConsistency Consistency, IReadOnlyDictionary<
     /// baselines of an earlier check it also evaluates the ledger bands.
     /// </summary>
     public static async Task<TpccCheck> RunAsync(
-        CamusConnection conn, TpccScale scale, IReadOnlyDictionary<long, TpccBaseline>? before, TpccLedger? ledger,
+        DbConnection conn, TpccScale scale, IReadOnlyDictionary<long, TpccBaseline>? before, TpccLedger? ledger,
         TimeSpan retryBudget, CancellationToken ct)
     {
         TpccConsistency consistency = new(scale);

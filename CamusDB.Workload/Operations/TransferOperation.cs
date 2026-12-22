@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using CamusDB.Client;
 using CamusDB.Workload.Client;
@@ -54,6 +55,7 @@ public sealed class TransferOperation : IWriteOperation
     private readonly long _rows;
     private readonly bool _crossTable;
     private readonly bool _pipeline;
+    private readonly bool _beginWithFirstStatement;
     private readonly int _maxRetries;
     private readonly Metrics.TransferLedger? _ledger;
     private long _committedRows;
@@ -69,7 +71,8 @@ public sealed class TransferOperation : IWriteOperation
         int maxRetries = 10,
         Metrics.TransferLedger? ledger = null,
         bool crossTable = false,
-        bool pipeline = false)
+        bool pipeline = false,
+        bool beginWithFirstStatement = false)
     {
         _connections = connections;
         _dataset = dataset;
@@ -80,18 +83,23 @@ public sealed class TransferOperation : IWriteOperation
         _maxRetries = Math.Max(1, maxRetries);
         _ledger = ledger;
         _pipeline = pipeline;
+        _beginWithFirstStatement = beginWithFirstStatement;
         _options = new CamusTransactionOptions
         {
             IsolationLevel = isolationLevel,
             Mode = CamusTransactionMode.ReadWrite,
             Locking = locking,
-            // The pipelined transfer puts BEGIN inside its first frame instead of spending a round trip on it.
-            DeferBegin = pipeline,
+            // The pipelined transfer puts BEGIN inside its first frame instead of spending a round trip on
+            // it, and so does the sequential one when BEGIN rides its first statement (see DeferredBegin).
+            DeferBegin = pipeline || beginWithFirstStatement,
         };
     }
 
-    /// <summary>Round trips the sequential transfer costs: BEGIN, two reads, two updates, COMMIT.</summary>
-    private const int SequentialExchanges = 6;
+    /// <summary>
+    /// Round trips the sequential transfer costs after its <c>BEGIN</c>: two reads, two updates,
+    /// COMMIT. <see cref="DeferredBegin.BeginExchanges"/> adds the <c>BEGIN</c> where it costs one.
+    /// </summary>
+    private const int SequentialExchangesAfterBegin = 5;
 
     public long CommittedRows => System.Threading.Interlocked.Read(ref _committedRows);
 
@@ -150,18 +158,22 @@ public sealed class TransferOperation : IWriteOperation
     private async Task<(bool Done, OperationResult Result)> TryOnceSequentialAsync(
         long lowIndex, long highIndex, long lowDelta, long highDelta, int attempt, CancellationToken ct)
     {
-        CamusConnection conn = _connections.NextWrite();
         Timing t = new() { Ts = Stopwatch.GetTimestamp() };
         double beginMs, commitMs = 0;
 
-        CamusTransaction tx;
+        // The lease covers one attempt: a retry takes a fresh connection, as it takes a fresh
+        // connection by rotation on CamusDB.
+        DbLease lease = default;
+        DbTransaction tx;
         try
         {
-            tx = await conn.BeginTransactionAsync(_options, ct).ConfigureAwait(false);
+            lease = await _connections.LeaseWriteAsync(ct).ConfigureAwait(false);
+            tx = await lease.Connection.BeginAsync(_options, ct).ConfigureAwait(false);
             beginMs = t.Tick();
         }
         catch (Exception ex)
         {
+            await lease.DisposeAsync().ConfigureAwait(false);
             (OperationStatus status, string code) = ErrorClassifier.Classify(ex);
             // A begin failure never touched a row; retry if it was a conflict, else surface it.
             return status == OperationStatus.Conflict
@@ -169,24 +181,30 @@ public sealed class TransferOperation : IWriteOperation
                 : (true, OperationResult.Failure(OperationKind.Write, status, code, ErrorClassifier.MessageOf(ex)));
         }
 
-        bool commitSubmitted = false;
-        try
+        await using (lease)
         {
-            await ApplyLegAsync(conn, tx, lowIndex, lowDelta, t, ct).ConfigureAwait(false);
-            await ApplyLegAsync(conn, tx, highIndex, highDelta, t, ct).ConfigureAwait(false);
+            DbConnection conn = lease.Connection;
+            DeferredBegin run = DeferredBegin.For(conn, tx, _beginWithFirstStatement);
+            bool commitSubmitted = false;
+            try
+            {
+                await ApplyLegAsync(conn, tx, run, lowIndex, lowDelta, t, ct).ConfigureAwait(false);
+                await ApplyLegAsync(conn, tx, run, highIndex, highDelta, t, ct).ConfigureAwait(false);
 
-            commitSubmitted = true;
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-            commitMs = t.Tick();
+                commitSubmitted = true;
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                commitMs = t.Tick();
 
-            System.Threading.Interlocked.Add(ref _committedRows, RowsPerTransfer);
-            _ledger?.Record(lowIndex, highIndex, lowDelta, attempt, Metrics.TransferOutcome.Committed, null);
-            return (true, new OperationResult(
-                OperationKind.Write, OperationStatus.Ok, null, beginMs, t.ReadMs, t.UpdateMs, commitMs, Exchanges: SequentialExchanges));
-        }
-        catch (Exception ex)
-        {
-            return await FailedAttemptAsync(tx, ex, commitSubmitted, lowIndex, highIndex, lowDelta, attempt, ct).ConfigureAwait(false);
+                System.Threading.Interlocked.Add(ref _committedRows, RowsPerTransfer);
+                _ledger?.Record(lowIndex, highIndex, lowDelta, attempt, Metrics.TransferOutcome.Committed, null);
+                return (true, new OperationResult(
+                    OperationKind.Write, OperationStatus.Ok, null, beginMs, t.ReadMs, t.UpdateMs, commitMs,
+                    Exchanges: run.BeginExchanges + SequentialExchangesAfterBegin));
+            }
+            catch (Exception ex)
+            {
+                return await FailedAttemptAsync(tx, ex, commitSubmitted, lowIndex, highIndex, lowDelta, attempt, ct).ConfigureAwait(false);
+            }
         }
     }
 
@@ -261,7 +279,7 @@ public sealed class TransferOperation : IWriteOperation
     /// caller, anything else is surfaced. Shared by both wire shapes, whose failure semantics are the same.
     /// </summary>
     private async Task<(bool Done, OperationResult Result)> FailedAttemptAsync(
-        CamusTransaction tx, Exception ex, bool commitSubmitted,
+        DbTransaction tx, Exception ex, bool commitSubmitted,
         long lowIndex, long highIndex, long lowDelta, int attempt, CancellationToken ct)
     {
         (OperationStatus status, string code) = ErrorClassifier.Classify(ex, commitSubmitted);
@@ -317,31 +335,31 @@ public sealed class TransferOperation : IWriteOperation
     }
 
     private async Task ApplyLegAsync(
-        CamusConnection conn, CamusTransaction tx, long rowIndex, long delta, Timing t, CancellationToken ct)
+        DbConnection conn, DbTransaction tx, DeferredBegin run, long rowIndex, long delta, Timing t, CancellationToken ct)
     {
         (string id, _, _, _) = _dataset.RowFor(rowIndex);
         string table = _dataset.TableOf(rowIndex);
 
         long balance;
-        using (CamusCommand read = conn.CreateSelectCommand(
+        using (DbCommand read = conn.ReadCommand(
             $"SELECT balance, version FROM {table} WHERE id = @id"))
         {
             read.Transaction = tx;
-            read.Parameters.Add("@id", ColumnType.Id, id);
-            using CamusDataReader reader = await read.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            read.Bind("@id", ColumnType.Id, id);
+            using DbDataReader reader = await run.ReaderAsync(read, ct).ConfigureAwait(false);
             if (!await reader.ReadAsync(ct).ConfigureAwait(false))
                 throw new InvalidOperationException("transfer target row missing: " + id);
             balance = reader.GetInt64(0);
         }
         t.ReadMs += t.Tick();
 
-        using (CamusCommand update = conn.CreateCamusCommand(
+        using (DbCommand update = conn.WriteCommand(
             $"UPDATE {table} SET balance = @b, version = version + 1 WHERE id = @id"))
         {
             update.Transaction = tx;
-            update.Parameters.Add("@b", ColumnType.Integer64, balance + delta);
-            update.Parameters.Add("@id", ColumnType.Id, id);
-            int modified = await update.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            update.Bind("@b", ColumnType.Integer64, balance + delta);
+            update.Bind("@id", ColumnType.Id, id);
+            int modified = await run.NonQueryAsync(update, ct).ConfigureAwait(false);
 
             // Tripwire for the run-K atomicity bug class: the SELECT above just proved the row exists,
             // so an UPDATE matching 0 rows means the engine lost the row mid-transaction (an exhausted

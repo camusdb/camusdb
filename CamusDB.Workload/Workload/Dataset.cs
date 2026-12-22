@@ -5,11 +5,14 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using CamusDB.Client;
+using CamusDB.Workload.Client;
 using CamusDB.Workload.Operations;
+using Npgsql;
 using CamusDB.Workload.Util;
 
 namespace CamusDB.Workload.Workload;
@@ -152,7 +155,12 @@ public sealed class Dataset
         return names;
     }
 
-    private static string CreateTableSqlFor(string table) =>
+    /// <summary>
+    /// The DDL of one accounts table, in CamusDB's dialect. The postgres backend runs it through
+    /// <see cref="DbSql.ToPostgresDdl"/>; <see cref="Fingerprint"/> hashes this text on both backends, so a
+    /// dataset has one fingerprint whichever database holds it.
+    /// </summary>
+    public static string CreateTableSqlFor(string table) =>
         $"CREATE TABLE {table} (" +
         "id OID PRIMARY KEY, " +
         "owner INT64 NOT NULL, " +
@@ -174,16 +182,19 @@ public sealed class Dataset
     /// <summary>
     /// Creates the database (if missing), every table, and its index. Safe to call repeatedly — an
     /// already-existing table is treated as success so <c>init</c> and <c>--init-if-missing</c> are
-    /// idempotent.
+    /// idempotent. On the postgres backend the database already exists by the time a connection to it
+    /// is open (<see cref="ConnectionSet.EnsureDatabaseAsync"/>), and the tables are created with the
+    /// column types <see cref="DbSql.ToPostgresDdl"/> rewrites.
     ///
     /// <para>The database statement has the same retry as the table statements. It is the first
     /// request a new cluster gets, and it had no retry: the weekly volume run of 2026-11-22 lost a
     /// cell when the runner disk did not answer for 15 seconds and the request hit its deadline.</para>
     /// </summary>
-    public async Task EnsureSchemaAsync(CamusConnection conn, CancellationToken ct)
+    public async Task EnsureSchemaAsync(DbConnection conn, CancellationToken ct)
     {
-        await EnsureSetupAsync(
-            () => conn.CreateDatabaseAsync(ifNotExists: true, cancellationToken: ct), "the database", ct).ConfigureAwait(false);
+        if (conn is CamusConnection camus)
+            await EnsureSetupAsync(
+                () => camus.CreateDatabaseAsync(ifNotExists: true, cancellationToken: ct), "the database", ct).ConfigureAwait(false);
         foreach (string table in _tableNames)
         {
             await EnsureDdlAsync(conn, CreateTableSqlFor(table), $"table {table}", ct).ConfigureAwait(false);
@@ -198,7 +209,7 @@ public sealed class Dataset
     /// after setup — exactly when a burst of unanswered inter-node requests is most likely. Without
     /// the retry a burst here fails the whole run before the measured window opens, and reports it as
     /// a bare cancellation with no indication of which step gave up.</para></summary>
-    public async Task<bool> IsSeededAsync(CamusConnection conn, CancellationToken ct)
+    public async Task<bool> IsSeededAsync(DbConnection conn, CancellationToken ct)
     {
         long existing = 0;
         foreach (string table in _tableNames)
@@ -207,7 +218,7 @@ public sealed class Dataset
             {
                 existing += await CountRowsAsync(conn, table, ct).ConfigureAwait(false);
             }
-            catch (CamusException e) when (IsMissingTable(e))
+            catch (DbException e) when (IsMissingTable(e))
             {
                 // Table not found on the node this round-robined to. Either it was never created, or a
                 // just-issued CREATE TABLE has not propagated to this node yet. Both mean "not fully
@@ -225,20 +236,20 @@ public sealed class Dataset
     /// A missing table is left to the caller: that means something different (propagation lag) and
     /// has its own handling.
     /// </summary>
-    private static async Task<long> CountRowsAsync(CamusConnection conn, string table, CancellationToken ct)
+    private static async Task<long> CountRowsAsync(DbConnection conn, string table, CancellationToken ct)
     {
         long startedAt = Stopwatch.GetTimestamp();
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                using CamusCommand count = conn.CreateCamusCommand($"SELECT COUNT(*) FROM {table}");
-                using CamusDataReader reader = await count.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                using DbCommand count = conn.WriteCommand($"SELECT COUNT(*) FROM {table}");
+                using DbDataReader reader = await count.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 if (!await reader.ReadAsync(ct).ConfigureAwait(false))
                     return 0;
                 return reader.GetInt64(0);
             }
-            catch (Exception ex) when (ex is not CamusException camus || !IsMissingTable(camus))
+            catch (Exception ex) when (!IsMissingTable(ex))
             {
                 bool retryable = ErrorClassifier.Classify(ex).Status is OperationStatus.Transient or OperationStatus.Conflict;
                 if (!retryable || Stopwatch.GetElapsedTime(startedAt) >= SeedTransientBudget || ct.IsCancellationRequested)
@@ -250,23 +261,15 @@ public sealed class Dataset
     }
 
     /// <summary>
-    /// True when an exception is CamusDB's "table doesn't exist" (CADB0011), reported during setup as
-    /// pure catalog-propagation lag. The gRPC client does not always carry the server error code across
-    /// the wire — <see cref="CamusException.Code"/> can arrive empty — so the message is the reliable
-    /// signal, with the code checked first when it is present.
+    /// True when an exception says the table does not exist (CamusDB's CADB0011, PostgreSQL's 42P01).
+    /// On CamusDB it is reported during setup as pure catalog-propagation lag, and the gRPC client does
+    /// not always carry the server error code across the wire, so the message is checked too; see
+    /// <see cref="ErrorClassifier.IsMissingTable"/>.
     /// </summary>
-    internal static bool IsMissingTable(Exception ex)
-    {
-        if (ex is not CamusException camus)
-            return false;
-        if (camus.Code == "CADB0011")
-            return true;
-        return camus.Message.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase)
-            && camus.Message.Contains("Table", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsMissingTable(Exception ex) => ErrorClassifier.IsMissingTable(ex);
 
     /// <summary>Seeds all rows in batched transactions. Idempotent when already seeded.</summary>
-    public async Task SeedAsync(CamusConnection conn, int batchSize, CancellationToken ct)
+    public async Task SeedAsync(DbConnection conn, int batchSize, CancellationToken ct)
     {
         if (await IsSeededAsync(conn, ct).ConfigureAwait(false))
             return;
@@ -299,22 +302,22 @@ public sealed class Dataset
                 // of unanswered inter-node requests it is usually the first call to time out — so
                 // leaving it outside meant a failed BEGIN bypassed every retry below and killed the
                 // whole seed, no matter how patient those retries were.
-                CamusTransaction? tx = null;
+                DbTransaction? tx = null;
                 try
                 {
-                    tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+                    tx = await conn.BeginAsync(null, ct).ConfigureAwait(false);
 
                     for (long i = start; i < end; i++)
                     {
                         (string id, long owner, long balance, string payload) = RowFor(i);
-                        using CamusCommand insert = conn.CreateCamusCommand(
+                        using DbCommand insert = conn.WriteCommand(
                             $"INSERT INTO {TableOf(i)} (id, owner, balance, version, payload) " +
                             "VALUES (@id, @owner, @balance, 0, @payload)");
                         insert.Transaction = tx;
-                        insert.Parameters.Add("@id", ColumnType.Id, id);
-                        insert.Parameters.Add("@owner", ColumnType.Integer64, owner);
-                        insert.Parameters.Add("@balance", ColumnType.Integer64, balance);
-                        insert.Parameters.Add("@payload", ColumnType.String, payload);
+                        insert.Bind("@id", ColumnType.Id, id);
+                        insert.Bind("@owner", ColumnType.Integer64, owner);
+                        insert.Bind("@balance", ColumnType.Integer64, balance);
+                        insert.Bind("@payload", ColumnType.String, payload);
                         await insert.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
                     }
                     await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -389,13 +392,17 @@ public sealed class Dataset
     }
 
     /// <summary>
-    /// True when an exception is CamusDB's duplicate-unique-key error (CADB0300) for one of this
-    /// dataset's tables. Mirrors <see cref="IsMissingTable"/>: the gRPC client does not always carry the
-    /// server error code across the wire, so the message is checked when the code is absent. Every table
-    /// name starts with <see cref="TableName"/>, so the prefix identifies all of them.
+    /// True when an exception is a duplicate-unique-key error (CamusDB's CADB0300, PostgreSQL's 23505)
+    /// for one of this dataset's tables. Mirrors <see cref="IsMissingTable"/>: the gRPC client does not
+    /// always carry the server error code across the wire, so the message is checked when the code is
+    /// absent. Every table name starts with <see cref="TableName"/>, so the prefix identifies all of
+    /// them. A PostgreSQL error that names no table is taken as a seed row, since only the seeder
+    /// inserts while it runs.
     /// </summary>
     private static bool IsDuplicateSeedRow(Exception ex)
     {
+        if (ex is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } pg)
+            return pg.TableName is null || pg.TableName.StartsWith(TableName, StringComparison.OrdinalIgnoreCase);
         if (ex is not CamusException camus)
             return false;
         if (camus.Code == "CADB0300")
@@ -452,13 +459,8 @@ public sealed class Dataset
     /// holding <c>CREATE TABLE elle_append</c>, and a code-respecting check gave up on the first
     /// attempt.</para>
     /// </summary>
-    internal static Task EnsureDdlAsync(CamusConnection conn, string sql, string what, CancellationToken ct)
-        => EnsureSetupAsync(
-            async () =>
-            {
-                using CamusCommand cmd = conn.CreateCamusCommand(sql);
-                await cmd.ExecuteDDLAsync(ct).ConfigureAwait(false);
-            }, what, ct);
+    internal static Task EnsureDdlAsync(DbConnection conn, string sql, string what, CancellationToken ct)
+        => EnsureSetupAsync(() => conn.ExecuteDdlAsync(sql, ct), what, ct);
 
     /// <summary>
     /// Runs one idempotent setup statement with the retry rule that <see cref="EnsureDdlAsync"/>
@@ -478,7 +480,7 @@ public sealed class Dataset
             catch (Exception ex)
             {
                 // Idempotent setup: the object is already there, from a prior init or a concurrent one.
-                if (IsAlreadyExists(ex))
+                if (ErrorClassifier.IsAlreadyExists(ex))
                     return;
 
                 attempt++;
@@ -495,20 +497,6 @@ public sealed class Dataset
                 await Task.Delay(Math.Min(250 * attempt, 2000), ct).ConfigureAwait(false);
             }
         }
-    }
-
-    /// <summary>
-    /// True when a DDL failed because the object already exists. A table reports CADB0013 and a
-    /// database CADB0012; a duplicate index arrives as CADB0400 with an "already exists" message, so
-    /// the message is checked too — as elsewhere, the gRPC client does not always carry the code.
-    /// </summary>
-    private static bool IsAlreadyExists(Exception ex)
-    {
-        if (ex is not CamusException camus)
-            return false;
-        if (camus.Code is "CADB0012" or "CADB0013")
-            return true;
-        return camus.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System.Data.Common;
 using System.Diagnostics;
 using CamusDB.Client;
 using CamusDB.Workload.Client;
@@ -28,6 +29,10 @@ namespace CamusDB.Workload.Operations;
 /// <c>[BEGIN, every read]</c> then <c>[every update, COMMIT]</c> — whatever the row count, instead of
 /// <c>2 + 2 × rows</c> round trips. The read stage then times the first exchange and the commit stage
 /// the second; begin and update read as zero.</para>
+///
+/// <para>On the postgres backend the transaction runs on a pooled connection leased for the whole
+/// operation, and the begin stage times that lease, since the driver sends <c>BEGIN</c> with the first
+/// read. Pipelined frames are CamusDB's protocol; the CLI refuses <c>--pipeline</c> on that backend.</para>
 /// </summary>
 public sealed class WriteOperation : IWriteOperation
 {
@@ -36,6 +41,7 @@ public sealed class WriteOperation : IWriteOperation
     private readonly Dataset _dataset;
     private readonly int _writesPerTransaction;
     private readonly bool _pipeline;
+    private readonly bool _beginWithFirstStatement;
     private long _committedRows;
     private long _indeterminateTxns;
 
@@ -43,18 +49,20 @@ public sealed class WriteOperation : IWriteOperation
         ConnectionSet connections, Dataset dataset, int writesPerTransaction,
         CamusLocking locking = CamusLocking.Optimistic,
         CamusIsolationLevel isolationLevel = CamusIsolationLevel.ReadCommitted,
-        bool pipeline = false)
+        bool pipeline = false,
+        bool beginWithFirstStatement = false)
     {
         _connections = connections;
         _dataset = dataset;
         _writesPerTransaction = Math.Max(1, writesPerTransaction);
         _pipeline = pipeline;
+        _beginWithFirstStatement = beginWithFirstStatement;
         _options = new CamusTransactionOptions
         {
             IsolationLevel = isolationLevel,
             Mode = CamusTransactionMode.ReadWrite,
             Locking = locking,
-            DeferBegin = pipeline,
+            DeferBegin = pipeline || beginWithFirstStatement,
         };
     }
 
@@ -100,73 +108,81 @@ public sealed class WriteOperation : IWriteOperation
             rowIndexes[k] = shard.RowIndexAt(ordinal);
         }
 
-        CamusConnection conn = _connections.NextWrite();
-
         if (_pipeline)
-            return await ExecutePipelinedAsync(conn, rowIndexes, ct).ConfigureAwait(false);
+            return await ExecutePipelinedAsync(_connections.NextWrite(), rowIndexes, ct).ConfigureAwait(false);
 
         double beginMs = 0, readMs = 0, updateMs = 0, commitMs = 0;
         long ts = Stopwatch.GetTimestamp();
 
-        CamusTransaction tx;
+        DbLease lease = default;
+        DbTransaction tx;
         try
         {
-            tx = await conn.BeginTransactionAsync(_options, ct).ConfigureAwait(false);
+            lease = await _connections.LeaseWriteAsync(ct).ConfigureAwait(false);
+            tx = await lease.Connection.BeginAsync(_options, ct).ConfigureAwait(false);
             beginMs = Elapsed(ref ts);
         }
         catch (Exception ex)
         {
+            await lease.DisposeAsync().ConfigureAwait(false);
             (OperationStatus status, string code) = ErrorClassifier.Classify(ex);
             return OperationResult.Failure(OperationKind.Write, status, code, ErrorClassifier.MessageOf(ex));
         }
 
-        // False until control reaches the commit call itself. A SELECT/UPDATE failure — even one thrown
-        // after the row work — is a definite abort because no commit was ever requested; only an
-        // exception from the commit round trip leaves the durable outcome unknown.
-        bool commitSubmitted = false;
-        try
+        await using (lease)
         {
-            foreach (long rowIndex in rowIndexes)
+            DbConnection conn = lease.Connection;
+            DeferredBegin run = DeferredBegin.For(conn, tx, _beginWithFirstStatement);
+
+            // False until control reaches the commit call itself. A SELECT/UPDATE failure — even one thrown
+            // after the row work — is a definite abort because no commit was ever requested; only an
+            // exception from the commit round trip leaves the durable outcome unknown.
+            bool commitSubmitted = false;
+            try
             {
-                (string id, _, _, _) = _dataset.RowFor(rowIndex);
-
-                string table = _dataset.TableOf(rowIndex);
-
-                long balance;
-                using (CamusCommand read = conn.CreateSelectCommand(
-                    $"SELECT balance, version FROM {table} WHERE id = @id"))
+                foreach (long rowIndex in rowIndexes)
                 {
-                    read.Transaction = tx;
-                    read.Parameters.Add("@id", ColumnType.Id, id);
-                    using CamusDataReader reader = await read.ExecuteReaderAsync(ct).ConfigureAwait(false);
-                    if (!await reader.ReadAsync(ct).ConfigureAwait(false))
-                        throw new InvalidOperationException("write target row missing: " + id);
-                    balance = reader.GetInt64(0);
-                }
-                readMs += Elapsed(ref ts);
+                    (string id, _, _, _) = _dataset.RowFor(rowIndex);
 
-                long newBalance = balance + BoundedDelta(rowIndex);
-                using (CamusCommand update = conn.CreateCamusCommand(
-                    $"UPDATE {table} SET balance = @b, version = version + 1 WHERE id = @id"))
-                {
-                    update.Transaction = tx;
-                    update.Parameters.Add("@b", ColumnType.Integer64, newBalance);
-                    update.Parameters.Add("@id", ColumnType.Id, id);
-                    await update.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    string table = _dataset.TableOf(rowIndex);
+
+                    long balance;
+                    using (DbCommand read = conn.ReadCommand(
+                        $"SELECT balance, version FROM {table} WHERE id = @id"))
+                    {
+                        read.Transaction = tx;
+                        read.Bind("@id", ColumnType.Id, id);
+                        using DbDataReader reader = await run.ReaderAsync(read, ct).ConfigureAwait(false);
+                        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+                            throw new InvalidOperationException("write target row missing: " + id);
+                        balance = reader.GetInt64(0);
+                    }
+                    readMs += Elapsed(ref ts);
+
+                    long newBalance = balance + BoundedDelta(rowIndex);
+                    using (DbCommand update = conn.WriteCommand(
+                        $"UPDATE {table} SET balance = @b, version = version + 1 WHERE id = @id"))
+                    {
+                        update.Transaction = tx;
+                        update.Bind("@b", ColumnType.Integer64, newBalance);
+                        update.Bind("@id", ColumnType.Id, id);
+                        await run.NonQueryAsync(update, ct).ConfigureAwait(false);
+                    }
+                    updateMs += Elapsed(ref ts);
                 }
-                updateMs += Elapsed(ref ts);
+
+                commitSubmitted = true;
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                commitMs = Elapsed(ref ts);
+                System.Threading.Interlocked.Add(ref _committedRows, count);
+                return new OperationResult(
+                    OperationKind.Write, OperationStatus.Ok, null, beginMs, readMs, updateMs, commitMs,
+                    Exchanges: run.BeginExchanges + 1 + 2 * count);
             }
-
-            commitSubmitted = true;
-            await tx.CommitAsync(ct).ConfigureAwait(false);
-            commitMs = Elapsed(ref ts);
-            System.Threading.Interlocked.Add(ref _committedRows, count);
-            return new OperationResult(
-                OperationKind.Write, OperationStatus.Ok, null, beginMs, readMs, updateMs, commitMs, Exchanges: 2 + 2 * count);
-        }
-        catch (Exception ex)
-        {
-            return await FailedAsync(tx, ex, commitSubmitted, ct).ConfigureAwait(false);
+            catch (Exception ex)
+            {
+                return await FailedAsync(tx, ex, commitSubmitted, ct).ConfigureAwait(false);
+            }
         }
     }
 
@@ -227,7 +243,7 @@ public sealed class WriteOperation : IWriteOperation
     }
 
     /// <summary>Classifies a failed transaction and rolls it back when the outcome is definite; shared by both wire shapes.</summary>
-    private async Task<OperationResult> FailedAsync(CamusTransaction tx, Exception ex, bool commitSubmitted, CancellationToken ct)
+    private async Task<OperationResult> FailedAsync(DbTransaction tx, Exception ex, bool commitSubmitted, CancellationToken ct)
     {
         (OperationStatus status, string code) = ErrorClassifier.Classify(ex, commitSubmitted);
         if (status == OperationStatus.Indeterminate)
