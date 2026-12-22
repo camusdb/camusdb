@@ -1,0 +1,24 @@
+# Benchmark settings for the 3-node cluster of local.yml, matching docker/cockroach.yml:
+#
+#   docker compose -f docker/local.yml -f docker/local.bench.yml up -d --build
+#
+# - Every node gets the same CPU and memory limit as a CockroachDB node: NODE_CPUS (default 1) and
+#   NODE_MEMORY (default 4g). Set the same values for both clusters.
+# - The client-facing gRPC port serves plaintext, as CockroachDB's SQL port does with --insecure
+#   (config.cluster.bench.yml). Connect with http://localhost:6095,6096,6097.
+#
+# See docs/benchmarking-against-cockroachdb.md.
+
+x-bench-node: &bench-node
+  cpus: ${NODE_CPUS:-1}
+  mem_limit: ${NODE_MEMORY:-4g}
+  volumes:
+    - ./config.cluster.bench.yml:/app/Config/config.yml:ro
+
+services:
+  camus1:
+    <<: *bench-node
+  camus2:
+    <<: *bench-node
+  camus3:
+    <<: *bench-node

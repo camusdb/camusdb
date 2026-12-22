@@ -1,0 +1,6 @@
+# config.cluster.yml with the client-facing gRPC port in plaintext (h2c), for benchmarks against a
+# database whose clients also connect without TLS: docker/cockroach.yml runs --insecure.
+# local.bench.yml mounts this file over the image's config.yml. Raft traffic between the nodes keeps
+# its TLS, because the image passes --raft-certificate.
+data_dir: /data/
+grpc_tls_enabled: false

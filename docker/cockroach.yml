@@ -1,0 +1,91 @@
+# A 3-node CockroachDB cluster to run CamusDB.Workload against with `--backend postgres`, for a
+# like-for-like comparison with the 3-node CamusDB cluster of local.yml.
+#
+#   docker compose -f docker/cockroach.yml up -d
+#   dotnet run --project CamusDB.Workload -- init --backend postgres \
+#       --endpoint localhost:26257,localhost:26258,localhost:26259 --database wl
+#
+# Every node gets the same CPU and memory limit as a CamusDB node started with local.bench.yml:
+# NODE_CPUS (default 1) and NODE_MEMORY (default 4g). Change both clusters together, or the
+# comparison measures the limits. See docs/benchmarking-against-cockroachdb.md.
+#
+# Durability matches CamusDB's default: CockroachDB syncs its write-ahead log on every commit, and
+# keeps three replicas of every range on three nodes.
+#
+# The cluster runs without a license key. CockroachDB throttles an unlicensed multi-node cluster
+# 7 days after it is initialized, so recreate it (down -v) for a benchmark that runs later.
+
+name: camusdb-cockroach
+
+x-crdb-node: &crdb-node
+  image: cockroachdb/cockroach:${COCKROACH_VERSION:-v26.4.3}
+  cpus: ${NODE_CPUS:-1}
+  mem_limit: ${NODE_MEMORY:-4g}
+  networks:
+    - crdb_net
+
+services:
+  crdb1:
+    <<: *crdb-node
+    container_name: crdb1
+    hostname: crdb1
+    # --cache and --max-sql-memory are shares of the container's memory limit, which CockroachDB reads.
+    command: start --insecure --join=crdb1,crdb2,crdb3 --advertise-addr=crdb1 --cache=.25 --max-sql-memory=.25
+    ports:
+      - "26257:26257"
+      - "8091:8080"
+    volumes:
+      - crdb1-data:/cockroach/cockroach-data
+
+  crdb2:
+    <<: *crdb-node
+    container_name: crdb2
+    hostname: crdb2
+    command: start --insecure --join=crdb1,crdb2,crdb3 --advertise-addr=crdb2 --cache=.25 --max-sql-memory=.25
+    ports:
+      - "26258:26257"
+      - "8092:8080"
+    volumes:
+      - crdb2-data:/cockroach/cockroach-data
+
+  crdb3:
+    <<: *crdb-node
+    container_name: crdb3
+    hostname: crdb3
+    command: start --insecure --join=crdb1,crdb2,crdb3 --advertise-addr=crdb3 --cache=.25 --max-sql-memory=.25
+    ports:
+      - "26259:26257"
+      - "8093:8080"
+    volumes:
+      - crdb3-data:/cockroach/cockroach-data
+
+  # Initializes the cluster once all three nodes listen, then exits. Running `up` again is safe: an
+  # initialized cluster is left as it is. Read committed is enabled explicitly so the workload's
+  # default isolation level runs as read committed on any CockroachDB version.
+  crdb-init:
+    image: cockroachdb/cockroach:${COCKROACH_VERSION:-v26.4.3}
+    container_name: crdb-init
+    depends_on:
+      - crdb1
+      - crdb2
+      - crdb3
+    networks:
+      - crdb_net
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        until out=$$(./cockroach init --insecure --host=crdb1 2>&1); echo "$$out" | grep -qE 'successfully initialized|already been initialized'; do
+          sleep 1
+        done
+        echo "$$out"
+        ./cockroach sql --insecure --host=crdb1 -e "SET CLUSTER SETTING sql.txn.read_committed_isolation.enabled = true;"
+
+volumes:
+  crdb1-data:
+  crdb2-data:
+  crdb3-data:
+
+networks:
+  crdb_net:
+    driver: bridge
