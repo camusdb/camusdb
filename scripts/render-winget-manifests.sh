@@ -31,7 +31,7 @@ OUT_DIR="${3:?$USAGE}"
 BASE_URL="${4:-https://github.com/camusdb/camusdb/releases/download/v$VERSION}"
 
 PACKAGE_ID="CamusDB.CamusDB"
-MANIFEST_VERSION="1.10.0"
+MANIFEST_VERSION="1.28.0"
 SCHEMA_BASE="https://aka.ms/winget-manifest"
 
 sha_of() {
