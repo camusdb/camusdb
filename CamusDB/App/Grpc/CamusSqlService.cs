@@ -138,6 +138,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                 MaxAgeMs = advice.MaxAgeMs,
                 Provenance = Core.Routing.StatementRoutingAdvice.ProvenancePlacementHint,
                 Reason = advice.Reason,
+                AnsweringNodeId = advice.AnsweringNodeId ?? "",
             };
         }
         catch (Exception)

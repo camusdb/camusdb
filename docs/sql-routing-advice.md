@@ -47,7 +47,8 @@ in an optional `routing` object on the success envelope.
     "dependencyToken": "9A2F51C07B3E44D1A6E09C22",
     "maxAgeMs": 5000,
     "provenance": "placementHint",
-    "reason": "singleTableHash"
+    "reason": "singleTableHash",
+    "answeringNodeId": "camus-a:7070"
   }
 }
 ```
@@ -56,8 +57,8 @@ Each field has a fixed meaning.
 
 1. `disposition: "prefer"` asks the client to remember `preferredNodeId` for future executions of
    this exact statement context; `"clear"` asks it to forget a previously learned destination.
-2. `preferredNodeId` is an **opaque identity**. It is not an address. The client resolves it through
-   the operator-configured map (§5) and does not dial it directly.
+2. `preferredNodeId` is an **opaque identity**. It is not an address. The client resolves it to one of
+   its configured endpoints (§5) and does not dial it directly.
 3. `reuseScope: "statementParametersIndependent"` explicitly permits reuse across parameter
    values. It is the only scope emitted today; a client must not treat an unknown scope as
    parameter-independent.
@@ -73,6 +74,11 @@ Each field has a fixed meaning.
    SQL literals, row values, encoded keys, credentials, or a cluster map.
 8. Advice construction is best-effort and side-effect-free: once a statement committed, no routing
    failure may convert that success into an error.
+9. `answeringNodeId` is the identity of the node that sent this reply, in the same form as
+   `preferredNodeId`. It is set on `prefer` and on `clear`. A client knows which configured endpoint
+   it called, so it can pair that endpoint with this identity and does not need a map written by
+   hand. The pairing adds no destination: an identity that no configured endpoint has reported
+   cannot be routed to. A server that predates the field omits it.
 
 `reason` values: `singleTableHash`, `singleRangeTable` (prefer), `ineligible`, `placementUnknown`,
 `cacheAffinity` (clear).
@@ -128,6 +134,8 @@ await using CamusConnection connection = CamusConnection.Connect(
     ["https://db-a.internal:9090"], options);
 ```
 
+- **This client needs the map.** It does not use `answeringNodeId`. The CamusDB.Client driver learns the
+  map from that field when its connection string has none.
 - **The trust map is the routing authority.** `NodeAddresses` maps a server-advertised identity to
   an operator-configured address. Advice naming an unmapped identity is ignored. The client does not
   dial an address that a response provides, and it does not derive one from a server identity. All mapped

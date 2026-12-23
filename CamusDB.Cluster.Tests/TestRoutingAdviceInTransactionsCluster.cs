@@ -163,6 +163,8 @@ public sealed class TestRoutingAdviceInTransactionsCluster
         Assert.That(query.QueryComplete.Routing, Is.Not.Null, "a negotiated query inside a transaction carries advice");
         Assert.That(query.QueryComplete.Routing.Disposition, Is.EqualTo(RoutingDisposition.Prefer));
         Assert.That(query.QueryComplete.Routing.PreferredNodeId, Is.EqualTo(h.DataLeader));
+        Assert.That(query.QueryComplete.Routing.AnsweringNodeId, Is.EqualTo(h.Node.Kahuna.Raft.GetLocalEndpoint()),
+            "advice names the node that answered, which a client pairs with the endpoint it called");
         Assert.That(query.QueryComplete.Routing.Reason, Is.EqualTo(StatementRoutingAdvice.ReasonSingleTableHash));
         Assert.That(query.QueryComplete.Routing.ReuseScope, Is.EqualTo(RoutingReuseScope.StatementParametersIndependent));
 
@@ -176,6 +178,7 @@ public sealed class TestRoutingAdviceInTransactionsCluster
         Assert.That(update.NonQuery.Routing, Is.Not.Null, "a negotiated mutation inside a transaction carries advice");
         Assert.That(update.NonQuery.Routing.Disposition, Is.EqualTo(RoutingDisposition.Prefer));
         Assert.That(update.NonQuery.Routing.PreferredNodeId, Is.EqualTo(h.DataLeader));
+        Assert.That(update.NonQuery.Routing.AnsweringNodeId, Is.EqualTo(h.Node.Kahuna.Raft.GetLocalEndpoint()));
 
         reader.Push(new BatchExecuteRequest
         {
@@ -272,6 +275,7 @@ public sealed class TestRoutingAdviceInTransactionsCluster
         Assert.That(query.Routing, Is.Not.Null, "a negotiated REST query inside a transaction carries the routing object");
         Assert.That(query.Routing!.Disposition, Is.EqualTo("prefer"));
         Assert.That(query.Routing.PreferredNodeId, Is.EqualTo(h.DataLeader));
+        Assert.That(query.Routing.AnsweringNodeId, Is.EqualTo(h.Node.Kahuna.Raft.GetLocalEndpoint()));
 
         JsonResult updateResult = await Sql(h, new
         {

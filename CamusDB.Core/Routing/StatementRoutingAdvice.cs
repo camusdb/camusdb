@@ -34,13 +34,19 @@ public enum StatementRoutingDisposition
 /// placement view (see <see cref="StatementRoutingResolver"/>), not from proof of which node
 /// executed the underlying storage operations. That is why <see cref="MaxAgeMs"/> bounds reuse
 /// and why the wire contract names the provenance "placementHint".</para>
+///
+/// <para><b><see cref="AnsweringNodeId"/> lets a client build its own node map.</b> It is this node's
+/// own identity, in the form other nodes advertise it as <see cref="PreferredNodeId"/>. A client
+/// that knows which configured endpoint it called can pair the two. It is set on every disposition,
+/// so a statement that is not eligible for routing still tells the client who answered.</para>
 /// </summary>
 public sealed record StatementRoutingAdvice(
     StatementRoutingDisposition Disposition,
     string? PreferredNodeId,
     string? DependencyToken,
     int MaxAgeMs,
-    string Reason)
+    string Reason,
+    string? AnsweringNodeId = null)
 {
     /// <summary>The only metadata contract version this server emits.</summary>
     public const int WireVersion = 1;
