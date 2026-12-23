@@ -4,6 +4,11 @@
 #
 # - Every node gets the same CPU and memory limit as a CockroachDB node: NODE_CPUS (default 1) and
 #   NODE_MEMORY (default 4g). Set the same values for both clusters.
+# - NODE_CPUSET pins the nodes to a set of CPUs they share, such as 0-7. Empty (the default) leaves
+#   them unpinned. NODE_CPUS=0 removes the per-node limit, for a cluster limited by its CPU set only.
+# - CAMUS_BENCH_CONFIG names the mounted configuration file. config.cluster.bench-profile.yml adds the
+#   Prometheus endpoint for a profiling run. CAMUS_QUERY_STAGE_PROFILE and KOMMANDER_ROUND_STAGES set
+#   to 1 turn on the stage timers of the query path and of a Raft round.
 # - The client-facing gRPC port serves plaintext, as CockroachDB's SQL port does with --insecure
 #   (config.cluster.bench.yml). Connect with http://localhost:6095,6096,6097.
 #
@@ -11,9 +16,14 @@
 
 x-bench-node: &bench-node
   cpus: ${NODE_CPUS:-1}
+  cpuset: ${NODE_CPUSET:-}
   mem_limit: ${NODE_MEMORY:-4g}
+  environment:
+    CAMUS_INITIAL_CLUSTER_PARTITIONS: ${CAMUS_PARTITIONS:-3}
+    CAMUS_QUERY_STAGE_PROFILE: ${CAMUS_QUERY_STAGE_PROFILE:-0}
+    KOMMANDER_ROUND_STAGES: ${KOMMANDER_ROUND_STAGES:-0}
   volumes:
-    - ./config.cluster.bench.yml:/app/Config/config.yml:ro
+    - ${CAMUS_BENCH_CONFIG:-./config.cluster.bench.yml}:/app/Config/config.yml:ro
 
 services:
   camus1:

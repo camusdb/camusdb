@@ -7,6 +7,8 @@ up alike, how to run the comparison, and what differs between the two runs by de
 
 - [Setup](#setup)
 - [Running the comparison](#running-the-comparison)
+- [Load generator inside the Docker network](#load-generator-inside-the-docker-network)
+- [Repeated pairs](#repeated-pairs)
 - [The workload matrix](#the-workload-matrix)
 - [Fairness](#fairness)
 - [Differences between the backends](#differences-between-the-backends)
@@ -26,6 +28,10 @@ Both give every node the same limit: `NODE_CPUS` CPUs (default 1) and `NODE_MEMO
 (default `4g`). Export the same values before starting either cluster. `docker/local.bench.yml` also
 mounts `docker/config.cluster.bench.yml`, which serves CamusDB's client-facing gRPC port in plaintext,
 as CockroachDB's SQL port is with `--insecure`.
+
+`NODE_CPUSET` pins the three nodes of either cluster to a set of CPUs, for example `0-7`. The nodes
+share the set. `CAMUS_PARTITIONS` sets CamusDB's number of data partitions (default 3).
+`CAMUS_BENCH_CONFIG` mounts another server configuration in place of `config.cluster.bench.yml`.
 
 Run one cluster at a time. The clusters share the machine, and a second running cluster takes CPU from
 the one under test.
@@ -86,6 +92,12 @@ starts on the next endpoint of the client's pool, as the CockroachDB connections
 nodes. See [Differences between the backends](#differences-between-the-backends) for why the two arms
 differ. Set `CAMUS_ARMS=routed` to run the routed arm only, in half the time.
 
+A third arm, `auto`, is off by default. It passes no routing options, so the client learns from the
+servers' replies which endpoint reaches which node. Its runs go to `<output>/camus-auto/`, and
+`compare` adds `compare/camus-auto/` (against CockroachDB) and `compare/auto-routing/` (against the
+routed arm). It needs a client and a server that both support this; with older ones the arm behaves as
+unrouted.
+
 Learned routing engages only for the nodes `CAMUS_ROUTING_NODES` names, and a map that names none
 would leave the routed arm unrouted without an error. Before the first measured run, the script reads
 each node's Raft address from `SHOW PARTITIONS` and stops if the map leaves one out. The default map
@@ -100,6 +112,9 @@ generator runs inside the Docker network.
 | `<output>/compare/camus-unrouted/` | CockroachDB | unrouted CamusDB |
 | `<output>/compare/routing/` | unrouted CamusDB | routed CamusDB |
 
+`compare` exits with 1 when a gate fails in any pair, for example because a run failed its correctness
+check, and when it finds no pair. Each `comparison.md` lists the gates that failed.
+
 Environment variables set the matrix. Use the same values for both runs.
 
 | Variable | Default | Meaning |
@@ -113,10 +128,86 @@ Environment variables set the matrix. Use the same values for both runs.
 | `SEED`, `DATABASE` | `1847`, `bench` | Dataset seed and database name prefix |
 | `CAMUS_ENDPOINT`, `CAMUS_NODES`, `COCKROACH_ENDPOINT` | the compose ports | Where each cluster listens |
 | `CAMUS_ROUTING_NODES` | `docker/local.yml`'s nodes | Each node's Raft address mapped to its `CAMUS_ENDPOINT` entry |
-| `CAMUS_ARMS` | `routed unrouted` | The CamusDB arms to run |
+| `CAMUS_ARMS` | `routed unrouted` | The CamusDB arms to run: `routed`, `unrouted`, `auto` |
+| `SHAPES` | all | The shapes to run, by the names in the matrix below |
+| `BANK_READ_PERCENT` | `0` | Share of balance reads in the bank shape; the rest are transfers |
+| `CONNECTIONS` | the workload's default | Client connections |
+| `RUN_ARGS` | | Extra workload options for every measured CamusDB run |
+| `COCKROACH_CONNECTION_OPTIONS` | | Extra Npgsql connection options, for a CockroachDB cluster that needs a login |
+| `LOADGEN` | `host` | `host` or `network`; see the next section |
+| `WORKLOAD_DIR` | | A published `CamusDB.Workload` to use as is, instead of publishing the checkout |
 
 The workload can also be run by hand. Add `--backend postgres` and a CockroachDB `--endpoint` to any
 `init`, `run` or `cleanup` command of a supported shape.
+
+## Load generator inside the Docker network
+
+`LOADGEN=network` runs the workload in a container on the cluster's own network. Its requests then do not
+pass Docker's port forwarding, which adds latency that differs between the two databases (see
+[Limitations](#limitations)). Use it for every latency result.
+
+```sh
+LOADGEN=network LOADGEN_CPUSET=8-15 scripts/bench-vs-cockroach.sh run camus results/2026-12-22
+```
+
+The default endpoints and the default routing map change to the nodes' names inside the network.
+`LOADGEN_CPUSET` pins the container to CPUs that the nodes do not use. `LOADGEN_IMAGE`, `CAMUS_NETWORK`
+and `COCKROACH_NETWORK` override the image and the network names.
+
+## Repeated pairs
+
+One run per database cannot show a difference smaller than the variation between two runs of the same
+database. `scripts/bench-pairs.py` repeats the comparison and summarizes the ratios:
+
+```sh
+scripts/bench-pairs.py run results/w8 --arms cockroach,routed,unrouted --workers 8 --reps 5 \
+  --node-cpuset 0-7 --client-cpuset 8-15
+scripts/bench-pairs.py report results/w8
+```
+
+It **deletes the volumes of both compose projects** (`docker compose down -v`) before and after every
+run, so that each run starts on an empty cluster. Do not use it beside clusters whose data you need.
+
+- One repetition at one worker count is a block. A block runs every arm once, and the order of the arms
+  rotates from block to block, so a slow drift of the machine does not always affect the same arm.
+- A ratio is computed inside a block, between runs a few minutes apart. The report gives the median
+  ratio and the number of blocks that the arm won.
+- The report lists every run, including invalid and slow ones.
+- During the measured window it samples each node's CPU time and the disk's flushes once a second, and
+  each CamusDB node's `SHOW ENGINE STATS` every 5 seconds. It reports CPU milliseconds per operation, the
+  share of transactions that ran on the leader, the disk's time per flush, and the disk's writes, flushes
+  and kilobytes per transfer. The disk figures cover the three nodes together.
+- After each run it records the container limits and the placement of the table's replicas and leader.
+- An arm whose server configuration is refused stays in the report as a run without a result, and the
+  campaign goes on.
+- `--move-leader-every <seconds>` hands the table's leader to the next CamusDB node through
+  `/v1/cluster/transfer-leadership` while the load runs, and writes each move to `leader-moves.jsonl`.
+  The request is sent inside the leader's container, because a server without authentication accepts
+  cluster administration only from its own machine.
+- `--pin-leaders camus1,camus2` keeps the leader of each table, in table order, on the node named for it.
+  It looks every two seconds and moves a leader that is elsewhere, with the moves in the same file. The
+  placement was constant when no move falls inside the measured window. Two tables whose rows are on one
+  partition have one leader, so give them the same node.
+- `--shape tpcc` and `--shape tpch` take `--workers` and `--duration` too. Their sizes come from the
+  `TPCC_*` and `TPCH_*` variables of `bench-vs-cockroach.sh`.
+- `--kill-leader-at <seconds>` kills the CamusDB node that leads the table, without a shutdown, that many
+  seconds after the load generator starts. The node starts again after `--kill-downtime` seconds (20 by
+  default). `leader-kill.jsonl` has the times. The CPU figures of such a run are not comparable, because the
+  node's counter starts again.
+- `--max-flush-ms <ms>` probes the disk before each run with small synced appends and waits until one
+  takes at most this long. A consumer SSD can flush several times slower for a while after long writes.
+  The report lists the disk's mean time per flush during every run. Compare runs only when it is similar.
+- Each run keeps the full log of every node and the `LOG` files of its RocksDB engines.
+- A stopped campaign continues where it left off: a run directory that exists is not run again.
+
+An arm is `cockroach`, `routed`, `unrouted` or `auto`. Suffixes change a CamusDB arm: `+pipeline` and
+`+begin` add `--pipeline` and `--begin-with-first-statement`, and `@<file>` mounts another server
+configuration. `@docker/config.cluster.bench-profile.yml` adds the Prometheus endpoint, which has the
+latency distributions that `SHOW ENGINE STATS` does not. `cockroach@<file>` adds a compose file to the
+CockroachDB cluster, such as `docker/cockroach.tls.yml`, which encrypts the traffic between its nodes.
+On a CamusDB arm, a file with a `services:` key is added to the cluster as a compose file in the same way.
+Use one that names other images to compare two builds of CamusDB in one campaign.
+Every default is in `scripts/bench-pairs.py run --help`.
 
 ## The workload matrix
 
@@ -125,7 +216,7 @@ The workload can also be run by hand. Add `--backend postgres` and a CockroachDB
 | `point-reads` | accounts, 100% reads | The read path and the cost of one round trip |
 | `accounts-mixed` | accounts, 60/40 | Point reads plus conflict-free read-modify-write transactions at read committed |
 | `bank-serializable` | bank | Contended two-row transfers at serializable: conflicts, retries, conservation of the balance total |
-| `fanout` | fanout | Transfers at serializable that always span two tables, so every transaction crosses partitions (CamusDB) or ranges (CockroachDB) |
+| `fanout` | fanout | Transfers at serializable that always span two tables. Whether they cross partitions or ranges depends on where the tables are; see [Placement of small tables](#differences-between-the-backends) |
 | `tpcc` | TPC-C mix | An OLTP mix at serializable, with the TPC-C consistency conditions checked after the run |
 | `tpch` | TPC-H | The 22 analytical queries, each answer checked against a reference taken before the window |
 | `accounts-sweep` | accounts, one run per worker count | Where throughput stops growing with concurrency |
@@ -173,10 +264,31 @@ package and protocol as waived.
   leaseholder in one round trip. The routed arm uses CamusDB.Client's learned routing to run every
   transaction on its table's leader. A transaction whose tables are led by different nodes, as in
   `fanout` across partitions and in TPC-C, still sends some of its statements to another node. On the
-  2,000-row bank shape at 8 workers, 50/50, one partition, with the load generator inside the Docker
-  network, the unrouted arm made 812 to 1,019 operations per second, the routed arm 1,467 to 1,735,
-  and CockroachDB 1,701. `manifest.json` records the routing mode and map, and `compare` reports them
-  without blocking.
+  2,000-row bank shape at 8 workers, 50/50, serializable, one partition, with the load generator inside
+  the Docker network, the medians of three paired runs were 2,407 operations per second for the unrouted
+  arm, 2,950 for the routed arm and 3,796 for CockroachDB. The machine was a 16-thread Linux laptop with
+  one NVMe drive, and the nodes shared 8 of its threads. `manifest.json` records the routing mode and map,
+  and `compare` reports them without blocking.
+- **Placement of small tables.** CamusDB places each table on a partition by a hash of its key prefix, so
+  two tables share a partition or not by chance. CockroachDB keeps small neighboring tables in one
+  range, so by default a `fanout` transfer commits in a single range. To give every table its own range,
+  set the cluster settings `spanconfig.range_coalescing.system.enabled` and
+  `spanconfig.range_coalescing.application.enabled` to `false` before the tables are created. Check the
+  placement before you compare: `SHOW RANGES FROM TABLE` works on both databases. With 8 workers, 100%
+  transfers, serializable, medians of three runs, CamusDB made 1,532 transfers per second with both tables
+  on one partition, 737 on two partitions with one leader and 536 with the leaders on different nodes.
+  CockroachDB made 2,028 in one range and 1,989 in two ranges with leaseholders on different nodes.
+- **Cache size.** A CamusDB node takes 10% of its memory for the RocksDB block cache, 409 MiB on a 4 GB
+  node, and its memtables are charged to the same cache. `docker/cockroach.yml` starts CockroachDB with
+  `--cache=.25`, about 1 GB on the same node. On TPC-H at scale 0.05 the difference did not change the
+  result: two runs with CamusDB at 409 MiB completed 339 and 340 queries, and two at 800 MiB completed 343
+  and 343. Set `kahuna.rocksdb_shared_memory_budget_mb` to compare with equal caches.
+- **Where a query runs.** A statement with a join or a subquery gets no routing advice, so it runs on the
+  node that receives it. The 22 TPC-H queries at scale 0.05, one stream, took 14.5 seconds on the node that
+  led all eight tables and 35 seconds on each of the other two.
+- **Table statistics.** `ANALYZE` on CamusDB updates the statistics of the node that runs it. Another
+  node keeps the statistics it has in memory until they are evicted or the node restarts. Run `ANALYZE`
+  on every node before you compare plans or single queries between nodes.
 - **Connections.** CamusDB.Client multiplexes many operations over a few connections (`--connections`,
   default 8). A PostgreSQL connection runs one statement at a time, so the postgres backend keeps one
   pooled connection per worker, divided evenly over the endpoints; an open-loop run keeps up to 512.
@@ -192,7 +304,11 @@ package and protocol as waived.
   `STRING` becomes `TEXT`, and the accounts table's `OID` key becomes `TEXT`.
 - **TLS between nodes.** CamusDB's Raft traffic between the nodes keeps TLS, because the image
   always passes `--raft-certificate`. CockroachDB's `--insecure` nodes talk to each other in
-  plaintext. This costs CamusDB some CPU that CockroachDB does not spend.
+  plaintext. To compare with both encrypted, add the arm `cockroach@docker/cockroach.tls.yml` to
+  `scripts/bench-pairs.py`. On the bank shape, over three paired runs at each worker count, encryption cost
+  CockroachDB about 2% more CPU per operation at 8 workers and nothing measurable at 256. CamusDB's median
+  ratio to CockroachDB was 0.76 against plaintext and 0.78 against TLS at 8 workers, and 3.07 against both
+  at 256. The cipher suites still differ: CamusDB negotiated AES-256-GCM and CockroachDB AES-128-GCM.
 - **Read committed.** CamusDB's optimistic read committed checks at commit that no row the transaction
   read has changed since, and aborts the commit if one has. CockroachDB follows PostgreSQL: each
   statement reads a new snapshot, and nothing checks earlier reads. A transfer reads a balance and
@@ -234,14 +350,13 @@ much of the result depends on where CamusDB's transactions run.
 
 - The clusters and the load generator share one machine. Read results as a comparison between the two
   databases under the same constraints, not as the capacity of either.
-- Containers have a CPU quota but are not pinned to cores, so the operating system schedules them
-  across all of the VM's CPUs.
+- Containers have a CPU quota but are not pinned to cores unless `NODE_CPUSET` is set, so the operating
+  system schedules them across all of the machine's or VM's CPUs.
 - On Docker Desktop, traffic from a load generator on the host passes through Docker's port forwarding.
   It added a tail of about 40 ms to CamusDB's gRPC requests: at 8 workers, a single-round-trip read had a
   p99 of about 41 ms from the host and about 4 ms from a container on the cluster's network, and
-  throughput rose by 45%. CockroachDB's throughput rose by 6–8%. For latency results, run the load
-  generator in a container on the cluster's network (`camusdb_custom_net` or `camusdb-cockroach_crdb_net`)
-  and address the nodes by their network names or addresses, in `CAMUS_ROUTING_NODES` too.
+  throughput rose by 45%. CockroachDB's throughput rose by 6–8%. For latency results, use
+  `LOADGEN=network`.
 - CockroachDB throttles an unlicensed multi-node cluster 7 days after it is initialized. Recreate the
   cluster with `docker compose -f docker/cockroach.yml down -v` before a later benchmark.
 - The postgres backend runs the accounts, bank, fanout, tpcc and tpch shapes only.

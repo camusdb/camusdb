@@ -6,8 +6,8 @@
 #       --endpoint localhost:26257,localhost:26258,localhost:26259 --database wl
 #
 # Every node gets the same CPU and memory limit as a CamusDB node started with local.bench.yml:
-# NODE_CPUS (default 1) and NODE_MEMORY (default 4g). Change both clusters together, or the
-# comparison measures the limits. See docs/benchmarking-against-cockroachdb.md.
+# NODE_CPUS (default 1), NODE_MEMORY (default 4g) and NODE_CPUSET (default unpinned). Change both
+# clusters together, or the comparison measures the limits. See docs/benchmarking-against-cockroachdb.md.
 #
 # Durability matches CamusDB's default: CockroachDB syncs its write-ahead log on every commit, and
 # keeps three replicas of every range on three nodes.
@@ -20,6 +20,7 @@ name: camusdb-cockroach
 x-crdb-node: &crdb-node
   image: cockroachdb/cockroach:${COCKROACH_VERSION:-v26.4.3}
   cpus: ${NODE_CPUS:-1}
+  cpuset: ${NODE_CPUSET:-}
   mem_limit: ${NODE_MEMORY:-4g}
   networks:
     - crdb_net

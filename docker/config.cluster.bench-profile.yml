@@ -1,0 +1,9 @@
+# config.cluster.bench.yml with the performance diagnostics on: each node serves its CamusDB, Kahuna,
+# Kommander and .NET meters at http://<node>:5095/metrics. Collecting them costs CPU, so a throughput
+# result comes from a run with config.cluster.bench.yml. local.bench.yml mounts this file when
+# CAMUS_BENCH_CONFIG names it.
+data_dir: /data/
+grpc_tls_enabled: false
+diagnostics:
+  enabled: true
+  prometheus_enabled: true
