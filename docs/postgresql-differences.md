@@ -313,7 +313,7 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `SELECT v, COUNT(*) FROM d GROUP BY GROUPING SETS ((v), ())` | `CADB0406` | `10, 1`, `20, 1` and `NULL, 2` |
 | `SELECT string_agg(CAST(v AS STRING), ',') FROM d`, and `array_agg(v)`, with or without `GROUP BY` | `CADB0407`: Function not found | `10,20`, and `{10,20}` |
 | `SELECT id FROM d LIMIT NULL` | `CADB0406` | Both rows |
-| `SELECT d.* FROM d` | `CADB0406` | Both rows |
+| `SELECT s.* FROM (SELECT 1 AS a, 2 AS a) s`, a `t.*` over a derived table with two columns of one name | `CADB0533`; give the columns different names, or use `*` | `1, 2` |
 | `SELECT * FROM d a JOIN d b USING (id)` | `CADB0406` | Both rows, with one `id` column |
 | `SELECT * FROM d a NATURAL JOIN d b` | `CADB0406` | Both rows, with one column for each common name |
 | `SELECT * FROM d FULL JOIN d AS b ON d.id = b.id` | `CADB0533`; use `LEFT JOIN` or `RIGHT JOIN` | Both rows |
@@ -335,3 +335,4 @@ These forms return a clear error. This means that no answer is wrong. `d` has th
 | `UPDATE d SET v = 0 FROM d e WHERE e.id = d.id AND d.id = 1 RETURNING *` | `CADB0400`; list the target columns | The columns of `d` and of `e` |
 | `WITH c (n) AS (VALUES (1), (2)) SELECT SUM(n) FROM c`, and a top-level `VALUES (1), (2)` | `CADB0406`; write `SELECT * FROM (VALUES (1), (2)) AS v (n)` | `3` |
 | `INSERT INTO em (id, v) VALUES (1, 1) RETURNING (SELECT 7)` | `CADB0400` | `7` |
+| `INSERT INTO em (id, v) VALUES (1, 1) RETURNING em.*` | `CADB0533`; list the columns, or use `RETURNING *` | `1, 1` |

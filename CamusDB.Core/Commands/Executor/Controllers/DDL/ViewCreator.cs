@@ -251,6 +251,10 @@ internal sealed class ViewCreator
         NodeAst? columnAliasList,
         CheckOptionKind checkOption)
     {
+        // The stored body lists the columns of each t.*, as it does for a *: the bind and the stored text
+        // must both read the written-out list, or they disagree about the number of columns.
+        bodyAst = await executor.ExpandQualifiedStarsAsync(database, bodyAst).ConfigureAwait(false);
+
         await using SelectRowSource source = await executor
             .BuildViewSourceAsync(database, bodyAst, ticket).ConfigureAwait(false);
 

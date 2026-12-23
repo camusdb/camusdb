@@ -179,7 +179,20 @@ internal sealed class SelectStatementExecutor
         this.indexUsage = indexUsage;
         this.queryActivityService = queryActivityService;
         queryActivity = queryActivityService.Registry;
+        qualifiedStarExpander = new QualifiedStarExpander(queryBinder, ExpandViews);
     }
+
+    /// <summary>Writes out each <c>t.*</c> of a statement; see <see cref="ExpandQualifiedStarsAsync"/>.</summary>
+    private readonly QualifiedStarExpander qualifiedStarExpander;
+
+    /// <summary>
+    /// Returns <paramref name="ast"/> with each <c>t.*</c> of a select list written out as the columns of
+    /// <c>t</c> (<see cref="QualifiedStarExpander"/>), or <paramref name="ast"/> itself when it holds none.
+    /// Call it after the views are expanded, where a statement entry point does that, and before any stage
+    /// builds a <see cref="SelectQuery"/> from the tree.
+    /// </summary>
+    internal ValueTask<NodeAst> ExpandQualifiedStarsAsync(DatabaseDescriptor database, NodeAst ast) =>
+        qualifiedStarExpander.ExpandAsync(database, ast);
 
     /// <summary>
     /// Runs an INSERT, UPDATE or DELETE with a RETURNING list through the no-rows dispatcher. Set once by
@@ -921,6 +934,9 @@ internal sealed class SelectStatementExecutor
         // planning work.
         EnforceTableLimit(ast);
 
+        // Before any stage builds a query from the tree, so every stage reads plain column references.
+        ast = await ExpandQualifiedStarsAsync(database, ast).ConfigureAwait(false);
+
         // Expansion can pull a session call (current_user() and friends) or a clock call (now()) in
         // from a view body that the statement itself never names, so both are reconsidered against
         // the expanded tree. A clock already attached keeps its times.
@@ -1528,6 +1544,9 @@ internal sealed class SelectStatementExecutor
 
         EnforceTableLimit(ast);
 
+        // Inside the attempt: the columns of each t.* come from the catalog that this attempt binds.
+        ast = await ExpandQualifiedStarsAsync(database, ast).ConfigureAwait(false);
+
         ExecuteSQLTicket ticket = StatementScopedValues.Attach(attempt.Ticket, ast);
 
         NestedAsOfSystemTime.RequireOnlyOnTheOuterQuery(ast);
@@ -1978,6 +1997,10 @@ internal sealed class SelectStatementExecutor
         // A CREATE TABLE … AS, a view body and a materialized-view refresh reach this method without
         // passing a statement entry point's check, and the entry points cannot count a view's body.
         EnforceTableLimit(sourceAst);
+
+        // CREATE TABLE … AS and INSERT … SELECT reach this method with no entry point that writes out a
+        // t.*. A view body has none left (see ViewCreator.BuildDefinitionAsync).
+        sourceAst = await ExpandQualifiedStarsAsync(database, sourceAst).ConfigureAwait(false);
 
         // The expanded source may call a session or clock function that the outer statement never named.
         ticket = StatementScopedValues.Attach(ticket, sourceAst);
