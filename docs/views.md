@@ -75,6 +75,10 @@ and clients see, although no statement was issued against them.
 A view body may not mix `*` with other projections. The expansion order is not stable when a base
 column is added, and the frozen shape could not be honored.
 
+A `t.*` is expanded the same way: the view stores the columns that `t` had when the view was created.
+It can stand next to other projections, as in `CREATE VIEW v AS SELECT o.*, c.name FROM orders o JOIN
+customers c ON c.id = o.customer_id`. See [The columns of one source](joins.md#the-columns-of-one-source-t).
+
 ---
 
 ## Replacing a view

@@ -265,6 +265,9 @@ internal sealed class MaterializedViewCreator
             NodeAst? columnAliasList,
             ExecuteSQLTicket ticket)
     {
+        // As for a view: the bind and the stored body both read the written-out columns of each t.*.
+        bodyAst = await executor.ExpandQualifiedStarsAsync(database, bodyAst).ConfigureAwait(false);
+
         await using SelectRowSource source = await executor
             .BuildViewSourceAsync(database, bodyAst, ticket).ConfigureAwait(false);
 

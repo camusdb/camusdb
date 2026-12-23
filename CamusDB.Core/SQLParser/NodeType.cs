@@ -1495,4 +1495,14 @@ public enum NodeType
     /// member's number between nodes.
     /// </summary>
     ShowClusterMembers,
+
+    /// <summary>
+    /// <c>t.*</c>, an item of a select list that stands for every column of the source <c>t</c>.
+    /// <c>yytext</c> = the qualifier as written. A parse-only node: the statement entry points write it out
+    /// as the columns of <c>t</c> before the statement binds (see
+    /// <c>Commands.Executor.Controllers.Queries.QualifiedStarExpander</c>), and <c>SelectQueryCreator</c>
+    /// refuses one that is left. Appended at the end because <see cref="NodeAstWireCodec"/> sends the
+    /// member's number between nodes.
+    /// </summary>
+    ExprQualifiedAllFields,
 }

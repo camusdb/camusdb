@@ -2535,6 +2535,17 @@ public sealed class CommandExecutor : IAsyncDisposable
     }
 
     /// <summary>
+    /// Writes out each <c>t.*</c> of a view body as the columns that <c>t</c> has now, so the stored body
+    /// lists them and a column added to <c>t</c> later does not widen the view, as for a <c>*</c>. The
+    /// views that the body reads stay names in the result. See <see cref="Controllers.Queries.QualifiedStarExpander"/>.
+    /// </summary>
+    internal ValueTask<NodeAst> ExpandQualifiedStarsAsync(DatabaseDescriptor database, NodeAst bodyAst)
+    {
+        EnterExtensionScope(database);
+        return selectExecutor.ExpandQualifiedStarsAsync(database, bodyAst);
+    }
+
+    /// <summary>
     /// Opens a materialized view's body as a row source pinned to a snapshot, with the revision floor
     /// held for as long as the source lives.
     /// </summary>

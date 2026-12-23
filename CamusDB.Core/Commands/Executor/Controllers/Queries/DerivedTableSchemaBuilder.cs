@@ -881,6 +881,20 @@ internal static class DerivedTableSchemaBuilder
         return columns;
     }
 
+    /// <summary>
+    /// Whether a <c>*</c> over the table shows <paramref name="column"/>: a column that a schema change
+    /// is still adding or already dropping is not readable, so a <c>*</c> does not show it. A
+    /// <c>t.*</c> uses the same rule (<see cref="QualifiedStarExpander"/>), so both list the same columns.
+    /// </summary>
+    internal static bool ShowsInStar(TableColumnSchema column) => SchemaElementStateRules.IsReadable(column);
+
+    /// <summary>
+    /// Whether a <c>*</c> over the derived table shows <paramref name="column"/>: the internal columns
+    /// of a windowed SELECT are read by name only, so a <c>*</c> never shows them. A <c>t.*</c> uses the
+    /// same rule (<see cref="QualifiedStarExpander"/>).
+    /// </summary>
+    internal static bool ShowsInStar(DerivedColumnSchema column) => !column.Hidden;
+
     private static void ExpandAllFields(
         BoundSelectQuery innerBound, QueryRowNameResolver resolver, List<DerivedColumnSchema> columns)
     {
@@ -892,7 +906,7 @@ internal static class DerivedTableSchemaBuilder
             {
                 foreach (TableColumnSchema col in table.Layout.Columns ?? [])
                 {
-                    if (!SchemaElementStateRules.IsReadable(col))
+                    if (!ShowsInStar(col))
                         continue;
 
                     columns.Add(new DerivedColumnSchema(col.Name, col.Type)
@@ -912,8 +926,7 @@ internal static class DerivedTableSchemaBuilder
             // by row key, so the expansion carries the key through rather than the shared name.
             foreach (DerivedColumnSchema col in derived.Columns)
             {
-                // A windowed SELECT's internal columns are read by name only; a * never shows them.
-                if (col.Hidden)
+                if (!ShowsInStar(col))
                     continue;
 
                 columns.Add(new DerivedColumnSchema(col.Name, col.Type)

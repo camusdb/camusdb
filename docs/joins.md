@@ -118,6 +118,38 @@ A join names its output columns as PostgreSQL does.
 - `CREATE TABLE ... AS`, `CREATE VIEW` and `CREATE MATERIALIZED VIEW` refuse two columns of one
   name. A `*` over a join whose tables share no column name is accepted.
 
+## The columns of one source: `t.*`
+
+`t.*` in a select list stands for every column of the source `t`, as in PostgreSQL. `t` is the alias
+of a `FROM` item, or the name of a table that has no alias. The columns come in the order that `t`
+declares them, each with its bare name, and the list shows the same columns that `*` shows for that
+source.
+
+```sql
+-- Every column of the order, and the name of its customer.
+SELECT o.*, c.name
+FROM orders o
+JOIN customers c ON c.id = o.customer_id;
+```
+
+- `t` can be a table, a view, a derived table, a CTE, a `LATERAL` subquery, `VALUES` or a function
+  in `FROM`, and `t.*` can stand next to other items and more than once.
+- `t.*` works in every `SELECT`: a subquery, each operand of `UNION`, `INTERSECT` and `EXCEPT`,
+  `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE TABLE ... AS`, `INSERT ... SELECT`, and the
+  subqueries of `UPDATE` and `DELETE`.
+- A position in `ORDER BY` or `GROUP BY` counts each column that `t.*` stands for.
+- A view stores the columns that `t.*` stands for when the view is created, as it does for `*`. A
+  column added to `t` later does not change the view.
+- A qualifier that names no `FROM` item of the same `SELECT` is an unknown alias (`CADB0400`). An
+  alias hides the table name, so `SELECT d.* FROM d x` is refused.
+- `t.*` cannot take an alias, and it cannot stand inside an expression, such as `COUNT(t.*)`. Both are
+  syntax errors (`CADB0406`).
+- `t.*` is refused (`CADB0533`) in a `RETURNING` list and over a derived table that has two columns of
+  one name. Write the columns, or use `*`.
+- With `GROUP BY`, each column of `t.*` must match a group key as written. `SELECT d.* FROM d GROUP BY
+  d.id, d.v` is accepted. `GROUP BY id, v` is refused, because a select-list item matches a group key
+  by its shape (see [Expressions over group keys](sql-expression-syntax.md#expressions-over-group-keys)).
+
 ## CROSS JOIN
 
 `A CROSS JOIN B` returns `|A| × |B|` rows and gets exactly the plan of the comma form
