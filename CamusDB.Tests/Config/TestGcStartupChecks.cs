@@ -46,21 +46,32 @@ public sealed class TestGcStartupChecks
     [Test]
     public void AdaptationOn_WithDefaultAggregatorSettings_Warns()
     {
-        // The defaults end the hold at its deadline, so a deployment that only sets
-        // DOTNET_GCDynamicAdaptationMode=1 is the exposed configuration.
+        // The defaults send a batch as soon as the one before it completes, so a deployment that only
+        // sets DOTNET_GCDynamicAdaptationMode=1 is the exposed configuration.
         IReadOnlyList<string> warnings = GcStartupChecks.Inspect(new KahunaOptionsConfig(), isClusterMode: true, isServerGc: true, dynamicAdaptationMode: 1);
 
         Assert.That(warnings, Has.Count.EqualTo(1));
         Assert.That(warnings[0], Does.Contain("DOTNET_GCDynamicAdaptationMode"));
-        Assert.That(warnings[0], Does.Contain("kahuna.key_value_write_precise_wake is on"));
+        Assert.That(warnings[0], Does.Contain("kahuna.key_value_write_post_completion_hold_ms is 0"));
         Assert.That(warnings[0], Does.Contain("System.GC.DynamicAdaptationMode = 1"));
+    }
+
+    [Test]
+    public void AdaptationOn_WithAConfiguredHold_OnTheTimerThread_Warns()
+    {
+        // The timer thread ends a hold at its deadline, so a 1 ms hold still gives short cycles.
+        KahunaOptionsConfig held = new() { KeyValueWritePostCompletionHoldMs = 1 };
+        IReadOnlyList<string> warnings = GcStartupChecks.Inspect(held, isClusterMode: true, isServerGc: true, dynamicAdaptationMode: 1);
+
+        Assert.That(warnings, Has.Count.EqualTo(1));
+        Assert.That(warnings[0], Does.Contain("kahuna.key_value_write_precise_wake is on"));
     }
 
     [Test]
     public void AdaptationOn_WithTheTimerQueueHold_WarnsAboutNothing()
     {
         // On the timer queue a hold of 1 ms or more lasts a whole kernel tick, and no run collapsed.
-        KahunaOptionsConfig timerQueue = new() { KeyValueWritePreciseWake = false };
+        KahunaOptionsConfig timerQueue = new() { KeyValueWritePreciseWake = false, KeyValueWritePostCompletionHoldMs = 1 };
         Assert.That(GcStartupChecks.Inspect(timerQueue, isClusterMode: true, isServerGc: true, dynamicAdaptationMode: 1), Is.Empty);
 
         KahunaOptionsConfig longerHold = new() { KeyValueWritePreciseWake = false, KeyValueWritePostCompletionHoldMs = 2 };
@@ -81,21 +92,22 @@ public sealed class TestGcStartupChecks
         Assert.That(GcStartupChecks.Inspect(timerThread, isClusterMode: true, isServerGc: true, dynamicAdaptationMode: 1), Has.Count.EqualTo(1));
     }
 
-    [Test]
-    public void AdaptationOn_OnAStandaloneNode_Warns_WithAnUnsetHold_OnEitherWakePath()
+    [TestCase(true)]
+    [TestCase(false)]
+    public void AdaptationOn_WithAnUnsetHold_Warns_OnEitherWakePath(bool isClusterMode)
     {
-        // A standalone node runs with no hold unless one is configured, so the timer queue alone
-        // does not lengthen its cycles.
+        // A node runs with no hold unless one is configured, so the timer queue alone does not
+        // lengthen its cycles.
         KahunaOptionsConfig timerQueue = new() { KeyValueWritePreciseWake = false };
-        IReadOnlyList<string> onTimerQueue = GcStartupChecks.Inspect(timerQueue, isClusterMode: false, isServerGc: true, dynamicAdaptationMode: 1);
+        IReadOnlyList<string> onTimerQueue = GcStartupChecks.Inspect(timerQueue, isClusterMode, isServerGc: true, dynamicAdaptationMode: 1);
 
         Assert.That(onTimerQueue, Has.Count.EqualTo(1));
         Assert.That(onTimerQueue[0], Does.Contain("kahuna.key_value_write_post_completion_hold_ms is 0"));
-        Assert.That(GcStartupChecks.Inspect(new KahunaOptionsConfig(), isClusterMode: false, isServerGc: true, dynamicAdaptationMode: 1), Has.Count.EqualTo(1));
+        Assert.That(GcStartupChecks.Inspect(new KahunaOptionsConfig(), isClusterMode, isServerGc: true, dynamicAdaptationMode: 1), Has.Count.EqualTo(1));
 
-        // A configured hold on the timer queue lasts a whole kernel tick there too.
+        // A configured hold on the timer queue lasts a whole kernel tick.
         KahunaOptionsConfig held = new() { KeyValueWritePreciseWake = false, KeyValueWritePostCompletionHoldMs = 1 };
-        Assert.That(GcStartupChecks.Inspect(held, isClusterMode: false, isServerGc: true, dynamicAdaptationMode: 1), Is.Empty);
+        Assert.That(GcStartupChecks.Inspect(held, isClusterMode, isServerGc: true, dynamicAdaptationMode: 1), Is.Empty);
     }
 
     [Test]

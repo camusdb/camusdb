@@ -234,6 +234,23 @@ public sealed class TestConfigReaderCharacterization
     }
 
     [Test]
+    public void ReadsMaxClockOffset_AndRejectsALimitAHealthyNodeCanPass()
+    {
+        Assert.That(new ConfigReader().Read("kahuna:\n  raft_max_clock_offset_ms: 20000").Kahuna.RaftMaxClockOffsetMs, Is.EqualTo(20_000));
+        Assert.That(new ConfigReader().Read("kahuna:\n  raft_max_clock_offset_ms: 0").Kahuna.RaftMaxClockOffsetMs, Is.EqualTo(0));
+        Assert.That(new ConfigReader().Read("kahuna:\n  raft_max_clock_offset_ms: 10001").Kahuna.RaftMaxClockOffsetMs, Is.EqualTo(10_001));
+
+        foreach (int refused in new[] { -1, 1, 500, 10_000 })
+        {
+            CamusDBException ex = Assert.Throws<CamusDBException>(
+                () => new ConfigReader().Read($"kahuna:\n  raft_max_clock_offset_ms: {refused}"))!;
+
+            Assert.That(ex.Code, Is.EqualTo(CamusDBErrorCodes.InvalidConfig));
+            Assert.That(ex.Message, Does.Contain("kahuna.raft_max_clock_offset_ms"));
+        }
+    }
+
+    [Test]
     public void ReadsKeyValueWriteLingerAndBatchItems_AndRejectsOutOfRange()
     {
         ConfigDefinition config = new ConfigReader().Read("kahuna:\n  key_value_write_linger_ms: 4\n  key_value_write_max_batch_items: 1024");

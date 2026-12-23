@@ -141,12 +141,13 @@ public static class EmbeddedKahunaOptionsBuilder
             // every key on that actor. See KahunaOptionsConfig.RocksdbDirectReads for the measurement.
             // Override with kahuna.rocksdb_direct_reads.
             RocksDbDirectReads = false,
-            // Hold 1 ms after a batch completes before dispatching the next (Kahuna's default is 0),
-            // so a round carries more items. The hold ends on the aggregator's timer thread, at its
-            // deadline, and a buffer that reaches the learned fill target is dispatched before the
-            // hold ends. The measurements are on the three Default* constants. Override with
-            // kahuna.key_value_write_post_completion_hold_ms, kahuna.key_value_write_precise_wake
-            // and kahuna.key_value_write_fill_target_trigger.
+            // No hold after a batch completes: the next batch leaves at once with what arrived during
+            // the round. Kahuna's linger of 1 ms stays, so a write that reaches an idle partition still
+            // waits for others. Kahuna's own hold is also 0; it is stated here so that a change of that
+            // default does not move CamusDB's. The timer thread and the fill trigger serve the linger,
+            // and a hold where one is configured. The measurements are on the three Default* constants.
+            // Override with kahuna.key_value_write_post_completion_hold_ms,
+            // kahuna.key_value_write_precise_wake and kahuna.key_value_write_fill_target_trigger.
             KeyValueWritePostCompletionHoldMs = DefaultKeyValueWritePostCompletionHoldMs,
             KeyValueWritePreciseWake = DefaultKeyValueWritePreciseWake,
             KeyValueWriteFillTargetTrigger = DefaultKeyValueWriteFillTargetTrigger,
@@ -350,6 +351,9 @@ public static class EmbeddedKahunaOptionsBuilder
 
         if (kahuna.RaftSnapshotTransferStepTimeoutMs is int snapshotStepTimeoutMs)
             baseline.RaftSnapshotTransferStepTimeout = TimeSpan.FromMilliseconds(snapshotStepTimeoutMs);
+
+        if (kahuna.RaftMaxClockOffsetMs is int maxClockOffsetMs)
+            baseline.RaftMaxClockOffset = TimeSpan.FromMilliseconds(maxClockOffsetMs);
 
         RegisterStorageExtensions(baseline, kahuna);
 
@@ -887,21 +891,24 @@ public static class EmbeddedKahunaOptionsBuilder
     internal static bool RaftWalFlushUnitFloorEnabled = true;
 
     /// <summary>
-    /// The cluster baseline's post-completion hold for Kahuna's key/value write aggregator, in milliseconds
-    /// (Kahuna's own default is 0). The aggregator keeps one Raft batch in flight per partition and
-    /// dispatches the next when a batch completes, so at full occupancy a batch carries what arrived
-    /// during one round; the hold lets more items accumulate per round. It lasts its configured time
-    /// with <see cref="DefaultKeyValueWritePreciseWake"/>, and a buffer that fills early leaves before
-    /// it ends with <see cref="DefaultKeyValueWriteFillTargetTrigger"/>. A hold of 0 with a linger of
-    /// 0 is the standalone default (<see cref="DefaultStandaloneKeyValueWritePostCompletionHoldMs"/>)
-    /// and is not the cluster default: on three nodes at 8 workers it used 2.2 times the CPU per
-    /// transaction for less throughput than the exact hold, it wrote 16% to 47% more to the device
-    /// per transaction, and on a three-node NVMe cluster four runs ranged from 6,526 to 9,850
-    /// transactions a second. A cluster of one node keeps this hold, because its configuration
-    /// stays in force when other nodes join it. An explicit
-    /// <c>kahuna.key_value_write_post_completion_hold_ms</c> (including 0) always wins.
+    /// The cluster baseline's post-completion hold for Kahuna's key/value write aggregator, in milliseconds:
+    /// 0. The aggregator keeps one Raft batch in flight per partition and dispatches the next when a
+    /// batch completes, so at full occupancy a batch carries what arrived during one round. A hold lets
+    /// more items accumulate per round and adds its length to the commits that wait. Measured on the
+    /// bank shape against a 1 ms hold, Serializable, three nodes with one partition on one NVMe drive:
+    /// 1.16x the throughput at 8 workers, 1.03x at 32, and 0.98x at 64 and at 256, with CPU per
+    /// operation within 4% and up to 10% more device writes per transfer.
+    /// <para>The linger keeps Kahuna's 1 ms, so a write that reaches an idle partition waits for others.
+    /// A cluster differs in that from the standalone default
+    /// (<see cref="DefaultStandaloneKeyValueWriteLingerMs"/>): with the hold and the linger both 0, three
+    /// nodes at 8 workers used 2.2 times the CPU per transaction and wrote 16% to 47% more to the
+    /// device. A cluster of one node keeps the cluster values, because its configuration stays in force
+    /// when other nodes join it.</para>
+    /// <para>An explicit <c>kahuna.key_value_write_post_completion_hold_ms</c> always wins. It lasts its
+    /// configured time with <see cref="DefaultKeyValueWritePreciseWake"/>, and a buffer that fills early
+    /// leaves before it ends with <see cref="DefaultKeyValueWriteFillTargetTrigger"/>.</para>
     /// </summary>
-    internal const int DefaultKeyValueWritePostCompletionHoldMs = 1;
+    internal const int DefaultKeyValueWritePostCompletionHoldMs = 0;
 
     /// <summary>
     /// The standalone baselines' post-completion hold, in milliseconds: 0, with

@@ -63,6 +63,9 @@ internal static class KahunaConfigReadBack
             [nameof(KahunaOptionsConfig.RaftSnapshotTransferStepTimeoutMs)] = Field(
                 nameof(EmbeddedKahunaOptions.RaftSnapshotTransferStepTimeout),
                 o => o.RaftSnapshotTransferStepTimeout is TimeSpan step ? Milliseconds(step) : null),
+            [nameof(KahunaOptionsConfig.RaftMaxClockOffsetMs)] = Field(
+                nameof(EmbeddedKahunaOptions.RaftMaxClockOffset),
+                o => o.RaftMaxClockOffset is TimeSpan limit ? Milliseconds(limit) : null),
             [nameof(KahunaOptionsConfig.WalSyncWrites)] = Field(nameof(EmbeddedKahunaOptions.WalSyncWrites), o => o.WalSyncWrites),
             [nameof(KahunaOptionsConfig.WalGroupCommitLingerMs)] = Field(nameof(EmbeddedKahunaOptions.RaftWalGroupCommitLingerMs), o => o.RaftWalGroupCommitLingerMs),
             [nameof(KahunaOptionsConfig.WalSingleFsyncCommit)] = Field(nameof(EmbeddedKahunaOptions.RaftWalSingleFsyncCommit), o => o.RaftWalSingleFsyncCommit),

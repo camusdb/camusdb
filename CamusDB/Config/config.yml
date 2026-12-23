@@ -632,6 +632,10 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   wal_sync_writes: true
 #   wal_group_commit_linger_ms: 0
 #   wal_single_fsync_commit: true   # CamusDB baseline (both modes)
+#   # How far a timestamp from another node may be ahead of this node's wall clock. Past it the message,
+#   # request or commit is refused, so one node with a fast clock cannot move the others. Above 10000, or
+#   # 0 for no limit. Set the same value on every node. Unset = Kommander's default, shown here.
+#   raft_max_clock_offset_ms: 15000
 #   # Raft WAL shard column families — all unset; each line shows Kommander's default.
 #   wal_shard_write_buffer_size_mb: 64                    # one shard memtable
 #   wal_shard_min_write_buffer_number_to_merge: 2         # immutable memtables merged into one flush
@@ -702,7 +706,7 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   # Write aggregator.
 #   key_value_write_max_in_flight_batches_per_partition: 1  # batches a partition may have waiting on Raft; raise only after an A/B
 #   key_value_write_linger_ms: 1                  # how long the oldest queued write waits before a batch is sent while nothing is in flight; 1 in cluster mode, 0 on a standalone node
-#   key_value_write_post_completion_hold_ms: 1    # hold after a batch completes, so the next batch is denser; 1 in cluster mode, 0 on a standalone node (Kahuna's own is 0)
+#   key_value_write_post_completion_hold_ms: 0    # hold after a batch completes, so the next batch is denser; 0 = send the next batch at once
 #   key_value_write_precise_wake: true            # fire hold/linger/queue-age wakes from a dedicated timer thread so the hold lands on its deadline
 #   key_value_write_fill_target_trigger: true     # dispatch a held buffer once it reaches the learned fill target instead of waiting out the hold; CamusDB baseline (Kahuna's own is false)
 #   key_value_write_max_batch_items: 512          # items per batch

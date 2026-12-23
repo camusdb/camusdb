@@ -705,17 +705,16 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
     // ── Post-completion hold ─────────────────────────────────────────────────
 
     [Test]
-    public void ClusterBaseline_HoldsOneMsAfterABatchCompletes_ByDefault()
+    public void ClusterBaseline_SendsTheNextBatchWhenOneCompletes_AndKeepsTheLinger_ByDefault()
     {
-        // Kahuna's own default is 0 (dispatch the next batch when one completes). The cluster baseline
-        // holds 1 ms so a round to the peers carries more items, and keeps Kahuna's linger.
+        // No hold after a batch, and Kahuna's linger before the first one. With both at 0 a write that
+        // reaches an idle partition would leave alone, which costs a cluster more rounds.
         ConfigDefinition config = new() { DataDir = "/tmp/hold-test" };
         EmbeddedKahunaOptions cluster = EmbeddedKahunaOptionsBuilder.ClusterBaseline(config, CamusDBOptions.Default);
 
-        Assert.That(EmbeddedKahunaOptionsBuilder.DefaultKeyValueWritePostCompletionHoldMs, Is.EqualTo(1));
-        Assert.That(cluster.KeyValueWritePostCompletionHoldMs, Is.EqualTo(1));
+        Assert.That(cluster.KeyValueWritePostCompletionHoldMs, Is.EqualTo(0));
         Assert.That(cluster.KeyValueWriteLingerMs, Is.EqualTo(new EmbeddedKahunaOptions().KeyValueWriteLingerMs));
-        Assert.That(new EmbeddedKahunaOptions().KeyValueWritePostCompletionHoldMs, Is.EqualTo(0), "the Kahuna default this baseline deliberately departs from");
+        Assert.That(cluster.KeyValueWriteLingerMs, Is.GreaterThan(0));
     }
 
     [Test]
@@ -767,15 +766,35 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
     [Test]
     public void PostCompletionHold_ExplicitValue_WinsOverEitherBaseline()
     {
-        // 0 is a value: on a cluster node it must replace the shipped 1.
-        ConfigDefinition cluster = new() { DataDir = "/tmp/hold-zero", Kahuna = new KahunaOptionsConfig { KeyValueWritePostCompletionHoldMs = 0 } };
-        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(cluster, CamusDBOptions.Default).KeyValueWritePostCompletionHoldMs, Is.EqualTo(0));
+        // A cluster node that asks for a hold gets it.
+        ConfigDefinition cluster = new() { DataDir = "/tmp/hold-cluster", Kahuna = new KahunaOptionsConfig { KeyValueWritePostCompletionHoldMs = 1 } };
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(cluster, CamusDBOptions.Default).KeyValueWritePostCompletionHoldMs, Is.EqualTo(1));
 
         // A standalone node that asks for a hold and a linger gets them.
         KahunaOptionsConfig held = new() { KeyValueWritePostCompletionHoldMs = 1, KeyValueWriteLingerMs = 1 };
         EmbeddedKahunaOptions standalone = EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/hold-one", held, CamusDBOptions.Default);
         Assert.That(standalone.KeyValueWritePostCompletionHoldMs, Is.EqualTo(1));
         Assert.That(standalone.KeyValueWriteLingerMs, Is.EqualTo(1));
+    }
+
+    // ── Clock offset limit ───────────────────────────────────────────────────
+
+    [Test]
+    public void MaxClockOffset_ReachesTheNode_InEveryMode()
+    {
+        KahunaOptionsConfig kahuna = new() { RaftMaxClockOffsetMs = 30_000 };
+        ConfigDefinition cluster = new() { DataDir = "/tmp/clock-limit", Kahuna = kahuna };
+
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(cluster, CamusDBOptions.Default).RaftMaxClockOffset, Is.EqualTo(TimeSpan.FromSeconds(30)));
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/clock-limit", kahuna, CamusDBOptions.Default).RaftMaxClockOffset, Is.EqualTo(TimeSpan.FromSeconds(30)));
+
+        // 0 turns the limit off, so it must reach the node as zero and not as an unset value.
+        KahunaOptionsConfig off = new() { RaftMaxClockOffsetMs = 0 };
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/clock-off", off, CamusDBOptions.Default).RaftMaxClockOffset, Is.EqualTo(TimeSpan.Zero));
+
+        // Unset leaves the choice to Kommander, whose limit is on.
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/clock-unset", new KahunaOptionsConfig(), CamusDBOptions.Default).RaftMaxClockOffset, Is.Null);
+        Assert.That(new Kommander.RaftConfiguration().MaxClockOffset, Is.GreaterThan(TimeSpan.FromMilliseconds(KahunaOptionsConfig.RaftRestoredClockLeadMs)));
     }
 
     [Test]

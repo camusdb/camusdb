@@ -65,6 +65,7 @@ show `NULL`:
 
 - `kahuna.raft_lost_acknowledged_entries_policy`
 - `kahuna.raft_snapshot_max_pending_bytes` and `kahuna.raft_snapshot_transfer_step_timeout_ms`
+- `kahuna.raft_max_clock_offset_ms`
 - the `kahuna.wal_shard_*` keys
 
 `kahuna.zone` and `kahuna.solarium_environment` also show `NULL` when they are not set, because they

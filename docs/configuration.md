@@ -343,6 +343,31 @@ logs a warning with the time and size of any export of 30 s or more. Set it on a
 These protections do not yet cover `solarium`: a Solarium node has block and record checksums, but it
 does not fail-stop on damage. The health response does not show a storage fault for it.
 
+### Clock offset limit
+
+Each node orders its transactions with a clock that follows its wall clock and the highest timestamp it
+received from another node. That clock never goes back. `kahuna.raft_max_clock_offset_ms` limits how far
+a received timestamp may be ahead of the node's wall clock, so one node with a fast wall clock cannot
+move the clock of the others. When it is not set, Kommander uses 15000 ms.
+
+- A node refuses a Raft message above the limit, as if the message was lost. A node whose clock is too
+  fast cannot lead, and a node whose clock is too slow cannot follow.
+- A read, a write or a commit that carries such a timestamp is refused. The transaction fails with a
+  retryable error and commits nothing.
+- A limit must be above 10000 ms, because the clock of a healthy node can be that far ahead after a
+  restart. A lower value fails the start of the node.
+- Set the same value on all nodes, and restart. With different limits, one node accepts a peer that
+  another refuses.
+- `0` turns the limit off. Use it only to join a node with empty storage to a cluster whose clock already
+  moved past the limit. Remove it after the node caught up, and restart the node.
+- The limit also applies to the timestamps in the requests of a standalone node.
+
+Keep the clocks of all nodes synchronized with NTP. A node logs a warning when its clock and the clock of
+a peer differ by more than 500 ms. The Prometheus endpoint has the measured values: compare
+`raft.clock.peer_offset_ms` on all nodes to find the wrong clock, and see `raft.clock.refusals_total` and
+`kahuna.clock.refusals_total` for what was refused. After a fast clock is corrected, the node follows, and
+it leads again when real time is within the limit of the clock it kept.
+
 ### Solarium storage engine
 
 `solarium` selects [Solarium](https://solariumdb.github.io/docs/integrations/kahuna/), a managed
@@ -592,7 +617,7 @@ reads this value from the environment only.
 
 `DOTNET_GCDynamicAdaptationMode=1` in the environment turns the mode back on. The node then logs a
 warning at startup when the write aggregator uses short cycles (`kahuna.key_value_write_precise_wake`
-on, or `kahuna.key_value_write_post_completion_hold_ms` 0, which is the standalone default). To run with the mode on, set
+on, or `kahuna.key_value_write_post_completion_hold_ms` 0; both are the default). To run with the mode on, set
 `kahuna.key_value_write_precise_wake: false` and keep the hold at 1 ms or more. Workstation GC, which
 the `dev` profile selects, does not use dynamic adaptation.
 
@@ -741,14 +766,26 @@ cross-partition WAL group commit, inert at one partition). Measured 2026-09-09: 
 inert at full occupancy (1, 3 and 5 ms all gave the same batches). A completing batch re-dispatches
 whatever is queued.
 
-`kahuna.key_value_write_post_completion_hold_ms` (default **1** in cluster mode and **0** on a
-standalone node; Kahuna's own default is 0) adds density at full occupancy. After a batch completes, the aggregator waits this long before
-dispatching the next one. This means that more items accumulate per batch. The aggregator has one Raft
-round in flight per partition. At full load, a round carries only what arrived during the previous
-round. The hold
-applies after a completion only: a write that arrives at an idle partition waits for the linger. Set
-`0` to dispatch each round as soon as the one before it completes; an explicit value always wins over
-the shipped default.
+`kahuna.key_value_write_post_completion_hold_ms` (default **0**) adds density at full occupancy. After a
+batch completes, the aggregator waits this long before dispatching the next one. This means that more
+items accumulate per batch. The aggregator has one Raft round in flight per partition. At full load, a
+round carries only what arrived during the previous round. The hold applies after a completion only: a
+write that arrives at an idle partition waits for the linger. At `0`, each round leaves as soon as the
+one before it completes.
+
+A cluster runs with no hold and a 1 ms linger. Measured on the bank shape against a 1 ms hold with the
+same linger (Serializable isolation, optimistic locking, three nodes and one partition on one NVMe
+drive, transactions on the leader):
+
+| Workers | Pairs of runs | Throughput with no hold |
+|---|---|---|
+| 8 | 5 | 1.16x |
+| 32 | 3 | 1.03x |
+| 64 | 5 | 0.98x |
+| 256 | 5 | 0.98x |
+
+CPU per operation stayed within 4%, and the device had up to 10% more writes per transfer. A cluster that
+always runs at high concurrency can set the hold to `1`.
 
 A standalone node runs with no hold and no linger. It has one voter, so a round is a local log write
 and a partition sends a batch as soon as its log is free. Measured on the bank shape in standalone
@@ -788,12 +825,12 @@ on the timer queue.
 | 3, 8 | NVMe | 0.98x | 1.20x | 1.29x |
 | 3, 64 | NVMe | 1.14x | 1.18x | 1.02x |
 
-The shipped pair is the exact hold with the fill trigger. Its cost is device headroom: about 20% more
-device writes per transaction than the timer-queue hold, and a drive that ran near 63% utilisation
-where the timer-queue hold ran near 35%. A hold of 0 with a linger of 0 is faster on one node and is
-not the default. On three nodes at 8 workers it used 2.2 times the CPU per transaction, it wrote 16%
-to 47% more to the device per transaction, and on a three-node NVMe cluster four runs ranged from
-6,526 to 9,850 transactions a second.
+When a hold is configured, it is the exact hold with the fill trigger. Its cost is device headroom: about
+20% more device writes per transaction than the timer-queue hold, and a drive that ran near 63%
+utilisation where the timer-queue hold ran near 35%. A hold of 0 with a linger of 0 is the default on a
+standalone node only. On three nodes at 8 workers it used 2.2 times the CPU per transaction, it wrote
+16% to 47% more to the device per transaction, and on a three-node NVMe cluster four runs ranged from
+6,526 to 9,850 transactions a second. Keep the linger at `1` on a cluster.
 
 A shorter write cycle means more Raft rounds per second, and the garbage collector has to be set for
 that: see [Garbage collector](#garbage-collector).
@@ -875,6 +912,7 @@ form an invalid combination silently.
 | `kahuna.raft_lost_acknowledged_entries_policy` other than `quarantine` / `accept_and_log` | `InvalidConfig` |
 | `kahuna.raft_snapshot_max_pending_bytes` ≤ 0 | `InvalidConfig` |
 | `kahuna.raft_snapshot_transfer_step_timeout_ms` ≤ 0 | `InvalidConfig` |
+| `kahuna.raft_max_clock_offset_ms` negative, or from 1 to 10000 | `InvalidConfig` |
 | Negative `kahuna.storage_compaction_rate_mbps` / `kahuna.storage_max_background_compactions` | `InvalidConfig` |
 | `kahuna.start_election_timeout_ms` ≥ `kahuna.end_election_timeout_ms` | `InvalidConfig` |
 | `kahuna.staged_base_fence_retention_ms` ≤ 0 | `InvalidConfig` |
