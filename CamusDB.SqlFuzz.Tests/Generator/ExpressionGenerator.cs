@@ -45,7 +45,8 @@ internal sealed record ExprScope(IReadOnlyList<ScopeColumn> Columns, IReadOnlyLi
 /// </summary>
 internal sealed class ExpressionGenerator
 {
-    private static readonly BinaryOp[] Comparisons = [BinaryOp.Eq, BinaryOp.Ne, BinaryOp.Lt, BinaryOp.Le, BinaryOp.Gt, BinaryOp.Ge];
+    /// <summary>The operators that compare two values of one type pair. The IS DISTINCT FROM forms take the pair rule of = and &lt;&gt;.</summary>
+    private static readonly BinaryOp[] Comparisons = [BinaryOp.Eq, BinaryOp.Ne, BinaryOp.Lt, BinaryOp.Le, BinaryOp.Gt, BinaryOp.Ge, BinaryOp.IsDistinctFrom, BinaryOp.IsNotDistinctFrom];
 
     /// <summary>The <c>date_part</c> fields that an interval has. A calendar position (week, dow, doy, isoyear) is an error for an interval.</summary>
     private static readonly string[] IntervalFields = ["year", "month", "day", "hour", "minute", "second", "millisecond", "microsecond", "quarter", "epoch", "decade", "century"];

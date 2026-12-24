@@ -205,7 +205,7 @@ internal static class ConstantDivisionCheck
                 or NodeType.ExprIsNull or NodeType.ExprIsNotNull or NodeType.ExprIsTrue or NodeType.ExprIsNotTrue
                 or NodeType.ExprIsFalse or NodeType.ExprIsNotFalse or NodeType.ExprConcat or NodeType.ExprBitAnd
                 or NodeType.ExprBitOr or NodeType.ExprBitXor or NodeType.ExprBitNot or NodeType.ExprShiftLeft
-                or NodeType.ExprShiftRight:
+                or NodeType.ExprShiftRight or NodeType.ExprIsDistinctFrom:
                 return ScanOperator(node);
 
             case NodeType.ExprFuncCall when ConditionalResultTypes.IsCoalesceCall(node):

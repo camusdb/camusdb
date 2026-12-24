@@ -47,6 +47,7 @@ internal static class QueryExpressionWalker
             case NodeType.ExprGreaterThan:
             case NodeType.ExprLessEqualsThan:
             case NodeType.ExprGreaterEqualsThan:
+            case NodeType.ExprIsDistinctFrom:
             case NodeType.ExprOr:
             case NodeType.ExprAnd:
             case NodeType.ExprAdd:

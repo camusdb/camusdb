@@ -136,6 +136,12 @@ internal enum BinaryOp
     Mod,
     Concat,
     JsonContains,
+
+    /// <summary><c>a IS DISTINCT FROM b</c>: the pair rule of <see cref="Ne"/>, with NULL as a value. Never NULL.</summary>
+    IsDistinctFrom,
+
+    /// <summary><c>a IS NOT DISTINCT FROM b</c>: the pair rule of <see cref="Eq"/>, with NULL as a value. Never NULL.</summary>
+    IsNotDistinctFrom,
 }
 
 internal sealed record BinaryExpr(BinaryOp Op, Expr Left, Expr Right, FuzzType ResultType) : Expr

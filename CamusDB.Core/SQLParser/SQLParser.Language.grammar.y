@@ -2336,6 +2336,8 @@ expr       : equals_expr { $$.n = $1.n; }
            | is_not_true_expr { $$.n = $1.n; }
            | is_false_expr { $$.n = $1.n; }
            | is_not_false_expr { $$.n = $1.n; }
+           | is_distinct_from_expr { $$.n = $1.n; }
+           | is_not_distinct_from_expr { $$.n = $1.n; }
            | in_subquery_expr { $$.n = $1.n; }
            | not_in_subquery_expr { $$.n = $1.n; }
            | exists_subquery_expr { $$.n = $1.n; }
@@ -2558,6 +2560,18 @@ is_false_expr : condition TIS TFALSE { $$.n = new(NodeType.ExprIsFalse, $1.n, nu
 
 is_not_false_expr : condition TIS TNOT TFALSE { $$.n = new(NodeType.ExprIsNotFalse, $1.n, null, null, null, null, null, null, null); }
                   ;
+
+/* `a IS DISTINCT FROM b` compares with NULL as a value, and never yields unknown. It binds as IS does,
+   looser than `=` and tighter than NOT, as in PostgreSQL: `NOT a IS DISTINCT FROM b` is
+   `NOT (a IS DISTINCT FROM b)`, and `a = b IS DISTINCT FROM c` is `(a = b) IS DISTINCT FROM c`. IS is
+   non-associative, so `a IS DISTINCT FROM b IS NULL` is a syntax error; parentheses group it.
+   `a IS NOT DISTINCT FROM b` is NOT over the positive node (NodeAst.Not), which is exact because the
+   positive node is never NULL. */
+is_distinct_from_expr : condition TIS TDISTINCT TFROM condition %prec TIS { $$.n = new(NodeType.ExprIsDistinctFrom, $1.n, $5.n, null, null, null, null, null, null); }
+                      ;
+
+is_not_distinct_from_expr : condition TIS TNOT TDISTINCT TFROM condition %prec TIS { $$.n = NodeAst.Not(new(NodeType.ExprIsDistinctFrom, $1.n, $6.n, null, null, null, null, null, null)); }
+                          ;
 
 in_subquery_expr : condition TIN query_expr { $$.n = new(NodeType.ExprInSubquery, $1.n, $3.n, null, null, null, null, null, null); }
                  | condition TIN LPAREN in_value_list RPAREN { $$.n = new(NodeType.ExprInMembership, $1.n, $4.n, null, null, null, null, null, null); }

@@ -581,6 +581,7 @@ internal static partial class IndexExpressionBinder
         NodeType.ExprList, NodeType.ExprArgumentList,
         NodeType.ExprEquals, NodeType.ExprNotEquals, NodeType.ExprLessThan, NodeType.ExprGreaterThan,
         NodeType.ExprGreaterEqualsThan, NodeType.ExprLessEqualsThan, NodeType.ExprBetween,
+        NodeType.ExprIsDistinctFrom,
         NodeType.ExprOr, NodeType.ExprAnd, NodeType.ExprNot,
         NodeType.ExprAdd, NodeType.ExprSub, NodeType.ExprMult, NodeType.ExprDiv, NodeType.ExprNegate,
         NodeType.ExprConcat, NodeType.ExprBitAnd, NodeType.ExprBitOr, NodeType.ExprBitXor, NodeType.ExprBitNot,

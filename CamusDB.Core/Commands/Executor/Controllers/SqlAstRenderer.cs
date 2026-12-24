@@ -122,6 +122,9 @@ internal class SqlAstRenderer
             case NodeType.ExprLessEqualsThan:    RenderBinary(sb, expr, "<="); return;
             case NodeType.ExprGreaterEqualsThan: RenderBinary(sb, expr, ">="); return;
 
+            // IS NOT DISTINCT FROM is NOT over this node, and renders as NOT (a IS DISTINCT FROM b).
+            case NodeType.ExprIsDistinctFrom:    RenderBinary(sb, expr, "IS DISTINCT FROM"); return;
+
             // ── boolean combinators ─────────────────────────────────────────────
             case NodeType.ExprAnd: RenderBinary(sb, expr, "AND"); return;
             case NodeType.ExprOr:  RenderBinary(sb, expr, "OR"); return;

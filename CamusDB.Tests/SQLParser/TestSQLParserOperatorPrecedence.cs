@@ -49,6 +49,21 @@ internal sealed class TestSQLParserOperatorPrecedence
         new object[] { "a OR b IS TRUE", "a OR (b IS TRUE)" },
         new object[] { "- a IS NULL", "(-a) IS NULL" },
 
+        // IS DISTINCT FROM binds as the other IS forms. IS NOT DISTINCT FROM is NOT over it.
+        new object[] { "a IS DISTINCT FROM b", "a IS DISTINCT FROM b" },
+        new object[] { "a IS NOT DISTINCT FROM b", "NOT (a IS DISTINCT FROM b)" },
+        new object[] { "a + 1 IS DISTINCT FROM b", "(a + 1) IS DISTINCT FROM b" },
+        new object[] { "a IS DISTINCT FROM b || c", "a IS DISTINCT FROM (b || c)" },
+        new object[] { "a = b IS DISTINCT FROM c", "(a = b) IS DISTINCT FROM c" },
+        new object[] { "a IS DISTINCT FROM b = c", "a IS DISTINCT FROM (b = c)" },
+        new object[] { "a IS NOT DISTINCT FROM b < c", "NOT (a IS DISTINCT FROM (b < c))" },
+        new object[] { "a LIKE b IS DISTINCT FROM c", "(a LIKE b) IS DISTINCT FROM c" },
+        new object[] { "a IS DISTINCT FROM b IN (1)", "a IS DISTINCT FROM (b IN (1))" },
+        new object[] { "NOT a IS DISTINCT FROM b", "NOT (a IS DISTINCT FROM b)" },
+        new object[] { "NOT a IS NOT DISTINCT FROM b", "NOT (NOT (a IS DISTINCT FROM b))" },
+        new object[] { "a AND b IS DISTINCT FROM c", "a AND (b IS DISTINCT FROM c)" },
+        new object[] { "a IS NOT DISTINCT FROM b OR c", "(NOT (a IS DISTINCT FROM b)) OR c" },
+
         // BETWEEN, IN and LIKE are above the comparisons and below every other operator.
         new object[] { "a = b IN (1)", "a = (b IN (1))" },
         new object[] { "a <> b NOT IN (1)", "a <> (b NOT IN (1))" },
@@ -170,6 +185,26 @@ internal sealed class TestSQLParserOperatorPrecedence
     {
         CamusDBException? e = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SELECT " + expression + " FROM t"));
         Assert.That(e!.Code, Is.EqualTo(CamusDBErrorCodes.SqlSyntaxError));
+    }
+
+    /// <summary>
+    /// IS is non-associative, and IS DISTINCT FROM ends at an operand, so the parser must choose between two
+    /// groupings when another IS follows. It refuses the chain; parentheses write either grouping.
+    /// </summary>
+    [TestCase("a IS DISTINCT FROM b IS NULL")]
+    [TestCase("a IS DISTINCT FROM b IS DISTINCT FROM c")]
+    [TestCase("a IS NOT DISTINCT FROM b IS TRUE")]
+    public void IsDistinctFromChain_IsASyntaxError(string expression)
+    {
+        CamusDBException? e = Assert.Throws<CamusDBException>(() => SQLParserProcessor.Parse("SELECT " + expression + " FROM t"));
+        Assert.That(e!.Code, Is.EqualTo(CamusDBErrorCodes.SqlSyntaxError));
+    }
+
+    [TestCase("(a IS DISTINCT FROM b) IS NULL")]
+    [TestCase("a IS DISTINCT FROM (b IS DISTINCT FROM c)")]
+    public void IsDistinctFromChain_WithParentheses_Parses(string expression)
+    {
+        Assert.That(Grouping(expression), Is.EqualTo(expression));
     }
 
     /// <summary>

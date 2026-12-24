@@ -116,6 +116,29 @@ internal abstract class SQLExecutorBaseCreator
     }
 
     /// <summary>
+    /// <c>left IS DISTINCT FROM right</c>: NULL counts as a value, so the result is never UNKNOWN. Two
+    /// NULLs are not distinct, a NULL and a value are distinct, and two values are distinct when
+    /// <c>&lt;&gt;</c> would say so. Two values go through the comparison of <see cref="EvalComparison"/>,
+    /// so the coercions and the error for a pair with no comparison rule are those of <c>&lt;&gt;</c>. A
+    /// NULL operand skips the comparison, as in PostgreSQL. <c>IS NOT DISTINCT FROM</c> is NOT over
+    /// this result. Every evaluator calls this one method (WHERE, HAVING, CHECK, projection), so they
+    /// agree on the NULL cases.
+    /// </summary>
+    internal static ColumnValue EvalIsDistinctFrom(ColumnValue left, ColumnValue right)
+    {
+        bool leftIsNull = left.Type == ColumnType.Null;
+        bool rightIsNull = right.Type == ColumnType.Null;
+
+        if (leftIsNull || rightIsNull)
+            return ColumnValue.FromBool(leftIsNull != rightIsNull);
+
+        if (!TryCompareValues(left, right, out int cmp))
+            throw NoComparisonRule(NodeType.ExprIsDistinctFrom, left, right);
+
+        return ColumnValue.FromBool(cmp != 0);
+    }
+
+    /// <summary>
     /// Three-valued AND: false if either side is false, UNKNOWN if either side is UNKNOWN, else true.
     /// Shared with <see cref="Queries.QueryFilterer"/> so the async predicate walker and this
     /// evaluator never disagree on a NULL operand. A non-boolean, non-NULL operand is a user error.
@@ -243,6 +266,7 @@ internal abstract class SQLExecutorBaseCreator
         NodeType.ExprLessEqualsThan => "<=",
         NodeType.ExprGreaterEqualsThan => ">=",
         NodeType.ExprBetween => "BETWEEN",
+        NodeType.ExprIsDistinctFrom => "IS DISTINCT FROM",
         _ => op.ToString(),
     };
 
@@ -574,6 +598,11 @@ internal abstract class SQLExecutorBaseCreator
             case NodeType.ExprLessEqualsThan:
             case NodeType.ExprGreaterEqualsThan:
                 return EvalComparisonNode(expr, row, parameters, rowNameResolver, queryRow);
+
+            case NodeType.ExprIsDistinctFrom:
+                return EvalIsDistinctFrom(
+                    EvalExpr(expr.leftAst!, row, parameters, rowNameResolver, queryRow),
+                    EvalExpr(expr.rightAst!, row, parameters, rowNameResolver, queryRow));
 
             case NodeType.ExprBetween:
                 return EvalBetweenNode(expr, row, parameters, rowNameResolver, queryRow);
