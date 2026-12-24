@@ -1033,6 +1033,15 @@ internal static class CostEstimator
     /// key is NULL probes nothing). The memo
     /// (<see cref="IndexNestedLoopJoinOperator.ProbeMemoMaxRows"/>) holds the rows of the probed
     /// keys; when they would not fit, a repeated key probes again, so every left row is a probe.
+    ///
+    /// <para>When a join equality stays outside the probe key
+    /// (<see cref="IndexLookupProfile.ResidualEquality"/>), the join also pays for each pair past the
+    /// first that a left row forms, at <see cref="NestedLoopPairWeight"/>: the pair is built in memory and
+    /// the <c>ON</c> rejects it, where a hash join finds the matches through the whole key. Measured with
+    /// 4,000 rows on each side, memory storage: a rejected pair costs 0.18 µs and a scanned row 1.77 µs,
+    /// and with 1,000 rows for each probed key the probes took 714 ms against 7 ms for the hash join. With
+    /// no such equality both joins form the same pairs, and neither price counts them. The rows that the
+    /// right filter removes before the pairs are still counted.</para>
     /// </summary>
     internal static double IndexLookupJoinStepCost(double leftRows, IndexLookupProfile probe)
     {
@@ -1045,8 +1054,10 @@ internal static class CostEstimator
         if (probes * matches > IndexNestedLoopJoinOperator.ProbeMemoMaxRows)
             probes = keyedRows;
 
-        double weight = probe.UniqueIndex ? UniqueProbeWeight : RangeProbeWeight;
-        return leftRows * MemoHitWeight + probes * (weight + matches);
+        double weight = probe.PointLookup ? UniqueProbeWeight : RangeProbeWeight;
+        double rejectedPairs = probe.ResidualEquality ? keyedRows * (matches - 1.0) : 0.0;
+
+        return leftRows * MemoHitWeight + probes * (weight + matches) + rejectedPairs * NestedLoopPairWeight;
     }
 
     /// <summary>
@@ -1078,72 +1089,140 @@ internal static class CostEstimator
     }
 
     /// <summary>
-    /// The <see cref="IndexLookupProfile"/> of a lookup into <paramref name="rightTable"/> through
-    /// <paramref name="index"/> on <paramref name="rightColumn"/>, driven by
-    /// <paramref name="leftColumn"/> of <paramref name="leftTable"/>. A unique index returns one row
-    /// for each probe; a non-unique one returns the table's rows over the column's distinct count,
-    /// or one row when that count is unknown. The keys of the left input are described by the
-    /// distinct count of the left column in its table (the table's rows when the column is a unique
-    /// key) and by the table's row count, from which the step cost estimates the distinct keys among
-    /// the rows a step has (<see cref="ExpectedDistinctKeys"/>); both are unbounded when the
-    /// column's table or its count is unknown. The left table is the table of the column, not of
-    /// the whole left input: a join before this step can only reduce the rows the column's table
+    /// The <see cref="IndexLookupProfile"/> of a probe into <paramref name="rightTable"/> through the first
+    /// <paramref name="boundColumns"/> key columns of <paramref name="index"/>, driven by
+    /// <paramref name="leftKeys"/>, the left columns that bind them. A constant that binds a column is not
+    /// a left key, because it is the same for every probe.
+    ///
+    /// <para><b>Rows of one probe.</b> A unique index with every key column bound returns one row. Any
+    /// other probe returns the table's rows over the distinct count of the bound prefix
+    /// (<see cref="KnownMatchesPerProbe"/>). Without that count a non-unique index is priced at one row.
+    /// A prefix of a unique index is priced as if each key column had an equal part in the uniqueness: of
+    /// <c>k</c> key columns with <c>b</c> bound, <c>rows^(1 − b / k)</c>. A unique key of two columns
+    /// repeats its first one, so one row would be a guess the schema contradicts.</para>
+    ///
+    /// <para><b>Keys of the left input.</b> The distinct count of the left columns in their table (the
+    /// table's rows when they are a unique key), and the table's row count, from which the step cost
+    /// estimates the distinct keys among the rows a step has (<see cref="ExpectedDistinctKeys"/>); both
+    /// are unbounded when the table or its count is unknown. The left table is the table of the column,
+    /// not of the whole left input: a join before this step can only reduce the rows the column's table
     /// still has, and the join-order search applies that reduction when it prices the step
-    /// (<see cref="JoinEnumerator"/>). When the left column's values are known
-    /// (<paramref name="leftKeys"/>, read at plan time by <see cref="PlanTimeLeafLookup"/>), a
-    /// non-unique probe returns the mean of those keys' shares of the right column, from its
-    /// histogram, and the distinct keys are the known keys.
+    /// (<see cref="JoinEnumerator"/>). Left columns from several tables multiply the counts of their
+    /// tables, and there is then no one table to sample from.</para>
+    ///
+    /// <para><b>Known keys.</b> When the values of the one left column are known
+    /// (<paramref name="knownKeys"/>, read at plan time by <see cref="PlanTimeLeafLookup"/>), the distinct
+    /// keys are the known keys, and a range probe on that column alone returns the mean of those keys'
+    /// shares of the right column, from its histogram.</para>
     /// </summary>
     internal static IndexLookupProfile EstimateIndexLookupProfile(
         TableDescriptor rightTable,
         TableIndexSchema index,
-        string rightColumn,
-        TableDescriptor? leftTable,
-        string leftColumn,
+        int boundColumns,
+        IReadOnlyList<JoinProbeLeftKey> leftKeys,
         DatabaseDescriptor database,
         StatisticsManager? stats,
-        IReadOnlyList<ColumnValue>? leftKeys = null)
+        IReadOnlyList<ColumnValue>? knownKeys = null)
     {
-        bool unique = index.Type == IndexType.Unique;
-        long rightRows = stats?.GetRowCountEstimate(database, rightTable) ?? DefaultTableRowCount;
+        bool pointLookup = index.Type == IndexType.Unique && boundColumns == index.Columns.Length;
+        bool keysKnown = knownKeys is { Count: > 0 } && leftKeys.Count == 1;
 
         double matches = 1.0;
-        if (!unique)
+        if (!pointLookup)
         {
-            long? distinct = CardinalityEstimator.EstimateKeyDistinctCount(rightTable, [rightColumn], rightRows, database, stats);
-            if (distinct is > 0)
-                matches = Math.Max(1.0, (double)rightRows / distinct.Value);
+            long rightRows = stats?.GetRowCountEstimate(database, rightTable) ?? DefaultTableRowCount;
 
-            if (leftKeys is { Count: > 0 }
-                && stats?.GetColumnHistogram(database, rightTable, rightColumn) is { } histogram
-                && CardinalityEstimator.KeyShareSelectivity(histogram, leftKeys) is { } share)
+            if (KnownMatchesPerProbe(rightTable, index, boundColumns, database, stats) is { } known)
+                matches = known;
+            else if (index.Type == IndexType.Unique)
+                matches = Math.Max(1.0, Math.Pow(rightRows, 1.0 - (double)boundColumns / index.Columns.Length));
+
+            if (keysKnown
+                && boundColumns == 1
+                && stats?.GetColumnHistogram(database, rightTable, index.Columns[0]) is { } histogram
+                && CardinalityEstimator.KeyShareSelectivity(histogram, knownKeys!) is { } share)
             {
                 matches = Math.Max(1.0, rightRows * share);
             }
         }
 
-        double leftDistinct = double.PositiveInfinity;
+        // The keys are known one by one, so the distinct count is exact and needs no sampling estimate.
+        if (keysKnown)
+            return new IndexLookupProfile(pointLookup, matches, knownKeys!.Count);
+
+        double leftDistinct = 1.0;
         double leftTableRows = double.PositiveInfinity;
         double leftNonNull = 1.0;
-        if (leftKeys is { Count: > 0 })
+        int leftSources = 0;
+
+        for (int i = 0; i < leftKeys.Count; i++)
         {
-            // The keys are known one by one, so the distinct count is exact and needs no sampling estimate.
-            leftDistinct = leftKeys.Count;
-        }
-        else if (leftTable is not null)
-        {
-            long leftRows = stats?.GetRowCountEstimate(database, leftTable) ?? DefaultTableRowCount;
-            long? distinct = CardinalityEstimator.EstimateKeyDistinctCount(leftTable, [leftColumn], leftRows, database, stats);
-            if (distinct is > 0)
+            string alias = leftKeys[i].Alias;
+            if (IsRepeatedAlias(leftKeys, i))
+                continue;
+
+            leftSources++;
+
+            if (leftKeys[i].Table is not { } leftTable)
             {
-                leftDistinct = distinct.Value;
-                leftTableRows = Math.Max(leftRows, distinct.Value);
+                leftDistinct = double.PositiveInfinity;
+                continue;
             }
 
-            leftNonNull = CardinalityEstimator.NonNullFraction(leftTable, [leftColumn], database, stats);
+            List<string> columns = [];
+            for (int j = i; j < leftKeys.Count; j++)
+            {
+                if (string.Equals(leftKeys[j].Alias, alias, StringComparison.OrdinalIgnoreCase))
+                    columns.Add(leftKeys[j].Column);
+            }
+
+            long leftRows = stats?.GetRowCountEstimate(database, leftTable) ?? DefaultTableRowCount;
+            leftNonNull *= CardinalityEstimator.NonNullFraction(leftTable, columns, database, stats);
+
+            if (CardinalityEstimator.EstimateTupleDistinctCount(leftTable, columns, leftRows, database, stats) is not ({ } distinct and > 0))
+            {
+                leftDistinct = double.PositiveInfinity;
+                continue;
+            }
+
+            leftDistinct *= distinct;
+            leftTableRows = Math.Max(leftRows, distinct);
         }
 
-        return new IndexLookupProfile(unique, matches, leftDistinct, leftNonNull, leftTableRows);
+        if (leftSources != 1 || double.IsPositiveInfinity(leftDistinct))
+            leftTableRows = double.PositiveInfinity;
+
+        return new IndexLookupProfile(pointLookup, matches, leftDistinct, leftNonNull, leftTableRows);
+    }
+
+    private static bool IsRepeatedAlias(IReadOnlyList<JoinProbeLeftKey> leftKeys, int position)
+    {
+        for (int i = 0; i < position; i++)
+        {
+            if (string.Equals(leftKeys[i].Alias, leftKeys[position].Alias, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The rows that one probe through the first <paramref name="boundColumns"/> key columns of
+    /// <paramref name="index"/> returns on average: the table's rows over the distinct count of the prefix
+    /// (<see cref="CardinalityEstimator.EstimatePrefixDistinctCount"/>). Null when no statistic gives that
+    /// count, so that <see cref="JoinIndexProbeSelector"/> compares two indexes by statistics only.
+    /// </summary>
+    internal static double? KnownMatchesPerProbe(
+        TableDescriptor rightTable,
+        TableIndexSchema index,
+        int boundColumns,
+        DatabaseDescriptor database,
+        StatisticsManager? stats)
+    {
+        long rightRows = stats?.GetRowCountEstimate(database, rightTable) ?? DefaultTableRowCount;
+        long? distinct = CardinalityEstimator.EstimatePrefixDistinctCount(rightTable, index, boundColumns, rightRows, database, stats);
+
+        return distinct is > 0 ? Math.Max(1.0, (double)rightRows / distinct.Value) : null;
     }
 
     /// <summary>

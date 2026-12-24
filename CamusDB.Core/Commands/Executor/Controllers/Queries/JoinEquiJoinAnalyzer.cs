@@ -8,14 +8,16 @@
 
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Plans;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
+using CamusDB.Core.Statistics;
 
 namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 
 /// <summary>
 /// Detects equi-join patterns in join ON clauses for index-nested-loop and
-/// hash/merge join. <see cref="TryMatch"/> requires an index; <see cref="TryExtractEquiKeys"/>
+/// hash/merge join. <c>TryMatch</c> requires an index; <see cref="TryExtractEquiKeys"/>
 /// does not.
 ///
 /// <para>Both sides of a key must have the same declared type. The hash table, the merge order and
@@ -284,49 +286,72 @@ internal static class JoinEquiJoinAnalyzer
     }
 
     /// <summary>
-    /// Finds the conjunct of <paramref name="onPredicate"/> that can drive an index lookup into
-    /// <paramref name="rightSource"/>. When several can, a conjunct on a unique index wins over
-    /// one on a non-unique index, whatever their order in the <c>ON</c>: a unique index returns at
-    /// most one row for each probe, while a non-unique index returns every row with the value,
-    /// and a popular value (the busiest city, in a join on <c>city_id</c>) can mean thousands of
-    /// rows for each left row. Among conjuncts of one kind the first in the <c>ON</c> wins, as
-    /// before.
+    /// Finds the index probe into <paramref name="rightSource"/> that the join equalities of
+    /// <paramref name="onPredicate"/> can drive, with no constants and no statistics: the form for a
+    /// caller that has the predicate alone. See the full form for the rules.
     /// </summary>
     public static bool TryMatch(
         BoundTableSource rightSource,
         NodeAst onPredicate,
         BoundSelectQuery bound,
+        out JoinEquiJoinIndexMatch match) =>
+        TryMatch(rightSource, onPredicate, bound, rightFilter: null, parameters: null, database: null, stats: null, out match);
+
+    /// <summary>
+    /// Finds the index probe into <paramref name="rightSource"/> that the join can run for each left row:
+    /// the index and the value of each leading key column the probe binds. A column is bound by a join
+    /// equality of <paramref name="onPredicate"/>, or by an equality with a constant in
+    /// <paramref name="onPredicate"/> or in <paramref name="rightFilter"/>, the filter pushed to the right
+    /// table. <see cref="JoinIndexProbeSelector"/> holds the rules of the choice.
+    ///
+    /// <para>Every predicate stays where it is, so the join still evaluates it: the probe narrows the
+    /// rows read and decides no match. The filter of the right side of a left outer join holds only
+    /// predicates the planner may apply before the join, so its constants are as safe as those of the
+    /// <c>ON</c>.</para>
+    /// </summary>
+    public static bool TryMatch(
+        BoundTableSource rightSource,
+        NodeAst onPredicate,
+        BoundSelectQuery bound,
+        NodeAst? rightFilter,
+        Dictionary<string, ColumnValue>? parameters,
+        DatabaseDescriptor? database,
+        StatisticsManager? stats,
         out JoinEquiJoinIndexMatch match)
     {
-        match = null!;
-
-        List<NodeAst> conjuncts = new();
+        List<NodeAst> conjuncts = [];
         PredicateAnalyzer.CollectAndConjuncts(onPredicate, conjuncts);
+
+        List<IndexProbeKeyPart> bindings = new(conjuncts.Count);
 
         foreach (NodeAst conjunct in conjuncts)
         {
-            if (!TryMatchConjunct(conjunct, rightSource, bound, out JoinEquiJoinIndexMatch? conjunctMatch))
-                continue;
-
-            if (conjunctMatch.Index.Type == IndexType.Unique)
-            {
-                match = conjunctMatch;
-                return true;
-            }
-
-            match ??= conjunctMatch;
+            if (TryMatchProbeEquality(conjunct, rightSource, bound, out IndexProbeKeyPart binding))
+                bindings.Add(binding);
         }
 
-        return match is not null;
+        // A probe needs a join equality, and a constant extends a key of two or more columns only.
+        if (bindings.Count > 0 && JoinIndexProbeSelector.HasMultiColumnIndex(rightSource.Table))
+        {
+            JoinIndexProbeSelector.CollectConstants(rightSource, rightFilter, parameters, bindings);
+            JoinIndexProbeSelector.CollectConstants(rightSource, onPredicate, parameters, bindings);
+        }
+
+        return JoinIndexProbeSelector.TrySelect(rightSource, bindings, database, stats, out match);
     }
 
-    private static bool TryMatchConjunct(
+    /// <summary>
+    /// Matches one conjunct <c>right.col = left.col</c>, in either order, that can bind a key column of an
+    /// index probe: the two columns resolve to the two sides of the join and their types agree
+    /// (<see cref="KeyTypesAgree"/>). It does not look at the indexes.
+    /// </summary>
+    internal static bool TryMatchProbeEquality(
         NodeAst conjunct,
         BoundTableSource rightSource,
         BoundSelectQuery bound,
-        out JoinEquiJoinIndexMatch match)
+        out IndexProbeKeyPart binding)
     {
-        match = null!;
+        binding = default;
 
         if (conjunct.nodeType != NodeType.ExprEquals)
             return false;
@@ -337,30 +362,18 @@ internal static class JoinEquiJoinAnalyzer
         if (conjunct.rightAst?.nodeType != NodeType.Identifier || conjunct.rightAst.yytext is null)
             return false;
 
-        if (TryMatchOrientation(
-                conjunct.leftAst.yytext,
-                conjunct.rightAst.yytext,
-                rightSource,
-                bound,
-                out match))
-            return true;
-
-        return TryMatchOrientation(
-            conjunct.rightAst.yytext,
-            conjunct.leftAst.yytext,
-            rightSource,
-            bound,
-            out match);
+        return TryMatchProbeOrientation(conjunct.leftAst.yytext, conjunct.rightAst.yytext, rightSource, bound, out binding)
+            || TryMatchProbeOrientation(conjunct.rightAst.yytext, conjunct.leftAst.yytext, rightSource, bound, out binding);
     }
 
-    private static bool TryMatchOrientation(
+    private static bool TryMatchProbeOrientation(
         string rightIdentifier,
         string leftIdentifier,
         BoundTableSource rightSource,
         BoundSelectQuery bound,
-        out JoinEquiJoinIndexMatch match)
+        out IndexProbeKeyPart binding)
     {
-        match = null!;
+        binding = default;
 
         if (!TryResolveRightColumn(rightIdentifier, rightSource, out string rightColumnName))
             return false;
@@ -371,10 +384,7 @@ internal static class JoinEquiJoinAnalyzer
         if (!KeyTypesAgree(leftLookupColumn, TableColumnType(rightSource, rightColumnName), bound))
             return false;
 
-        if (!TryFindLeadingIndex(rightSource.Table, rightColumnName, out TableIndexSchema index))
-            return false;
-
-        match = new JoinEquiJoinIndexMatch(index, leftLookupColumn, rightColumnName);
+        binding = IndexProbeKeyPart.FromLeft(rightColumnName, leftLookupColumn);
         return true;
     }
 
@@ -441,29 +451,6 @@ internal static class JoinEquiJoinAnalyzer
             return false;
 
         return true;
-    }
-
-    private static bool TryFindLeadingIndex(
-        TableDescriptor table,
-        string columnName,
-        out TableIndexSchema index)
-    {
-        foreach (TableIndexSchema candidate in table.Indexes.Values)
-        {
-            // Skip indexes still being built online (Absent/DeleteOnly/WriteOnly or with
-            // non-Public key columns): probing a half-backfilled index silently misses rows.
-            if (!SchemaElementStateRules.IsReadableIndex(table.Schema, candidate))
-                continue;
-
-            if (candidate.Columns.Length == 1 && candidate.Columns[0] == columnName)
-            {
-                index = candidate;
-                return true;
-            }
-        }
-
-        index = null!;
-        return false;
     }
 
     private static bool SourceHasColumn(BoundTableSource source, string columnName)

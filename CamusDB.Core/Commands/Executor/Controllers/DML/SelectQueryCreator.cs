@@ -761,6 +761,13 @@ internal sealed class SelectQueryCreator
             return;
         }
 
+        // A statement entry point writes out each t.* before a query is built (QualifiedStarExpander).
+        // One that is left came through a path that does not, and no later stage can read it.
+        if (ast.nodeType == NodeType.ExprQualifiedAllFields)
+            throw new CamusDBException(
+                CamusDBErrorCodes.FeatureNotSupported,
+                $"'{ast.yytext}.*' cannot be used in this statement; list the columns of '{ast.yytext}'");
+
         NodeAst item = NameScalarSubquery(ast);
         projections.Add(new ProjectionItem(item, TryGetProjectionOutputName(item)));
     }

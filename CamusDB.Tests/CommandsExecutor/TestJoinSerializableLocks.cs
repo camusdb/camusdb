@@ -401,6 +401,78 @@ public sealed class TestJoinSerializableLocks : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
+    // Phantom through a probe that binds only the first key columns of an index. The probe reads the
+    // range of entries that start with the bound values, so it locks that range: an insert of any key
+    // inside it is held back, for a unique index too, and an insert of another first value is not. A
+    // probe that binds the whole unique key locks that key alone.
+    // -----------------------------------------------------------------------
+
+    private static async Task CreateStock(Fixture fixture)
+    {
+        await NonQuery(fixture, "CREATE TABLE stock (w INT64, i INT64, g INT64 NOT NULL, q INT64, PRIMARY KEY (w, i))");
+        await NonQuery(fixture, "CREATE INDEX stock_g ON stock (g, i)");
+        await NonQuery(fixture, "INSERT INTO stock (w, i, g, q) SELECT g / 10, g, g / 10, g FROM generate_series(0, 49) g");
+    }
+
+    private static Task InsertStock(Fixture fixture, KvTransaction txn, long w, long i, long g)
+        => fixture.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(txn, fixture.DbName, $"INSERT INTO stock (w, i, g, q) VALUES ({w}, {i}, {g}, 1)", null));
+
+    [TestCase("s.w = j.target", "index=~pk, left=j.target, right=w", 7, 100, 7, 101, 8, 100, TestName = "PrefixProbe_OfAUniqueIndex_LocksTheRangeOfItsBoundValues")]
+    [TestCase("s.g = j.target", "index=stock_g, left=j.target, right=g", 100, 7, 101, 7, 102, 8, TestName = "PrefixProbe_OfANonUniqueIndex_LocksTheRangeOfItsBoundValues")]
+    [TestCase("s.w = 2 AND s.i = j.target", "index=~pk, left=(2, j.target), right=(w, i)", 2, 7, 2, 7, 2, 8, TestName = "FullKeyProbe_WithAConstant_LocksItsKey")]
+    [TestCase("s.g = 2 AND s.i = j.target", "index=stock_g, left=(2, j.target), right=(g, i)", 100, 7, 101, 7, 100, 8, TestName = "TwoColumnProbe_WithAConstant_LocksTheRangeOfItsBoundValues")]
+    public async Task CompositeProbe_AbsentKey_LocksWhatItRead(string on, string probe, long w1, long v1, long w2, long v2, long wFree, long vFree)
+    {
+        Fixture fixture = await Setup();
+        await CreateStock(fixture);
+        fixture.Executor.Statistics.ForceIndexNestedLoopForTesting = true;
+        string sql = $"SELECT s.q FROM elle_rw_i64_ref j JOIN stock s ON {on} WHERE j.k = @k";
+
+        // A row inside the probed range and a second one, then a row outside it. Which column of the row
+        // the probe reads depends on the index.
+        (long W, long I, long G) Row(long a, long b) => on.Contains("s.g = 2") ? (a, b, 2) : on.Contains("s.g") ? (a, a, b) : (a, b, 0);
+
+        KvTransaction txA = await BeginSerializableReadWrite(fixture);
+        List<string> plan = (await Run(fixture, "EXPLAIN " + sql, txA, Key(7))).Select(r => r.Row["detail"].StrValue!).ToList();
+        Assert.That(plan.Any(d => d.Contains(probe)), Is.True, string.Join("\n", plan));
+        Assert.That(await Run(fixture, sql, txA, Key(7)), Is.Empty);
+
+        foreach ((long w, long i, long g) in new[] { Row(w1, v1), Row(w2, v2) })
+        {
+            await AssertWriteIsFenced(fixture, writer => InsertStock(fixture, writer, w, i, g),
+                "an insert into the range a Serializable read-write transaction probed as empty must be held back");
+        }
+
+        (long wOut, long iOut, long gOut) = Row(wFree, vFree);
+        await AssertWriteSucceeds(fixture, writer => InsertStock(fixture, writer, wOut, iOut, gOut), "an insert outside the probed range is no phantom of the probe");
+
+        Assert.That(await Run(fixture, sql, txA, Key(7)), Is.Empty, "the second probe in the same transaction must still find no entry");
+        await fixture.Database.Transactions.CommitAsync(txA);
+
+        (long wIn, long iIn, long gIn) = Row(w1, v1);
+        await AssertWriteSucceeds(fixture, writer => InsertStock(fixture, writer, wIn, iIn, gIn), "once the reader has committed the insert must succeed");
+    }
+
+    [Test]
+    public async Task PrefixProbeOfAUniqueIndex_LocksTheRowsItRead()
+    {
+        Fixture fixture = await Setup();
+        await CreateStock(fixture);
+        fixture.Executor.Statistics.ForceIndexNestedLoopForTesting = true;
+
+        KvTransaction txA = await BeginSerializableReadWrite(fixture);
+        List<QueryResultRow> rows = await Run(fixture, "SELECT s.i, s.q FROM elle_rw_i64_ref j JOIN stock s ON s.w = j.target WHERE j.k = @k", txA, Key(3));
+        Assert.That(rows.Select(r => r.Row["i"].LongValue), Is.EqualTo(Enumerable.Range(30, 10).Select(i => (long)i)));
+
+        await AssertWriteIsFenced(fixture, writer => fixture.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(writer, fixture.DbName,
+            "UPDATE stock SET q = 0 WHERE w = 3 AND i = 35", null)), "an update of a row the probe read must be held back");
+        await AssertWriteIsFenced(fixture, writer => fixture.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(writer, fixture.DbName,
+            "DELETE FROM stock WHERE w = 3 AND i = 39", null)), "a delete of a row the probe read must be held back");
+
+        await fixture.Database.Transactions.CommitAsync(txA);
+    }
+
+    // -----------------------------------------------------------------------
     // IN (SELECT …) and EXISTS: the sub-read of the reference table is fenced like a scan of it.
     // -----------------------------------------------------------------------
 

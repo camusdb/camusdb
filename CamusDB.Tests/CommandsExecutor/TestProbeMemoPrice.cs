@@ -39,7 +39,7 @@ public sealed class TestProbeMemoPrice : BaseTest
     [Test]
     public void StepCost_AMemoHitUndercutsAHashProbe()
     {
-        IndexLookupProfile probe = new(UniqueIndex: true, MatchesPerProbe: 1, LeftKeyDistinct: OrderedParts);
+        IndexLookupProfile probe = new(PointLookup: true, MatchesPerProbe: 1, LeftKeyDistinct: OrderedParts);
         double lookup = CostEstimator.IndexLookupJoinStepCost(Orders, probe);
         double hash = CostEstimator.HashJoinStepCost(Orders, Parts, Parts);
 

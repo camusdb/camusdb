@@ -77,7 +77,7 @@ public sealed class TestNullJoinKeys : BaseTest
     [Test]
     public void StepCost_ScalesTheProbesByTheNonNullShare()
     {
-        IndexLookupProfile keyed = new(UniqueIndex: true, MatchesPerProbe: 1, LeftKeyDistinct: 10_000);
+        IndexLookupProfile keyed = new(PointLookup: true, MatchesPerProbe: 1, LeftKeyDistinct: 10_000);
         IndexLookupProfile halfNull = keyed with { LeftNonNullFraction = 0.5 };
 
         double rows = 1000 * CostEstimator.MemoHitWeight;

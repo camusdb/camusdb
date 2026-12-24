@@ -98,6 +98,11 @@ internal static class QueryPlanStepAdapter
 
                 case IndexNestedLoopJoinNode indexJoin:
                     shape.Append(indexJoin.RightSource.Table.Id).Append(',').Append(indexJoin.Index.KvId);
+
+                    // A probe of one key column and one of two columns of the same index read different
+                    // ranges, so they are different plans.
+                    if (indexJoin.KeyParts.Count > 1)
+                        shape.Append(':').Append(indexJoin.KeyParts.Count);
                     break;
 
                 case NestedLoopJoinNode nestedLoop:

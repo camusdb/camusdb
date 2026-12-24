@@ -2252,6 +2252,9 @@ select_field_item  : expr { $$.n = $1.n; $$.s = $1.s; }
                    | expr TAS any_identifier { $$.n = new(NodeType.ExprAlias, $1.n, $3.n, null, null, null, null, null, null); }             
                    /* After AS, only a name can follow, so a clock word is the name of the result column. */
                    | expr TAS clock_word { $$.n = new(NodeType.ExprAlias, $1.n, ClockCall.Name($3.s), null, null, null, null, null, null); }
+                   /* t.*: every column of the source t. The statement entry points write it out as the
+                      columns of t before the bind (QualifiedStarExpander). It takes no alias. */
+                   | any_identifier TDOT TMULT { $$.n = new(NodeType.ExprQualifiedAllFields, null, null, null, null, null, null, null, $1.n.yytext); }
                    ;
 
 select_limit_offset : int  { $$.n = $1.n; $$.s = $1.s; }

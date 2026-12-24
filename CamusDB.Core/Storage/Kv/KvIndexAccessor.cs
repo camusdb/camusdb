@@ -619,17 +619,25 @@ internal sealed class KvIndexAccessor
     }
 
     /// <summary>
-    /// Equality probe of a non-unique index: the row id and include tuple of every entry whose key
-    /// equals <paramref name="key"/> on its leading columns, in index order. The probe of an index
+    /// Equality probe of an index: the row id and include tuple of every entry whose key equals
+    /// <paramref name="key"/> on its leading columns, in index order. The probe of an index
     /// nested-loop join runs this once per outer row, which is why it decodes no entry.
+    ///
+    /// <para><paramref name="key"/> may bind fewer columns than the index has: the answer is then
+    /// every entry that starts with those values. <paramref name="unique"/> says where an entry keeps
+    /// its row id. A non-unique index appends it to the key, and a unique index stores it as the
+    /// value. A wrong flag gives wrong row ids, so the caller passes the type of the index. A unique
+    /// index holds no entry for a row with a NULL in any key column, so a caller that binds only a
+    /// prefix of one must know that the other key columns are NOT NULL.</para>
     ///
     /// <para><b>Why the raw window is exact.</b> The encoding of a key column is order-preserving
     /// and prefix-free: a numeric column has a fixed width, and a String or Id column ends with a
     /// terminator that sorts below every code unit. So the stored keys that start with the encoded
     /// key are exactly the keys equal to it on the bound columns, and they all sit in
     /// <c>[{bucket}/{encoded}, {bucket}/{encoded}{sentinel}]</c>: every stored key extends the
-    /// encoded value (its row-id suffix, the trailing columns of a composite index), and a stored
-    /// key of another value differs from it inside the encoded width. A stored NULL carries another
+    /// encoded value (the row-id suffix of a non-unique index, the trailing columns of a composite
+    /// index) or equals it (a unique index with every column bound), and a stored key of another
+    /// value differs from it inside the encoded width. A stored NULL carries another
     /// marker character, so it never matches. The per-entry prefix check stays as the guard of the
     /// window; the decoded prefix filter of <see cref="ScanIndex"/> would reject nothing more.</para>
     ///
@@ -643,12 +651,13 @@ internal sealed class KvIndexAccessor
         ColumnType[] keyTypes,
         CompositeColumnValue key,
         int pageSize,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default,
+        bool unique = false)
     {
         if (branch.IsBranch)
         {
             await foreach ((CompositeColumnValue _, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple) in ScanIndex(
-                tx, indexId, keyTypes, key, key, unique: false, cancellationToken: cancellationToken, pageSize: pageSize).ConfigureAwait(false))
+                tx, indexId, keyTypes, key, key, unique, cancellationToken: cancellationToken, pageSize: pageSize).ConfigureAwait(false))
             {
                 yield return (rowId, includeTuple);
             }
@@ -662,7 +671,6 @@ internal sealed class KvIndexAccessor
         // "{bucket}/{encoded}": a stored key matches when it starts with the whole start key.
         string startKey = keys.BuildIndexScanBound(indexId, key, withSentinel: false);
         string endKey = keys.BuildIndexScanBound(indexId, key, withSentinel: true);
-        int matchLength = startKey.Length + KvStoreConstants.RowIdHexLength;
         KvReadView view = tx.QueryReadView;
 
         string scanCoordinatorKey = tx.FoldReads ? tx.CoordinatorKey : "";
@@ -690,7 +698,7 @@ internal sealed class KvIndexAccessor
                 (string kvKey, ReadOnlyKeyValueEntry entry) = entries.Current;
                 entriesRead++;
 
-                if (TryDecodeEqualityEntry(kvKey, entry, startKey, matchLength, out ObjectIdValue rowId, out BranchKvValue scanDecoded))
+                if (TryDecodeEqualityEntry(kvKey, entry, startKey, unique, out ObjectIdValue rowId, out BranchKvValue scanDecoded))
                     yield return (rowId, IncludeTupleFromPayload(scanDecoded.Payload));
             }
         }
@@ -701,12 +709,14 @@ internal sealed class KvIndexAccessor
     }
 
     /// <summary>
-    /// The per-entry rule of the equality scan: a stored entry of a non-unique index is a match when it
-    /// holds a value, is not a tombstone, and its key carries the whole start key, so the stored key is
-    /// <c>{startKey}{encoded trailing columns}{rowIdHex24}</c>. The row id is the key's last 24 characters.
-    /// Shared by the single scan and its batch form, so the two cannot drift.
+    /// The per-entry rule of the equality scan: a stored entry is a match when it holds a value, is not a
+    /// tombstone, and its key carries the whole start key. The stored key of a non-unique index is
+    /// <c>{startKey}{encoded trailing columns}{rowIdHex24}</c>, and the row id is its last 24 characters.
+    /// The stored key of a unique index is <c>{startKey}{encoded trailing columns}</c>, and the row id is
+    /// the payload; an entry with an empty payload is damaged and is skipped, as <see cref="ScanIndex"/>
+    /// skips it. Shared by the single scan and its batch form, so the two cannot drift.
     /// </summary>
-    private static bool TryDecodeEqualityEntry(string kvKey, ReadOnlyKeyValueEntry entry, string startKey, int matchLength, out ObjectIdValue rowId, out BranchKvValue decoded)
+    private static bool TryDecodeEqualityEntry(string kvKey, ReadOnlyKeyValueEntry entry, string startKey, bool unique, out ObjectIdValue rowId, out BranchKvValue decoded)
     {
         rowId = default;
         decoded = default;
@@ -718,7 +728,19 @@ internal sealed class KvIndexAccessor
         if (decoded.Kind == BranchKvKind.Tombstone)
             return false;
 
-        if (kvKey.Length < matchLength || !kvKey.StartsWith(startKey, StringComparison.Ordinal))
+        if (!kvKey.StartsWith(startKey, StringComparison.Ordinal))
+            return false;
+
+        if (unique)
+        {
+            if (!decoded.HasPayload)
+                return false;
+
+            rowId = RowIdFromPayload(decoded.Payload.Span);
+            return true;
+        }
+
+        if (kvKey.Length < startKey.Length + KvStoreConstants.RowIdHexLength)
             return false;
 
         rowId = ObjectId.ToValue(kvKey.AsSpan(kvKey.Length - KvStoreConstants.RowIdHexLength));
@@ -735,12 +757,13 @@ internal sealed class KvIndexAccessor
 
     /// <summary>
     /// The batch form of <see cref="ScanIndexEquality"/>: the entries of a page of lookup keys of one
-    /// non-unique index, read with one batched range probe of the index space (one actor turn per
+    /// index, read with one batched range probe of the index space (one actor turn per
     /// partition instead of one scan page per key), decoded to row ids with the single scan's rule. Each
     /// key answers at most <paramref name="pageSize"/> ids; a key with more is marked <c>HasMore</c> and
     /// is left to the caller to page, so the batch stays bounded by keys times page. Snapshot, identity
     /// and read registration are those of the single scan. On a branch the general scan runs per key,
-    /// because the ancestry merge has no batch form.
+    /// because the ancestry merge has no batch form. <paramref name="unique"/> has the meaning it has in
+    /// the single scan.
     /// </summary>
     internal async Task<IndexEqualityProbe[]> ScanIndexEqualityManyAsync(
         KvTransaction tx,
@@ -748,7 +771,8 @@ internal sealed class KvIndexAccessor
         ColumnType[] keyTypes,
         IReadOnlyList<CompositeColumnValue> lookupKeys,
         int pageSize,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool unique = false)
     {
         IndexEqualityProbe[] answers = new IndexEqualityProbe[lookupKeys.Count];
 
@@ -760,7 +784,7 @@ internal sealed class KvIndexAccessor
             for (int i = 0; i < lookupKeys.Count; i++)
             {
                 List<ObjectIdValue> ids = [];
-                await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> _) in ScanIndexEquality(tx, indexId, keyTypes, lookupKeys[i], pageSize, cancellationToken).ConfigureAwait(false))
+                await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> _) in ScanIndexEquality(tx, indexId, keyTypes, lookupKeys[i], pageSize, cancellationToken, unique).ConfigureAwait(false))
                     ids.Add(rowId);
                 answers[i] = new IndexEqualityProbe(ids, false);
             }
@@ -793,7 +817,7 @@ internal sealed class KvIndexAccessor
             for (int offset = 0; offset < seeks.Length; offset += seeksPerCall)
             {
                 int count = Math.Min(seeksPerCall, seeks.Length - offset);
-                await ProbeRangesAsync(identity, view, bucketPrefix, seeks, startKeys, offset, count, answers, scanCoordinatorKey, cancellationToken).ConfigureAwait(false);
+                await ProbeRangesAsync(identity, view, bucketPrefix, seeks, startKeys, unique, offset, count, answers, scanCoordinatorKey, cancellationToken).ConfigureAwait(false);
 
                 // A wide key's first page is read again by the caller's single scan, which counts it; so
                 // the meter takes only the keys this call answered whole.
@@ -826,6 +850,7 @@ internal sealed class KvIndexAccessor
         string bucketPrefix,
         KeyValueProbeRange[] seeks,
         string[] startKeys,
+        bool unique,
         int offset,
         int count,
         IndexEqualityProbe[] answers,
@@ -873,7 +898,7 @@ internal sealed class KvIndexAccessor
                     {
                         case KeyValueResponseType.Get:
                         case KeyValueResponseType.DoesNotExist:
-                            answers[slot] = DecodeProbe(result, startKeys[slot]);
+                            answers[slot] = DecodeProbe(result, startKeys[slot], unique);
                             break;
 
                         case KeyValueResponseType.MustRetry:
@@ -924,14 +949,13 @@ internal sealed class KvIndexAccessor
     }
 
     /// <summary>Decodes one confirmed seek of the batch equality scan with the single scan's per-entry rule.</summary>
-    private static IndexEqualityProbe DecodeProbe(KeyValueProbeRangeResult result, string startKey)
+    private static IndexEqualityProbe DecodeProbe(KeyValueProbeRangeResult result, string startKey, bool unique)
     {
         List<ObjectIdValue> ids = new(result.Items.Count);
-        int matchLength = startKey.Length + KvStoreConstants.RowIdHexLength;
 
         foreach ((string kvKey, ReadOnlyKeyValueEntry entry) in result.Items)
         {
-            if (TryDecodeEqualityEntry(kvKey, entry, startKey, matchLength, out ObjectIdValue rowId, out _))
+            if (TryDecodeEqualityEntry(kvKey, entry, startKey, unique, out ObjectIdValue rowId, out _))
                 ids.Add(rowId);
         }
 

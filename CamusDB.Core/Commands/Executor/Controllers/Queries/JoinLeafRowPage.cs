@@ -20,7 +20,7 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <summary>
 /// Buffers the row ids an index walk produces and resolves each full page with one batch fetch,
 /// instead of one round trip per index entry. Used by the three join leaf scans and by the
-/// non-unique probe of an index nested-loop join (<see cref="IndexNestedLoopJoinOperator.ScanMultiIndexRightRows"/>);
+/// range probe of an index nested-loop join (<see cref="IndexNestedLoopJoinOperator.ScanKeyRange"/>);
 /// the join's unique probe fetches the rows of a probe batch through <see cref="FetchAsync"/>, which
 /// answers by position and does not use the buffer.
 /// <para>

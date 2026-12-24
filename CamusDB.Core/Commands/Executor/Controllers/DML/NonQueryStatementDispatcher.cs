@@ -440,6 +440,12 @@ internal sealed class NonQueryStatementDispatcher
         // parsed and never read. Refused on the rewritten tree, before any subquery runs.
         NestedAsOfSystemTime.RequireNoneInWrite(ast);
 
+        // A subquery of a row write can select t.*. Written out before any stage builds a query from the
+        // tree; a t.* in a RETURNING list is refused here. A schema statement is left as written: the body
+        // of a routine runs later, against the tables of that time.
+        if (ast.nodeType is NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete)
+            ast = await selectExecutor.ExpandQualifiedStarsAsync(database, ast).ConfigureAwait(false);
+
         // column = DEFAULT in UPDATE ... SET and in ON CONFLICT DO UPDATE SET takes the table's default
         // for the column; see UpdateDefaults.
         (ast, ticket) = UpdateDefaults.Resolve(database.Schema, ast, ticket);

@@ -458,9 +458,9 @@ public static class DecidedDivergences
             CamusDBErrorCodes.SqlSyntaxError, "1",
             NotSupportedYet),
 
-        new("A qualified star is not supported", RowTable,
-            "SELECT d.* FROM d",
-            CamusDBErrorCodes.SqlSyntaxError, "1",
+        new("A qualified star over a derived table with two columns of one name is not supported", NoSetup,
+            "SELECT s.* FROM (SELECT 1 AS a, 2 AS a) s",
+            CamusDBErrorCodes.FeatureNotSupported, "1",
             NotSupportedYet),
 
         new("JOIN ... USING is not supported", RowTable,
@@ -606,6 +606,11 @@ public static class DecidedDivergences
         new("A subquery is not supported in RETURNING", EmptyTable,
             "INSERT INTO em (id, v) VALUES (1, 1) RETURNING (SELECT 7)",
             CamusDBErrorCodes.InvalidInput, "7",
+            NotSupportedYet),
+
+        new("A qualified star is not supported in RETURNING", EmptyTable,
+            "INSERT INTO em (id, v) VALUES (1, 1) RETURNING em.*",
+            CamusDBErrorCodes.FeatureNotSupported, "1",
             NotSupportedYet),
 
         new("A NULL subquery result takes the type of the other operand", NoSetup,

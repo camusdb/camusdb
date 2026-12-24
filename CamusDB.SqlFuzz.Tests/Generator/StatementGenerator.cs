@@ -358,7 +358,8 @@ internal sealed class StatementGenerator
             if (kind != JoinKind.Cross)
             {
                 ExprScope onScope = new ExprScope(joined, State.Tables).ForUncorrelatedSubqueries();
-                on = EquiJoin(columns, rightColumns, force: needsEquality || tableCount == 3)
+                on = CompositeKeyJoin(columns, right)
+                    ?? EquiJoin(columns, rightColumns, force: needsEquality || tableCount == 3)
                     ?? RangeJoin(columns, rightColumns)
                     ?? expressions.Predicate(onScope);
                 if (random.Chance(0.25))
@@ -410,6 +411,45 @@ internal sealed class StatementGenerator
             hint = random.Pick(names);
         }
         return new TableRef(table.Name, alias, hint);
+    }
+
+    /// <summary>
+    /// For about a third of the joins whose right table has an index on two columns, an equality for each
+    /// of the two: with a left column of the same type, or, for at most one of them, with a constant. An
+    /// index nested-loop join then probes the index by both columns. The equalities take either order, as a
+    /// query would write them. Null when no left column has the type of a key column.
+    /// </summary>
+    private Expr? CompositeKeyJoin(List<ScopeColumn> left, TableRef right)
+    {
+        List<IndexDef> composite = State.IndexesOf(right.Table).Where(i => i.Columns.Count > 1).ToList();
+        if (composite.Count == 0 || !profile.Allows(BinaryOp.And) || !random.Chance(0.35))
+            return null;
+
+        TableDef table = State.Tables.First(t => t.Name == right.Table);
+        IndexDef index = random.Pick(composite);
+        int constantAt = random.Chance(0.4) ? random.Next(index.Columns.Count) : -1;
+        List<Expr> equalities = new();
+
+        for (int i = 0; i < index.Columns.Count; i++)
+        {
+            FuzzType type = table.Column(index.Columns[i]).Type;
+            Expr key = new ColumnExpr(right.Alias, index.Columns[i], type);
+
+            if (i == constantAt)
+            {
+                equalities.Add(new BinaryExpr(BinaryOp.Eq, key, new LiteralExpr(values.Next(type, nullable: false, boundaries: false)), FuzzType.Bool));
+                continue;
+            }
+
+            List<ScopeColumn> sameType = left.Where(c => c.Type == type).ToList();
+            if (sameType.Count == 0)
+                return null;
+
+            ScopeColumn column = random.Pick(sameType);
+            equalities.Add(new BinaryExpr(BinaryOp.Eq, new ColumnExpr(column.Source, column.Column, type), key, FuzzType.Bool));
+        }
+
+        return random.Shuffled(equalities).Aggregate((a, b) => new BinaryExpr(BinaryOp.And, a, b, FuzzType.Bool));
     }
 
     private Expr? EquiJoin(List<ScopeColumn> left, List<ScopeColumn> right, bool force = false)

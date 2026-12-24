@@ -20,13 +20,18 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 
 /// <summary>
 /// Joins by probing an index on the right table once per left row, instead of re-scanning it.
-/// The planner picks it when the join key is the leading column of a right-side index.
+/// The planner picks it when the join equalities, together with the constants of the right-side
+/// predicates, bind the leading key columns of a right-side index
+/// (<see cref="JoinIndexProbeSelector"/>).
+///
+/// <para>A probe is a point lookup when the index is unique and every key column is bound. In any other
+/// case it reads the range of entries that start with the bound values: a non-unique index, or a unique
+/// index with only its first key columns bound.</para>
 ///
 /// <para>Both probe shapes run a page of outer rows at a time (<see cref="ProbeBatch"/>): the page's
-/// distinct keys are read with one batched call of the index space (a point probe for a unique index,
-/// a bounded seek per key for a non-unique one) and the rows found with one batched read of the row
-/// space, instead of one or two store calls per outer row. A non-unique key with more entries than one
-/// probe page is streamed through the per-key equality scan instead, so a page of outer rows never
+/// distinct keys are read with one batched call of the index space (a point probe per key, or a bounded
+/// seek per key) and the rows found with one batched read of the row space, instead of one or two store
+/// calls per outer row. A range probe with more entries than one probe page is streamed through the per-key equality scan instead, so a page of outer rows never
 /// materializes more than one page of entries per key; that stream fetches its rows through one
 /// <see cref="JoinLeafRowPage"/> that lives for the whole join and is flushed before the stream
 /// returns, so it never spans two left rows.</para>
@@ -38,8 +43,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// before the outer loop: a join runs one probe per outer row, and the per-probe allocation is
 /// what sets its cost on a large join.</para>
 ///
-/// <para>A NULL lookup value is never probed: NULL = NULL is unknown, and a non-unique index walk
-/// from a NULL key would otherwise pair the row with every NULL-keyed right row. An inner join
+/// <para>A key with a NULL in any part is never probed: NULL = NULL is unknown, and a walk of a
+/// non-unique index from a NULL key would otherwise pair the row with every NULL-keyed right row. An
+/// inner join
 /// drops the row; a left outer join pads it, as it pads any left row whose probe returned nothing
 /// the <c>ON</c> predicate accepted.</para>
 /// </summary>
@@ -83,17 +89,28 @@ internal sealed class IndexNestedLoopJoinOperator
     /// Valid for the whole join: the join reads at one snapshot, and the right rows of a key are the
     /// same for every outer row that carries the key. A probe is memoized only when it ran to its
     /// end; a consumer that stops reading in the middle of a probe leaves no partial entry.
+    ///
+    /// <para>A lookup takes the key as a span over the join's reused key array, so a hit allocates
+    /// nothing. A key never holds a NULL, which <see cref="CompositeColumnValueComparer"/> requires.</para>
     /// </summary>
-    private sealed class ProbeMemo(int capacity)
+    private sealed class ProbeMemo
     {
-        private readonly Dictionary<ColumnValue, List<QueryResultRow>> rows = new(SqlColumnValueComparer.Instance);
+        private readonly Dictionary<CompositeColumnValue, List<QueryResultRow>> rows = new(CompositeColumnValueComparer.Instance);
+        private readonly Dictionary<CompositeColumnValue, List<QueryResultRow>>.AlternateLookup<ReadOnlySpan<ColumnValue>> bySpan;
+        private readonly int capacity;
         private int held;
 
-        public bool TryGet(ColumnValue key, out List<QueryResultRow> result) => rows.TryGetValue(key, out result!);
+        public ProbeMemo(int capacity)
+        {
+            this.capacity = capacity;
+            bySpan = rows.GetAlternateLookup<ReadOnlySpan<ColumnValue>>();
+        }
+
+        public bool TryGet(ReadOnlySpan<ColumnValue> key, out List<QueryResultRow> result) => bySpan.TryGetValue(key, out result!);
 
         public bool HasRoom => held < capacity;
 
-        public void Add(ColumnValue key, List<QueryResultRow> result)
+        public void Add(CompositeColumnValue key, List<QueryResultRow> result)
         {
             rows[key] = result;
             held += Math.Max(1, result.Count);
@@ -102,42 +119,52 @@ internal sealed class IndexNestedLoopJoinOperator
 
     /// <summary>
     /// A page of outer rows of an index probe, kept in outer order until their keys are probed
-    /// together. Each outer row records what it needs: a NULL key (never probed), the rows the memo
+    /// together. Each outer row records what it needs: a key with a NULL (never probed), the rows the memo
     /// answered, or the slot of its key among the batch's distinct keys. A key that repeats inside the
     /// batch takes the slot of its first outer row, so the batch probes each distinct key once; the
     /// repeat counts as a memo hit, because the probe is shared exactly as the memo would share it one
     /// batch later. The page size bounds both the outer rows held and the keys of one store call.
     /// </summary>
-    private sealed class ProbeBatch(int capacity)
+    private sealed class ProbeBatch
     {
         /// <summary>
         /// One outer row of the batch: <see cref="Rows"/> when the memo answered it, else the key's
-        /// <see cref="Slot"/>, or -1 for a NULL key.
+        /// <see cref="Slot"/>, or -1 for a key with a NULL.
         /// </summary>
         internal readonly record struct Outer(IReadOnlyDictionary<string, ColumnValue> Left, List<QueryResultRow>? Rows, int Slot);
 
-        internal readonly List<Outer> Outers = new(capacity);
+        internal readonly List<Outer> Outers;
 
-        /// <summary>The distinct keys to probe, in the form the store takes and in the form the memo keys them.</summary>
-        internal readonly List<CompositeColumnValue> Keys = new(capacity);
+        /// <summary>The distinct keys to probe. The store and the memo take the same instance.</summary>
+        internal readonly List<CompositeColumnValue> Keys;
 
-        internal readonly List<ColumnValue> KeyValues = new(capacity);
+        private readonly Dictionary<CompositeColumnValue, int> slotOf;
+        private readonly Dictionary<CompositeColumnValue, int>.AlternateLookup<ReadOnlySpan<ColumnValue>> slotBySpan;
+        private readonly int capacity;
 
-        private readonly Dictionary<ColumnValue, int> slotOf = new(capacity, SqlColumnValueComparer.Instance);
+        internal ProbeBatch(int capacity)
+        {
+            this.capacity = capacity;
+            Outers = new(capacity);
+            Keys = new(capacity);
+            slotOf = new(capacity, CompositeColumnValueComparer.Instance);
+            slotBySpan = slotOf.GetAlternateLookup<ReadOnlySpan<ColumnValue>>();
+        }
 
         internal int Count => Outers.Count;
 
         internal bool IsFull => Outers.Count >= capacity;
 
-        internal void Add(IReadOnlyDictionary<string, ColumnValue> left, ColumnValue lookupValue, ProbeMemo? memo, PlanNodeStats? stats)
-        {
-            if (lookupValue.Type == ColumnType.Null)
-            {
-                Outers.Add(new(left, null, -1));
-                return;
-            }
+        /// <summary>Adds an outer row whose key holds a NULL: it matches no right row and is not probed.</summary>
+        internal void AddUnprobed(IReadOnlyDictionary<string, ColumnValue> left) => Outers.Add(new(left, null, -1));
 
-            if (memo is not null && memo.TryGet(lookupValue, out List<QueryResultRow> remembered))
+        /// <summary>
+        /// Adds an outer row with a key that holds no NULL. <paramref name="key"/> is a view of the
+        /// caller's reused array; the batch copies it when the key is new.
+        /// </summary>
+        internal void Add(IReadOnlyDictionary<string, ColumnValue> left, ReadOnlySpan<ColumnValue> key, ProbeMemo? memo, PlanNodeStats? stats)
+        {
+            if (memo is not null && memo.TryGet(key, out List<QueryResultRow> remembered))
             {
                 if (stats is not null)
                     stats.ProbeMemoHits++;
@@ -146,7 +173,7 @@ internal sealed class IndexNestedLoopJoinOperator
                 return;
             }
 
-            if (slotOf.TryGetValue(lookupValue, out int slot))
+            if (slotBySpan.TryGetValue(key, out int slot))
             {
                 if (stats is not null)
                     stats.ProbeMemoHits++;
@@ -156,9 +183,9 @@ internal sealed class IndexNestedLoopJoinOperator
             }
 
             slot = Keys.Count;
-            slotOf[lookupValue] = slot;
-            Keys.Add(new CompositeColumnValue(new[] { lookupValue }));
-            KeyValues.Add(lookupValue);
+            CompositeColumnValue owned = new(key.ToArray());
+            slotOf[owned] = slot;
+            Keys.Add(owned);
             Outers.Add(new(left, null, slot));
         }
 
@@ -166,7 +193,6 @@ internal sealed class IndexNestedLoopJoinOperator
         {
             Outers.Clear();
             Keys.Clear();
-            KeyValues.Clear();
             slotOf.Clear();
         }
     }
@@ -188,8 +214,8 @@ internal sealed class IndexNestedLoopJoinOperator
 
         // Both probe shapes fetch their primary rows through one page that lives for the whole join, not
         // one per outer row: the page and its decode plan would otherwise be rebuilt for every probe,
-        // which is pure overhead for the common one-match probe. A non-unique probe streams through the
-        // page's buffer; a unique probe batch fetches by position. The page shares rightDecodeState so
+        // which is pure overhead for the common one-match probe. A wide range probe streams through the
+        // page's buffer; a probe batch fetches by position. The page shares rightDecodeState so
         // the join owns exactly one decode plan and one qualified layout.
         JoinLeafRowPage probePage = new(services, plan, joinNode.RightSource, joinNode.RightExecutionFilter, rightDecodeState, joinNode.Stats);
 
@@ -209,6 +235,17 @@ internal sealed class IndexNestedLoopJoinOperator
         // row page.
         ProbeBatch batch = new(Math.Max(1, services.Options.IndexScanFetchBatchSize));
 
+        // The probe key of the current outer row, one value for each bound key column. The constants are
+        // the same for every probe, so they are written here once. The batch copies a key it keeps.
+        IReadOnlyList<IndexProbeKeyPart> keyParts = joinNode.KeyParts;
+        ColumnValue[] probeKey = new ColumnValue[keyParts.Count];
+
+        for (int i = 0; i < probeKey.Length; i++)
+        {
+            if (keyParts[i].Constant is { } constant)
+                probeKey[i] = constant;
+        }
+
         await foreach (QueryResultRow leftRow in tree.ExecuteNode(joinNode.Input!, plan).ConfigureAwait(false))
         {
             // Qualify the left row: reuse the source Values array when it is a QueryRow to avoid
@@ -225,14 +262,10 @@ internal sealed class IndexNestedLoopJoinOperator
                 leftQualified = QueryRowMerger.QualifyRow(leftRow.Row, leftAlias);
             }
 
-            if (!leftQualified.TryGetValue(joinNode.LeftLookupColumn, out ColumnValue? lookupValue) || lookupValue is null)
-            {
-                throw new CamusDBException(
-                    CamusDBErrorCodes.InvalidInternalOperation,
-                    $"Join lookup column '{joinNode.LeftLookupColumn}' is missing from left row");
-            }
-
-            batch.Add(leftQualified, lookupValue, memo, joinNode.Stats);
+            if (TryReadProbeKey(keyParts, leftQualified, probeKey))
+                batch.Add(leftQualified, probeKey, memo, joinNode.Stats);
+            else
+                batch.AddUnprobed(leftQualified);
 
             if (batch.IsFull)
             {
@@ -249,9 +282,39 @@ internal sealed class IndexNestedLoopJoinOperator
     }
 
     /// <summary>
+    /// Writes the values of the left row into <paramref name="probeKey"/>, at the positions of the key
+    /// parts that read it. False when one of them is NULL, and the row is then not probed.
+    /// </summary>
+    private static bool TryReadProbeKey(
+        IReadOnlyList<IndexProbeKeyPart> keyParts,
+        IReadOnlyDictionary<string, ColumnValue> leftQualified,
+        ColumnValue[] probeKey)
+    {
+        bool complete = true;
+
+        for (int i = 0; i < probeKey.Length; i++)
+        {
+            if (keyParts[i].LeftLookupColumn is not { } column)
+                continue;
+
+            if (!leftQualified.TryGetValue(column, out ColumnValue? value) || value is null)
+            {
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidInternalOperation,
+                    $"Join lookup column '{column}' is missing from left row");
+            }
+
+            probeKey[i] = value;
+            complete &= value.Type != ColumnType.Null;
+        }
+
+        return complete;
+    }
+
+    /// <summary>
     /// Probes the distinct keys of a batch and pairs every outer row of the batch, in outer order, with
     /// the rows its key found: one index read and one row read for the batch, then the <c>ON</c>
-    /// predicate per pair, and outer-join padding for an outer row no pair satisfies. A non-unique key
+    /// predicate per pair, and outer-join padding for an outer row no pair satisfies. A range probe
     /// with more entries than one probe page has no batched answer; the first outer row that carries it
     /// streams it through the per-key equality scan, and the rows it collected serve the later outer
     /// rows of the same batch and the memo. The batch is emptied for the next page of outer rows.
@@ -274,7 +337,7 @@ internal sealed class IndexNestedLoopJoinOperator
         {
             probed = joinNode.UseUniqueLookup
                 ? await ProbeUniqueKeys(batch, joinNode, plan, page, memo).ConfigureAwait(false)
-                : await ProbeNonUniqueKeys(batch, joinNode, plan, page, memo, keyTypes, probePageSize).ConfigureAwait(false);
+                : await ProbeKeyRanges(batch, joinNode, plan, page, memo, keyTypes, probePageSize).ConfigureAwait(false);
         }
 
         foreach (ProbeBatch.Outer outer in batch.Outers)
@@ -292,7 +355,7 @@ internal sealed class IndexNestedLoopJoinOperator
                 // this batch that carry the same key.
                 List<QueryResultRow>? collected = memo is { HasRoom: true } ? [] : null;
 
-                await foreach (QueryResultRow rightRow in ScanMultiIndexRightRows(
+                await foreach (QueryResultRow rightRow in ScanKeyRange(
                     joinNode, batch.Keys[outer.Slot], plan, page, keyTypes, probePageSize).ConfigureAwait(false))
                 {
                     collected?.Add(rightRow);
@@ -307,7 +370,7 @@ internal sealed class IndexNestedLoopJoinOperator
 
                 if (collected is not null)
                 {
-                    memo!.Add(batch.KeyValues[outer.Slot], collected);
+                    memo!.Add(batch.Keys[outer.Slot], collected);
                     probed![outer.Slot] = collected;
                 }
 
@@ -339,7 +402,7 @@ internal sealed class IndexNestedLoopJoinOperator
     }
 
     /// <summary>
-    /// The two store reads of a non-unique probe batch: the entries of every distinct key with one batched
+    /// The two store reads of a batch of range probes: the entries of every distinct key with one batched
     /// equality scan of the index space (<see cref="KvTableStore.ScanIndexEqualityManyAsync"/>), then the
     /// rows of every entry found with one batched row fetch through <paramref name="page"/>, which applies
     /// the right-side filter. Answers the rows of each key by slot, in index order. A key with more entries
@@ -348,7 +411,7 @@ internal sealed class IndexNestedLoopJoinOperator
     /// enters the memo while the memo has room. The batch counts one entry per row id in
     /// <see cref="PlanNodeStats.KvScanEntries"/> and one call in <see cref="PlanNodeStats.ProbeBatches"/>.
     /// </summary>
-    private static async Task<List<QueryResultRow>?[]> ProbeNonUniqueKeys(
+    private static async Task<List<QueryResultRow>?[]> ProbeKeyRanges(
         ProbeBatch batch,
         IndexNestedLoopJoinNode joinNode,
         QueryPlan plan,
@@ -361,6 +424,7 @@ internal sealed class IndexNestedLoopJoinOperator
         TableDescriptor table = source.Table;
         QueryDependencyCollector? deps = plan.DepCollector;
         int count = batch.Keys.Count;
+        bool uniqueIndex = joinNode.Index.Type == IndexType.Unique;
 
         // The index bucket range catches phantom inserts for every probed key; the row point deps are
         // recorded per row id below, before the fetch, as the per-key probe records them.
@@ -375,11 +439,11 @@ internal sealed class IndexNestedLoopJoinOperator
         {
             await table.Store.AcquireIndexEqualityLockAsync(
                 plan.Ticket.TxnState, joinNode.Index.KvId, batch.Keys[slot],
-                unique: false, joinNode.Index.Columns.Length, plan.Ticket.CancellationToken).ConfigureAwait(false);
+                uniqueIndex, joinNode.Index.Columns.Length, plan.Ticket.CancellationToken).ConfigureAwait(false);
         }
 
         KvIndexAccessor.IndexEqualityProbe[] probes = await table.Store.ScanIndexEqualityManyAsync(
-            plan.Ticket.TxnState, joinNode.Index.KvId, keyTypes, batch.Keys, probePageSize, plan.Ticket.CancellationToken).ConfigureAwait(false);
+            plan.Ticket.TxnState, joinNode.Index.KvId, keyTypes, batch.Keys, probePageSize, plan.Ticket.CancellationToken, uniqueIndex).ConfigureAwait(false);
 
         // One index read per probe batch, with every entry the batch returned.
         if (table.Store.IndexUsage?.BeginRead(joinNode.Index.KvId) is { } usage)
@@ -435,7 +499,7 @@ internal sealed class IndexNestedLoopJoinOperator
             for (int slot = 0; slot < count; slot++)
             {
                 if (rowsOf[slot] is { } rows && memo.HasRoom)
-                    memo.Add(batch.KeyValues[slot], rows);
+                    memo.Add(batch.Keys[slot], rows);
             }
         }
 
@@ -443,7 +507,7 @@ internal sealed class IndexNestedLoopJoinOperator
     }
 
     /// <summary>
-    /// The two store reads of a unique probe batch: the row id of every distinct key with one batched
+    /// The two store reads of a batch of point lookups: the row id of every distinct key with one batched
     /// index read, then the rows found with one batched row fetch through <paramref name="page"/>,
     /// which applies the right-side filter. Answers the rows of each key by slot: one row, or none when
     /// the key has no entry or the filter rejects its row. Each key's answer enters the memo while the
@@ -521,7 +585,7 @@ internal sealed class IndexNestedLoopJoinOperator
             rowsOf[slot] ??= NoRows;
 
             if (memo is { HasRoom: true })
-                memo.Add(batch.KeyValues[slot], rowsOf[slot]!);
+                memo.Add(batch.Keys[slot], rowsOf[slot]!);
         }
 
         return rowsOf;
@@ -553,8 +617,8 @@ internal sealed class IndexNestedLoopJoinOperator
     }
 
     /// <summary>
-    /// Non-unique index probe for one outer row, used for a key with more entries than one probe page
-    /// (<see cref="ProbeNonUniqueKeys"/> answers the others in a batch): walks the entries of the lookup
+    /// Range probe for one outer row, used for a key with more entries than one probe page
+    /// (<see cref="ProbeKeyRanges"/> answers the others in a batch): walks the entries of the lookup
     /// key through the store's equality scan (<see cref="KvTableStore.ScanIndexEquality"/>), which bounds
     /// the scan at the key in either index direction and decodes no entry, and fetches the matching
     /// primary rows one page at a time through <paramref name="probePage"/> instead of one round trip per entry.
@@ -572,7 +636,7 @@ internal sealed class IndexNestedLoopJoinOperator
     /// because the storage enumerator does not observe the token on its own.
     /// </para>
     /// </summary>
-    internal async IAsyncEnumerable<QueryResultRow> ScanMultiIndexRightRows(
+    internal async IAsyncEnumerable<QueryResultRow> ScanKeyRange(
         IndexNestedLoopJoinNode joinNode,
         CompositeColumnValue lookupKey,
         QueryPlan plan,
@@ -585,15 +649,16 @@ internal sealed class IndexNestedLoopJoinOperator
         QueryDependencyCollector? deps = plan.DepCollector;
         CancellationToken cancellationToken = plan.Ticket.CancellationToken;
 
-        // Non-unique index equality probe: the index bucket range catches phantom inserts for
-        // this key. Per-row point deps are recorded below as each row id is buffered.
+        bool uniqueIndex = joinNode.Index.Type == IndexType.Unique;
+
+        // Index equality probe: the index bucket range catches phantom inserts for this key. Per-row point deps are recorded below as each row id is buffered.
         deps?.RecordRange(table.Store.IndexKeySpace(joinNode.Index.KvId));
         deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
 
-        // The predicate lock of this key (see ProbeNonUniqueKeys); free when the batch already took it.
+        // The predicate lock of this key (see ProbeKeyRanges); free when the batch already took it.
         await table.Store.AcquireIndexEqualityLockAsync(
             plan.Ticket.TxnState, joinNode.Index.KvId, lookupKey,
-            unique: false, joinNode.Index.Columns.Length, cancellationToken).ConfigureAwait(false);
+            uniqueIndex, joinNode.Index.Columns.Length, cancellationToken).ConfigureAwait(false);
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> _) in Diagnostics.TableIndexUsage.Count(table.Store.IndexUsage, joinNode.Index.KvId, table.Store.ScanIndexEquality(
             plan.Ticket.TxnState,
@@ -601,7 +666,8 @@ internal sealed class IndexNestedLoopJoinOperator
             keyTypes,
             lookupKey,
             pageSize,
-            cancellationToken)).ConfigureAwait(false))
+            cancellationToken,
+            uniqueIndex)).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
 

@@ -386,9 +386,24 @@ public static class PlanRenderer
         return text.ToString();
     }
 
+    /// <summary>
+    /// <c>left=</c> and <c>right=</c> give the probe key: the value of each bound key column and the
+    /// column, in key order. A probe of one column prints the two names. A probe of more columns prints
+    /// two lists of equal length, such as <c>left=(1, ol.ol_i_id), right=(s_w_id, s_i_id)</c>, where a
+    /// constant prints as its value.
+    /// </summary>
     private static string RenderIndexNestedLoopJoin(IndexNestedLoopJoinNode node)
     {
-        string detail = $"on={RenderExpr(node.OnPredicate)}, index={node.Index.Name}, left={node.LeftLookupColumn}, right={node.RightIndexColumn}";
+        string left = node.LeftLookupColumn;
+        string right = node.RightIndexColumn;
+
+        if (node.KeyParts.Count > 1)
+        {
+            left = "(" + string.Join(", ", node.KeyParts.Select(p => p.Constant is { } constant ? RenderColumnValue(constant) : p.LeftLookupColumn)) + ")";
+            right = "(" + string.Join(", ", node.KeyParts.Select(p => p.RightColumn)) + ")";
+        }
+
+        string detail = $"on={RenderExpr(node.OnPredicate)}, index={node.Index.Name}, left={left}, right={right}";
         if (node.RightExecutionFilter is not null)
             detail += $", right-filter={RenderExpr(node.RightExecutionFilter)}";
         detail += RenderJoinKind(node.Kind);

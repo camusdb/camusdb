@@ -758,8 +758,9 @@ public sealed partial class KvTableStore
         ColumnType[] keyTypes,
         CompositeColumnValue key,
         int pageSize,
-        CancellationToken cancellationToken = default)
-        => indexes.ScanIndexEquality(tx, indexId, keyTypes, key, pageSize, cancellationToken);
+        CancellationToken cancellationToken = default,
+        bool unique = false)
+        => indexes.ScanIndexEquality(tx, indexId, keyTypes, key, pageSize, cancellationToken, unique);
 
     /// <inheritdoc cref="KvIndexAccessor.ScanIndexEqualityManyAsync"/>
     internal Task<KvIndexAccessor.IndexEqualityProbe[]> ScanIndexEqualityManyAsync(
@@ -768,8 +769,9 @@ public sealed partial class KvTableStore
         ColumnType[] keyTypes,
         IReadOnlyList<CompositeColumnValue> keys,
         int pageSize,
-        CancellationToken cancellationToken = default)
-        => indexes.ScanIndexEqualityManyAsync(tx, indexId, keyTypes, keys, pageSize, cancellationToken);
+        CancellationToken cancellationToken = default,
+        bool unique = false)
+        => indexes.ScanIndexEqualityManyAsync(tx, indexId, keyTypes, keys, pageSize, cancellationToken, unique);
 
     /// <summary>Writes one index entry: <see cref="KvBatchWriter.PutIndexEntriesBatch"/> with one entry.</summary>
     public Task PutIndexEntry(
