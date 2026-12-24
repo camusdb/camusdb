@@ -57,6 +57,7 @@ Prometheus exporter lowercases names and replaces `.` with `_`. It also appends 
 | `camus.transaction.active` | `camus_transaction_active` | up-down | transaction_mode |
 | `camus.transaction.commit.duration` | `camus_transaction_commit_duration_milliseconds` | histogram | outcome |
 | `camus.transaction.staged_mutations` | `camus_transaction_staged_mutations` | histogram | — |
+| `camus.kv.update_row_rereads` | `camus_kv_update_row_rereads_total` | counter | — (see [Pessimistic vs optimistic](./transactions-locking-and-isolation.md#64-pessimistic-vs-optimistic-an-advanced-opt-in-choice)) |
 | `camus.auto_analyze.scans` | `camus_auto_analyze_scans_total` | counter | outcome (see [Automatic ANALYZE](./automatic-analyze.md#monitoring)) |
 | `camus.auto_analyze.rows` | `camus_auto_analyze_rows_total` | counter | outcome |
 | `camus.auto_analyze.duration` | `camus_auto_analyze_duration_milliseconds` | histogram | outcome |

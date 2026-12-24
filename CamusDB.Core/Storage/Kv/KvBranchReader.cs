@@ -160,29 +160,8 @@ internal sealed class KvBranchReader
             cancellationToken
         ).ConfigureAwait(false);
 
-        // Kahuna's early conflict check answers Aborted when another transaction committed the key after
-        // this one first read it: the transaction has lost, and only the client can restart it.
-        if (type == KeyValueResponseType.Aborted)
-        {
-            RetryableAbortSink.Raise(aborts,
-                new CamusDBException(CamusDBErrorCodes.TransactionMustRetry,
-                    $"Read of key {key} was aborted by Kahuna — retry the operation from BeginAsync"),
-                ServerDiagnostics.Tags.AbortSite.Read);
+        if (!IsConfirmed(type, key, aborts))
             return BranchKvValue.Miss;
-        }
-
-        // Only a confirmed answer may shape the result. Anything else — an exhausted MustRetry /
-        // WaitingForReplication (a foreign 2PC intent that stalled past the whole retry budget),
-        // Errored, or any future non-confirmed type — means the key's state is UNKNOWN, not absent.
-        // See the class summary for the atomicity violation that decoding it as a miss produced.
-        if (type is not (KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist))
-        {
-            RetryableAbortSink.Raise(aborts,
-                new CamusDBException(CamusDBErrorCodes.TransactionMustRetry,
-                    $"Read of key {key} did not return a confirmed result ({type}) — retry the operation from BeginAsync"),
-                ServerDiagnostics.Tags.AbortSite.Read);
-            return BranchKvValue.Miss;
-        }
 
         // On an ancestor level a "confirmed" answer is only as good as the snapshot pin behind it:
         // a reclaimed revision reads as a confirmed miss. Verify the pin before the answer is used.
@@ -192,6 +171,71 @@ internal sealed class KvBranchReader
             return BranchKvValue.Miss;  // confirmed Kahuna miss — continue ancestry walk
 
         return BranchKvCodec.Decode(entry.Value);
+    }
+
+    /// <summary>
+    /// True when a read of <paramref name="key"/> answered that the key is there or that it is absent.
+    /// Any other answer is raised as a retryable abort (see <see cref="RetryableAbortSink.Raise"/>), and
+    /// the caller must not use the result.
+    /// </summary>
+    private static bool IsConfirmed(KeyValueResponseType type, string key, RetryableAbortSink? aborts)
+    {
+        switch (type)
+        {
+            case KeyValueResponseType.Get:
+            case KeyValueResponseType.DoesNotExist:
+                return true;
+
+            // Kahuna's early conflict check answers Aborted when another transaction committed the key after
+            // this one first read it: the transaction has lost, and only the client can restart it.
+            case KeyValueResponseType.Aborted:
+                RetryableAbortSink.Raise(aborts,
+                    new CamusDBException(CamusDBErrorCodes.TransactionMustRetry,
+                        $"Read of key {key} was aborted by Kahuna — retry the operation from BeginAsync"),
+                    ServerDiagnostics.Tags.AbortSite.Read);
+                return false;
+
+            // Only a confirmed answer may shape the result. Anything else — an exhausted MustRetry /
+            // WaitingForReplication (a foreign 2PC intent that stalled past the whole retry budget),
+            // Errored, or any future non-confirmed type — means the key's state is UNKNOWN, not absent.
+            // See the class summary for the atomicity violation that decoding it as a miss produced.
+            default:
+                RetryableAbortSink.Raise(aborts,
+                    new CamusDBException(CamusDBErrorCodes.TransactionMustRetry,
+                        $"Read of key {key} did not return a confirmed result ({type}) — retry the operation from BeginAsync"),
+                    ServerDiagnostics.Tags.AbortSite.Read);
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads the latest committed value of one key with its revision, and leaves nothing in the calling
+    /// transaction: no read registration, no pin on the key, and no wait for a live write intent. The
+    /// commit therefore does not check this read. The only safe use is a write of the same key under
+    /// <see cref="KeyValueFlags.SetIfEqualToRevision"/> with the revision returned here, which makes the
+    /// write itself the proof (<see cref="KvComparedRowWriter"/>).
+    ///
+    /// <para>For root databases only: the value of a branch key can come from an ancestor level, and its
+    /// revision there says nothing about the key at level 0. An absent key answers
+    /// <see cref="BranchKvValue.Miss"/>. <paramref name="aborts"/> has the meaning it has in
+    /// <see cref="ProbeRaw"/>.</para>
+    /// </summary>
+    internal async ValueTask<(BranchKvValue Value, long Revision)> ProbeCommittedWithRevision(
+        string key,
+        CancellationToken cancellationToken,
+        RetryableAbortSink? aborts = null)
+    {
+        (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) = await KahunaRetryPolicy.RetryOnMustRetry(
+            static state => state.kahuna.LocateAndTryGetValue(
+                HLCTimestamp.Zero, state.key, -1, HLCTimestamp.Zero, KeyValueDurability.Persistent, state.cancellationToken),
+            (kahuna, key, cancellationToken),
+            cancellationToken
+        ).ConfigureAwait(false);
+
+        if (!IsConfirmed(type, key, aborts) || entry is null || type == KeyValueResponseType.DoesNotExist)
+            return (BranchKvValue.Miss, -1);
+
+        return (BranchKvCodec.Decode(entry.Value), entry.Revision);
     }
 
     /// <summary>

@@ -888,7 +888,8 @@ public sealed class RowUpdater
         // A row id taken from the row-id cache may name a row that is gone; the caller acts on that.
         bool[]? missing = state.RememberedRow is not null ? new bool[rowIds.Count] : null;
 
-        int written = await UpdateLocatedRowsAsync(update, rowIds, newImages, missing).ConfigureAwait(false);
+        // Such a row was also not read by the locate step, so the write phase may read it more than once.
+        int written = await UpdateLocatedRowsAsync(update, rowIds, newImages, missing, rowsNotRead: state.RememberedRow is not null).ConfigureAwait(false);
         if (state.RetryableAborts is { HasAbort: true })
             return;
 
@@ -1037,6 +1038,17 @@ public sealed class RowUpdater
     /// keeps a null entry, so the images are exactly the counted rows, and each one shows the value
     /// computed from the locked read. AFTER UPDATE triggers are queued at the same point.</para>
     ///
+    /// <para><b>A row that waits is read again.</b> With <paramref name="rowsNotRead"/> true, the caller says
+    /// that the statement did not read the row before: its id came from the row-id cache. For one such row
+    /// of an optimistic transaction there is no lock to take first, and a registered read would hold the
+    /// transaction to the row from before a wait. The step then reads the row with no registration and writes
+    /// it only if it did not change, and repeats both when it did
+    /// (<see cref="KvTableStore.TryUpdateComparedRowAsync"/>). The order above is kept in effect, because the
+    /// write proves the read. A statement with row triggers or a foreign-key check does not take this way:
+    /// a second run of a BEFORE trigger, or a key recorded twice, would be visible. A row that turns out not
+    /// to be written, because it is gone or fails the re-check, goes through the registered read, so the
+    /// commit proves the decision.</para>
+    ///
     /// <para>On a retryable abort recorded in <see cref="LocatedRowUpdate.RetryableAborts"/>, the step
     /// stops and returns 0; the caller tests the sink.</para>
     /// </summary>
@@ -1044,7 +1056,8 @@ public sealed class RowUpdater
         LocatedRowUpdate update,
         List<ObjectIdValue> rowIds,
         Dictionary<string, ColumnValue>?[]? newImages = null,
-        bool[]? missing = null)
+        bool[]? missing = null,
+        bool rowsNotRead = false)
     {
         TableDescriptor table = update.Table;
         KvTransaction tx = update.Transaction;
@@ -1057,11 +1070,75 @@ public sealed class RowUpdater
         if (TestBeforeWriteHook is { } beforeWriteHook)
             await beforeWriteHook().ConfigureAwait(false);
 
+        if (rowsNotRead && rowIds.Count == 1 && update.Triggers is null && !update.ForeignKeys.HasWork)
+        {
+            UpdateChunk compared = default;
+
+            bool settled = await table.Store.TryUpdateComparedRowAsync(tx, rowIds[0], async rawRow =>
+            {
+                compared = await ComputeUpdateChunkAsync(update, rowIds, [rawRow], collectImages: newImages is not null, missing: null).ConfigureAwait(false);
+
+                // A failed USING expression is recorded before the row is written, so it takes the path that
+                // computes the row once.
+                return compared is { Batch: [var row], PendingFailures: null or { Count: 0 } } ? row : null;
+            }, update.RetryableAborts).ConfigureAwait(false);
+
+            if (update.RetryableAborts is { HasAbort: true })
+                return 0;
+
+            if (settled)
+                return CompleteUpdateChunk(update, compared, newImages);
+        }
+
         // Lock the chunk's row keys, then batch-load their bytes in one Kahuna round trip. The bytes are
         // read raw: which large values to fetch is decided per row below.
         ReadOnlyMemory<byte>?[] rawRows = await table.Store.LockAndReadRowsForMutationAsync(tx, rowIds, default, LargeValueFetch.Raw, update.RetryableAborts).ConfigureAwait(false);
         if (update.RetryableAborts is { HasAbort: true })
             return 0;
+
+        UpdateChunk chunk = await ComputeUpdateChunkAsync(update, rowIds, rawRows, collectImages: newImages is not null, missing).ConfigureAwait(false);
+
+        // A failure for a column of an edition block that did not commit is recorded for that block, before the rows.
+        if (chunk.PendingFailures is { Count: > 0 })
+            await PendingUsingOutcome.RecordFailuresAsync(update.Database, table, tx, chunk.PendingFailures).ConfigureAwait(false);
+
+        await table.Store.UpdateRowsBatch(tx, chunk.Batch, default, update.RetryableAborts).ConfigureAwait(false);
+        if (update.RetryableAborts is { HasAbort: true })
+            return 0;
+
+        return CompleteUpdateChunk(update, chunk, newImages);
+    }
+
+    /// <summary>
+    /// What <see cref="ComputeUpdateChunkAsync"/> computed from the rows of one chunk. Nothing of it took
+    /// effect yet: the caller writes <see cref="Batch"/> and then calls <see cref="CompleteUpdateChunk"/>.
+    /// </summary>
+    /// <param name="Batch">The rows to write; a row that is gone or fails the re-check is not in it.</param>
+    /// <param name="Images">The new image of each row of the batch with its chunk position, or null when no caller asked.</param>
+    /// <param name="TriggeredRows">The old and new images for the AFTER triggers, or null without them.</param>
+    /// <param name="PendingFailures">The failed USING expressions to record before the write, or null.</param>
+    private readonly record struct UpdateChunk(
+        List<KvTableStore.RowUpdate> Batch,
+        List<(int Position, Dictionary<string, ColumnValue> Row)>? Images,
+        List<(Dictionary<string, ColumnValue> Old, Dictionary<string, ColumnValue> New)>? TriggeredRows,
+        List<PendingUsingFailure>? PendingFailures);
+
+    /// <summary>
+    /// Computes the update of each row of a chunk from <paramref name="rawRows"/>, the stored bytes aligned
+    /// with <paramref name="rowIds"/>: the decode, the re-check, the SET values, the BEFORE triggers, the
+    /// constraints, the encoded row and its index entries. It writes nothing. The BEFORE triggers and the
+    /// foreign-key keys it records take effect at once, so a statement that has either must call it only once
+    /// per chunk; see <see cref="UpdateLocatedRowsAsync"/>.
+    /// </summary>
+    private async Task<UpdateChunk> ComputeUpdateChunkAsync(
+        LocatedRowUpdate update,
+        List<ObjectIdValue> rowIds,
+        ReadOnlyMemory<byte>?[] rawRows,
+        bool collectImages,
+        bool[]? missing)
+    {
+        TableDescriptor table = update.Table;
+        KvTransaction tx = update.Transaction;
 
         // The rewritten row is stored under the current schema version, so its positional layout is
         // fixed for the whole chunk. Compiled once here rather than per row. The version and its
@@ -1089,7 +1166,7 @@ public sealed class RowUpdater
             await ResolveRowsForUpdateAsync(table, schemaVersion, tx, rowIds, rawRows, carry).ConfigureAwait(false);
 
         List<KvTableStore.RowUpdate> batch = new(rowIds.Count);
-        List<(int Position, Dictionary<string, ColumnValue> Row)>? writtenImages = newImages is not null ? new(rowIds.Count) : null;
+        List<(int Position, Dictionary<string, ColumnValue> Row)>? writtenImages = collectImages ? new(rowIds.Count) : null;
         List<(Dictionary<string, ColumnValue> Old, Dictionary<string, ColumnValue> New)>? triggeredRows =
             update.Triggers is { HasAfter: true } ? new(rowIds.Count) : null;
 
@@ -1187,31 +1264,32 @@ public sealed class RowUpdater
         if (update.Triggers is { HasBefore: true })
             Extensions.TriggerReentrancyGuard.Release(reentrancy);
 
-        // A failure for a column of an edition block that did not commit is recorded for that block, before the rows.
-        if (pendingFailures is { Count: > 0 })
-            await PendingUsingOutcome.RecordFailuresAsync(update.Database, table, tx, pendingFailures).ConfigureAwait(false);
+        return new UpdateChunk(batch, writtenImages, triggeredRows, pendingFailures);
+    }
 
-        await table.Store.UpdateRowsBatch(tx, batch, default, update.RetryableAborts).ConfigureAwait(false);
-        if (update.RetryableAborts is { HasAbort: true })
-            return 0;
-
-        if (writtenImages is not null)
+    /// <summary>
+    /// The steps that follow the batch write of a chunk: it hands out the new images, queues the AFTER
+    /// triggers and logs the rows. Returns how many rows were written.
+    /// </summary>
+    private int CompleteUpdateChunk(LocatedRowUpdate update, UpdateChunk chunk, Dictionary<string, ColumnValue>?[]? newImages)
+    {
+        if (chunk.Images is not null)
         {
-            foreach ((int position, Dictionary<string, ColumnValue> row) in writtenImages)
+            foreach ((int position, Dictionary<string, ColumnValue> row) in chunk.Images)
                 newImages![position] = row;
         }
 
         // Queued only once the batch is written: the AFTER triggers see exactly the counted rows.
-        if (triggeredRows is not null)
+        if (chunk.TriggeredRows is not null)
         {
-            foreach ((Dictionary<string, ColumnValue> oldImage, Dictionary<string, ColumnValue> newImage) in triggeredRows)
+            foreach ((Dictionary<string, ColumnValue> oldImage, Dictionary<string, ColumnValue> newImage) in chunk.TriggeredRows)
                 update.Triggers!.QueueAfter(oldImage, newImage);
         }
 
-        foreach (KvTableStore.RowUpdate row in batch)
+        foreach (KvTableStore.RowUpdate row in chunk.Batch)
             Log.LogRowUpdated(logger, row.RowId);
 
-        return batch.Count;
+        return chunk.Batch.Count;
     }
 
     /// <summary>

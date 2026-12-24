@@ -532,8 +532,13 @@ internal sealed class KvBatchWriter
     /// <para>With <paramref name="aborts"/>, a retryable abort from the batched acquire, delete or set is
     /// recorded there and the method returns without tracking the batch; the caller must test
     /// <see cref="RetryableAbortSink.HasAbort"/>. See <see cref="RetryableAbortSink"/>.</para>
+    ///
+    /// <para>With <paramref name="compare"/>, the row it names is written only when its committed revision is
+    /// still the one the caller read. When it is not, nothing of the batch is staged, the method returns
+    /// without tracking it, and <see cref="RowCompare.RowChanged"/> is true. Root databases only. See
+    /// <see cref="KvComparedRowWriter"/>.</para>
     /// </summary>
-    internal async Task UpdateRowsBatch(KvTransaction tx, IReadOnlyList<KvTableStore.RowUpdate> rows, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null)
+    internal async Task UpdateRowsBatch(KvTransaction tx, IReadOnlyList<KvTableStore.RowUpdate> rows, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null, RowCompare? compare = null)
     {
         if (rows.Count == 0)
             return;
@@ -541,6 +546,9 @@ internal sealed class KvBatchWriter
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
         bool isBranch = branch.IsBranch;
+
+        if (isBranch && compare is not null)
+            throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, "A branch database cannot write a row under a compare of its revision");
 
         // Collect lock keys (deduplicated), delete items (old index entries for root),
         // set items (row blob + new index entries for root), and the within-batch
@@ -580,8 +588,19 @@ internal sealed class KvBatchWriter
 
             if (!isBranch)
             {
+                bool compared = compare is not null && compare.Key == rowKey;
                 uniqueByKey[rowKey] = false;
-                setItems.Add(new KahunaSetKeyValueRequestItem { TransactionId = tx.TransactionId, Key = rowKey, Value = rowValue, CompareValue = null, CompareRevision = -1, Flags = KeyValueFlags.Set, ExpiresMs = 0, Durability = KeyValueDurability.Persistent });
+                setItems.Add(new KahunaSetKeyValueRequestItem
+                {
+                    TransactionId = tx.TransactionId,
+                    Key = rowKey,
+                    Value = rowValue,
+                    CompareValue = null,
+                    CompareRevision = compared ? compare!.Revision : -1,
+                    Flags = compared ? KeyValueFlags.Set | KeyValueFlags.SetIfEqualToRevision : KeyValueFlags.Set,
+                    ExpiresMs = 0,
+                    Durability = KeyValueDurability.Persistent
+                });
             }
 
             // Out-of-line values the new row writes, and the old ones it no longer points at. Both ride
@@ -678,8 +697,13 @@ internal sealed class KvBatchWriter
 
             // Phase 2a (root) — write the row blobs first (see the class summary), with the out-of-line
             // values and the new index entries that need no old entry gone.
-            if (!await SetManyWithRetry(tx, setItems, uniqueByKey, cancellationToken, aborts).ConfigureAwait(false))
+            if (!await SetManyWithRetry(tx, setItems, uniqueByKey, cancellationToken, aborts, compare: compare).ConfigureAwait(false))
+            {
+                if (compare is { RowChanged: true })
+                    tx.ReturnMutations(lockKeys.Count);
+
                 return;
+            }
 
             // Phase 2b (root) — physically delete old index entries and old out-of-line values.
             if (!await DeleteManyWithRetry(tx, deleteItems, cancellationToken, aborts).ConfigureAwait(false))
@@ -1342,8 +1366,17 @@ internal sealed class KvBatchWriter
     /// no holder (the partition turned the proposal away) and a <c>WaitingForReplication</c> answer
     /// wait as before, because no transaction that could wait for this one is behind them.</para>
     ///
-    /// <para>Returns false only when <paramref name="aborts"/> is given and a retryable abort was
-    /// recorded in it instead of thrown; the caller must stop.</para>
+    /// <para><b>A compared row.</b> With <paramref name="compare"/>, a <c>NotSet</c> of the row it names means
+    /// that another transaction committed the row after the caller read it. Every value of the batch was
+    /// computed from that read, so nothing of it is sent again: the method sets
+    /// <see cref="RowCompare.RowChanged"/> and returns false, before it acts on a held or a duplicate key of
+    /// the same answer. A duplicate is also not final while the row itself is held, because the holder can
+    /// be the transaction that wrote both; it is asked again with the row. When Kahuna staged a part of the
+    /// batch before the row was refused, the transaction holds values of an old row, and the write is
+    /// raised as retryable.</para>
+    ///
+    /// <para>Returns false only when the caller must stop: a retryable abort was recorded in
+    /// <paramref name="aborts"/> instead of thrown, or the compared row changed.</para>
     /// </summary>
     private async Task<bool> SetManyWithRetry(
         KvTransaction tx,
@@ -1351,7 +1384,8 @@ internal sealed class KvBatchWriter
         Dictionary<string, bool> uniqueByKey,
         CancellationToken ct,
         RetryableAbortSink? aborts = null,
-        List<string>? refused = null)
+        List<string>? refused = null,
+        RowCompare? compare = null)
     {
         // A set of a key this transaction read, refused by a live write intent of another transaction,
         // can succeed only if that transaction rolls back. With the flag Kahuna answers Aborted at once
@@ -1374,7 +1408,7 @@ internal sealed class KvBatchWriter
         }
 
         List<KahunaSetKeyValueRequestItem> pending = new(items);
-        long deadline = retry.LockWaitDeadlineTicks();
+        long deadline = compare?.LockWaitDeadline ?? retry.LockWaitDeadlineTicks();
         long replicationDeadline = retry.ReplicationWaitDeadlineTicks();
         int retries = 0;
         int rounds = 0;
@@ -1403,6 +1437,12 @@ internal sealed class KvBatchWriter
             TransientAnswers transients = default;
             string? duplicateKey = null;
 
+            // The answer for the row the caller compares: refused by the compare, or not known yet. While it
+            // is not known, a duplicate is not final, and every one of them is asked again with the row.
+            bool comparedRowChanged = false;
+            bool comparedRowUnknown = false;
+            List<string>? comparedDuplicates = null;
+
             // The first key another transaction's lock or live write intent held back, and whether this
             // transaction is older than every holder the round named (the wait-die rule below).
             string? heldKey = null;
@@ -1425,11 +1465,19 @@ internal sealed class KvBatchWriter
                         (staged ??= []).Add(key);
                         break;
 
+                    case KeyValueResponseType.NotSet when compare is not null && key == compare.Key:
+                        comparedRowChanged = true;
+                        break;
+
                     case KeyValueResponseType.NotSet:
                         // The first duplicate names the error; the rest of the answer is still read, so the
                         // keys a partially staged batch did set are recorded before the throw.
                         if (uniqueByKey.TryGetValue(key, out bool unique) && unique)
+                        {
                             duplicateKey ??= key;
+                            if (compare is not null)
+                                (comparedDuplicates ??= []).Add(key);
+                        }
                         else
                             refused?.Add(key);
                         break; // a non-unique NotSet mirrors the per-row path and is acceptable
@@ -1444,6 +1492,7 @@ internal sealed class KvBatchWriter
                     case KeyValueResponseType.WaitingForReplication:
                         transients.Count(resp.Type);
                         (transientKeys ??= []).Add(key);
+                        comparedRowUnknown |= compare is not null && key == compare.Key;
                         byKey ??= pending.ToDictionary(i => i.Key!, i => i);
                         if (byKey.TryGetValue(key, out KahunaSetKeyValueRequestItem? item))
                             retryBatch.Add(item);
@@ -1478,6 +1527,35 @@ internal sealed class KvBatchWriter
                     default:
                         throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Batch set failed for key {key}: {resp.Type}");
                 }
+            }
+
+            if (comparedRowChanged)
+            {
+                if (staged is null)
+                {
+                    compare!.RowChanged = true;
+                    return false;
+                }
+
+                // Kahuna staged a part of the batch, on another actor or partition leader, before it refused
+                // the row. Those values came from the old row, and only a rollback removes them.
+                tx.TrackModifiedRange(staged, KeyValueDurability.Persistent);
+                RetryableAbortSink.Raise(aborts,
+                    new CamusDBException(
+                        CamusDBErrorCodes.TransactionMustRetry,
+                        $"Row {compare!.Key} changed while the batch that writes it was staged — retry the operation from BeginAsync"),
+                    ServerDiagnostics.Tags.AbortSite.SetMany);
+                return false;
+            }
+
+            bool asksDuplicatesAgain = comparedRowUnknown && comparedDuplicates is not null;
+            if (asksDuplicatesAgain)
+            {
+                byKey ??= pending.ToDictionary(i => i.Key!, i => i);
+                foreach (string key in comparedDuplicates!)
+                    retryBatch.Add(byKey[key]);
+
+                duplicateKey = null;
             }
 
             if (duplicateKey is not null)
@@ -1548,8 +1626,9 @@ internal sealed class KvBatchWriter
             await Task.Delay(KahunaRetryPolicy.RetryDelayMs(rounds++), ct).ConfigureAwait(false);
 
             // Shrinking set (some keys confirmed Set or NotSet) → new, smaller declaration under a fresh id.
-            // Unchanged set (every key transient or held back) → identical resend → keep the same id.
-            if (retryBatch.Count != pending.Count)
+            // Unchanged set (every key transient or held back) → identical resend → keep the same id. A
+            // duplicate that is asked again was answered finally, so its batch is a new declaration.
+            if (retryBatch.Count != pending.Count || asksDuplicatesAgain)
                 batchOperationId = TransactionOperationId.NewRandom();
             pending = retryBatch;
         }

@@ -135,13 +135,19 @@ public sealed class TestPrimaryKeyWriteSkipsLocateRead : BaseTest
 
         long pointReads = table.Store.PrimaryRowPointReadCalls;
         long batchReads = table.Store.PrimaryRowBatchReadCalls;
+        long comparedReads = table.Store.PrimaryRowComparedReadCalls;
 
         ExecuteNonSQLResult result = await Write(database, executor, dbname,
             "UPDATE accounts SET balance = balance + 5 WHERE id = 1", isolation, locking);
 
+        // An optimistic transaction that takes no lock for the read proves it by the write, so its read is
+        // the compared one.
+        bool compared = locking == KeyValueTransactionLocking.Optimistic
+            && (isolation == CamusIsolationLevel.ReadCommitted || !Options.SerializableOptimisticPointLocks);
         Assert.That(result.ModifiedRows, Is.EqualTo(1));
         Assert.That(table.Store.PrimaryRowPointReadCalls - pointReads, Is.EqualTo(0), "no locate read");
-        Assert.That(table.Store.PrimaryRowBatchReadCalls - batchReads, Is.EqualTo(1), "the write phase's locked read");
+        Assert.That(table.Store.PrimaryRowBatchReadCalls - batchReads, Is.EqualTo(compared ? 0 : 1), "the write phase's locked read");
+        Assert.That(table.Store.PrimaryRowComparedReadCalls - comparedReads, Is.EqualTo(compared ? 1 : 0), "the write phase's compared read");
         Assert.That(await Balances(database, executor, dbname, 1), Is.EqualTo(new[] { 105L }));
         Assert.That(await Balances(database, executor, dbname, 2), Is.EqualTo(new[] { 200L }));
     }

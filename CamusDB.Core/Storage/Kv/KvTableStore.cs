@@ -107,6 +107,7 @@ public sealed partial class KvTableStore
     private readonly KvRowAccessor rows;
     private readonly KvIndexAccessor indexes;
     private readonly KvBatchWriter batch;
+    private readonly KvComparedRowWriter comparedRows;
     private readonly KvLargeValueReader largeValues;
     private readonly UniqueRowIdCache? rowIdCache;
 
@@ -172,6 +173,7 @@ public sealed partial class KvTableStore
 
         indexes = new KvIndexAccessor(kahuna, keys, locks, branch, retry, rowIdCache);
         batch = new KvBatchWriter(kahuna, this.logger, keys, locks, branch, retry, messages, options, rowIdCache);
+        comparedRows = new KvComparedRowWriter(keys, locks, branch, batch, retry);
         largeValues = new KvLargeValueReader(keys, branch, options);
 
         if (this.ancestorStores.Length >= BranchMetrics.LineageWarningThreshold)
@@ -339,6 +341,9 @@ public sealed partial class KvTableStore
 
     /// <inheritdoc cref="KvRowAccessor.BatchReadCalls"/>
     internal long PrimaryRowBatchReadCalls => rows.BatchReadCalls;
+
+    /// <inheritdoc cref="KvComparedRowWriter.ReadCalls"/>
+    internal long PrimaryRowComparedReadCalls => comparedRows.ReadCalls;
 
     /// <inheritdoc cref="KvRowAccessor.ReusedMutationReads"/>
     internal long PrimaryRowReusedMutationReads => rows.ReusedMutationReads;
@@ -823,6 +828,28 @@ public sealed partial class KvTableStore
         // An abort recorded on the sink instead of thrown means the batch wrote nothing that will stay.
         if (aborts is not { HasAbort: true })
             IndexUsage?.CountUpdates(rows);
+    }
+
+    /// <summary>
+    /// Updates one row with a read that leaves nothing in the transaction and a write that Kahuna refuses
+    /// when the row changed after that read, and repeats the two until the write goes through. See
+    /// <see cref="KvComparedRowWriter"/>, which also says when the answer is false: the caller must then
+    /// update the row through <see cref="LockAndReadRowsForMutationAsync"/> and
+    /// <see cref="UpdateRowsBatch"/>. True also when an abort was recorded in <paramref name="aborts"/>, so
+    /// the caller tests <see cref="RetryableAbortSink.HasAbort"/> first.
+    /// </summary>
+    internal async Task<bool> TryUpdateComparedRowAsync(
+        KvTransaction tx,
+        ObjectIdValue rowId,
+        Func<ReadOnlyMemory<byte>, Task<RowUpdate?>> compute,
+        RetryableAbortSink? aborts = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (await comparedRows.TryUpdateAsync(tx, rowId, compute, aborts, cancellationToken).ConfigureAwait(false) is not { } written)
+            return aborts is { HasAbort: true };
+
+        IndexUsage?.CountUpdates([written]);
+        return true;
     }
 
     /// <inheritdoc cref="KvBatchWriter.DeleteRowsBatch"/>

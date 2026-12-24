@@ -186,10 +186,11 @@ public sealed class TestWriteReusesTransactionRead : BaseTest
         Assert.That(await Balance(executor, tx, dbname, 1), Is.EqualTo(100));
 
         (long batch, long reused) = Reads(table);
+        long compared = table.Store.PrimaryRowComparedReadCalls;
         await Write(executor, tx, dbname, "UPDATE accounts SET balance = balance + 5 WHERE id = 1");
 
         Assert.That(table.Store.PrimaryRowReusedMutationReads - reused, Is.EqualTo(0));
-        Assert.That(table.Store.PrimaryRowBatchReadCalls - batch, Is.EqualTo(1));
+        Assert.That(table.Store.PrimaryRowBatchReadCalls - batch + (table.Store.PrimaryRowComparedReadCalls - compared), Is.EqualTo(1));
 
         await database.Transactions.CommitAsync(tx);
         Assert.That(await CommittedBalance(database, executor, dbname, 1), Is.EqualTo(105));

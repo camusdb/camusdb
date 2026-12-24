@@ -470,7 +470,7 @@ internal sealed class KvRowAccessor
             // Register the scan for read-set folding whenever the transaction folds reads at all
             // (optimistic / TrackAndValidate); the empty coordinatorKey leaves every scanned row
             // out of the commit-time read set for transactions guarded by locks instead.
-            string scanCoordinatorKey = tx.FoldReads ? tx.CoordinatorKey : "";
+            string scanCoordinatorKey = tx.ScanRegistrationKey();
             TransactionOperationId scanOperationId = scanCoordinatorKey.Length == 0 ? default : TransactionOperationId.NewRandom();
 
             // The identity the scan carries is a transaction property (KvTransaction.RangeScanIdentityFor):
@@ -556,7 +556,7 @@ internal sealed class KvRowAccessor
                 startInclusive,
                 untilHex,
                 cancellationToken,
-                tx.FoldReads ? tx.CoordinatorKey : "",
+                tx.ScanRegistrationKey(),
                 view.Mode
             ).GetAsyncEnumerator(cancellationToken);
 

@@ -34,7 +34,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// <list type="bullet">
 ///   <item>The transaction is optimistic or Serializable. Its locate step reads the latest value, and
 ///   the write phase repeats that read on the same row key: with the same shared point lock for a
-///   Serializable transaction, and the same read registration for an optimistic one. A pessimistic
+///   Serializable transaction, and the same read registration for an optimistic one. An UPDATE of an
+///   optimistic transaction can also read the row with no registration and prove it by its write
+///   (<see cref="KvComparedRowWriter"/>); it can because no locate read registered the row. A pessimistic
 ///   Read Committed transaction is left out: its locate reads at the statement timestamp, and its
 ///   write phase takes the exclusive row lock before the read, which would lock a row whose
 ///   predicate then fails.</item>

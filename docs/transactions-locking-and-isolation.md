@@ -446,6 +446,45 @@ committed value as before. `0` turns the wait off. Three limits:
   It is refused at once with `CADB0504`, without waiting for the first transaction to commit, and the
   client retries the transaction.
 
+**An `UPDATE` by primary key reads its row again after a wait.** `UPDATE t SET n = n + 1 WHERE id = 1`
+in an optimistic transaction reads the row, computes the new row and writes it. The write can wait for
+another transaction: one that wrote the row, or at Serializable an older one that read it. If that
+transaction, or another waiting writer, commits the row first, the `UPDATE` reads the row again, checks
+the `WHERE` clause again, computes the new row again and repeats the write. The transaction stays the
+same. So several transactions that start with an `UPDATE` of one hot row run one after the other, and
+all of them commit when their waits stay within the limit below.
+
+At Serializable, a transaction that holds no lock and no write and has read no row gets a new age before
+each repeat. A write gives way only to older transactions that read the row. With its first age, an
+`UPDATE` that waited for a long time would make the transactions that read the row in the meantime fail.
+
+The read of such an `UPDATE` is not recorded in the read set. The write carries the revision of the row
+that the new row was computed from, and Kahuna stages the write only if the row still has that revision.
+From then on no other transaction can change the row. A lost update is therefore not possible.
+
+`lock_wait_deadline_ms` limits each wait. If the transaction holds no lock and no write, the waits and
+repeats of one statement can take five times this limit; otherwise the limit is for all of them together.
+At the limit the statement fails with the retryable `CADB0504`. The counter
+`camus.kv.update_row_rereads` counts the repeats.
+
+When the `UPDATE` changes an indexed column, it writes the row and the index entry together. Two such
+statements can each get one of the two first. The younger transaction then fails with the retryable
+`CADB0502`.
+
+The `UPDATE` reads its row once, and is refused with `CADB0504` when another transaction changed the row
+in between, in these cases:
+
+- The transaction read or wrote the row before.
+- At Serializable, the transaction read another row before. Its reads are held to one point in time, and
+  a row read again later is not from that point.
+- The `WHERE` clause does not name one row by its full primary key, or the node does not have the row id
+  of that key in its cache (`point_read_row_id_cache_enabled`). The first lookup of the row by key on a
+  node puts the id there.
+- The `WHERE` or the `SET` clause holds a correlated subquery, or the statement has a `LIMIT`.
+- `serializable_optimistic_point_locks` is `true`, at Serializable.
+- The table has row triggers or a foreign key that the `UPDATE` must check.
+- The database is a branch, or the statement is an upsert, an `UPDATE … FROM` or a `DELETE`.
+
 #### Selecting the locking mode
 
 Pessimistic is the default. Optimistic is opt-in, chosen three ways (precedence: per-request >

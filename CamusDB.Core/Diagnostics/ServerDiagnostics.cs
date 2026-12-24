@@ -193,6 +193,20 @@ public static class ServerDiagnostics
         KvRetryWaits.Add(1, new TagList { { "site", site } });
     }
 
+    // One count per time an UPDATE by primary key read its row again in the same transaction, because another
+    // transaction committed the row between the read and the write (Storage.Kv.KvComparedRowWriter). Set
+    // beside the retryable aborts, it shows how much contention on hot rows the server absorbs.
+    private static readonly Counter<long> UpdateRowRereads =
+        Meter.CreateCounter<long>("camus.kv.update_row_rereads", unit: "{read}", description: "Times an UPDATE read its row again because another transaction committed the row first.");
+
+    public static void RecordUpdateRowReread()
+    {
+        if (!Enabled)
+            return;
+
+        UpdateRowRereads.Add(1);
+    }
+
     // ── KV retryable aborts ────────────────────────────────────────────────────
     // One count per retryable abort a KV read or write site hands to its statement, tagged by site and
     // by delivery: carried up as a value (Transactions.RetryableAbortSink) or thrown. A thrown abort is

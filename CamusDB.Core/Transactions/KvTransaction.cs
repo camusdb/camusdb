@@ -928,6 +928,35 @@ public sealed class KvTransaction
     /// </summary>
     internal Func<string?, CancellationToken, Task>? SessionStarter;
 
+    /// <summary>
+    /// Opens a second Kahuna session with a new, younger transaction id, seats it with
+    /// <see cref="SetSession"/> and rolls the old one back. Set by <see cref="KvTransactionsManager"/> on
+    /// each transaction that writes. Call it only through <see cref="TryRenewAgeAsync"/>.
+    /// </summary>
+    internal Func<CancellationToken, Task>? SessionReplacer;
+
+    /// <summary>
+    /// Makes this transaction the youngest one, and returns false when it may not: it holds a lock or a
+    /// write, it registered a read, it changed the schema, or it is not active. A transaction with none of
+    /// these left nothing in its Kahuna session, so another session can take its place and no client can see
+    /// the change. The entries of a schema change carry the transaction id, so such a transaction keeps it.
+    ///
+    /// <para>The age decides who gives way. A write gives way to an older transaction that read the row, and
+    /// takes the row from a younger one, which then fails. A transaction that waited is older than most
+    /// readers of the row, so without the renewal its write would make them fail.</para>
+    ///
+    /// <para>Call it between two operations of the statement, with none in flight.</para>
+    /// </summary>
+    internal async Task<bool> TryRenewAgeAsync(CancellationToken cancellationToken)
+    {
+        if (SessionReplacer is not { } replace || TransactionId == HLCTimestamp.Zero || HasRegisteredReads ||
+            SchemaChanges is not null || !HoldsNoLocksOrWrites || Status != KvTransactionStatus.Active || SessionEnded)
+            return false;
+
+        await replace(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     /// <summary>Guards <see cref="sessionStartTask"/> so the deferred Kahuna session is opened exactly
     /// once even when several of a transaction's operations race to be the first.</summary>
     private readonly object sessionStartSync = new();
@@ -1033,6 +1062,20 @@ public sealed class KvTransaction
                     $"(already {mutationCount}, requested {count}); split the work into smaller transactions");
             mutationCount += count;
         }
+    }
+
+    /// <summary>
+    /// Gives back <paramref name="count"/> mutations that <see cref="ReserveMutations"/> reserved for a batch
+    /// that staged nothing and that the statement computes again. Without it, each repeat of one row would
+    /// spend the budget of a row. Call it only when Kahuna answered that no item of the batch was staged.
+    /// </summary>
+    internal void ReturnMutations(int count)
+    {
+        if (mutationLimit <= 0)
+            return;
+
+        lock (trackSync)
+            mutationCount -= count;
     }
 
     /// <summary>
@@ -1537,7 +1580,8 @@ public sealed class KvTransaction
     /// (see <see cref="CoordinatorKey"/>), so subsequent operations have a valid identity and
     /// register against the right session owner, and starts the lifetime watch. The key is seated
     /// before the id: an operation that observes a non-zero <see cref="TransactionId"/> must never
-    /// read the pre-anchor key. Never called for eager-start or zero-snapshot transactions.
+    /// read the pre-anchor key. Called again when <see cref="SessionReplacer"/> put a new session in place of
+    /// one that holds nothing. Never called for zero-snapshot transactions.
     /// </summary>
     internal void SetSession(HLCTimestamp kahunaId, string coordinatorKey)
     {
@@ -1999,6 +2043,13 @@ public sealed class KvTransaction
         }
     }
 
+    /// <summary>True when this transaction holds the row a read by key returned for <paramref name="key"/>.</summary>
+    internal bool HasRememberedPointRead(string key)
+    {
+        lock (trackSync)
+            return rememberedPointReads?.ContainsKey(key) == true;
+    }
+
     /// <summary>
     /// Fills <paramref name="rows"/> with the bytes this transaction read for every key of
     /// <paramref name="keys"/>, in order, and returns true. Returns false, and leaves
@@ -2036,7 +2087,39 @@ public sealed class KvTransaction
     /// answer is not it. The cost is one coordinator hop per read of a key this transaction wrote, which
     /// is the read-after-write shape and not the common read.</para>
     /// </summary>
-    public string ReadRegistrationKey(string key) => FoldReads || HasModified(key) ? CoordinatorKey : "";
+    public string ReadRegistrationKey(string key)
+    {
+        if (HasModified(key))
+            return CoordinatorKey;
+
+        return ScanRegistrationKey();
+    }
+
+    /// <summary>
+    /// The coordinator key a scan registers under, or empty for an unregistered scan. A scan registers only
+    /// when the transaction folds every read (<see cref="FoldReads"/>). Ask for it only for a scan that is
+    /// then issued, because it also sets <see cref="HasRegisteredReads"/>.
+    /// </summary>
+    public string ScanRegistrationKey()
+    {
+        if (!FoldReads)
+            return "";
+
+        HasRegisteredReads = true;
+        return CoordinatorKey;
+    }
+
+    /// <summary>
+    /// True when the transaction folds its reads and asked to register a read of a key that it had not
+    /// written. A scan always counts, also when it returned only rows the transaction wrote.
+    ///
+    /// <para>Kahuna holds the registered reads of a Serializable optimistic transaction to one point in time.
+    /// A read that is not registered is outside that rule, so it can return a row that was committed together
+    /// with a change of a row read before. A path with such a read asks this first
+    /// (<c>KvComparedRowWriter</c>). A row the transaction wrote does not matter here: its write intent keeps
+    /// other transactions from changing it.</para>
+    /// </summary>
+    public bool HasRegisteredReads { get; private set; }
 
     /// <summary>
     /// Batch form of <see cref="ReadRegistrationKey(string)"/>: the batch registers when any of its keys
@@ -2045,7 +2128,7 @@ public sealed class KvTransaction
     public string ReadRegistrationKey(IReadOnlyList<string> keys)
     {
         if (FoldReads)
-            return CoordinatorKey;
+            return ScanRegistrationKey();
 
         lock (trackSync)
         {

@@ -496,6 +496,7 @@ public sealed class KvTransactionsManager : IDisposable
                 // A pinned start returns the key in its pinned form, and every later operation,
                 // commit and rollback must send that form to reach the session's partition.
                 txDeferred.SetSession(h.TransactionId, string.IsNullOrEmpty(h.CoordinatorKey) ? coordinatorKey : h.CoordinatorKey);
+                txDeferred.SessionReplacer = replaceCt => ReplaceSessionAsync(txDeferred, coordinatorKey, coordinatorPartition, capturedDecision, replaceCt);
             };
 
             Track(txDeferred);
@@ -533,6 +534,7 @@ public sealed class KvTransactionsManager : IDisposable
             WriteAdmissionGate = EnsureDiskSpaceForWrites
         };
         tx.EnableStatementSnapshots(causalToken ?? Kommander.Time.HLCTimestamp.Zero);
+        tx.SessionReplacer = replaceCt => ReplaceSessionAsync(tx, uniqueId, null, decisionDurabilityMode, replaceCt);
         Track(tx);
 
         // No client-side range-lock heartbeat: range-lock acquisitions are registered with the
@@ -701,6 +703,44 @@ public sealed class KvTransactionsManager : IDisposable
             && level == CamusIsolationLevel.Serializable
             && mode == CamusTransactionMode.ReadWrite
             && locking == KeyValueTransactionLocking.Optimistic;
+
+    /// <summary>
+    /// Puts a new Kahuna session in place of the one <paramref name="tx"/> has, with the same options and the
+    /// same anchor. For <see cref="KvTransaction.TryRenewAgeAsync"/>, which checks that the old session holds
+    /// nothing.
+    ///
+    /// <para>The new session is seated before the old one is rolled back. A lease renewal that finds the old
+    /// session gone marks the transaction as ended only while it still has the old id
+    /// (<see cref="RenewClientLeasesAsync"/>). A rollback that fails is not an error of the statement: the old
+    /// session holds nothing that was confirmed, and its node removes it at the end of its lease or
+    /// timeout.</para>
+    /// </summary>
+    private async Task ReplaceSessionAsync(
+        KvTransaction tx,
+        string coordinatorKey,
+        int? coordinatorPartition,
+        DecisionDurability decisionDurability,
+        CancellationToken cancellationToken)
+    {
+        TransactionHandle old = tx.Handle;
+
+        TransactionHandle fresh = await StartKahunaTransactionAsync(
+            coordinatorKey, "start Kahuna transaction", tx.Locking, tx.ReadValidation, decisionDurability,
+            tx.Priority, cancellationToken, coordinatorPartition,
+            readFloor: WantsReadFloor(tx.IsolationLevel, tx.TransactionMode, tx.Locking)
+        ).ConfigureAwait(false);
+
+        tx.SetSession(fresh.TransactionId, string.IsNullOrEmpty(fresh.CoordinatorKey) ? coordinatorKey : fresh.CoordinatorKey);
+
+        try
+        {
+            await kahuna.LocateAndRollbackTransaction(old, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug(ex, "The replaced storage session {SessionId} of transaction {UniqueId} was not rolled back; its node removes it later", old.TransactionId, tx.UniqueId);
+        }
+    }
 
     private async Task<TransactionHandle> StartKahunaTransactionAsync(
         string coordinatorKey, 

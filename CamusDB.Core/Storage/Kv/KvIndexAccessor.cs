@@ -673,7 +673,7 @@ internal sealed class KvIndexAccessor
         string endKey = keys.BuildIndexScanBound(indexId, key, withSentinel: true);
         KvReadView view = tx.QueryReadView;
 
-        string scanCoordinatorKey = tx.FoldReads ? tx.CoordinatorKey : "";
+        string scanCoordinatorKey = tx.ScanRegistrationKey();
         TransactionOperationId scanOperationId = scanCoordinatorKey.Length == 0 ? default : TransactionOperationId.NewRandom();
         long entriesRead = 0;
 
@@ -804,7 +804,7 @@ internal sealed class KvIndexAccessor
             seeks[i] = new KeyValueProbeRange(startKeys[i], true, keys.BuildIndexScanBound(indexId, lookupKeys[i], withSentinel: true), true, pageSize);
         }
 
-        string scanCoordinatorKey = tx.FoldReads ? tx.CoordinatorKey : "";
+        string scanCoordinatorKey = tx.ScanRegistrationKey();
         HLCTimestamp identity = tx.RangeScanIdentityFor(bucketPrefix);
         KvReadView view = tx.QueryReadView;
 
@@ -1062,7 +1062,7 @@ internal sealed class KvIndexAccessor
             // Root database: stream directly without materialization. Register for read-set folding
             // whenever the transaction folds reads at all (optimistic / TrackAndValidate); empty
             // coordinatorKey = unregistered.
-            string scanCoordinatorKey = tx.FoldReads ? tx.CoordinatorKey : "";
+            string scanCoordinatorKey = tx.ScanRegistrationKey();
             TransactionOperationId scanOperationId = scanCoordinatorKey.Length == 0 ? default : TransactionOperationId.NewRandom();
 
             // Identity per KvTransaction.RangeScanIdentityFor — see KvRowAccessor.ScanRows for why an
@@ -1184,7 +1184,7 @@ internal sealed class KvIndexAccessor
             int levelCount = 1 + levels.Length;
             var iters = new IAsyncEnumerator<(string suffix, BranchKvKind kind, ReadOnlyMemory<byte>? payload)>[levelCount];
 
-            iters[0] = branch.ScanIndexRawAsync(tx.RangeScanIdentityFor(bucketPrefix), view.Timestamp, indexId, fromEncoded, fromInclusive, toEncoded, toInclusive, unique, cancellationToken, tx.FoldReads ? tx.CoordinatorKey : "", toIsPrefixBound, fromIsPrefixBound, pageSize, view.Mode).GetAsyncEnumerator(cancellationToken);
+            iters[0] = branch.ScanIndexRawAsync(tx.RangeScanIdentityFor(bucketPrefix), view.Timestamp, indexId, fromEncoded, fromInclusive, toEncoded, toInclusive, unique, cancellationToken, tx.ScanRegistrationKey(), toIsPrefixBound, fromIsPrefixBound, pageSize, view.Mode).GetAsyncEnumerator(cancellationToken);
             for (int ai = 0; ai < levels.Length; ai++)
             {
                 (KvKeyBuilder _, KvBranchReader ancestorReader, HLCTimestamp forkTimestamp) = levels[ai];
