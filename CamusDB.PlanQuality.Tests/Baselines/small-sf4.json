@@ -1222,15 +1222,15 @@
       ],
       "rows": 1,
       "resultHash": "487f58593847c9a3",
-      "work": 11696,
-      "statementRowsRead": 5848,
-      "qErrorMedian": 1.33,
+      "work": 24980,
+      "statementRowsRead": 12490,
+      "qErrorMedian": 1.14,
       "qErrorMax": 10.2,
       "joinOrder": "cost-based",
       "joinStepsCosted": 20,
       "plan": [
-        "index-nested-loop-join(on=o.store_id = st.id AND o.customer_id = c.id, index=orders_store_idx, left=st.id, right=store_id, probe-memo-hits=10021, probe-batches=27)",
-        "index-nested-loop-join(on=c.city_id = ci.id, index=customers_city_idx, left=ci.id, right=city_id, probe-memo-hits=22, probe-batches=1)",
+        "hash-join(on=o.customer_id=id, ci.id=city_id, build=(st, ci, o))",
+        "index-nested-loop-join(on=o.store_id = st.id, index=orders_store_idx, left=st.id, right=store_id, probe-batches=1)",
         "index-nested-loop-join(on=st.city_id = ci.id, index=~pk, left=st.city_id, right=id, right-filter=ci.population > 5000000, probe-memo-hits=91, probe-batches=3)",
         "table-scan(table=stores)"
       ]
