@@ -20,6 +20,7 @@ public static class NodeTypeExtensions
             NodeType.ExprGreaterEqualsThan or
             NodeType.ExprLessThan or
             NodeType.ExprLessEqualsThan or
+            NodeType.ExprIsDistinctFrom or
             NodeType.ExprAdd or
             NodeType.ExprSub or
             NodeType.ExprMult or

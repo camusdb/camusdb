@@ -665,6 +665,7 @@ internal sealed class LateralExpressionBody
                 case NodeType.ExprLessEqualsThan:
                 case NodeType.ExprGreaterThan:
                 case NodeType.ExprGreaterEqualsThan:
+                case NodeType.ExprIsDistinctFrom:
                 case NodeType.ExprBetween:
                 case NodeType.ExprAnd:
                 case NodeType.ExprOr:

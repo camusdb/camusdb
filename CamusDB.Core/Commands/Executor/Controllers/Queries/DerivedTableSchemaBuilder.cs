@@ -1428,6 +1428,7 @@ internal static class DerivedTableSchemaBuilder
         NodeType.ExprEquals or NodeType.ExprNotEquals or
         NodeType.ExprLessThan or NodeType.ExprGreaterThan or
         NodeType.ExprLessEqualsThan or NodeType.ExprGreaterEqualsThan or
+        NodeType.ExprIsDistinctFrom or
         NodeType.ExprBetween or
         NodeType.ExprAnd or NodeType.ExprOr or NodeType.ExprNot or
         NodeType.ExprIsNull or NodeType.ExprIsNotNull or

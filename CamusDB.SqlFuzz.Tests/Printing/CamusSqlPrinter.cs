@@ -514,6 +514,8 @@ internal sealed class CamusSqlPrinter : ISqlPrinter
                     BinaryOp.Mod => " % ",
                     BinaryOp.Concat => " || ",
                     BinaryOp.JsonContains => " @> ",
+                    BinaryOp.IsDistinctFrom => " IS DISTINCT FROM ",
+                    BinaryOp.IsNotDistinctFrom => " IS NOT DISTINCT FROM ",
                     _ => throw new ArgumentOutOfRangeException(nameof(expression)),
                 });
                 Write(sb, binary.Right);

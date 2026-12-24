@@ -1505,4 +1505,14 @@ public enum NodeType
     /// member's number between nodes.
     /// </summary>
     ExprQualifiedAllFields,
+
+    /// <summary>
+    /// <c>a IS DISTINCT FROM b</c>, the comparison that treats NULL as a value: two NULLs are not
+    /// distinct, a NULL and a value are distinct, and two values are distinct when <c>a &lt;&gt; b</c>.
+    /// It never yields unknown. <c>leftAst</c> and <c>rightAst</c> are the operands.
+    /// <c>a IS NOT DISTINCT FROM b</c> parses as <see cref="ExprNot"/> over this node, which is exact
+    /// because the node is never NULL. PostgreSQL builds the same tree. Appended at the end because
+    /// <see cref="NodeAstWireCodec"/> sends the member's number between nodes.
+    /// </summary>
+    ExprIsDistinctFrom,
 }

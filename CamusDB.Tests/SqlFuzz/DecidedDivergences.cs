@@ -493,11 +493,6 @@ public static class DecidedDivergences
             CamusDBErrorCodes.SqlSyntaxError, "true",
             NotSupportedYet),
 
-        new("IS DISTINCT FROM is not supported", NoSetup,
-            "SELECT 1 IS DISTINCT FROM 2",
-            CamusDBErrorCodes.SqlSyntaxError, "true",
-            NotSupportedYet),
-
         new("ISNULL and NOTNULL are not supported", NoSetup,
             "SELECT 1 ISNULL",
             CamusDBErrorCodes.SqlSyntaxError, "false",
