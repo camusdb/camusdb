@@ -13,6 +13,7 @@ scripts use them often.
 | Quantified comparison | `score > ALL (limits)` | `true` when `score` is above each element of `limits` |
 | Unary minus | `-total` | The negative of `total` |
 | Negated predicates | `year NOT BETWEEN 2020 AND 2021` | The same as `NOT (year BETWEEN 2020 AND 2021)` |
+| Null-safe comparison | `a IS DISTINCT FROM b`, `a IS NOT DISTINCT FROM b` | `<>` and `=` with `NULL` as a value; see [`IS DISTINCT FROM`](#is-distinct-from) |
 | Concatenation | `first_name \|\| ' ' \|\| last_name` | The two strings joined; `NULL` if one side is `NULL` |
 | Bitwise operators | `flags & 4`, `a \| b`, `a # b`, `~a`, `1 << n`, `a >> n` | AND, OR, XOR, NOT and shifts on `int64` and `bytes` |
 | Power | `2 ^ 10` | The same as `pow(2, 10)`; a `float64` |
@@ -107,6 +108,41 @@ non-`NULL` dividend.
 `LIKE`, `ILIKE`, `~`, `~*`, `!~` and `!~*` follow the same rule. A `NULL` value or a `NULL` pattern
 makes the result UNKNOWN. This means that `WHERE name LIKE 'a%'` skips the rows where `name` is
 `NULL`. For those rows `name !~ 'x'` is also UNKNOWN, and a `WHERE` clause with it skips them too.
+
+## `IS DISTINCT FROM`
+
+`a IS DISTINCT FROM b` compares two values with `NULL` as a value. It is never `NULL`, so a `WHERE`
+clause with it keeps or skips each row. `a IS NOT DISTINCT FROM b` is its negation.
+
+| `a` | `b` | `a <> b` | `a IS DISTINCT FROM b` | `a IS NOT DISTINCT FROM b` |
+|-----|-----|----------|------------------------|----------------------------|
+| `1` | `1` | `false` | `false` | `true` |
+| `1` | `2` | `true` | `true` | `false` |
+| `1` | `NULL` | `NULL` | `true` | `false` |
+| `NULL` | `NULL` | `NULL` | `false` | `true` |
+
+```sql
+SELECT id FROM orders WHERE coupon IS DISTINCT FROM 'SPRING';   -- includes the rows with no coupon
+SELECT id FROM orders WHERE coupon IS NOT DISTINCT FROM @coupon; -- @coupon NULL selects the rows with no coupon
+SELECT a.id, b.id FROM a JOIN b ON a.region IS NOT DISTINCT FROM b.region;
+```
+
+Two values that are not `NULL` compare as `<>` compares them. So `1 IS DISTINCT FROM 1.0` is `false`, a
+string compares with a date as a date, and a pair that `<>` refuses, such as `1 IS DISTINCT FROM 'a'`,
+fails with the same error.
+
+The operator binds as `IS NULL` does (see [Operator precedence](#operator-precedence)): `a = b IS DISTINCT
+FROM c` is `(a = b) IS DISTINCT FROM c`, and `NOT a IS DISTINCT FROM b` is `NOT (a IS DISTINCT FROM b)`.
+`a IS DISTINCT FROM b IS NULL` is a syntax error; write `(a IS DISTINCT FROM b) IS NULL`.
+
+A `CHECK` condition with this operator refuses a row when the condition is `false`, as for any
+condition. Because the operator is never `NULL`, `CHECK (a IS DISTINCT FROM b)` refuses a row where
+both columns are `NULL`. A stored view or `CHECK` holds `a IS NOT DISTINCT FROM b` as
+`NOT (a IS DISTINCT FROM b)`, which PostgreSQL also prints.
+
+An index on `a` does not serve `WHERE a IS NOT DISTINCT FROM 5`: the planner reads the rows that the other
+conditions select, or the whole table. A hash join needs `=`, so a join on `IS NOT DISTINCT FROM` alone
+compares each pair of rows.
 
 ## Integer overflow
 
@@ -342,7 +378,7 @@ table is the table of PostgreSQL. The one exception is prefix `~` (see [above](#
 | `\|\|`, `&`, `\|`, `#`, `<<`, `>>`, `~`, `~*`, `!~`, `!~*` and the jsonb operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `#-`) | left |
 | `BETWEEN`, `IN`, `LIKE`, `ILIKE` and their `NOT` forms | no chain |
 | `<`, `>`, `<=`, `>=`, `=`, `<>`, `!=` | no chain |
-| `IS` | no chain |
+| `IS` (`IS NULL`, `IS TRUE`, `IS FALSE`, `IS DISTINCT FROM` and their `NOT` forms) | no chain |
 | `NOT` | right |
 | `AND` | left |
 | `OR` | left |

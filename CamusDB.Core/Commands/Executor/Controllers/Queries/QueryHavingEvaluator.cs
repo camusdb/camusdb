@@ -69,6 +69,12 @@ internal static class QueryHavingEvaluator
                 return SQLExecutorBaseCreator.EvalComparison(expression.nodeType, leftValue, rightValue);
             }
 
+            // Each operand goes through this evaluator, so an aggregate on either side reads its cell.
+            case NodeType.ExprIsDistinctFrom:
+                return SQLExecutorBaseCreator.EvalIsDistinctFrom(
+                    Evaluate(expression.leftAst!, row, ticket, parameters),
+                    Evaluate(expression.rightAst!, row, ticket, parameters));
+
             case NodeType.ExprBetween:
                 return SqlExecutor.EvalExpr(expression, row, parameters, rowNameResolver: null);
 

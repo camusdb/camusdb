@@ -764,7 +764,7 @@ public static class PlanRenderer
             or NodeType.ExprRegexMatch or NodeType.ExprRegexMatchCi
             or NodeType.ExprRegexNotMatch or NodeType.ExprRegexNotMatchCi => 4,
         NodeType.ExprEquals or NodeType.ExprNotEquals or NodeType.ExprBetween
-            or NodeType.ExprQuantifiedComparison => 5,
+            or NodeType.ExprQuantifiedComparison or NodeType.ExprIsDistinctFrom => 5,
         NodeType.ExprLessThan or NodeType.ExprGreaterThan
             or NodeType.ExprLessEqualsThan or NodeType.ExprGreaterEqualsThan => 6,
         NodeType.ExprConcat or NodeType.ExprBitAnd or NodeType.ExprBitOr or NodeType.ExprBitXor
@@ -841,6 +841,7 @@ public static class PlanRenderer
             NodeType.ExprGreaterThan => RenderBinary(expr, ">"),
             NodeType.ExprLessEqualsThan => RenderBinary(expr, "<="),
             NodeType.ExprGreaterEqualsThan => RenderBinary(expr, ">="),
+            NodeType.ExprIsDistinctFrom => RenderBinary(expr, "IS DISTINCT FROM"),
 
             NodeType.ExprBetween =>
                 $"{RenderOperand(expr.leftAst!, BetweenOperandFloor)} BETWEEN {RenderOperand(expr.extendedOne!, BetweenOperandFloor)} AND {RenderOperand(expr.extendedTwo!, BetweenOperandFloor)}",

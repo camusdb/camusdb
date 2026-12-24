@@ -58,6 +58,12 @@ internal static class StaticOperandRules
                 RequireComparable(SQLExecutorBaseCreator.ComparisonSymbol(node.nodeType), node.leftAst, left, node.rightAst, right);
                 return;
 
+            // The pair rule of <>, which compares the two values when neither is NULL. A NULL literal
+            // fits every rule, as for a comparison.
+            case NodeType.ExprIsDistinctFrom:
+                RequireComparable(SQLExecutorBaseCreator.ComparisonSymbol(node.nodeType), node.leftAst, left, node.rightAst, right);
+                return;
+
             case NodeType.ExprBetween:
                 RequireComparable("BETWEEN", node.leftAst, left, node.extendedOne, one);
                 RequireComparable("BETWEEN", node.leftAst, left, node.extendedTwo, two);

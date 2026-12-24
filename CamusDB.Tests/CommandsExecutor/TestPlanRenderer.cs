@@ -675,6 +675,11 @@ public sealed class TestPlanRenderer
     [TestCase("a - b - c > 1", "a - b - c > 1")]
     [TestCase("(a + b) IS NULL", "(a + b) IS NULL")]
     [TestCase("a BETWEEN 1 AND 2", "a BETWEEN 1 AND 2")]
+    [TestCase("a IS DISTINCT FROM b", "a IS DISTINCT FROM b")]
+    [TestCase("a IS NOT DISTINCT FROM b", "NOT a IS DISTINCT FROM b")]
+    [TestCase("a + 1 IS DISTINCT FROM b", "a + 1 IS DISTINCT FROM b")]
+    [TestCase("(a = 1) IS DISTINCT FROM (b = 2)", "a = 1 IS DISTINCT FROM (b = 2)")]
+    [TestCase("a IS DISTINCT FROM b AND (c = 1 OR d = 2)", "a IS DISTINCT FROM b AND (c = 1 OR d = 2)")]
     public void RenderExpr_ParenthesizesLooserOperands(string condition, string expected)
     {
         string rendered = PlanRenderer.RenderExpr(SQLParserProcessor.ParseCondition(condition));

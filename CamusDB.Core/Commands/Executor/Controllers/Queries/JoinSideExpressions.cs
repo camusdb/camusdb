@@ -174,6 +174,7 @@ internal static class JoinSideExpressions
                 case NodeType.ExprLessEqualsThan:
                 case NodeType.ExprGreaterThan:
                 case NodeType.ExprGreaterEqualsThan:
+                case NodeType.ExprIsDistinctFrom:
                 case NodeType.ExprAnd:
                 case NodeType.ExprOr:
                 case NodeType.ExprNot:

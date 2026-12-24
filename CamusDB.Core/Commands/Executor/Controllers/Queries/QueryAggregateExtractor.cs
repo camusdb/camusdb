@@ -137,6 +137,7 @@ internal static class QueryAggregateExtractor
             or NodeType.ExprEquals or NodeType.ExprNotEquals
             or NodeType.ExprLessThan or NodeType.ExprGreaterThan
             or NodeType.ExprLessEqualsThan or NodeType.ExprGreaterEqualsThan
+            or NodeType.ExprIsDistinctFrom
             or NodeType.ExprOr or NodeType.ExprAnd
             or NodeType.ExprLike or NodeType.ExprILike
             or NodeType.ExprRegexMatch or NodeType.ExprRegexMatchCi
