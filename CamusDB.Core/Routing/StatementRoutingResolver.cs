@@ -102,9 +102,11 @@ public sealed class StatementRoutingResolver
         if (!database.Kahuna.IsClusterMode)
             return null;
 
+        string answeringNodeId = database.Kahuna.Raft.GetLocalEndpoint();
+
         string? ineligible = collector.IneligibleReason;
         if (ineligible is not null)
-            return Clear(ineligible);
+            return Clear(ineligible, answeringNodeId);
 
         StatementRoutingCandidate? candidate = collector.Candidate;
         if (candidate is null)
@@ -113,27 +115,28 @@ public sealed class StatementRoutingResolver
         (TablePlacement placement, bool initialized) = LookupPlacement(database.Kahuna, candidate.RowKeySpace);
 
         if (!initialized)
-            return Clear(StatementRoutingAdvice.ReasonPlacementUnknown);
+            return Clear(StatementRoutingAdvice.ReasonPlacementUnknown, answeringNodeId);
 
         if (placement.IsKeyRange)
         {
             if (placement.Spans.Count != 1)
-                return Clear(StatementRoutingAdvice.ReasonIneligible);
+                return Clear(StatementRoutingAdvice.ReasonIneligible, answeringNodeId);
 
             string? companionVerdict = CheckCompanionSpaces(database.Kahuna, candidate, placement.Spans[0].PartitionId);
             if (companionVerdict is not null)
-                return Clear(companionVerdict);
+                return Clear(companionVerdict, answeringNodeId);
         }
 
         if (placement.Spans.Count != 1 || placement.Spans[0].LeaderEndpoint is null)
-            return Clear(StatementRoutingAdvice.ReasonPlacementUnknown);
+            return Clear(StatementRoutingAdvice.ReasonPlacementUnknown, answeringNodeId);
 
         return new StatementRoutingAdvice(
             StatementRoutingDisposition.Prefer,
             PreferredNodeId: placement.Spans[0].LeaderEndpoint,
             DependencyToken: BuildDependencyToken(database.Id, candidate),
             MaxAgeMs: maxAgeMs,
-            Reason: placement.IsKeyRange ? StatementRoutingAdvice.ReasonSingleRangeTable : StatementRoutingAdvice.ReasonSingleTableHash);
+            Reason: placement.IsKeyRange ? StatementRoutingAdvice.ReasonSingleRangeTable : StatementRoutingAdvice.ReasonSingleTableHash,
+            AnsweringNodeId: answeringNodeId);
     }
 
     /// <summary>
@@ -171,12 +174,13 @@ public sealed class StatementRoutingResolver
             : StatementRoutingAdvice.ReasonIneligible;
     }
 
-    private static StatementRoutingAdvice Clear(string reason) => new(
+    private static StatementRoutingAdvice Clear(string reason, string answeringNodeId) => new(
         StatementRoutingDisposition.Clear,
         PreferredNodeId: null,
         DependencyToken: null,
         MaxAgeMs: 0,
-        Reason: reason);
+        Reason: reason,
+        AnsweringNodeId: answeringNodeId);
 
     /// <summary>
     /// A short-TTL cached read of the uncached placement API, keeping the initialized bit the

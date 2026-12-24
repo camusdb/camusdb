@@ -389,8 +389,10 @@ rows a page of an index read fetches) takes no lock. Three things stand in for i
   refused. So a transaction is never handed two rows that were not committed together, which without a
   lock could happen between its first read and its second.
 - **A write gives way to an older reader.** A write or a delete of a key that an older transaction read,
-  while that transaction is still running, is refused at once. The younger of the two gives way at its
-  statement and the older one goes on, the order a lock on the key would give.
+  while that transaction is still running, is not staged. The older transaction goes on. The younger one
+  waits for it when it holds no lock and has staged no write, for at most `lock_wait_deadline_ms`.
+  Otherwise it fails at once with `CADB0502`. This is the order a lock on the key would give (§9.3). A
+  younger transaction whose own read of the key is already out of date fails at once in both cases.
 
 What changes for an application: a reader no longer blocks a writer of the row. A conflict that a lock
 would refuse at the writer's statement can instead be refused at the reader's next read or at its commit.

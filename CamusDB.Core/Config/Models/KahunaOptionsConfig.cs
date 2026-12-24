@@ -75,6 +75,7 @@ public sealed class KahunaOptionsConfig
         "raft_lost_acknowledged_entries_policy",
         "raft_snapshot_max_pending_bytes",
         "raft_snapshot_transfer_step_timeout_ms",
+        "raft_max_clock_offset_ms",
         "key_value_write_max_in_flight_batches_per_partition",
         "key_value_write_linger_ms",
         "key_value_write_post_completion_hold_ms",
@@ -180,6 +181,27 @@ public sealed class KahunaOptionsConfig
     /// change needs a restart.
     /// </summary>
     public int? RaftSnapshotTransferStepTimeoutMs { get; set; }
+
+    /// <summary>
+    /// The highest lead over the wall clock of a node that Kommander itself can give a healthy node, in
+    /// milliseconds: a restart can restore a clock that far ahead. A limit at or below it would refuse
+    /// the messages of that node, so Kommander does not start with one.
+    /// </summary>
+    internal const int RaftRestoredClockLeadMs = 10_000;
+
+    /// <summary>
+    /// How far, in <b>milliseconds</b>, a timestamp from another node may be ahead of the wall clock of this node.
+    /// Raft refuses a message above the limit, and Kahuna refuses a request, a snapshot read or a commit
+    /// above it, so one node with a fast wall clock cannot move the clock of the others. A transaction
+    /// refused for it fails with a retryable error and commits nothing. Null keeps Kommander's default,
+    /// 15 seconds. A limit must be above <see cref="RaftRestoredClockLeadMs"/>. 0 turns the limit off,
+    /// which a node with empty storage needs while it joins a cluster whose clock already moved past the
+    /// limit. Set the same value on every node: with different limits one node accepts a peer that another
+    /// refuses. It applies to a standalone node too, for the timestamps in its requests. Maps to
+    /// <see cref="Kahuna.EmbeddedKahunaOptions.RaftMaxClockOffset"/>. Read once at start, so a change needs a
+    /// restart.
+    /// </summary>
+    public int? RaftMaxClockOffsetMs { get; set; }
 
     public string? WalRevision { get; set; }
 
@@ -572,9 +594,8 @@ public sealed class KahunaOptionsConfig
 
     /// <summary>
     /// How long the write aggregator holds after a batch completes before dispatching the next one, in
-    /// milliseconds (CamusDB default 1 in cluster mode and 0 on a standalone node; Kahuna's own
-    /// default is 0 = dispatch at once). The linger never
-    /// fires at full occupancy because completion re-dispatches whatever is queued; this hold adds batch
+    /// milliseconds (default 0 = dispatch at once, in cluster mode and on a standalone node). The linger never
+    /// fires at full occupancy because completion re-dispatches whatever is queued; a hold adds batch
     /// density there, at the cost of that much write latency. See
     /// <see cref="Storage.Kv.EmbeddedKahunaOptionsBuilder.DefaultKeyValueWritePostCompletionHoldMs"/> and
     /// <see cref="Storage.Kv.EmbeddedKahunaOptionsBuilder.DefaultStandaloneKeyValueWritePostCompletionHoldMs"/>.
@@ -1166,6 +1187,11 @@ public sealed class KahunaOptionsConfig
 
         if (RaftSnapshotTransferStepTimeoutMs is <= 0)
             throw InvalidConfig($"'kahuna.raft_snapshot_transfer_step_timeout_ms' must be > 0, got {RaftSnapshotTransferStepTimeoutMs}");
+
+        if (RaftMaxClockOffsetMs is < 0 or (> 0 and <= RaftRestoredClockLeadMs))
+            throw InvalidConfig(
+                $"'kahuna.raft_max_clock_offset_ms' must be above {RaftRestoredClockLeadMs}, or 0 for no limit, got {RaftMaxClockOffsetMs}. " +
+                "The clock of a healthy node can be that far ahead after a restart");
 
         if (RaftSnapshotMaxPendingBytes is <= 0)
             throw InvalidConfig($"'kahuna.raft_snapshot_max_pending_bytes' must be > 0, got {RaftSnapshotMaxPendingBytes}");

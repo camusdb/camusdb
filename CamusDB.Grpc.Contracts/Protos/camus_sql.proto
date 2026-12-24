@@ -192,6 +192,11 @@ message RoutingAdvice {
   string provenance = 7;
   // Why this disposition: "singleTableHash", "ineligible", "placementUnknown", "cacheAffinity".
   string reason = 8;
+  // Opaque identity of the node that answered this request, in the same form as preferred_node_id.
+  // The client knows which configured endpoint it called, so it can learn from ordinary replies
+  // which endpoint reaches which node, without a map written by hand. Set on both dispositions.
+  // Empty from a server that predates the field.
+  string answering_node_id = 9;
 }
 
 // Streamed query response: exactly one Schema first, then zero or more Rows, then — only for a

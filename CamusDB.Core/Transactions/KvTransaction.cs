@@ -247,7 +247,7 @@ public sealed class KvTransaction
     private const int MaxRememberedPointReads = 64;
 
     /// <summary>
-    /// True once Kahuna granted this transaction an exclusive key lock. Written under
+    /// True once Kahuna granted this transaction an exclusive key lock or staged a write of it. Written under
     /// <c>trackSync</c>, read under it by <see cref="HoldsNoLocksOrWrites"/>. See <see cref="MarkHoldsKeyLocks"/>.
     /// </summary>
     private bool holdsKeyLocks;
@@ -1925,12 +1925,14 @@ public sealed class KvTransaction
     }
 
     /// <summary>
-    /// Records that Kahuna granted this transaction at least one exclusive key lock. Call it as soon as
-    /// a grant is seen, before the same acquire decides how to treat a key another transaction holds:
-    /// a batched acquire can be granted some keys and refused others in one answer, and from then on
-    /// the transaction is a holder for the wait-die rule (<see cref="HoldsNoLocksOrWrites"/>). The
-    /// coordinator owns the locks and releases them when the transaction ends, so only the fact is
-    /// kept here, not the keys. It never goes back to false.
+    /// Records that Kahuna granted this transaction at least one exclusive key lock, or staged at least one
+    /// write or delete, whose intent holds the key in the same way. Call it as soon as a grant is seen,
+    /// before the same call decides how to treat a key another transaction holds: a batch can be granted
+    /// some keys and refused others in one answer, and from then on the transaction is a holder for the
+    /// wait-die rule (<see cref="HoldsNoLocksOrWrites"/>). A statement records its modified keys only after
+    /// its last batch, so its earlier batches count through this mark. The coordinator owns the locks and
+    /// releases them when the transaction ends, so only the fact is kept here, not the keys. It never goes
+    /// back to false.
     /// </summary>
     public void MarkHoldsKeyLocks()
     {

@@ -49,6 +49,12 @@ public sealed class SqlRoutingMetadataDto
     /// <summary>"singleTableHash", "ineligible", "placementUnknown", or "cacheAffinity".</summary>
     public string Reason { get; init; } = "";
 
+    /// <summary>
+    /// Opaque identity of the node that answered, in the same form as <see cref="PreferredNodeId"/>. A
+    /// client pairs it with the configured endpoint it called to learn which endpoint reaches which node.
+    /// </summary>
+    public string? AnsweringNodeId { get; init; }
+
     /// <summary>Maps engine advice to the wire DTO. Null in, null out.</summary>
     public static SqlRoutingMetadataDto? From(StatementRoutingAdvice? advice)
     {
@@ -65,6 +71,7 @@ public sealed class SqlRoutingMetadataDto
             MaxAgeMs = advice.MaxAgeMs,
             Provenance = StatementRoutingAdvice.ProvenancePlacementHint,
             Reason = advice.Reason,
+            AnsweringNodeId = advice.AnsweringNodeId,
         };
     }
 }
