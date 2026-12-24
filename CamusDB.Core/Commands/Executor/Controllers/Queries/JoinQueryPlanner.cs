@@ -594,10 +594,11 @@ internal sealed class JoinQueryPlanner
         bool hasEquiKeys = kind is JoinKind.Inner or JoinKind.LeftOuter
             && JoinEquiJoinAnalyzer.TryExtractEquiKeys(right, joinSource.OnPredicate, bound, out equiKeys);
 
-        // Try to find an index match on the right side (INLJ candidate).
+        // Try to find an index match on the right side (INLJ candidate). The constants of the pushed
+        // right filter bind key columns too, next to the columns the join equalities bind.
         JoinEquiJoinIndexMatch? indexMatch = null;
         bool hasIndexMatch = right.Table is not null
-            && JoinEquiJoinAnalyzer.TryMatch(right.Table, joinSource.OnPredicate, bound, out indexMatch);
+            && JoinEquiJoinAnalyzer.TryMatch(right.Table, joinSource.OnPredicate, bound, rightFilter, leafParameters, database, stats, out indexMatch);
 
         // A LATERAL right side runs once for each left row, which only the nested loop does: no other
         // operator reads its right side with a left row in hand.
@@ -632,15 +633,16 @@ internal sealed class JoinQueryPlanner
             //   Merge  — both sides have a secondary index covering the join key AND the outer
             //            side is large (scanning in index order wins over per-row lookups).
             //   Hash   — outer side large relative to inner indexed side.
-            //   INLJ   — outer side small (few point lookups; default when stats absent).
-            if (hasEquiKeys && stats is not null && !stats.ForceIndexNestedLoopForTesting)
+            //   INLJ   — outer side small (few probes; default when stats absent), or an index hint
+            //            on the right table names the probed index.
+            if (hasEquiKeys && stats is not null && !stats.ForceIndexNestedLoopForTesting && !indexMatch!.Forced)
             {
                 double leftRows = step?.LeftRows ?? EstimatePhysicalNodeRows(left, database, stats, leafParameters);
 
                 if (leftFree && rightFree && leftRows > MergeJoinPreferenceThreshold)
                     return BuildMergeJoinNode(left, right, joinSource.OnPredicate!, equiKeys!, rightFilter, kind);
 
-                if (ShouldPreferHashOverIndexNestedLoop(left, right, indexMatch!, database, stats, leafParameters, rightFilter, step))
+                if (ShouldPreferHashOverIndexNestedLoop(left, right, indexMatch!, equiKeys!, database, stats, leafParameters, rightFilter, step))
                     return BuildHashJoinNode(left, right, joinSource.OnPredicate, equiKeys!, rightFilter, database, stats, leafParameters, kind, step);
             }
 
@@ -649,18 +651,17 @@ internal sealed class JoinQueryPlanner
                 right.Table!,
                 joinSource.OnPredicate,
                 indexMatch!.Index,
-                indexMatch.LeftLookupColumn,
-                indexMatch.RightIndexColumn)
+                indexMatch.KeyParts)
             {
                 RightExecutionFilter = rightFilter,
                 Kind = kind,
             };
         }
 
-        // No right-side INLJ index (right has a composite or multi-column index whose
-        // leading prefix covers the join key, so TryMatch missed it but FindIndexForJoinKey
-        // found it): apply the same threshold guard as the indexed branch to avoid
-        // materialising both sides for small joins.
+        // No right-side index that a probe can use. The right side can still have an index that
+        // orders the join key, one a probe may not use because it misses rows with a NULL in a later
+        // key column: apply the same threshold guard as the indexed branch to avoid materialising
+        // both sides for small joins.
         if (hasEquiKeys)
         {
             if (leftFree && rightFree && stats is not null)
@@ -1071,13 +1072,14 @@ internal sealed class JoinQueryPlanner
         PhysicalPlanNode leftNode,
         BoundJoinRightSource rightSource,
         JoinEquiJoinIndexMatch indexMatch,
+        IReadOnlyList<JoinEquiKeyPair> equiKeys,
         DatabaseDescriptor database,
         StatisticsManager stats,
         Dictionary<string, ColumnValue>? leafParameters,
         NodeAst? rightScanFilter = null,
         JoinStepEstimate? step = null)
     {
-        IndexLookupProfile probe = step?.IndexLookup ?? LookupProfileOf(leftNode, rightSource, indexMatch, database, stats);
+        IndexLookupProfile probe = step?.IndexLookup ?? LookupProfileOf(leftNode, rightSource, indexMatch, equiKeys, database, stats);
 
         if (step is { } estimate)
             return CostEstimator.PrefersHashOverIndexLookup(estimate.LeftRows, estimate.RightRows, estimate.RightScanCost, probe);
@@ -1090,22 +1092,43 @@ internal sealed class JoinQueryPlanner
 
     /// <summary>
     /// The lookup profile of <paramref name="indexMatch"/> for a join the enumerator did not cost:
-    /// the left column's table is the leaf under <paramref name="leftNode"/>, or the table its alias
-    /// names inside a join input, or unknown.
+    /// the table of each left column is the leaf under <paramref name="leftNode"/>, or the table its
+    /// alias names inside a join input, or unknown. An equality of <paramref name="equiKeys"/> on a right
+    /// column that the probe does not bind is residual, as
+    /// <see cref="JoinEnumerator"/> counts it.
     /// </summary>
     private static IndexLookupProfile LookupProfileOf(
         PhysicalPlanNode leftNode,
         BoundJoinRightSource rightSource,
         JoinEquiJoinIndexMatch indexMatch,
+        IReadOnlyList<JoinEquiKeyPair> equiKeys,
         DatabaseDescriptor database,
         StatisticsManager stats)
     {
-        TableDescriptor? leftTable = CostEstimator.TryResolveLeftTable(leftNode, [indexMatch.LeftLookupColumn], out _);
-        int dot = indexMatch.LeftLookupColumn.IndexOf('.');
-        string leftColumn = dot > 0 ? indexMatch.LeftLookupColumn[(dot + 1)..] : indexMatch.LeftLookupColumn;
+        List<JoinProbeLeftKey> leftKeys = [];
 
-        return CostEstimator.EstimateIndexLookupProfile(
-            rightSource.Table!.Table, indexMatch.Index, indexMatch.RightIndexColumn, leftTable, leftColumn, database, stats);
+        foreach (IndexProbeKeyPart part in indexMatch.KeyParts)
+        {
+            if (part.LeftLookupColumn is not { } lookup)
+                continue;
+
+            int dot = lookup.IndexOf('.');
+            leftKeys.Add(new JoinProbeLeftKey(
+                dot > 0 ? lookup[..dot] : "",
+                CostEstimator.TryResolveLeftTable(leftNode, [lookup], out _),
+                dot > 0 ? lookup[(dot + 1)..] : lookup));
+        }
+
+        IndexLookupProfile profile = CostEstimator.EstimateIndexLookupProfile(
+            rightSource.Table!.Table, indexMatch.Index, indexMatch.KeyParts.Count, leftKeys, database, stats);
+
+        foreach (JoinEquiKeyPair key in equiKeys)
+        {
+            if (!indexMatch.BindsColumn(key.RightColumnName))
+                return profile with { ResidualEquality = true };
+        }
+
+        return profile;
     }
 
     /// <summary>

@@ -1182,4 +1182,58 @@ public sealed class TestKvTableStoreIndex
         Assert.IsFalse(wide[0].HasMore);
         Assert.AreEqual(6, wide[0].RowIds.Count, "a page that fits the key answers it whole");
     }
+
+    /// <summary>
+    /// An equality scan by the first column of a unique index returns every entry of that value. A unique
+    /// entry holds its row id in the payload and not at the end of the key, so the single scan and the
+    /// batch both read it there. A key that is a prefix of another value in text (1 and 10, "a" and "ab")
+    /// does not return the entries of the other.
+    /// </summary>
+    [TestCase(false, TestName = "UniqueIndexPrefix_ReadsTheRowIdsOfEveryEntry_Int64")]
+    [TestCase(true, TestName = "UniqueIndexPrefix_ReadsTheRowIdsOfEveryEntry_String")]
+    public async Task UniqueIndexPrefix_ReadsTheRowIdsOfEveryEntry(bool text)
+    {
+        (EmbeddedKahuna node, KvTableStore store) = await CreateStoreAsync(text ? "eq-uniq-s" : "eq-uniq-i");
+        await using EmbeddedKahuna __ = node;
+
+        ColumnValue First(int value) => text
+            ? new ColumnValue(ColumnType.String, "a" + (value == 1 ? "" : value == 10 ? "b" : "c"))
+            : new ColumnValue(ColumnType.Integer64, (long)value);
+
+        ColumnType[] keyTypes = [text ? ColumnType.String : ColumnType.Integer64, ColumnType.Integer64];
+
+        KvTransaction tx = await BeginTransaction(node.Kahuna, "eq-uniq-put");
+        foreach (int first in new[] { 1, 10, 100 })
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                await store.PutIndexEntry(tx, "idx_u",
+                    new CompositeColumnValue([First(first), new ColumnValue(ColumnType.Integer64, i - 3L)]), new(first, 0, i + 1), unique: true);
+            }
+        }
+        await CommitTransaction(node.Kahuna, tx);
+
+        List<string> expected = Enumerable.Range(0, 6).Select(i => new ObjectIdValue(1, 0, i + 1).ToString()).ToList();
+
+        foreach (int pageSize in new[] { 2, 512 })
+        {
+            List<string> single = [];
+            await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> _) in store.ScanIndexEquality(KvTransaction.CreateReadOnly(), "idx_u", keyTypes, CV(First(1)), pageSize, unique: true))
+                single.Add(rowId.ToString());
+            Assert.That(single, Is.EqualTo(expected), $"page size {pageSize}");
+        }
+
+        KvIndexAccessor.IndexEqualityProbe[] probes = await store.ScanIndexEqualityManyAsync(
+            KvTransaction.CreateReadOnly(), "idx_u", keyTypes, [CV(First(100)), CV(First(1)), CV(text ? new ColumnValue(ColumnType.String, "zz") : new ColumnValue(ColumnType.Integer64, 5L))], pageSize: 512, unique: true);
+
+        Assert.That(probes[0].RowIds.Select(id => id.ToString()), Is.EqualTo(Enumerable.Range(0, 6).Select(i => new ObjectIdValue(100, 0, i + 1).ToString())));
+        Assert.That(probes[1].RowIds.Select(id => id.ToString()), Is.EqualTo(expected));
+        Assert.That(probes[2].RowIds, Is.Empty);
+        Assert.That(probes.Any(p => p.HasMore), Is.False);
+
+        KvIndexAccessor.IndexEqualityProbe[] wide = await store.ScanIndexEqualityManyAsync(
+            KvTransaction.CreateReadOnly(), "idx_u", keyTypes, [CV(First(10))], pageSize: 4, unique: true);
+        Assert.That(wide[0].HasMore, Is.True);
+        Assert.That(wide[0].RowIds.Count, Is.EqualTo(4));
+    }
 }

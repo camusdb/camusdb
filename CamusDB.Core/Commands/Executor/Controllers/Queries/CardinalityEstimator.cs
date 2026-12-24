@@ -1094,6 +1094,90 @@ internal static class CardinalityEstimator
         StatisticsManager? stats) =>
         KeyDistinctCount(table, keyColumns, tableRows, database, stats);
 
+    /// <summary>
+    /// The distinct count of the first <paramref name="boundColumns"/> key columns of
+    /// <paramref name="index"/> in <paramref name="table"/>, for the price of an index probe that binds
+    /// them; null when no statistic gives one. One column takes the rule of
+    /// <see cref="EstimateKeyDistinctCount"/>.
+    ///
+    /// <para>For more columns the answer is the largest of the counts known for a part of the prefix: each
+    /// column alone and each shorter prefix. A set of columns has at least as many distinct values as any
+    /// part of it, so this holds when <c>ANALYZE</c> counted no composite value, and it keeps a sampled
+    /// count of a longer prefix from falling below a shorter one. <see cref="EstimateKeyDistinctCount"/>
+    /// falls back to the smallest column count instead, which is the safe side for the size of a join and
+    /// far too low for a probe: a warehouse and an item would count as the ten warehouses.</para>
+    /// </summary>
+    internal static long? EstimatePrefixDistinctCount(
+        TableDescriptor table,
+        TableIndexSchema index,
+        int boundColumns,
+        long tableRows,
+        DatabaseDescriptor database,
+        StatisticsManager? stats)
+    {
+        string[] prefix = index.Columns[..boundColumns];
+
+        if (prefix.Length == 1)
+            return KeyDistinctCount(table, prefix, tableRows, database, stats);
+
+        if (IsJoinKeyUnique(table, prefix))
+            return Math.Max(1L, tableRows);
+
+        if (stats is null)
+            return null;
+
+        long? distinct = null;
+
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            distinct = Larger(distinct, stats.GetColumnNdv(database, table, prefix[i]));
+
+            if (i > 0)
+                distinct = Larger(distinct, stats.GetKeyNdv(database, table, prefix[..(i + 1)]));
+        }
+
+        return distinct;
+
+        static long? Larger(long? a, long? b) => a is null || b > a ? b ?? a : a;
+    }
+
+    /// <summary>
+    /// The distinct count of the values of <paramref name="columns"/> taken together, for the number of
+    /// probes the rows of a left input make; null when it is unknown. One column takes the rule of
+    /// <see cref="EstimateKeyDistinctCount"/>. More columns take the composite count when there is one, and
+    /// otherwise the product of the column counts, limited to the table's rows: the count when the columns
+    /// are independent. It is the high side on purpose. A count that is too low makes a probe per row look
+    /// like a few probes, and the join would then run many more than it was priced for.
+    /// </summary>
+    internal static long? EstimateTupleDistinctCount(
+        TableDescriptor table,
+        IReadOnlyList<string> columns,
+        long tableRows,
+        DatabaseDescriptor database,
+        StatisticsManager? stats)
+    {
+        if (columns.Count == 1 || IsJoinKeyUnique(table, columns))
+            return KeyDistinctCount(table, columns, tableRows, database, stats);
+
+        if (stats is null)
+            return null;
+
+        if (stats.GetKeyNdv(database, table, columns) is { } composite)
+            return composite;
+
+        double product = 1.0;
+
+        foreach (string column in columns)
+        {
+            if (stats.GetColumnNdv(database, table, column) is not { } distinct)
+                return null;
+
+            product *= Math.Max(1L, distinct);
+        }
+
+        return (long)Math.Min(product, Math.Max(1L, tableRows));
+    }
+
     private static long TableRowCount(TableDescriptor? table, DatabaseDescriptor database, StatisticsManager stats) =>
         (table is not null ? stats.GetRowCountEstimate(database, table) : null) ?? CostEstimator.DefaultTableRowCount;
 

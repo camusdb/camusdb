@@ -74,7 +74,7 @@ public sealed class TestLookupProbeCount
     [Test]
     public void StepCost_RepeatedKeys_ProbeUndercutsTheHashJoin()
     {
-        IndexLookupProfile sampled = new(UniqueIndex: true, MatchesPerProbe: 1, LeftKeyDistinct: People, LeftTableRows: CastRows);
+        IndexLookupProfile sampled = new(PointLookup: true, MatchesPerProbe: 1, LeftKeyDistinct: People, LeftTableRows: CastRows);
         IndexLookupProfile bounded = sampled with { LeftTableRows = double.PositiveInfinity };
 
         double hash = CostEstimator.HashJoinStepCost(ChainRows, NamesMatched, NameRows);
@@ -89,7 +89,7 @@ public sealed class TestLookupProbeCount
     [Test]
     public void StepCost_KeyRowsBound_ScalesByTheNonNullShare()
     {
-        IndexLookupProfile probe = new(UniqueIndex: true, MatchesPerProbe: 1, LeftKeyDistinct: 10_000, LeftNonNullFraction: 0.5, LeftKeyRows: 400);
+        IndexLookupProfile probe = new(PointLookup: true, MatchesPerProbe: 1, LeftKeyDistinct: 10_000, LeftNonNullFraction: 0.5, LeftKeyRows: 400);
 
         // 1,000 left rows, half with a key; the key's table has 400 rows in the input, 200 of them keyed.
         double expected = 1000 * CostEstimator.MemoHitWeight + 200 * 4.0;

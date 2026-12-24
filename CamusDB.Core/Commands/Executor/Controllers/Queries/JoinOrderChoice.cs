@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
 
@@ -57,10 +58,11 @@ internal enum JoinStepOperator
 
 /// <summary>
 /// The shape of the index lookups one join step would make into its right table, the inputs of
-/// <see cref="CostEstimator.IndexLookupJoinStepCost"/> beyond the left rows: whether the index is
-/// unique (a point read for each key) or not (a bounded scan for each key), the right rows one
-/// probe returns on average, and the shape of the left column's keys. The join keeps the rows of
-/// each probed key in a memo, so a left input that repeats a key probes the store once for it: the
+/// <see cref="CostEstimator.IndexLookupJoinStepCost"/> beyond the left rows: whether a probe is a
+/// point read (<see cref="PointLookup"/>: a unique index with every key column bound) or a bounded
+/// scan (any other index, and a unique one with only its first key columns bound), the right rows one
+/// probe returns on average, and the shape of the keys of the left columns that bind the probe. The join
+/// keeps the rows of each probed key in a memo, so a left input that repeats a key probes the store once for it: the
 /// probes of a step are the distinct keys of its left input, which
 /// <see cref="CostEstimator.ExpectedDistinctKeys"/> estimates from <see cref="LeftKeyDistinct"/>,
 /// the distinct count of the left column in its table, and <see cref="LeftTableRows"/>, the rows
@@ -73,17 +75,28 @@ internal enum JoinStepOperator
 /// positive infinity when there is none. A left row whose key is NULL probes nothing, so
 /// <see cref="LeftNonNullFraction"/>, the share of the left column's rows that hold a value,
 /// scales the rows before the distinct estimate: a cast table whose character column is NULL in
-/// half the rows probes the characters for half of them.
+/// half the rows probes the characters for half of them. <see cref="ResidualEquality"/> is true when a
+/// join equality of the step names a right column that the probe does not bind: the join then forms a
+/// pair for each row a probe returns and rejects most of them, where a hash join compares the whole key.
 /// <see cref="CostEstimator.EstimateIndexLookupProfile"/> builds it from the statistics, and the
 /// enumerator and the builder both price a step through the same instance.
 /// </summary>
 internal readonly record struct IndexLookupProfile(
-    bool UniqueIndex,
+    bool PointLookup,
     double MatchesPerProbe,
     double LeftKeyDistinct,
     double LeftNonNullFraction = 1.0,
     double LeftTableRows = double.PositiveInfinity,
-    double LeftKeyRows = double.PositiveInfinity);
+    double LeftKeyRows = double.PositiveInfinity,
+    bool ResidualEquality = false);
+
+/// <summary>
+/// One left column that binds a key column of an index probe: the alias of its source, the table of
+/// that source (null for a derived table or when it is unknown) and the column name with no qualifier.
+/// The alias is the identity of the source: a self-join has two aliases over one table, and their rows
+/// are independent. See <see cref="CostEstimator.EstimateIndexLookupProfile"/>.
+/// </summary>
+internal readonly record struct JoinProbeLeftKey(string Alias, TableDescriptor? Table, string Column);
 
 /// <summary>
 /// The enumerator's estimates for one join of the tree it chose: the rows of the left input, the

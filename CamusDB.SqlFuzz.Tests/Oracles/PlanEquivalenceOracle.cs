@@ -407,9 +407,20 @@ internal sealed class PlanEquivalenceOracle : IOracle
                     if (op.Length > 0)
                         SecondPlanOperators[op] = SecondPlanOperators.GetValueOrDefault(op) + 1;
                 }
+
+                // The probe of an index by several key columns has code of its own, and the operator name
+                // does not show it. Its line prints the key as a list: left=(…), right=(…).
+                foreach (string line in plans[1].Split('\n'))
+                {
+                    if (line.Contains("index-nested-loop-join(", StringComparison.Ordinal) && line.Contains(", left=(", StringComparison.Ordinal))
+                        SecondPlanOperators[MultiColumnProbe] = SecondPlanOperators.GetValueOrDefault(MultiColumnProbe) + 1;
+                }
             }
         }
     }
+
+    /// <summary>The name in <see cref="SecondPlanOperators"/> of an index nested loop that binds two or more key columns.</summary>
+    private const string MultiColumnProbe = "index-nested-loop-join by several key columns";
 
     public static IEnumerable<TableRef> Sources(FromItem from) => from switch
     {

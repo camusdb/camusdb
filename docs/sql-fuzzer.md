@@ -62,6 +62,11 @@ nested loop, only for a larger outer side. A FROM clause of such a round has at 
 names that table once. A cross join of the table with itself gives some 40,000 pairs, and a probe for
 each pair passes the statement time limit even when there is no defect.
 
+A third of the joins whose right table has an index on two columns get an equality for each of the two:
+with a left column, or with a constant for at most one. An index nested-loop join then probes the index by
+both columns. The plan-equivalence report counts those probes as
+`index-nested-loop-join by several key columns`.
+
 A fifth of the join equalities compare a column of one side with an expression of the columns of the
 other side. The planner keys a hash join on such an expression (see
 [Expression keys](joins.md#expression-keys)). The oracles compare that join with the nested loop

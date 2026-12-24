@@ -654,16 +654,24 @@ true, and it works in the steps below.
      and `JoinQueryPlanner` for algorithm selection. Each physical join node carries the
      `JoinKind` (`Inner` or `LeftOuter`). The same operators serve both kinds, since in each of
      them the left input is the preserved side. The algorithm is chosen in this order.
-     - Right join key has a single-column index → `IndexNestedLoopJoinNode` (INLJ). When several
-       `ON` conjuncts could drive the lookup, one on a unique index wins over one on a non-unique
-       index, whatever their order in the `ON`: a unique probe returns one row, a non-unique probe
-       returns all rows with the value, and a popular value can mean thousands of them per left
-       row. Both run a page of left rows at a time (`IndexScanFetchBatchSize` rows): the distinct
-       keys of the page are read with one batched index read (a point probe per key on a unique
-       index, a bounded seek per key on a non-unique one). The rows found are read with one batched
+     - The join can probe an index of the right table → `IndexNestedLoopJoinNode` (INLJ).
+       `JoinIndexProbeSelector` binds the leading key columns of an index, as many as it can. A join
+       equality with a left column binds a column. An equality with a constant also binds one, in the
+       pushed right filter or in the `ON` (`ON s.i = l.item WHERE s.w = 1` binds both columns of the
+       key `(w, i)`). At least one column must come from a join equality. When every key column of a
+       unique index is bound, a probe is a point lookup. Every other probe reads the range of entries that start
+       with the bound values. When several indexes qualify, a point lookup wins, then the index with
+       the most bound columns, then a unique index, then the narrowest, then the first equality of the
+       `ON`. There is one exception. An index with fewer bound columns wins when the statistics of both
+       show that it returns fewer rows for each probe. An index does not qualify when it has an
+       expression key part or is not yet readable. A unique index has no entry for a row with a NULL
+       in a key column, so a probe of its first columns requires NOT NULL on each later key column.
+       Both kinds of probe run a page of left rows at a time (`IndexScanFetchBatchSize` rows): the distinct
+       keys of the page are read with one batched index read (a point lookup or a bounded seek per
+       key). The rows found are read with one batched
        row read. A page therefore costs two store calls, where a per-row probe costs one or two for
-       each left row. The rows come out in left-row order. A non-unique key with more entries than
-       one probe page is read separately, page by page. A non-unique probe walks the store's equality
+       each left row. The rows come out in left-row order. A range probe with more entries than
+       one probe page is read separately, page by page. A range probe walks the store's equality
        scan. The raw window `[v, v + sentinel]` in the direction of the index contains exactly the
        entries of the key. This means that the scan returns their row ids and decodes no key. The
        probe asks for the store's default page. The store stops a bounded scan at the key. This means
@@ -671,7 +679,7 @@ true, and it works in the steps below.
        for a key with many entries. The join caches the right rows of each probed key in a memo for
        the rest of the join (up to 65,536 rows). An outer stream that repeats a key, for example the
        cast rows of one movie, probes the store once per distinct key. A key that repeats in one page
-       of a unique probe shares the page's probe. The `ON` predicate is evaluated for each pair. The
+       shares the page's probe. The `ON` predicate is evaluated for each pair. The
        next rule applies unless…
      - Both sides have free index ordering (secondary index prefix covers the join key) **and** the
        outer side is large (> 100 rows estimated) → `MergeJoinNode` (streaming merge join); or…
@@ -865,9 +873,9 @@ cursor to `QueryPostScanPipeline.Apply`.
   is off and it has more than `HashJoinMaxBuildRows` rows or `HashJoinMaxBuildBytes` estimated
   bytes.
   Left outer: a left row whose inner scan accepted no pair is emitted once, padded.
-- `IndexNestedLoopJoinNode` → for each left row, probe the right index (unique → point lookup;
-  non-unique → equality-prefix scan). A NULL lookup value is not probed. Left outer: a NULL
-  lookup value yields one padded row. So does a probe that finds no row or whose rows all fail `ON`.
+- `IndexNestedLoopJoinNode` → for each left row, probe the right index (unique with every key column
+  bound → point lookup; any other → equality-prefix scan). A probe key with a NULL in any part is not
+  probed. Left outer: such a key yields one padded row. So does a probe that finds no row or whose rows all fail `ON`.
 - `HashJoinNode` → materialise the build side into an in-memory hash table keyed on the equi-join
   columns; stream the probe side and look up each row. A key can be an expression of one side
   (`JoinEquiJoinAnalyzer` matches it, `JoinKeyExpressionList` computes it for each row from the key
@@ -1449,6 +1457,12 @@ becomes an end-to-end scan of `idx` if no automatic scan is chosen. A name that 
 the table is an error. The hint is part of the plan-cache shape. This means that the hinted and the
 unhinted statement do not share a cached decision.
 
+On the right table of a join, the hint also names the index of an index nested-loop join. When the join
+can probe that index, the plan runs the probe and does not compare it with a hash or a merge join. When it
+cannot (no first key column is bound, or a unique index would omit rows), the hint has no effect on the
+choice of the join. The hint does not change the join order, and a table that comes first in the order is
+not probed.
+
 **ORDER BY and LIMIT are part of the comparison.** The cheapest scan alone is not always the cheapest
 result, and two rules account for this.
 
@@ -1598,22 +1612,23 @@ the same path each time.
 
 **The step cost** is one function, `CostEstimator.JoinStepCost`, with the operator that the builder
 selects for the conjuncts that the step attaches. The checks are those of the builder
-(`JoinEquiJoinAnalyzer.TryExtractEquiKeys` and `TryMatch`), one conjunct at a time. For example, a
-composite key `a.x = b.x AND a.y = b.y` also offers an index lookup on `b.x`.
+(`JoinEquiJoinAnalyzer.TryExtractEquiKeys` and `JoinIndexProbeSelector.TrySelect`). The conjuncts of a
+step can come from several left tables. For example, `l.ord = a.ord AND l.num = b.num` binds both columns
+of the key `(ord, num)` only when `a` and `b` are both in the left input.
 
 | Operator | Step cost | When |
 |---|---|---|
 | hash | `rightScanCost + leftRows + 0.1 · min(leftRows, rightRows)` | an equi-key conjunct |
-| index lookup | `memoHit · leftRows + probes · (probeWeight + matchesPerProbe)` | an index on a key column of the right table, and hash is not strictly cheaper (`PrefersHashOverIndexLookup`, the same rule `JoinQueryPlanner` uses) |
+| index lookup | `memoHit · leftRows + probes · (probeWeight + matchesPerProbe) + rejectedPairs` | an index of the right table whose first key columns the step binds, and hash is not strictly cheaper (`PrefersHashOverIndexLookup`, the same rule `JoinQueryPlanner` uses) |
 | nested loop | `rightScanCost + 0.1 · max(1, leftRows) · max(1, rightRows)` | no equi-key conjunct |
 
 **The index-lookup step** is priced from the shape of its probes (`IndexLookupProfile`, built by
-`CostEstimator.EstimateIndexLookupProfile` from the statistics). The formula has four inputs.
+`CostEstimator.EstimateIndexLookupProfile` from the statistics). The formula has five inputs.
 
 - Each left row costs `memoHit` = 0.65 of the unit a hash join pays for a left row. The operator
   stores the rows of each probed key in a memo. A left row whose key was probed before pairs with
-  rows already in memory as a hash probe does. The lookup goes through a dictionary on the one key
-  value, where a hash join uses a hash table over extracted key arrays. Measured on the JOB data set at scale 0.003 (2026-10-19):
+  rows already in memory as a hash probe does. The lookup goes through a dictionary on the key
+  values, where a hash join uses a hash table over extracted key arrays. Measured on the JOB data set at scale 0.003 (2026-10-19):
   a memo hit with the pair it emits costs 0.32 µs against 0.51 µs for a hash probe with its pair.
   A hit priced far below that (0.1) once made a large join followed by memoized lookups look almost
   free, and the search moved selective tables to the end; the constant carries its derivation in
@@ -1632,20 +1647,24 @@ composite key `a.x = b.x AND a.y = b.y` also offers an index lookup on `b.x`.
   of `name`. However, 2,100 distinct people are among the 4,900 rows the chain produces. The estimate
   gives 3,300, and the probe then wins over a hash join that scans the full `name` table. The formula
   assumes an even spread. Popular keys that concentrate in the filtered rows repeat more than it says.
+  When several left columns bind the probe, `d` is the distinct count of their tuple. When they come from
+  several left tables, it is the product of the counts of those tables. A constant adds no keys.
   The join-order search bounds `r` further by the rows the key's table can have in the left input:
   the smallest estimate of any subset of the left tables that contains it. A join after that table
   multiplies its rows but adds none of them. For example, the cast rows of a movie, repeated once for
   each of its companies, probe the people once each. The bound needs the estimate of each
   subset, which the search stores for joins of up to 12 tables. When the probed rows would not fit
   the memo (65,536 rows), each keyed left row is a probe too.
-- `probeWeight` is the cost of one probe in rows read from storage: 3 for a unique index (one batched
-  point read) and 16 for a non-unique index (one batched bounded scan), solved from the retail data set
+- `probeWeight` is the cost of one probe in rows read from storage: 3 for a point lookup (one batched
+  point read) and 16 for a range probe (one batched bounded scan), solved from the retail data set
   at scale 4 on memory storage, where a scanned row costs about 0.55 µs, a unique probe about 2.2 to 4.8 µs
   with its row fetch and a non-unique probe about 10 µs with its 2.4 row fetches. The constants carry
   their derivation in `CostEstimator`. A faster store changes the weight, and the formula is unchanged.
-- `matchesPerProbe` is the rows one probe returns: 1 for a unique index, else the right table's rows
-  over the NDV of the indexed column (1 when unknown), or the named keys' share of the column when the
-  plan-time lookup knows the keys. Each is one row fetch. The leaf model charges a range scan two
+- `matchesPerProbe` is the rows one probe returns: 1 for a point lookup, else the right table's rows
+  over the NDV of the bound columns (`KeyNdv` for two or more), or the named keys' share of the column when the
+  plan-time lookup knows the keys. When the NDV is unknown, it is 1 for a non-unique index. For a unique
+  index with `b` of `k` key columns bound it is `rows^(1 − b / k)`, because a unique key repeats its first
+  columns. Each is one row fetch. The leaf model charges a range scan two
   reads for each row (the index entry and the row fetch), and `EXPLAIN (ANALYZE)` counts a probe's
   rows the same way, but the step cost does not: priced at two, the rows of one bounded scan of a
   popular key (3,208 `movie_info` rows for one info type on the Join Order Benchmark) made the
@@ -1653,9 +1672,16 @@ composite key `a.x = b.x AND a.y = b.y` also offers an index lookup on `b.x`.
   to a third fewer rows and ran two to three times slower. One bounded scan that returns a thousand
   rows costs far less time than a thousand units of the model, and each extra probe pays for a
   round trip; the rows-read count of the harness is not the time.
+- `rejectedPairs` is `0.1 · keyedRows · (matchesPerProbe − 1)` when a join equality of the step names a
+  right column that the probe does not bind, and 0 otherwise. The lookup join then builds a pair for each
+  row of the probe and the `ON` rejects most of them, where a hash join compares the whole key. For
+  example, `ol.w = s.w AND ol.item = s.i` over the key `(w, d, o, n)` of `ol` binds `w` only, and each
+  stock row meets every order line of its warehouse. Measured with 4,000 rows on each side, memory
+  storage: a rejected pair costs 0.18 µs and a scanned row 1.77 µs. With 1,000 rows for each probed key,
+  the lookup join took 714 ms and the hash join 7 ms.
 
-A hash join therefore wins sooner than before: a unique probe is worth it while the right table has
-about four rows for each distinct left key, and a non-unique probe while it has about seventeen rows plus
+A hash join therefore wins sooner than before: a point lookup is worth it while the right table has
+about four rows for each distinct left key, and a range probe while it has about seventeen rows plus
 the rows the key returns. The fan-out term puts a filtered fact table before a small dimension:
 with `customers` first, each of its 8,000 rows probes `orders` through the non-unique `customer_id` index
 and returns three rows; with `orders` first, its 2,400 filtered rows join the customers with a hash join or

@@ -157,8 +157,8 @@ This changes what the `EXPLAIN (ANALYZE)` counters of a join row count.
     0.1 join fallback.
   - `index-nested-loop-join` probes a page of outer rows at a time (`IndexScanFetchBatchSize`
     rows): the distinct keys of the page cost one index read and one row read in total, and the
-    detail shows the number of pages as `probe-batches=`. Over a unique index it adds one
-    `kv_lookups` for each distinct non-NULL key it probes. Over a non-unique index it adds one
+    detail shows the number of pages as `probe-batches=`. When a probe binds every key column of a
+    unique index, it adds one `kv_lookups` for each distinct non-NULL key. Any other probe adds one
     `kv_scan_entries` for each index entry it visits. The probe is bounded at the key, and no entry
     past it is visited. A key with more entries than one probe page is read separately, page by
     page. `rows_read` counts the right rows it fetched, before the right-side filter. A key that an
@@ -327,7 +327,7 @@ An index with expression key parts ([expression-indexes.md](expression-indexes.m
 | `<method>-anti-join`     | `NOT EXISTS (subquery)`, or `NOT IN (subquery)` when neither key column can be NULL | as for the semi join |
 | `<method>-null-aware-anti-join` | `NOT IN (subquery)` with SQL three-valued semantics | as for the semi join |
 | `nested-loop-join`       | Join where no index on the right side can be used | `on=<expr>, right=<alias>` |
-| `index-nested-loop-join` | Join where the right side's join key is indexed | `on=<expr>, index=<name>, left=<col>, right=<col>` |
+| `index-nested-loop-join` | Join that probes an index of the right side by its first key columns | `on=<expr>, index=<name>, left=<col>, right=<col>`; with two or more bound key columns, `left=(<value>, …), right=(<col>, …)` in key order, where a value is a left column or a constant: `left=(1, ol.item), right=(w, i)` |
 | `hash-join`              | Equi-join using an in-memory hash table; chosen over INLJ when the outer side is large relative to the inner | `on=<left>=<right>, build=<alias>` or `build=(<alias>, <alias>, …)` when the build is a join of two or more tables (a pushed-down filter on the right table is appended as `build-filter=` when the right table is the build, or `probe-filter=` when the left side is the build) |
 | `merge-join`             | Equi-join using a streaming two-pointer merge; chosen when both sides have free index ordering on the join key | `on=<left>=<right>, right-order=forced-index=<name>\|sort` (right-filter appended when present) |
 | `derived-table-scan`     | Subquery in the `FROM` clause | `alias=<alias>` |

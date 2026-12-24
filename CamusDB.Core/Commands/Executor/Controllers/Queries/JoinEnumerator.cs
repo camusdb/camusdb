@@ -39,10 +39,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 ///   the size of its left input, which is the intermediate result of the steps before it, so the
 ///   total of a plan is the scan costs plus the size of each intermediate result. An index-lookup
 ///   step counts one probe for each distinct left key and the rows each probe returns
-///   (<see cref="IndexLookupProfile"/>, built once for each conjunct that can drive a lookup). The
-///   distinct keys of a step are bounded by the smallest estimate of any subset of its left tables
-///   that contains the key's table, or a table with a column equal to the key
-///   (<see cref="CostInputs.MinRowsContaining"/>): a join after that table multiplies its rows,
+///   (<see cref="IndexLookupProfile"/>, built once for each set of predicates that can drive a
+///   lookup, see <see cref="StepOperatorSource"/>). The distinct keys of a step are bounded by the
+///   smallest estimate of any subset of its left tables that contains the key's table, or a table
+///   with a column equal to the key (<see cref="CostInputs.MinRowsContaining"/>): a join after that table multiplies its rows,
 ///   and the memo answers the repeats.</item>
 ///   <item>Builder agreement: <see cref="EstimateSteps"/> hands the builder the left rows, right
 ///   rows and right read cost of each join, and the builder selects the operator from them through
@@ -104,13 +104,232 @@ internal static class JoinEnumerator
     internal const long MaxCostedStepsForEnumeration = 2_000_000;
 
     /// <summary>
-    /// One edge that names a table, seen from that table as the right input of a step: whether
-    /// the builder can use the edge as a hash or merge key, and, when it can drive an index
-    /// lookup into the table, the shape of that lookup (null when it cannot) and the leaves whose
-    /// rows bound its distinct keys: the leaf of the column that supplies the keys and the leaves
-    /// of the columns equal to it (its column class), as a mask; zero when not known.
+    /// One edge that names a table, seen from that table as the right input of a step: whether the
+    /// builder can use the edge as a hash or merge key, and then the bit of its right column among the
+    /// index columns of the leaf; zero for an expression or a column in no index, which no probe binds.
     /// </summary>
-    private readonly record struct StepEdge(ulong Mask, bool EquiKey, IndexLookupProfile? IndexLookup, ulong KeyLeaves = 0);
+    private readonly record struct StepEdge(ulong Mask, bool EquiKey, ulong Column);
+
+    /// <summary>
+    /// One predicate that can bind a key column of an index probe into a leaf: the leaves that must be in
+    /// the tree before it applies (none for a pushed filter), and the number of its column among the
+    /// index columns of the leaf.
+    /// </summary>
+    private readonly record struct ProbeBinding(ulong Mask, int Column, IndexProbeKeyPart Part);
+
+    /// <summary>
+    /// Which operators the builder can use for one step: whether a conjunct is an equi-key, the index
+    /// probe it would run (null when it has none), and the leaves whose rows bound the distinct keys of
+    /// that probe, as a mask; zero when not known.
+    /// </summary>
+    private readonly record struct StepOperators(bool EquiKey, IndexLookupProfile? IndexLookup, ulong KeyLeaves);
+
+    /// <summary>
+    /// One priced probe: its profile (null when no index can be probed), the leaves that bound its distinct
+    /// keys, the index columns it binds, one bit each, and whether an index hint forces it.
+    /// </summary>
+    private readonly record struct PricedProbe(IndexLookupProfile? Lookup, ulong KeyLeaves, ulong Columns, bool Forced);
+
+    /// <summary>What <see cref="StepOperatorSource"/> reads to price a probe, one instance for each graph.</summary>
+    private sealed record ProbePricing(
+        JoinGraph Graph,
+        BoundSelectQuery Bound,
+        DatabaseDescriptor Database,
+        StatisticsManager Stats,
+        IReadOnlyDictionary<string, PlanTimeLeafKeys>? LeafKeys,
+        IReadOnlyDictionary<(int Leaf, string Column), ulong> ClassLeaves);
+
+    /// <summary>
+    /// The operators the builder can use when one leaf joins the leaves before it, for any set of those
+    /// leaves. A probe of an index with several key columns can take each column from another conjunct, so
+    /// the choice depends on all the conjuncts that a step attaches and not on one of them. The choice is
+    /// the builder's own (<see cref="JoinIndexProbeSelector.TrySelect"/>).
+    ///
+    /// <para>The search asks for one leaf many times, once for each set of leaves before it, but only the
+    /// first available predicate of each index column matters. The answers are kept by that set of
+    /// predicates (<see cref="answers"/>), so a table that many others join on one column prices one probe
+    /// for each of them and not one for each subset. A repeated question allocates nothing.</para>
+    /// </summary>
+    private sealed class StepOperatorSource(BoundTableSource? table, ProbePricing pricing)
+    {
+        /// <summary>One bit for each binding in the key of <see cref="answers"/>; later bindings are not priced.</summary>
+        private const int MaxBindings = 64;
+
+        private readonly List<StepEdge> edges = [];
+
+        /// <summary>
+        /// The join equalities in pool order, which is the order they have in the <c>ON</c> of a step, then
+        /// the constants (<see cref="AddConstants"/>): the order <see cref="JoinIndexProbeSelector"/> expects.
+        /// </summary>
+        private readonly List<ProbeBinding> bindings = [];
+
+        private readonly Dictionary<ulong, PricedProbe> answers = [];
+
+        /// <summary>The key columns of the table's indexes, numbered; null for a table with no index or a derived table.</summary>
+        private readonly Dictionary<string, int>? indexColumns = table is null ? null : NumberIndexColumns(table.Table);
+
+        /// <summary>True when a constant can extend a probe key of this leaf.</summary>
+        public bool TakesConstants => table is not null && JoinIndexProbeSelector.HasMultiColumnIndex(table.Table);
+
+        /// <summary>Adds an edge; <paramref name="equiKeyColumn"/> is its right column, null when the edge is no equi-key.</summary>
+        public void AddEdge(ulong mask, string? equiKeyColumn)
+        {
+            ulong column = equiKeyColumn is not null && indexColumns is not null && indexColumns.TryGetValue(equiKeyColumn, out int number)
+                ? 1UL << number
+                : 0;
+
+            edges.Add(new StepEdge(mask, equiKeyColumn is not null, column));
+        }
+
+        public void AddEquality(ulong mask, NodeAst conjunct)
+        {
+            if (table is not null && JoinEquiJoinAnalyzer.TryMatchProbeEquality(conjunct, table, pricing.Bound, out IndexProbeKeyPart part))
+                Add(mask, part);
+        }
+
+        /// <summary>
+        /// Adds the constants that <paramref name="predicate"/> fixes columns of the leaf to. Called after
+        /// every join equality of the leaf was added, because an equality wins over a constant on the same
+        /// column and the first binding of a column is the one a probe uses.
+        /// </summary>
+        public void AddConstants(ulong mask, NodeAst? predicate, Dictionary<string, ColumnValue>? parameters)
+        {
+            List<IndexProbeKeyPart> constants = [];
+            JoinIndexProbeSelector.CollectConstants(table!, predicate, parameters, constants);
+
+            foreach (IndexProbeKeyPart part in constants)
+                Add(mask, part);
+        }
+
+        private void Add(ulong mask, IndexProbeKeyPart part)
+        {
+            if (indexColumns is not null && indexColumns.TryGetValue(part.RightColumn, out int column) && bindings.Count < MaxBindings)
+                bindings.Add(new ProbeBinding(mask, column, part));
+        }
+
+        /// <summary>
+        /// The operators of the step that adds this leaf and gives <paramref name="union"/>: the conjuncts
+        /// that the step attaches are the ones that name the leaf and lie inside the union. A probe that an
+        /// index hint forces leaves no equi-key, because the builder then runs the probe whatever a hash
+        /// join would cost.
+        /// </summary>
+        public StepOperators Of(ulong union)
+        {
+            bool equiKey = false;
+
+            foreach (StepEdge edge in edges)
+                equiKey |= edge.EquiKey && (edge.Mask & ~union) == 0;
+
+            ulong available = 0;
+            ulong columns = 0;
+            bool leftBound = false;
+
+            for (int i = 0; i < bindings.Count; i++)
+            {
+                ProbeBinding binding = bindings[i];
+                ulong column = 1UL << binding.Column;
+
+                if ((binding.Mask & ~union) != 0 || (columns & column) != 0)
+                    continue;
+
+                columns |= column;
+                available |= 1UL << i;
+                leftBound |= binding.Part.IsLeftBound;
+            }
+
+            if (!leftBound)
+                return new StepOperators(equiKey, null, 0);
+
+            if (!answers.TryGetValue(available, out PricedProbe answer))
+                answers[available] = answer = Price(available);
+
+            IndexLookupProfile? lookup = answer.Lookup;
+
+            // An equality on a column the probe does not bind is not part of the kept answer, because its
+            // column can be in no index and then has no bit in the key of the answer.
+            if (lookup is { } probe && HasResidualEquality(union, answer.Columns))
+                lookup = probe with { ResidualEquality = true };
+
+            return new StepOperators(equiKey && !answer.Forced, lookup, answer.KeyLeaves);
+        }
+
+        private bool HasResidualEquality(ulong union, ulong boundColumns)
+        {
+            foreach (StepEdge edge in edges)
+            {
+                if (edge.EquiKey && (edge.Mask & ~union) == 0 && (edge.Column & boundColumns) == 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private PricedProbe Price(ulong available)
+        {
+            List<IndexProbeKeyPart> parts = new(BitOperations.PopCount(available));
+
+            for (; available != 0; available &= available - 1)
+                parts.Add(bindings[BitOperations.TrailingZeroCount(available)].Part);
+
+            if (!JoinIndexProbeSelector.TrySelect(table!, parts, pricing.Database, pricing.Stats, out JoinEquiJoinIndexMatch match))
+                return default;
+
+            List<JoinProbeLeftKey> leftKeys = [];
+            ulong keyLeaves = ulong.MaxValue;
+            ulong columns = 0;
+
+            foreach (IndexProbeKeyPart part in match.KeyParts)
+            {
+                columns |= 1UL << indexColumns![part.RightColumn];
+
+                if (part.LeftLookupColumn is not { } lookup)
+                    continue;
+
+                // The left column is qualified; its table bounds the distinct keys.
+                int dot = lookup.IndexOf('.');
+                string alias = dot > 0 ? lookup[..dot] : "";
+                string column = dot > 0 ? lookup[(dot + 1)..] : lookup;
+                TableDescriptor? leftTable = dot > 0 ? FindTableDescriptor(alias, pricing.Bound) : null;
+                leftKeys.Add(new JoinProbeLeftKey(alias, leftTable, column));
+
+                // A leaf bounds the distinct keys when one row of it fixes the value of every left column
+                // of the key: the leaf of the column, or a leaf with a column equal to it.
+                int leaf = leftTable is not null ? pricing.Graph.LeafOf(alias) : -1;
+                ulong leaves = 0;
+                if (leaf >= 0 && !pricing.ClassLeaves.TryGetValue((leaf, column.ToLowerInvariant()), out leaves))
+                    leaves = 1UL << leaf;
+
+                keyLeaves &= leaves;
+            }
+
+            IndexLookupProfile profile = CostEstimator.EstimateIndexLookupProfile(
+                table!.Table, match.Index, match.KeyParts.Count, leftKeys, pricing.Database, pricing.Stats,
+                leftKeys.Count == 1 ? KnownKeys(pricing.LeafKeys, leftKeys[0].Alias, leftKeys[0].Column) : null);
+
+            return new PricedProbe(profile, keyLeaves, columns, match.Forced);
+        }
+
+        /// <summary>
+        /// Numbers the distinct key columns of the table's indexes. A column past the bits of the column
+        /// mask gets no number, and its predicates are then not priced.
+        /// </summary>
+        private static Dictionary<string, int>? NumberIndexColumns(TableDescriptor descriptor)
+        {
+            Dictionary<string, int>? numbers = null;
+
+            foreach (TableIndexSchema index in descriptor.Indexes.Values)
+            {
+                foreach (string column in index.Columns)
+                {
+                    numbers ??= new(StringComparer.OrdinalIgnoreCase);
+                    if (numbers.Count < MaxBindings)
+                        numbers.TryAdd(column, numbers.Count);
+                }
+            }
+
+            return numbers;
+        }
+    }
 
     /// <summary>
     /// The inputs of the cost model for one graph, computed once and shared by the dynamic program
@@ -145,7 +364,8 @@ internal static class JoinEnumerator
         /// <summary>The selectivity model <see cref="EstimateMaskRows"/> reads for one subset.</summary>
         public required SelectivityModel Selectivity { get; init; }
 
-        public required List<StepEdge>[] StepEdges { get; init; }
+        /// <summary>The operators each leaf allows as the right input of a step, by leaf index.</summary>
+        public required StepOperatorSource[] StepOperators { get; init; }
 
         /// <summary>
         /// How each leaf's rows were estimated, by leaf index, when the planner traces estimates;
@@ -389,7 +609,7 @@ internal static class JoinEnumerator
         for (int k = 1; k < order.Count && k - 1 < joins.Count; k++)
         {
             int leaf = order[k];
-            (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = StepOperators(inputs.StepEdges[leaf], (ulong)(prefix | (1 << leaf)));
+            (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = inputs.StepOperators[leaf].Of((ulong)(prefix | (1 << leaf)));
             double keyRows = cachedBounds is not null ? cachedBounds[k - 1] : KeyRowsBound(inputs, keyLeaves, prefix);
             indexLookup = ApplyKeyRowsBound(indexLookup, keyRows);
 
@@ -590,7 +810,7 @@ internal static class JoinEnumerator
             LeafRows = leafRows,
             SubsetRows = denseSubsets ? EstimateAllSubsets(n, leafRows, selectivity) : null,
             Selectivity = selectivity,
-            StepEdges = BuildStepEdges(graph, bound, database, stats, leafKeys, selectivity.ClassLeaves),
+            StepOperators = BuildStepOperators(new ProbePricing(graph, bound, database, stats, leafKeys, selectivity.ClassLeaves), pushdown, leafParameters),
             LeafTraces = leafTraces,
         };
     }
@@ -689,7 +909,7 @@ internal static class JoinEnumerator
                     if (!graph.Connects((ulong)left, bit))
                         continue;
 
-                    (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = StepOperators(inputs.StepEdges[bit], (ulong)mask);
+                    (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = inputs.StepOperators[bit].Of((ulong)mask);
                     costedSteps++;
                     double total = leftPlan.Cost + CostEstimator.JoinStepCost(
                         leftPlan.Rows, inputs.LeafRows[bit], inputs.RightScanCost[bit], equiKey,
@@ -791,7 +1011,7 @@ internal static class JoinEnumerator
                     if (!graph.RespectsBoundaries((ulong)union))
                         continue;
 
-                    (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = StepOperators(inputs.StepEdges[leaf], (ulong)union);
+                    (bool equiKey, IndexLookupProfile? indexLookup, ulong keyLeaves) = inputs.StepOperators[leaf].Of((ulong)union);
                     costedSteps++;
                     double stepCost = CostEstimator.JoinStepCost(rows, inputs.LeafRows[leaf], inputs.RightScanCost[leaf], equiKey,
                         ApplyKeyRowsBound(indexLookup, KeyRowsBound(inputs, keyLeaves, mask)));
@@ -821,44 +1041,10 @@ internal static class JoinEnumerator
     }
 
     /// <summary>
-    /// Which operators the builder can use when the table of <paramref name="rightEdges"/> joins
-    /// the rest of <paramref name="union"/>: the conjuncts that this step attaches are the edges
-    /// that name the table and lie inside the union. The checks are the builder's own
-    /// (<see cref="JoinEquiJoinAnalyzer.TryExtractEquiKeys"/> and
-    /// <see cref="JoinEquiJoinAnalyzer.TryMatch"/>), one conjunct at a time, which is what they do
-    /// over a combined <c>ON</c>. The index lookup returned is the one the builder would select
-    /// from the same conjuncts: a unique index before a non-unique one, the first attached
-    /// conjunct among equals (<see cref="JoinEquiJoinAnalyzer.TryMatch"/>). <c>KeyLeaves</c> are
-    /// the leaves whose rows bound the distinct keys of that lookup, for <see cref="KeyRowsBound"/>.
-    /// </summary>
-    private static (bool EquiKey, IndexLookupProfile? IndexLookup, ulong KeyLeaves) StepOperators(List<StepEdge> rightEdges, ulong union)
-    {
-        bool equiKey = false;
-        IndexLookupProfile? indexLookup = null;
-        ulong keyLeaves = 0;
-
-        foreach (StepEdge edge in rightEdges)
-        {
-            if ((edge.Mask & ~union) != 0)
-                continue;
-
-            equiKey |= edge.EquiKey;
-
-            if (edge.IndexLookup is { } probe && (indexLookup is null || (probe.UniqueIndex && !indexLookup.Value.UniqueIndex)))
-            {
-                indexLookup = probe;
-                keyLeaves = edge.KeyLeaves;
-            }
-        }
-
-        return (equiKey, indexLookup, keyLeaves);
-    }
-
-    /// <summary>
     /// The rows that bound the distinct keys of a lookup step from its left input: the keys of the
-    /// left column are at most the distinct rows, in the join of <paramref name="leftMask"/>, of
-    /// its table or of any table with a column equal to it (<paramref name="keyLeaves"/>, read
-    /// through <see cref="CostInputs.MinRowsContaining"/>). Positive infinity when no such table is
+    /// left columns are at most the distinct rows, in the join of <paramref name="leftMask"/>, of a
+    /// table with a column equal to each of them, their own table included (<paramref name="keyLeaves"/>,
+    /// read through <see cref="CostInputs.MinRowsContaining"/>). Positive infinity when no such table is
     /// known or the inputs have no dense array. Without the bound, a left input that a later join
     /// multiplied (the cast rows of a movie, once for each of its companies) counts every repeated
     /// key as a probe, and the memo that answers the repeats is priced as if each read the store;
@@ -893,23 +1079,29 @@ internal static class JoinEnumerator
         return keyRows < probe.LeftKeyRows ? probe with { LeftKeyRows = keyRows } : lookup;
     }
 
-    /// <param name="classLeaves">The leaves of each column's class, by (leaf, lower-case column).</param>
-    private static List<StepEdge>[] BuildStepEdges(
-        JoinGraph graph,
-        BoundSelectQuery bound,
-        DatabaseDescriptor database,
-        StatisticsManager stats,
-        IReadOnlyDictionary<string, PlanTimeLeafKeys>? leafKeys,
-        IReadOnlyDictionary<(int Leaf, string Column), ulong> classLeaves)
+    /// <summary>
+    /// The operators of each leaf (<see cref="StepOperatorSource"/>) from the conjuncts of the graph and
+    /// the filters pushed to the leaves. The checks are the builder's own
+    /// (<see cref="JoinEquiJoinAnalyzer.TryExtractEquiKeys"/>,
+    /// <see cref="JoinEquiJoinAnalyzer.TryMatchProbeEquality"/> and
+    /// <see cref="JoinIndexProbeSelector.CollectConstants"/>), one conjunct at a time, which is what they do
+    /// over a combined <c>ON</c>. A conjunct on one leaf stays in the <c>ON</c> where it was written, so it
+    /// gives a constant from the join that attaches it.
+    /// </summary>
+    private static StepOperatorSource[] BuildStepOperators(
+        ProbePricing pricing,
+        JoinPredicatePushdown.Result pushdown,
+        Dictionary<string, ColumnValue>? leafParameters)
     {
+        JoinGraph graph = pricing.Graph;
         int n = graph.LeafCount;
-        List<StepEdge>[] edges = new List<StepEdge>[n];
+        StepOperatorSource[] operators = new StepOperatorSource[n];
         BoundJoinRightSource[] rights = new BoundJoinRightSource[n];
 
         for (int i = 0; i < n; i++)
         {
-            edges[i] = [];
-            rights[i] = BoundSourceCatalog.FindJoinRightSource(bound, graph.Leaves[i].Node);
+            rights[i] = BoundSourceCatalog.FindJoinRightSource(pricing.Bound, graph.Leaves[i].Node);
+            operators[i] = new StepOperatorSource(rights[i].Table, pricing);
         }
 
         foreach (JoinGraph.Conjunct conjunct in graph.Conjuncts)
@@ -918,41 +1110,34 @@ internal static class JoinEnumerator
                 continue;
 
             bool isEquality = conjunct.Node.nodeType == NodeType.ExprEquals;
-            ulong mask = conjunct.Mask;
 
-            while (mask != 0)
+            for (ulong mask = conjunct.Mask; mask != 0; mask &= mask - 1)
             {
                 int leaf = BitOperations.TrailingZeroCount(mask);
-                mask &= mask - 1;
 
-                bool equiKey = isEquality
-                    && JoinEquiJoinAnalyzer.TryExtractEquiKeys(rights[leaf], conjunct.Node, bound, out _);
+                operators[leaf].AddEdge(conjunct.Mask, isEquality
+                    && JoinEquiJoinAnalyzer.TryExtractEquiKeys(rights[leaf], conjunct.Node, pricing.Bound, out IReadOnlyList<JoinEquiKeyPair> keys)
+                        ? keys[0].RightColumnName
+                        : null);
 
-                IndexLookupProfile? indexLookup = null;
-                ulong keyLeaves = 0;
-                if (isEquality
-                    && rights[leaf].Table is { } table
-                    && JoinEquiJoinAnalyzer.TryMatch(table, conjunct.Node, bound, out JoinEquiJoinIndexMatch match))
-                {
-                    // The left column of the match is qualified; its table bounds the distinct keys.
-                    int dot = match.LeftLookupColumn.IndexOf('.');
-                    string leftAlias = dot > 0 ? match.LeftLookupColumn[..dot] : "";
-                    TableDescriptor? leftTable = dot > 0 ? FindTableDescriptor(leftAlias, bound) : null;
-                    string leftColumn = dot > 0 ? match.LeftLookupColumn[(dot + 1)..] : match.LeftLookupColumn;
-
-                    indexLookup = CostEstimator.EstimateIndexLookupProfile(
-                        table.Table, match.Index, match.RightIndexColumn, leftTable, leftColumn, database, stats,
-                        KnownKeys(leafKeys, leftAlias, leftColumn));
-                    int keyLeaf = leftTable is not null ? graph.LeafOf(leftAlias) : -1;
-                    if (keyLeaf >= 0 && !classLeaves.TryGetValue((keyLeaf, leftColumn.ToLowerInvariant()), out keyLeaves))
-                        keyLeaves = 1UL << keyLeaf;
-                }
-
-                edges[leaf].Add(new StepEdge(conjunct.Mask, equiKey, indexLookup, keyLeaves));
+                if (isEquality)
+                    operators[leaf].AddEquality(conjunct.Mask, conjunct.Node);
             }
         }
 
-        return edges;
+        for (int i = 0; i < n; i++)
+        {
+            if (operators[i].TakesConstants && pushdown.ScanFiltersByAlias.TryGetValue(graph.Leaves[i].Alias, out NodeAst? filter))
+                operators[i].AddConstants(0, filter, leafParameters);
+        }
+
+        foreach (JoinGraph.Conjunct conjunct in graph.Conjuncts)
+        {
+            if (conjunct.AliasCount == 1 && operators[BitOperations.TrailingZeroCount(conjunct.Mask)] is { TakesConstants: true } leaf)
+                leaf.AddConstants(conjunct.AttachMask, conjunct.Node, leafParameters);
+        }
+
+        return operators;
     }
 
     // ─── Row estimate of a subset ────────────────────────────────────────────
