@@ -528,4 +528,81 @@ internal sealed class TestSerializableOptimisticPointReads : BaseTest
             await database.Transactions.RollbackIfNotCompletedAsync(younger);
         }
     }
+
+    /// <summary>
+    /// A write that is the first work of its transaction waits for the older transaction that read the row,
+    /// and goes on when that one ends. Failing at once would start it again as a younger transaction, which
+    /// meets the next reader of the same row.
+    /// </summary>
+    [TestCase("UPDATE accounts SET balance = 7 WHERE id = 1")]
+    [TestCase("DELETE FROM accounts WHERE id = 1")]
+    public async Task AYoungerWriteThatHoldsNothing_WaitsForTheOlderReader_AndBothCommit(string write)
+    {
+        if (pointLocks)
+            Assert.Ignore("With the read locks on, the younger transaction takes a lock of its own at its read, so it does not wait.");
+
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await SetupAsync();
+
+        KvTransaction older = await BeginAsync(database);
+        KvTransaction younger = await BeginAsync(database);
+
+        try
+        {
+            Assert.AreEqual(100, await BalanceAsync(executor, db, older, 1));
+
+            // The read may be answered off the key's actor, with its pin sent after it.
+            await Task.Delay(100);
+
+            Task<bool> youngerDone = TryFinishAsync(database, younger, () => ExecAsync(executor, db, younger, write));
+            await Task.Delay(150);
+            Assert.IsFalse(youngerDone.IsCompleted, "the write must wait while the older reader is running");
+            Assert.Less(older.TransactionId.CompareTo(younger.TransactionId), 0, "the first to read is the older one");
+
+            await database.Transactions.CommitAsync(older);
+            Assert.IsTrue(await youngerDone, "the write must go on when the older reader has ended");
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(older);
+            await database.Transactions.RollbackIfNotCompletedAsync(younger);
+        }
+    }
+
+    /// <summary>
+    /// Two transactions each read the lowest row of a range and then delete it, as a queue consumer does.
+    /// Both hold the shared lock of the range, so neither delete can go first. The younger one fails at
+    /// once and the older one deletes; without the age rule both wait for the deadline and fail.
+    /// </summary>
+    [Test]
+    public async Task TwoConsumersOfOneRange_TheYoungerFailsAtOnce_AndTheOlderDeletes()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await SetupAsync();
+
+        KvTransaction older = await BeginAsync(database);
+        KvTransaction younger = await BeginAsync(database);
+
+        try
+        {
+            const string lowest = "SELECT MIN(id) AS m FROM accounts WHERE id > 0";
+            Assert.AreEqual(1, (await QueryAsync(executor, db, older, lowest)).Single().Row["m"].LongValue);
+            Assert.AreEqual(1, (await QueryAsync(executor, db, younger, lowest)).Single().Row["m"].LongValue);
+            Assert.Less(older.TransactionId.CompareTo(younger.TransactionId), 0, "the first to read is the older one");
+
+            Task<bool> olderDone = TryFinishAsync(database, older, () => ExecAsync(executor, db, older, "DELETE FROM accounts WHERE id = 1"));
+            await Task.Delay(50);
+
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            bool youngerDone = await TryFinishAsync(database, younger, () => ExecAsync(executor, db, younger, "DELETE FROM accounts WHERE id = 1"));
+            sw.Stop();
+
+            Assert.IsFalse(youngerDone, "the younger transaction holds a lock, so it must give way");
+            Assert.Less(sw.ElapsedMilliseconds, 300, "the younger transaction must not wait for the lock-wait deadline");
+            Assert.IsTrue(await olderDone, "the older transaction must delete the row and commit");
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(older);
+            await database.Transactions.RollbackIfNotCompletedAsync(younger);
+        }
+    }
 }

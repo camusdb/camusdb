@@ -1489,10 +1489,14 @@ internal sealed class KvBatchWriter
                 throw new CamusDBException(CamusDBErrorCodes.DuplicateUniqueKeyValue, $"Duplicate entry for key '{keys.IndexNameFromKvKey(duplicateKey)}'");
             }
 
+            // A staged key is a holding from now on. The caller records the keys only after its last batch,
+            // and a later batch of the same statement must already count them for the wait-die rule.
+            if (staged is not null)
+                tx.MarkHoldsKeyLocks();
+
             // Wait-die, as for a held key lock (see AcquireManyWithRetry): a transaction that is not older
-            // than every holder and holds something gives way at once. Keys this call staged in an earlier
-            // round count as holdings, because the caller records them only after the call returns.
-            if (heldKey is not null && !olderThanEveryHolder && (staged is not null || !tx.HoldsNoLocksOrWrites))
+            // than every holder and holds something gives way at once.
+            if (heldKey is not null && !olderThanEveryHolder && !tx.HoldsNoLocksOrWrites)
             {
                 if (staged is not null)
                     tx.TrackModifiedRange(staged, KeyValueDurability.Persistent);
@@ -1557,6 +1561,15 @@ internal sealed class KvBatchWriter
     /// Physically deletes every item of a batch in one round-trip, resending only the keys that came
     /// back transient. A key that does not exist is a success, not an error. Returns false only when
     /// <paramref name="aborts"/> is given and a retryable abort was recorded in it instead of thrown.
+    ///
+    /// <para><b>A held-back key waits under wait-die</b>, by the rule of <see cref="SetManyWithRetry"/>.
+    /// Kahuna names the transaction whose lock or live write intent covers the key, or the older reader
+    /// that the delete gives way to. Without the rule, two Serializable transactions that each read the
+    /// range they then delete from wait for each other until the deadline, and every writer of that range
+    /// waits behind them.</para>
+    ///
+    /// <para>Kahuna deletes the items of a batch one by one, so a round can delete some keys and refuse
+    /// others. A key deleted in the same answer makes the transaction a holder.</para>
     /// </summary>
     private async Task<bool> DeleteManyWithRetry(KvTransaction tx, List<KahunaDeleteKeyValueRequestItem> items, CancellationToken ct, RetryableAbortSink? aborts = null)
     {
@@ -1588,6 +1601,12 @@ internal sealed class KvBatchWriter
             Dictionary<string, KahunaDeleteKeyValueRequestItem>? byKey = null;
             TransientAnswers transients = default;
 
+            // The first key another transaction held back, whether this transaction is older than every
+            // holder the round named, and whether the round staged a delete (the wait-die rule below).
+            string? heldKey = null;
+            bool olderThanEveryHolder = true;
+            bool deleted = false;
+
             if (responses is null)
                 retryBatch.AddRange(pending);
 
@@ -1600,8 +1619,11 @@ internal sealed class KvBatchWriter
                 switch (resp.Type)
                 {
                     case KeyValueResponseType.Deleted:
-                    case KeyValueResponseType.DoesNotExist:
+                        deleted = true;
                         break;
+
+                    case KeyValueResponseType.DoesNotExist:
+                        break; // stages nothing, so it is no holding
 
                     case KeyValueResponseType.MustRetry:
                     case KeyValueResponseType.WaitingForReplication:
@@ -1609,6 +1631,13 @@ internal sealed class KvBatchWriter
                         byKey ??= pending.ToDictionary(i => i.Key!, i => i);
                         if (byKey.TryGetValue(key, out KahunaDeleteKeyValueRequestItem? item))
                             retryBatch.Add(item);
+
+                        // Only a MustRetry that names a holder is ordered by age, as in SetManyWithRetry.
+                        if (resp.Type == KeyValueResponseType.MustRetry && resp.HolderTransactionId != HLCTimestamp.Zero)
+                        {
+                            heldKey ??= key;
+                            olderThanEveryHolder &= KvRangeLockManager.RequesterIsOlder(tx, resp.HolderTransactionId);
+                        }
                         break;
 
                     case KeyValueResponseType.Aborted:
@@ -1627,6 +1656,18 @@ internal sealed class KvBatchWriter
                     default:
                         throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Batch delete failed for key {key}: {resp.Type}");
                 }
+            }
+
+            if (deleted)
+                tx.MarkHoldsKeyLocks();
+
+            // Wait-die, as in SetManyWithRetry.
+            if (heldKey is not null && !olderThanEveryHolder && !tx.HoldsNoLocksOrWrites)
+            {
+                RetryableAbortSink.Raise(aborts,
+                    new CamusDBException(CamusDBErrorCodes.TransactionConflict, messages.HeldKeyLockMessage(tx, heldKey, waited: false)),
+                    ServerDiagnostics.Tags.AbortSite.DeleteMany);
+                return false;
             }
 
             if (retryBatch.Count == 0)
