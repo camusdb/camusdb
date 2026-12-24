@@ -122,6 +122,8 @@ Environment variables set the matrix. Use the same values for both runs.
 | `ROWS`, `TABLES` | `100000`, `6` | Accounts dataset size; `fanout` needs at least 2 tables |
 | `WORKERS` | `32` | Closed-loop workers of the accounts, bank and fanout runs |
 | `DURATION`, `WARMUP`, `DRAIN` | `60s`, `15s`, `10s` | Phases of every run |
+| `BEFORE_RUN` | | A command to run before each measured run, split on spaces; the name of the shape is added as its last argument |
+| `ISOLATION` | `read_committed` | Isolation level of the point-reads, accounts and TPC-H shapes; bank, fanout and TPC-C always run at serializable |
 | `SWEEP` | `8,32,128` | Worker counts of the concurrency sweep; empty skips it |
 | `TPCC_WAREHOUSES`, `TPCC_SCALE`, `TPCC_WORKERS` | `4`, `0.1`, `16` | TPC-C size and concurrency |
 | `TPCH_SCALE`, `TPCH_WORKERS`, `TPCH_DURATION` | `0.05`, `4`, `180s` | TPC-H scale factor, query streams and measured window |
@@ -214,7 +216,7 @@ Every default is in `scripts/bench-pairs.py run --help`.
 | Run | Shape | What it exercises |
 |-----|-------|-------------------|
 | `point-reads` | accounts, 100% reads | The read path and the cost of one round trip |
-| `accounts-mixed` | accounts, 60/40 | Point reads plus conflict-free read-modify-write transactions at read committed |
+| `accounts-mixed` | accounts, 60/40 | Point reads plus conflict-free read-modify-write transactions |
 | `bank-serializable` | bank | Contended two-row transfers at serializable: conflicts, retries, conservation of the balance total |
 | `fanout` | fanout | Transfers at serializable that always span two tables. Whether they cross partitions or ranges depends on where the tables are; see [Placement of small tables](#differences-between-the-backends) |
 | `tpcc` | TPC-C mix | An OLTP mix at serializable, with the TPC-C consistency conditions checked after the run |
@@ -315,9 +317,10 @@ package and protocol as waived.
   writes back the computed value, so at read committed on CockroachDB a concurrent transfer to the same
   row overwrites it (a lost update) and the run fails its conservation check. The postgres backend
   therefore refuses `bank` and `fanout` at read committed, and the matrix runs both at serializable.
-  `accounts` stays at read committed: it checks only its `version = version + 1` total, a relative
-  update that read committed keeps correct. TPC-C at read committed passes its consistency checks on
-  CockroachDB, but the matrix runs it at serializable, as the TPC-C specification requires.
+  `accounts` runs at read committed unless `ISOLATION` says otherwise: it checks only its
+  `version = version + 1` total, a relative update that read committed keeps correct. TPC-C at read
+  committed passes its consistency checks on CockroachDB, but the matrix runs it at serializable, as the
+  TPC-C specification requires.
 - **Retries.** Both backends retry a conflicted transaction the same way. CockroachDB's retryable
   error is SQLSTATE `40001`, and its "result is ambiguous" (`40003`) after a commit counts as an
   indeterminate transaction, as CamusDB's outcome-unknown codes do.

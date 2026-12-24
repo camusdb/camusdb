@@ -21,7 +21,13 @@ WORKERS="${WORKERS:-32}"                  # closed-loop workers per run
 DURATION="${DURATION:-60s}"               # measured window per run
 WARMUP="${WARMUP:-15s}"
 DRAIN="${DRAIN:-10s}"
-SWEEP="${SWEEP:-8,32,128}"                # worker counts of the accounts concurrency sweep; empty skips it
+# A command to run before each measured run, with the name of the shape as its last argument. For example one
+# that waits until the drive is fast again: a consumer SSD answers flushes several times slower after a few
+# minutes of sustained commits.
+BEFORE_RUN="${BEFORE_RUN:-}"
+# Isolation level of the point-reads, accounts and tpch shapes. bank, fanout and tpcc always run serializable.
+ISOLATION="${ISOLATION:-read_committed}"
+SWEEP="${SWEEP-8,32,128}"                 # worker counts of the accounts concurrency sweep; empty skips it
 TPCC_WAREHOUSES="${TPCC_WAREHOUSES:-4}"
 TPCC_SCALE="${TPCC_SCALE:-0.1}"
 TPCC_WORKERS="${TPCC_WORKERS:-16}"
@@ -202,6 +208,7 @@ measure() {
     dir="$(arm_dir "$arm")"
     arm_args "$arm"
     echo "=== $dir: $name"
+    [ -z "$BEFORE_RUN" ] || $BEFORE_RUN "$name"
     if ! workload run "${TARGET_ARGS[@]}" ${ARM_ARGS[@]+"${ARM_ARGS[@]}"} --seed "$SEED" --output "$OUT/$dir/$name" "$@"; then
       echo "!!! $dir: $name exited with an error or an invalid verdict; see $OUT/$dir/$name" >&2
     fi
@@ -230,9 +237,11 @@ run_matrix() {
   fi
 
   # Point reads only: the read path and the cost of one round trip.
-  measure point-reads "${accounts[@]}" "${closed[@]}" --workers "$WORKERS" --read-percent 100 --write-percent 0
-  # 60/40 reads and conflict-free read-modify-write transactions at read committed.
-  measure accounts-mixed "${accounts[@]}" "${closed[@]}" --workers "$WORKERS" --read-percent 60 --write-percent 40
+  measure point-reads "${accounts[@]}" "${closed[@]}" --workers "$WORKERS" --read-percent 100 --write-percent 0 \
+    --isolation "$ISOLATION"
+  # 60/40 reads and conflict-free read-modify-write transactions.
+  measure accounts-mixed "${accounts[@]}" "${closed[@]}" --workers "$WORKERS" --read-percent 60 --write-percent 40 \
+    --isolation "$ISOLATION"
   # Contended two-row transfers at serializable: conflict handling and retries.
   measure bank-serializable "${accounts[@]}" "${closed[@]}" --workers "$WORKERS" --workload bank \
     --read-percent "$BANK_READ_PERCENT" --write-percent $((100 - BANK_READ_PERCENT)) --isolation serializable
@@ -247,12 +256,12 @@ run_matrix() {
   # The 22 TPC-H queries, each answer checked against the reference taken before the window.
   measure tpch --database "${DATABASE}_tpch" --rows 100 --mode closed --duration "$TPCH_DURATION" --warmup "$WARMUP" \
     --drain "$DRAIN" --workers "$TPCH_WORKERS" --workload tpch \
-    --tpch-scale "$TPCH_SCALE" --read-percent 100 --write-percent 0
+    --tpch-scale "$TPCH_SCALE" --read-percent 100 --write-percent 0 --isolation "$ISOLATION"
 
   # Throughput as concurrency grows, to find where each cluster stops scaling.
   if [ -n "$SWEEP" ]; then
     measure accounts-sweep "${accounts[@]}" "${closed[@]}" --concurrency-sweep "$SWEEP" \
-      --read-percent 60 --write-percent 40
+      --read-percent 60 --write-percent 40 --isolation "$ISOLATION"
   fi
 }
 
