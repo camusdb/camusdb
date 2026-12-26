@@ -29,6 +29,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Auth;
 /// </summary>
 internal sealed class UserAdminService
 {
+    /// <summary>How many account names a startup error lists before it gives a count.</summary>
+    private const int MaxAccountsInMessage = 10;
+
     private readonly ExecutorContext context;
 
     /// <summary>Configuration for this engine; injected, never ambient. See <see cref="ApplyOptions"/>.</summary>
@@ -112,10 +115,17 @@ internal sealed class UserAdminService
     }
 
     /// <summary>
-    /// If <see cref="CamusDBOptions.AuthenticationEnabled"/> is on, ensures the catalog has at least one
-    /// user by seeding the configured bootstrap superuser when it is empty. Fails startup (fail-closed)
-    /// when auth is enabled, the catalog is empty, and no bootstrap secret was supplied — never opens an
-    /// unauthenticated administration window. A no-op when auth is disabled or a user already exists.
+    /// If <see cref="CamusDBOptions.AuthenticationEnabled"/> is on, ensures the catalog has a superuser by
+    /// creating the configured bootstrap superuser when no account is one. A no-op when auth is disabled.
+    ///
+    /// <para>Ordinary accounts do not count. <c>CREATE USER</c> needs no superuser while authentication is
+    /// off, and only this method can create a superuser, so a catalog with only ordinary accounts needs the
+    /// bootstrap as much as an empty one does.</para>
+    ///
+    /// <para>Fails startup (fail-closed) when no account is a superuser and none can be created: no
+    /// bootstrap values, or a bootstrap name that an ordinary account holds. A node that started in that
+    /// state could not be administered. When a superuser exists, configured bootstrap values are ignored
+    /// with a warning.</para>
     ///
     /// <para>It also gates the deployment's two authentication secrets through
     /// <see cref="AuthSecretPolicy"/>. That check runs before the catalog is read, and so applies on
@@ -154,14 +164,18 @@ internal sealed class UserAdminService
         AuthSecretPolicy.EnsureStrongEnough(currentOptions.NodeSecret, "CAMUSDB_NODE_SECRET");
 
         AuthCatalog catalog = await GetAuthCatalogAsync().ConfigureAwait(false);
-        if (await catalog.UserCountAsync().ConfigureAwait(false) > 0)
-        {
-            if (await catalog.TryGetUserAsync(ExecutableRoutine.Public).ConfigureAwait(false) is { } account)
-                context.Logger.LogWarning(
-                    "An account named '{User}' exists. PUBLIC stands for every user in GRANT, REVOKE and SHOW GRANTS on " +
-                    "functions and procedures, so those statements for PUBLIC are refused until the account is moved to another name",
-                    account.Name);
 
+        if (await catalog.TryGetUserAsync(ExecutableRoutine.Public).ConfigureAwait(false) is { } account)
+            context.Logger.LogWarning(
+                "An account named '{User}' exists. PUBLIC stands for every user in GRANT, REVOKE and SHOW GRANTS on " +
+                "functions and procedures, so those statements for PUBLIC are refused until the account is moved to another name",
+                account.Name);
+
+        IReadOnlyList<UserRecord> users = await catalog.ListUsersAsync().ConfigureAwait(false);
+
+        if (users.Any(static user => user.IsSuperuser))
+        {
+            WarnIfBootstrapValuesAreIgnored(bootstrapUser, bootstrapPassword);
             return;
         }
 
@@ -173,8 +187,12 @@ internal sealed class UserAdminService
         if (string.IsNullOrEmpty(bootstrapUser) || string.IsNullOrEmpty(bootstrapPassword))
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidConfig,
-                "Authentication is enabled with an empty user catalog but no bootstrap superuser is configured; " +
-                "refusing to start without an administrator (set the bootstrap superuser secret).");
+                users.Count == 0
+                    ? "Authentication is enabled with an empty user catalog but no bootstrap superuser is configured; " +
+                      "refusing to start without an administrator (set the bootstrap superuser secret)."
+                    : $"Authentication is enabled but no account is a superuser ({DescribeAccounts(users)}), and no bootstrap " +
+                      "superuser is configured; refusing to start without an administrator. Set CAMUSDB_BOOTSTRAP_USER, to a " +
+                      "name that no account has, and CAMUSDB_BOOTSTRAP_PASSWORD, and start again.");
 
         // A login refuses a longer name before it reads the catalog, so this account could never sign in.
         if (bootstrapUser.Length > CamusDBConstants.MaxAccountNameLength)
@@ -182,13 +200,54 @@ internal sealed class UserAdminService
                 CamusDBErrorCodes.InvalidConfig,
                 $"The bootstrap superuser name is longer than {CamusDBConstants.MaxAccountNameLength} characters");
 
-        bool created = await catalog.TryBootstrapSuperuserAsync(
+        BootstrapSuperuserOutcome outcome = await catalog.TryBootstrapSuperuserAsync(
             bootstrapUser,
             PasswordHasher.Hash(bootstrapPassword, currentOptions.PasswordHashIterations)
         ).ConfigureAwait(false);
 
-        if (created && context.Logger.IsEnabled(LogLevel.Information))
-            context.Logger.LogInformation("Bootstrap superuser '{User}' created", bootstrapUser);
+        switch (outcome)
+        {
+            case BootstrapSuperuserOutcome.Created:
+                if (context.Logger.IsEnabled(LogLevel.Information))
+                    context.Logger.LogInformation("Bootstrap superuser '{User}' created", bootstrapUser);
+                break;
+
+            case BootstrapSuperuserOutcome.NameTaken:
+                throw new CamusDBException(
+                    CamusDBErrorCodes.InvalidConfig,
+                    $"The bootstrap superuser name '{bootstrapUser}' belongs to an account that is not a superuser, and no " +
+                    "account is a superuser; refusing to start without an administrator. Set CAMUSDB_BOOTSTRAP_USER to a name " +
+                    "that no account has, or start with authentication off, drop the account, and start again.");
+
+            // Another node that started at the same time created it.
+            case BootstrapSuperuserOutcome.SuperuserExists:
+                WarnIfBootstrapValuesAreIgnored(bootstrapUser, bootstrapPassword);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Logs that the bootstrap values of this node have no effect. Without the line, an operator who changes
+    /// <c>CAMUSDB_BOOTSTRAP_PASSWORD</c> and restarts gets a failed login and no cause for it.
+    /// </summary>
+    private void WarnIfBootstrapValuesAreIgnored(string bootstrapUser, string bootstrapPassword)
+    {
+        if (string.IsNullOrEmpty(bootstrapUser) && string.IsNullOrEmpty(bootstrapPassword))
+            return;
+
+        context.Logger.LogWarning(
+            "CAMUSDB_BOOTSTRAP_USER and CAMUSDB_BOOTSTRAP_PASSWORD are ignored because the user catalog already has a superuser. " +
+            "ALTER USER changes the password of an account");
+    }
+
+    /// <summary>Names the accounts for a startup error, at most <see cref="MaxAccountsInMessage"/> of them.</summary>
+    private static string DescribeAccounts(IReadOnlyList<UserRecord> users)
+    {
+        string names = string.Join(", ", users.Take(MaxAccountsInMessage).Select(static user => $"'{user.Name}'"));
+
+        return users.Count > MaxAccountsInMessage
+            ? $"accounts: {names} and {users.Count - MaxAccountsInMessage} more"
+            : $"accounts: {names}";
     }
 
     /// <summary>
@@ -215,6 +274,9 @@ internal sealed class UserAdminService
     /// Creates a server-level user in the shared auth catalog. The cleartext password (if any) is hashed
     /// here and never persisted or logged; the ticket carries it no further. Server-level — returns no
     /// descriptor.
+    ///
+    /// <para>With authentication off the result carries a warning: the node checks no password, so the
+    /// account protects nothing yet.</para>
     /// </summary>
     internal async Task<ExecuteDDLSQLResult> CreateUser(CreateUserTicket ticket)
     {
@@ -225,7 +287,12 @@ internal sealed class UserAdminService
         await auth.CreateUserAsync(ticket.UserName, credential, ticket.IfNotExists).ConfigureAwait(false);
 
         Audit("create-user", ticket.UserName);
-        return new ExecuteDDLSQLResult(null!, true);
+
+        string? warning = options.AuthenticationEnabled
+            ? null
+            : $"Authentication is off, so user '{ticket.UserName}' has no effect until the server starts with CAMUSDB_AUTH_ENABLED=true";
+
+        return new ExecuteDDLSQLResult(null!, true, 0, warning);
     }
 
     /// <summary>

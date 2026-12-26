@@ -37,9 +37,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// <c>Success = true</c>, while drop/rename/comment/cluster-setting answer a defaulted result.
 /// </param>
 /// <param name="Warning">
-/// A note about a statement that succeeded but may not do what the caller intended, or null. Today
-/// only a <c>REVOKE</c> that removed less than it named sets it. Each entry point copies it into its
-/// result, so the warning reaches a remote client.
+/// A note about a statement that succeeded but may not do what the caller intended, or null. A
+/// <c>REVOKE</c> that removed less than it named sets it, and so does a <c>CREATE USER</c> while
+/// authentication is off. Each entry point copies it into its result, so the warning reaches a remote
+/// client.
 /// </param>
 internal readonly record struct ServerLevelOutcome(
     bool Handled,
@@ -242,8 +243,8 @@ internal sealed class ServerLevelStatementDispatcher
             // inside Grant).
             case NodeType.CreateUser:
             case NodeType.CreateUserIfNotExists:
-                await userAdmin.CreateUser(sqlExecutor.CreateCreateUserTicket(ticket, ast)).ConfigureAwait(false);
-                return ServerLevelOutcome.Succeeded();
+                ExecuteDDLSQLResult createdUser = await userAdmin.CreateUser(sqlExecutor.CreateCreateUserTicket(ticket, ast)).ConfigureAwait(false);
+                return ServerLevelOutcome.Succeeded(createdUser.Warning);
 
             case NodeType.AlterUser:
                 await userAdmin.AlterUser(sqlExecutor.CreateAlterUserTicket(ticket, ast)).ConfigureAwait(false);

@@ -46,7 +46,8 @@ public sealed class UserRecord
     /// <summary>
     /// True for the bootstrap superuser: bypasses every privilege check and is the only identity
     /// allowed to administer users/grants. Deliberately a distinct attribute, not an <c>ALL</c> grant,
-    /// so it cannot be conferred by <c>GRANT</c> — it is set only by the one-time bootstrap.
+    /// so it cannot be conferred by <c>GRANT</c> — it is set only by the bootstrap, which runs at a start
+    /// with authentication on and no superuser in the catalog.
     /// </summary>
     public bool IsSuperuser { get; set; }
 

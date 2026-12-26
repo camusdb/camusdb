@@ -2225,8 +2225,8 @@ public sealed record CamusDBOptions
     /// state of every existing deployment), no credentials are required and no privilege checks run —
     /// the auth catalog is inert metadata and behavior is exactly as before Phase 2. When <c>true</c>,
     /// requests must present a valid bearer token and every statement is privilege-checked; the server
-    /// refuses to start with auth enabled and an empty catalog unless a bootstrap secret is supplied
-    /// (fail-closed — never an open admin window).
+    /// refuses to start with auth enabled and no superuser in the catalog unless a bootstrap secret is
+    /// supplied (fail-closed — never an open admin window).
     /// </summary>
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Cluster)]
     public bool AuthenticationEnabled { get; init; } = false;
@@ -2234,9 +2234,9 @@ public sealed record CamusDBOptions
     /// <summary>
     /// One-time bootstrap superuser name, read from an external secret provider / environment at
     /// startup (never a plaintext password in <c>config.yml</c>). Empty when unset. Paired with
-    /// <see cref="BootstrapSuperuserPassword"/>: on first start with an empty catalog they create
-    /// exactly one superuser via a transactional create-if-absent; once any user exists the bootstrap
-    /// values are ignored with a warning.
+    /// <see cref="BootstrapSuperuserPassword"/>: on a start with no superuser in the catalog they create
+    /// exactly one via a transactional create-if-absent; once a superuser exists the bootstrap values are
+    /// ignored with a warning. Ordinary accounts do not count.
     /// </summary>
     [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
     public string BootstrapSuperuser { get; init; } = "";

@@ -24,8 +24,8 @@ before you start the server.
 | --- | --- |
 | `CAMUSDB_AUTH_ENABLED` | `true` turns authentication and enforcement on. Anything else = off (default). |
 | `CAMUSDB_AUTH_TOKEN_KEY` | Server-side key used to HMAC token secrets at rest. Required when auth is on; **must be identical on all cluster nodes**. At least 32 bytes — with a shorter key, the server does not start. Use a random value from your secret manager, e.g. `openssl rand -hex 32`. |
-| `CAMUSDB_BOOTSTRAP_USER` | Name of the first superuser to create when the catalog is empty. |
-| `CAMUSDB_BOOTSTRAP_PASSWORD` | That superuser's initial password. Read once at first start, used to hash, then dropped from process memory. |
+| `CAMUSDB_BOOTSTRAP_USER` | Name of the superuser to create when the catalog has no superuser. |
+| `CAMUSDB_BOOTSTRAP_PASSWORD` | That superuser's initial password. Used to compute the stored hash, then dropped from process memory. |
 
 When the server starts with auth enabled, it checks its secrets and seeds the catalog.
 
@@ -34,17 +34,20 @@ When the server starts with auth enabled, it checks its secrets and seeds the ca
   that failed. A short token key defeats the hashing of tokens at rest: anyone who obtains the catalog
   can then forge sessions offline. An unset node secret is a valid single-node configuration. In that
   case, the peer routes are not available on the node.
-- If the user catalog is **empty**, the server creates exactly one **superuser** from the bootstrap
-  values. This is a transactional create-if-absent. This means that concurrent cluster startups yield
-  one winner, and a password is not overwritten.
-- If the catalog is empty **and no bootstrap secret is set**, the server **does not start**. It will
-  not open an unauthenticated administration window.
-- Once any user exists, the bootstrap values are ignored. Your operators' accounts are not
-  overwritten. No warning is logged.
-- A user created while authentication is off counts as an existing user. If you create users before
-  the first start with authentication, the bootstrap is skipped and none of the users is a superuser.
-  To recover, restart with authentication off, drop those users, and start again with the bootstrap
-  values.
+- If the catalog has **no superuser**, the server creates exactly one from the bootstrap values. This is
+  a transactional create-if-absent. This means that concurrent cluster startups yield one winner, and a
+  password is not overwritten.
+- If the catalog has no superuser **and no bootstrap secret is set**, the server **does not start**. It
+  will not open an unauthenticated administration window. If ordinary users exist, the error names them.
+- If an ordinary user already has the name in `CAMUSDB_BOOTSTRAP_USER`, the server does not start, and
+  the error names the conflict. The user is not promoted. Set another name, or start with
+  authentication off, drop the user, and start again.
+- Once a superuser exists, the bootstrap values are ignored. Your operators' accounts are not
+  overwritten. The server logs one warning at each start that has the values set. To stop the warning,
+  remove the two variables from the environment.
+
+A user created while authentication is off is an ordinary user, so it does not replace the bootstrap.
+`CREATE USER` on such a server succeeds and returns a warning that the user has no effect yet.
 
 There is deliberately **no default account** and no "change on first login" default. Those are the
 most-exploited database misconfigurations. Security is opt-in and seeded from a secret you supply.
@@ -786,8 +789,8 @@ one-time bootstrap seed. It does not change your databases, tables, rows, indexe
 
 An existing install converts cleanly because the user catalog lives in a separate reserved
 `_system/auth/` key prefix, apart from all user databases. An installation that never had
-authentication on has an **empty** user catalog, which is the state §1 seeds from. At the next
-start, the server finds zero users and creates the bootstrap superuser. No existing data is migrated
+authentication on has no superuser in its user catalog, which is the state §1 seeds from. At the next
+start, the server creates the bootstrap superuser. No existing data is migrated
 or rewritten, because no existing data lives in that prefix.
 
 ### 8.1 Single host
@@ -817,10 +820,11 @@ access. After it, **only the superuser does**. The superuser bypasses all checks
 identities start with zero privileges. This means that an application that worked yesterday gets
 `403 Insufficient privilege` on its first statement.
 
-Steps 4 and 5 need the bootstrap superuser, so they come after the restart in step 2. Do them in a
-planned window, before you switch the clients. Do not create the users before the restart, while
-authentication is off: a user that exists at the first start with authentication makes the server
-skip the bootstrap, and the node then has no superuser (§1).
+Do steps 4 and 5 in a planned window, before you switch the clients. You can also create the users and
+their grants before the restart, while authentication is off. They have no effect until the restart, and
+the server still creates the bootstrap superuser (§1). Do not give one of them the name in
+`CAMUSDB_BOOTSTRAP_USER`. While authentication is off, any client that can reach the server can change
+these users and grants, so check them with `SHOW USERS` and `SHOW GRANTS FOR *` after the restart.
 
 Two properties of grants matter while you plan the migration.
 
@@ -876,7 +880,8 @@ You should expect the following changes. They are not signs of breakage.
 Unset `CAMUSDB_AUTH_ENABLED` and restart. Enforcement stops on all nodes.
 
 The users, password verifiers and grants remain in the catalog. The rollback does not delete them. A
-later re-enable therefore finds a **non-empty** catalog and skips the bootstrap entirely. The accounts
-you already created are kept. The bootstrap values are ignored from that point on. This means that a
-forgotten superuser password is *not* recoverable by running the bootstrap again. Fix it with
-`ALTER USER` from a session that has superuser, before you roll back.
+later re-enable therefore finds the superuser and ignores the bootstrap values. The accounts you already
+created are kept. This means that a new `CAMUSDB_BOOTSTRAP_PASSWORD` does *not* replace a forgotten
+superuser password. Change it with `ALTER USER`, from a session that has superuser or while
+authentication is off. You can also drop the superuser while authentication is off. The next start with
+authentication then creates the bootstrap superuser again.

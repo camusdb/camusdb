@@ -2116,10 +2116,11 @@ public sealed class CommandExecutor : IAsyncDisposable
     }
 
     /// <summary>
-    /// If <see cref="CamusDBOptions.AuthenticationEnabled"/> is on, ensures the catalog has at least one
-    /// user by seeding the configured bootstrap superuser when it is empty. Fails startup (fail-closed)
-    /// when auth is enabled, the catalog is empty, and no bootstrap secret was supplied — never opens an
-    /// unauthenticated administration window. A no-op when auth is disabled or a user already exists.
+    /// If <see cref="CamusDBOptions.AuthenticationEnabled"/> is on, ensures the catalog has a superuser by
+    /// creating the configured bootstrap superuser when no account is one. Fails startup (fail-closed) when
+    /// no account is a superuser and none can be created: no bootstrap values, or a bootstrap name that an
+    /// ordinary account holds. A no-op when auth is disabled. When a superuser exists, configured bootstrap
+    /// values are ignored with a warning.
     ///
     /// <para>The password is a parameter rather than a read of <c>options</c> on purpose: the injected
     /// <see cref="CamusDBOptions"/> is registered with <see cref="CamusDBOptions.BootstrapSuperuserPassword"/>

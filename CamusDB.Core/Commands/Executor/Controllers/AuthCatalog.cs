@@ -124,10 +124,22 @@ public sealed class AuthCatalog
     /// before scanning, exactly like <see cref="DatabaseRegistry.OpenAsync"/>, so the eager open during
     /// executor construction cannot race a not-yet-created partition.
     /// </summary>
-    public static async Task<AuthCatalog> OpenAsync(EmbeddedKahuna sharedNode, CamusDBOptions options, bool isClusterMode = false)
+    public static Task<AuthCatalog> OpenAsync(EmbeddedKahuna sharedNode, CamusDBOptions options, bool isClusterMode = false)
     {
         ArgumentNullException.ThrowIfNull(sharedNode);
+        return OpenCoreAsync(sharedNode, sharedNode.Kahuna, options, isClusterMode);
+    }
 
+    /// <summary>
+    /// <b>Test-only.</b> Opens the catalog with its own KV operations routed through
+    /// <paramref name="kvOverride"/>, so a test can commit a change of another node at an exact point of a
+    /// load or of a mutation. Production code uses <see cref="OpenAsync"/>.
+    /// </summary>
+    internal static Task<AuthCatalog> OpenForTestingAsync(EmbeddedKahuna sharedNode, IKahuna kvOverride, CamusDBOptions options, bool isClusterMode = false)
+        => OpenCoreAsync(sharedNode, kvOverride, options, isClusterMode);
+
+    private static async Task<AuthCatalog> OpenCoreAsync(EmbeddedKahuna sharedNode, IKahuna kahuna, CamusDBOptions options, bool isClusterMode)
+    {
         HLCTimestamp MintLocalT(HLCTimestamp? floor)
         {
             if (floor.HasValue && !floor.Value.IsNull()) 
@@ -136,8 +148,8 @@ public sealed class AuthCatalog
             return sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
         }
 
-        KvTransactionsManager txManager = new(sharedNode.Kahuna, options, MintLocalT);
-        AuthCatalog catalog = new(sharedNode.Kahuna, txManager, "_system/", isClusterMode);
+        KvTransactionsManager txManager = new(kahuna, options, MintLocalT);
+        AuthCatalog catalog = new(kahuna, txManager, "_system/", isClusterMode);
 
         await sharedNode.WaitUntilStartedAsync().ConfigureAwait(false);
         await catalog.LoadAsync().ConfigureAwait(false);
@@ -161,8 +173,12 @@ public sealed class AuthCatalog
         {
             try
             {
+                // The generation is read BEFORE the scan. A change that another node commits during the scan then
+                // leaves the cache marked older than it is, and the next coherent read loads it. A read after the
+                // scan would mark the cache current for a change that the scan did not see.
+                long generationBeforeScan = await ReadGenerationAsync().ConfigureAwait(false);
                 await LoadOnceAsync().ConfigureAwait(false);
-                Volatile.Write(ref loadedGeneration, await ReadGenerationAsync().ConfigureAwait(false));
+                Volatile.Write(ref loadedGeneration, generationBeforeScan);
                 return;
             }
             catch (Exception ex) when (StartupLoadRetry.ShouldRetry(ex, sw.ElapsedMilliseconds))
@@ -989,35 +1005,39 @@ public sealed class AuthCatalog
         }
     }
 
-    /// <summary>Number of users currently known (cache read; reconciles in cluster mode).</summary>
-    public async Task<int> UserCountAsync()
+    /// <summary>
+    /// Returns every user, ordered by normalized name. Cache read; in cluster mode reconciles first so
+    /// another node's just-created user is visible.
+    /// </summary>
+    public async Task<IReadOnlyList<UserRecord>> ListUsersAsync()
     {
         await EnsureCoherentAsync().ConfigureAwait(false);
-        return usersByName.Count;
+        return [.. usersByName.OrderBy(static pair => pair.Key, StringComparer.Ordinal).Select(static pair => pair.Value)];
     }
 
     /// <summary>
-    /// Creates the bootstrap superuser iff the catalog currently has <b>no</b> users, via a
-    /// transactional create-if-absent so concurrent node startups yield exactly one winner without
-    /// overwriting a password. Returns true if this call created it. When any user already exists it is
-    /// a no-op returning false — the operator's own accounts are never overwritten by the bootstrap
-    /// secret.
+    /// Creates the bootstrap superuser if the catalog has <b>no superuser</b>. Ordinary accounts do not
+    /// prevent it: a <c>CREATE USER</c> while authentication is off leaves accounts, and none of them can
+    /// administer the server.
+    ///
+    /// <para><b>At most one node creates a superuser.</b> The transaction locks the generation key and
+    /// writes only when the generation is the one that this node's cache reflects. Every change of the
+    /// catalog moves that key in its own transaction, so an equal generation means that no other node
+    /// created a superuser after the check. A moved generation reloads the cache and checks again. The
+    /// check covers nodes that start at the same time with different bootstrap names, which write
+    /// different user keys.</para>
+    ///
+    /// <para>An existing account is never changed. See <see cref="BootstrapSuperuserOutcome.NameTaken"/>.</para>
     /// </summary>
-    public async Task<bool> TryBootstrapSuperuserAsync(string name, Credential credential)
+    public async Task<BootstrapSuperuserOutcome> TryBootstrapSuperuserAsync(string name, Credential credential)
     {
         ArgumentNullException.ThrowIfNull(credential);
         string normalized = Normalize(name);
 
         await writeSem.WaitAsync().ConfigureAwait(false);
-        
+
         try
         {
-            if (isClusterMode)
-                await RevalidateFromKvLockedAsync(await ReadGenerationAsync().ConfigureAwait(false)).ConfigureAwait(false);
-
-            if (usersByName.Count > 0)
-                return false;
-
             UserRecord record = new()
             {
                 Id = ObjectIdGenerator.Generate().ToString(),
@@ -1026,26 +1046,56 @@ public sealed class AuthCatalog
                 IsSuperuser = true,
                 CreatedAt = DateTime.UtcNow,
             };
-            
+
             byte[] bytes = MetaJsonSerializer.Serialize(record, MetaJsonContext.Default.UserRecord);
 
-            bool created = false;
-            long newGen = 0;
-            
-            await RunInTransactionAsync(async tx =>
+            for (int attempt = 0; attempt < MaxRetries; attempt++)
             {
-                created = await WriteAuthKey(tx, UserKey(normalized), bytes, ifAbsent: true).ConfigureAwait(false);
-                if (created)
-                    newGen = await IncrementGenerationLockedAsync(tx).ConfigureAwait(false);
-            }).ConfigureAwait(false);
+                if (attempt > 0)
+                    await Task.Delay(attempt * 10).ConfigureAwait(false);
 
-            if (created)
-            {
+                await RevalidateFromKvLockedAsync(await ReadGenerationAsync().ConfigureAwait(false)).ConfigureAwait(false);
+
+                foreach ((_, UserRecord user) in usersByName)
+                {
+                    if (user.IsSuperuser)
+                        return BootstrapSuperuserOutcome.SuperuserExists;
+                }
+
+                if (usersByName.ContainsKey(normalized))
+                    return BootstrapSuperuserOutcome.NameTaken;
+
+                long newGen = 0;
+
+                await RunInTransactionAsync(async tx =>
+                {
+                    // The user key first and the generation key second: the lock order of every other change.
+                    await AcquireKeyLock(tx, UserKey(normalized)).ConfigureAwait(false);
+
+                    byte[]? current = await LockAndReadAsync(tx, GenerationKey).ConfigureAwait(false);
+                    long generation = current is { Length: 8 } ? BitConverter.ToInt64(current) : 0;
+
+                    if (generation != Volatile.Read(ref loadedGeneration))
+                        return;
+
+                    if (!await SetKeyLockedAsync(tx, UserKey(normalized), bytes, ifAbsent: true).ConfigureAwait(false))
+                        return;
+
+                    await SetKeyLockedAsync(tx, GenerationKey, BitConverter.GetBytes(generation + 1), ifAbsent: false).ConfigureAwait(false);
+                    newGen = generation + 1;
+                }).ConfigureAwait(false);
+
+                if (newGen == 0)
+                    continue;
+
                 usersByName[normalized] = record;
                 AdoptGeneration(newGen);
+                return BootstrapSuperuserOutcome.Created;
             }
-            
-            return created;
+
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The bootstrap superuser could not be created: the authentication catalog changed in each of {MaxRetries} attempts. Start the node again");
         }
         finally
         {

@@ -857,8 +857,8 @@ try
 
     await camus.Initialize();
 
-    // Seed the bootstrap superuser when auth is enabled and the catalog is empty; fail-closed (refuse to
-    // start) if enabled with an empty catalog and no bootstrap secret. No-op when auth is disabled.
+    // Create the bootstrap superuser when auth is enabled and no account is a superuser; fail-closed (refuse
+    // to start) if none can be created. No-op when auth is disabled.
     //
     // The credentials are passed explicitly from this scope's unscrubbed copy: the CamusDBOptions in DI is
     // registered with the password blanked, so the executor cannot read it back off its injected options.
