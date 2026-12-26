@@ -50,6 +50,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers;
 /// </summary>
 internal sealed class TableAnalyzer
 {
+    // Rows between two checks of whether the baseline of a manual scan can settle.
+    private const int SettleCheckRows = 1_000;
+
     private readonly StatisticsManager statistics;
 
     /// <summary>Configuration for this engine; injected, never ambient.</summary>
@@ -160,6 +163,9 @@ internal sealed class TableAnalyzer
 
                 Dictionary<string, ColumnValue> row = RowEncoder.Decode(table.Schema, rowId, data.Span);
                 rowCount++;
+
+                if (rowCount % SettleCheckRows == 0)
+                    await statistics.SettleAnalyzeBaselineAsync(database, table, baseline).ConfigureAwait(false);
 
                 foreach (string col in analyzedColumns)
                 {
@@ -283,7 +289,7 @@ internal sealed class TableAnalyzer
     /// idempotent and safe to resume. Every abort but the cancelled token is an
     /// <see cref="AutoAnalyzeStoppedException"/> that names its reason.</para>
     /// </summary>
-    /// <param name="analyzedAt">HLC timestamp recorded as the table's last-analyzed marker.</param>
+    /// <param name="analyzedAt">HLC timestamp of the sweep. It seeds the samples, so a run can be repeated.</param>
     /// <param name="stillOwner">Re-checked at each batch boundary and immediately before publishing;
     /// returning false (this node is no longer the elected owner) aborts the scan without persisting,
     /// so a former leader can never publish after losing its lease. Null disables the check (tests).</param>
@@ -362,6 +368,7 @@ internal sealed class TableAnalyzer
         // single HLC across every scan page (consistent), takes no range locks, and does not fold
         // reads into any transaction's validation set — so it cannot interfere with foreground work.
         KvTransaction tx = database.Transactions.BeginReadOnly();
+        Kommander.Time.HLCTimestamp snapshotAt = tx.ReadTimestamp;
 
         // Bails out (without persisting) if auto-analyze was switched off, the node lost leadership, or the
         // table was opted out of automatic collection mid-scan.
@@ -443,6 +450,8 @@ internal sealed class TableAnalyzer
 
                     // The options of now, not those of the start: a lower cap must reach a scan that runs.
                     pacer.Refresh(options);
+
+                    await statistics.SettleAnalyzeBaselineAsync(database, table, baseline).ConfigureAwait(false);
                 }
 
                 if (delayMs > 0)
@@ -512,11 +521,13 @@ internal sealed class TableAnalyzer
                 throw new AutoAnalyzeStoppedException(ServerDiagnostics.Tags.AutoAnalyzeOutcome.OptedOut, "Auto-analyze aborted before publish: table opted out");
 
             // One atomic generation that merges any DML committed during the scan and resets staleness.
+            // It carries the time of the scan's snapshot: the sweep can be minutes older, and the other
+            // nodes compare this time with that of their unwritten changes.
             await statistics.PublishAsync(
                 database, table,
                 rowCount,
                 minMax, indexCounts, histograms, columnNdv, keyNdv.Count > 0 ? keyNdv : null,
-                baseline, analyzedAt,
+                baseline, snapshotAt,
                 columnNullFraction: columnNullFraction
             ).ConfigureAwait(false);
 

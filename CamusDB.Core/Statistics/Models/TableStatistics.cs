@@ -91,9 +91,10 @@ public sealed class TableStatistics
 
     /// <summary>
     /// HLC timestamp of the snapshot the last successful <c>ANALYZE</c> read, or the default
-    /// (zero) timestamp when the table has never been analyzed. Advisory/observability only —
-    /// staleness decisions use <see cref="MutationsSinceAnalyze"/>, not wall time — so a missing
-    /// value is harmless.
+    /// (zero) timestamp when the table has never been analyzed. It orders the analyses of several nodes:
+    /// a node takes over the histograms, distinct counts and NULL shares of the later one. It also tells a
+    /// node which of its unwritten row changes that scan counted already. Staleness decisions use
+    /// <see cref="MutationsSinceAnalyze"/> and not this time.
     /// </summary>
     [JsonPropertyName("lastAnalyzedAt")]
     public HLCTimestamp LastAnalyzedAt { get; set; }

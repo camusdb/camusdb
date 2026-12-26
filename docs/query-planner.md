@@ -1176,6 +1176,11 @@ to 50 ms for that read, so the first plan after a restart uses them. When the re
 statement is planned with the defaults above and the read goes on in the background. A failed read is tried
 again at most once a second. A plan cached without the statistics is dropped when they arrive.
 
+In a cluster each node counts the rows it writes itself and adds them to the persisted statistics. It takes over
+what the other nodes added when it flushes its own changes. A statement that uses a copy older than
+`stats_refresh_interval_ms` (default 30 s) also starts a read of the persisted statistics in the background. See
+[statistics in a cluster](automatic-analyze.md#statistics-in-a-cluster).
+
 - **Incrementally maintained on DML** (cheap, always current-ish): `RowCount`, per-index entry counts,
   per-column min/max (`ColumnMinMax` of typed `ScalarBound`). Flushed on a debounced cadence
   (`stats_flush_interval_ms`) and on database close.
@@ -1862,7 +1867,9 @@ default estimate, so nothing moves. On an analyzed table an equality on a skewed
 because the statistics hold the share of each common value (`status = 'all'` against `status = 'rare'`).
 The entry of a join keeps its table order for every value: a replay estimates the steps of that order again
 for the current values, and does not search for a better order.
-Schema changes (DDL), index changes, and `ANALYZE` all invalidate cached decisions.
+Schema changes (DDL), index changes, and `ANALYZE` all invalidate cached decisions. In a cluster, an `ANALYZE`
+of another node does so when this node takes its result over. A row count that the other nodes at least doubled
+or halved does the same.
 
 **Recovery.** To force a cache flush without a schema change: restart the process, or set
 `plan_cache_enabled: false` and reload config. In the field, the cache is fully transparent:
@@ -1903,7 +1910,7 @@ These are the meaningful missing pieces and where new work fits.
 
 | Area | State | Notes |
 |------|-------|-------|
-| **Table statistics — row counts** | **Done** | `StatisticsManager` tracks/persists `RowCount` per table (Kahuna meta KV `{db}:stats:{tableId}`), with a configurable flush cadence (`stats_flush_interval_ms`) and a close-hook flush. |
+| **Table statistics — row counts** | **Done** | `StatisticsManager` tracks/persists `RowCount` per table (Kahuna meta KV `{db}:stats:{tableId}`), with a configurable flush cadence (`stats_flush_interval_ms`), a refresh of old copies (`stats_refresh_interval_ms`) and a close-hook flush. |
 | **Index counts & column min/max** | **Done** | `StatisticsManager` tracks/persists per-index entry counts and per-column min/max (`ColumnMinMax`/`ScalarBound`), respecting index element-state. |
 | **Histograms, NDV & `ANALYZE`** | **Done** | `ANALYZE [TABLE] <name>` (`TableAnalyzer`) one-pass-builds equi-depth `ColumnHistogram`s and distinct-value counts (`ColumnNdv`/`KeyNdv`, including every composite prefix), persisted. The scan reads the whole table; its memory is bounded by `stats_analyze_sample_rows`. |
 | **Cardinality estimator** | **Done** | `CardinalityEstimator`: histogram/NDV filter selectivity, IN-list, composite-key correlation, and FK-aware join cardinality (`|A||B|/max(NDV)`). |
@@ -1969,7 +1976,7 @@ broadcast probes for inner hash joins; see Part IV for their eligibility.
 | Scan / filter / sort / aggregate / project / distinct / having / limit | `QueryScanner.cs`, `QueryFilterer.cs`, `QuerySorter.cs`, `QueryAggregator.cs`, `QueryProjector.cs`, `QueryDistincter.cs`, `QueryHavingEvaluator.cs`, `QueryLimiter.cs` |
 | Row merge for joins | `Commands/Executor/Controllers/Queries/QueryRowMerger.cs` |
 | Expression evaluator | `Commands/Executor/Controllers/SqlExecutor.cs` |
-| Table statistics (row counts, index counts, min/max, histograms, NDV) | `Statistics/StatisticsManager.cs`, `Statistics/Models/TableStatistics.cs`, `ColumnMinMax.cs`, `ScalarBound.cs`, `ColumnHistogram.cs`, `ColumnHistogramBucket.cs`; flush cadence `CamusDBOptions.StatsFlushIntervalMs` / `stats_flush_interval_ms` |
+| Table statistics (row counts, index counts, min/max, histograms, NDV) | `Statistics/StatisticsManager.cs`, `Statistics/Models/TableStatistics.cs`, `ColumnMinMax.cs`, `ScalarBound.cs`, `ColumnHistogram.cs`, `ColumnHistogramBucket.cs`; flush cadence `CamusDBOptions.StatsFlushIntervalMs` / `stats_flush_interval_ms`; refresh `CamusDBOptions.StatsRefreshIntervalMs` / `stats_refresh_interval_ms` |
 | `ANALYZE` (stats builder) | `Commands/Executor/Controllers/TableAnalyzer.cs` |
 | KV table access | `Storage/Kv/KvTableStore.cs` |
 | Row encoding / decoding | `CommandsExecutor/Models/RowEncoder.cs` |

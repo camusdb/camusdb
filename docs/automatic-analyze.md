@@ -39,7 +39,8 @@ mutations_since_analyze >= fraction_stale_rows * row_count + min_stale_rows
 - `fraction_stale_rows` (default `0.20`) is the proportional trigger — a fifth of the table changing.
 - `min_stale_rows` (default `500`) is an absolute floor. It prevents small tables and light churn from
   causing constant re-analysis.
-- A table that has tracked data but has **never** been analyzed is stale immediately.
+- A table that has never been analyzed follows the same rule: it is stale after `min_stale_rows` mutations
+  plus the proportional part.
 - An empty table that has not been mutated is not stale.
 
 Deletes count as churn too. This means that a table that is fully rewritten (same row count, all rows
@@ -105,9 +106,17 @@ reads in the same way: it opens its own snapshot and does not read through the t
 
 When the scan finishes, the new statistics are published in a **single KV transaction**. A partial mix
 of old and new fields is not possible. Publication also preserves any DML that committed **during**
-the scan. Row and index counts are updated by the scan's *correction* (scanned − baseline) applied to
-the current live value. This means that concurrent inserts/deletes are not clobbered back to
-snapshot-time values.
+the scan. The row and index counts become what the scan counted, plus what committed while it ran:
+
+- **Changes on the node that ran the scan** are counted from the start of the scan.
+- **Changes on other nodes** are counted when they reach the stored statistics later than two flush
+  intervals (`stats_flush_interval_ms`) after the start. What arrives earlier can be older than the
+  snapshot, and the scan counted it already. A scan that ends before that point leaves the changes of the
+  other nodes out.
+
+The result is stored with the time of the scan's snapshot. Of two analyses of one table, the one with the
+later snapshot stays. A scan whose table was truncated or refreshed while it ran is not published.
+
 Min/max is replaced with the freshly scanned truth (so it corrects delete-drift); histograms and NDV
 are rebuilt wholesale.
 
@@ -146,9 +155,10 @@ A background loop, owned by the engine and modeled on the orphan-reclaimer, swee
    the sweep. N nodes therefore don't each analyze the same table, and a failover hands the work to
    the new leader.
 2. **Discovers candidates from authoritative metadata.** The owner enumerates all databases in the
-   registry and each table's per-object meta key, and reads each table's persisted staleness. It
-   does not use its local open-object list. This means that a table created and mutated on one node
-   is found and analyzed by the owner, even if the owner has not opened it.
+   registry and each table's per-object meta key, and reads each table's persisted staleness. It adds
+   the changes that it ran itself and has not flushed yet. It does not use its local open-object list.
+   This means that a table created and mutated on one node is found and analyzed by the owner, even if
+   the owner has not opened it.
 3. **Slows down under load.** Above `auto_analyze_load_pause_threshold` foreground requests in progress,
    each scan reads slower (see [Throttled scan](#2-throttled-scan)). Load does not skip a sweep and does
    not cancel a scan: a node that is always busy would then never refresh its statistics. Because the
@@ -170,6 +180,36 @@ The scan itself remains lock-free; only the brief publish is fenced.
 
 A per-node in-flight claim additionally prevents the timer loop and any forced run from overlapping on
 the same table on one node.
+
+## Statistics in a cluster
+
+The statistics of a table are stored one time for the cluster, and each node plans with a copy in memory.
+Each node counts the rows that it inserts, updates and deletes itself. A copy meets the stored statistics
+in two ways:
+
+- **At a flush.** About every `stats_flush_interval_ms` (default 5 s), a node that changed a table adds its
+  changes to the stored counts, under a lock. It reads the stored counts for this, so its copy then has
+  the changes of the other nodes too.
+- **At a refresh.** A statement that uses a copy older than `stats_refresh_interval_ms` (default 30 s) starts
+  one read of the stored statistics in the background. The statement is planned with the copy as it is,
+  and does not wait. A table that nobody queries is not read. For one such interval after the node saw
+  the stored statistics change, the limit is one flush interval, and at least one second. During and shortly after a
+  load, a node therefore learns the changes and the `ANALYZE` of the others within about 5 s.
+
+A load that goes through several nodes therefore ends with the full row count on each of them. Without a
+refresh, the node that flushes first would keep its own share of the rows.
+
+Histograms, distinct counts and NULL shares come from one `ANALYZE`. A node takes them over together when
+the stored ones have a later snapshot than its own. The minimum and maximum of a column are the widest
+bounds that any node saw since the last `ANALYZE`.
+
+A node drops the cached plans of a table in three cases:
+
+- The statistics of the table load for the first time on the node.
+- A new `ANALYZE` arrives, from the node itself or from another one.
+- The changes of other nodes grew or shrank the table to twice or half the rows since the last time.
+
+Smaller changes and the changes of the node itself keep the cached plans.
 
 ## Monitoring
 
@@ -241,15 +281,16 @@ the statistics between manual analyses.
 
 ## Known limitations
 
-- **Cluster mutation counting is approximate.** Each node flushes its local view of a table's mutation
-  count to the shared statistics blob (last-writer-wins). This means that the cluster-wide count can
-  undercount. This only *delays* a refresh; it does not corrupt data. A durable per-table counter is a possible
-  future improvement.
-- **Fresh statistics reach other nodes only on a reload.** On the node that published them, each
-  publish, manual or background, bumps the table's analyze generation. The plan cache stores that
-  generation with each cached decision. The next lookup of an affected query shape therefore misses,
-  and the statement is planned again against the new statistics. A statement that is already running
-  continues to use its plan. Another node loads a table's statistics once and caches them in memory
-  until the entry is evicted or the node restarts. Eviction happens on a drop or a materialized-view
-  refresh, and when the node stops hosting the database. Until then it plans with the older statistics, and its cached plans agree with the plans
-  it would build fresh.
+- **Row and mutation counts are approximate.** Each node adds its own changes to the stored counts, and no
+  flush replaces the changes of another node. Three cases still move the counts away from the exact values.
+  A node that stops without a clean shutdown loses the changes it had not flushed. A flush whose commit
+  answer is lost can add its changes a second time. An `ANALYZE` that runs while other nodes write splits
+  their unflushed changes at the time of its snapshot by an estimate. The next `ANALYZE` corrects the
+  counts.
+- **Another node uses new statistics after a delay.** On the node that ran the `ANALYZE`, the next statement
+  is planned with the new statistics. Another node takes them over at its next flush of the table, or at the
+  next refresh, at most one `stats_refresh_interval_ms` later while statements use the table (see
+  [Statistics in a cluster](#statistics-in-a-cluster)). Until then it plans with the older ones, and its cached
+  plans agree with the plans it would build fresh. A statement that is already running continues to use its plan.
+  With `stats_refresh_interval_ms: 0`, a node that does not write the table keeps its copy until it restarts,
+  or until it opens the database again.

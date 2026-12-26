@@ -16,6 +16,10 @@ never relies on them for correctness — and are persisted to Kahuna under `{dbI
   accumulate the `MutationsSinceAnalyze` counter that drives staleness.
 - **`ANALYZE TABLE`** (`TableAnalyzer`) rebuilds histograms and NDV from a scan of the whole table. It
   is exact up to `stats_analyze_sample_rows` values per column, and bounded by a sample and a sketch past that.
+- **The other nodes of a cluster.** Each node counts its own changes apart from the values it last saw in
+  the stored blob (`TableCounters.cs`: `TableCounters`, `SyncedCounters`). A flush adds the changes to the
+  blob under a lock and takes the merged totals over. A planner call on a copy older than
+  `stats_refresh_interval_ms` starts one background read of the blob, which takes them over too.
 - **Automatic background ANALYZE** refreshes stale tables on their own via `TableAnalyzer.AnalyzeBackgroundAsync`
   and `AutoAnalyzeScheduler`, using bounded sketches so peak memory doesn't scale with table size:
   - `HyperLogLog.cs` — dependency-free approximate distinct-count sketch (NDV).
@@ -34,4 +38,12 @@ access-path, join-algorithm, and join-order decisions. See [`docs/query-planner.
 - Publication (`PublishAsync`) writes one complete generation in a single KV transaction and merges any
   DML committed during the scan, so persisted stats never end up a partial mix of old and new.
 - Min/max is replaced by a fresh `ANALYZE` (to correct delete-drift); histograms/NDV are rebuilt
-  wholesale; row/index counts are corrected by delta so concurrent writes survive.
+  wholesale; row/index counts become what the scan counted plus what committed while it ran.
+- Only row tracking moves a node's own counters, and only the holder of the entry's flush lock replaces
+  the synced part. A change that commits during a flush or a refresh is then neither lost nor counted twice.
+- Counters are floored at zero where they are read or stored, and nowhere else. A node that deletes rows
+  another node inserted has a change below zero, and a floor in between loses it.
+- An entry of a dropped table, or one whose `ContentsGeneration` is not that of the blob, takes nothing
+  over.
+- A flush alone does not change the statistics generation that cached plans depend on. A newer `ANALYZE`
+  does, and so does a row count that the other nodes moved by a factor of two.

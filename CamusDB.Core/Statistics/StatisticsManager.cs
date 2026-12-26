@@ -9,6 +9,7 @@
 using System.Collections.Concurrent;
 using System.Linq;
 using CamusDB.Core.Catalogs;
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Statistics.Models;
@@ -32,12 +33,20 @@ namespace CamusDB.Core.Statistics;
 /// All values are best-effort estimates — the planner uses them as hints and never relies
 /// on them for correctness.
 ///
+/// <para><b>Several nodes, one blob.</b> Each node counts the changes it runs itself
+/// (<see cref="Entry.OwnRows"/> and its siblings) and adds them to the stored blob in a flush. A flush
+/// reads the blob under a lock, so it also learns what the other nodes added, and the node takes those
+/// values over (<see cref="TakeOver"/>). A node that does not flush learns them from a read in the
+/// background, which a planner call starts when the node's copy is old (<see cref="RefreshIfDue"/>).
+/// A table that nobody queries is not read.</para>
+///
 /// Thread-safety:
-///   <see cref="Entry.RowCount"/> and <see cref="Entry.IndexEntries"/> values are updated
-///   with <see cref="Interlocked"/> operations.
+///   The node's own counters are updated with <see cref="Interlocked"/> operations and never set by a
+///   flush or a refresh. The stored part is an immutable <see cref="SyncedCounters"/> that the holder of
+///   <see cref="Entry.FlushLock"/> replaces as a whole.
 ///   <see cref="Entry.ColumnStats"/> is protected by <see cref="Entry.ColumnStatsLock"/>
 ///   (read-modify-write on struct fields requires a lock).
-///   Flushes are fire-and-forget; at most one runs per table at a time.
+///   Flushes and refreshes are fire-and-forget; at most one runs per table at a time.
 ///
 /// Key layout in Kahuna: <c>{dbId}:stats:{tableId}</c> where <c>dbId</c> is
 /// <see cref="CamusDB.Core.CommandsExecutor.Models.DatabaseDescriptor.Id"/> — the opaque
@@ -45,15 +54,30 @@ namespace CamusDB.Core.Statistics;
 /// </summary>
 public sealed class StatisticsManager
 {
-    // Holds the mutable in-memory snapshot for one table.
-    private sealed class Entry
+    /// <summary>
+    /// The statistics of one table as this node knows them. The row, mutation and index counts are the
+    /// sum of two parts with different writers: the changes this node ran (<see cref="OwnRows"/>,
+    /// <see cref="OwnMutations"/>, <see cref="OwnIndexEntries"/>), which only row tracking moves, and
+    /// <see cref="Synced"/>, which only the holder of <see cref="FlushLock"/> replaces.
+    /// </summary>
+    internal sealed class Entry
     {
-        // Semantics depend on Loaded:
-        //   Loaded=false: accumulated DML delta since entry creation (pending base merge).
-        //   Loaded=true:  absolute count (base + all deltas applied so far).
-        public long RowCount;
+        // The changes this node ran since the entry was created. Updated with Interlocked. They start
+        // before the stored blob is loaded, and a load, a flush or a refresh never sets them.
+        public long OwnRows;
+        public long OwnMutations;
+        public readonly ConcurrentDictionary<string, long> OwnIndexEntries = new(StringComparer.Ordinal);
 
-        // true once the Kahuna base has been merged into RowCount.
+        // The stored values this node last saw, and how much of its own changes they include.
+        public volatile SyncedCounters Synced = SyncedCounters.None;
+
+        // The value of this node's clock at the first and at the last change that no flush has written
+        // yet; the first is 0 when there is none. A flush compares them with the time of an ANALYZE that
+        // another node published (see ShareCommittedAfter).
+        public long FirstChangeAt;
+        public long LastChangeAt;
+
+        // true once the stored blob was read (or found absent), so the counts are totals.
         public bool Loaded;
 
         // Serializes the Kahuna base load for this table. A concurrent caller waits for the
@@ -62,11 +86,14 @@ public sealed class StatisticsManager
         // FlushInternalAsync silently drops writes for a not-yet-loaded entry.
         public readonly SemaphoreSlim LoadLock = new(1, 1);
 
-        // Environment.TickCount64 of the last completed flush. 0 = never flushed.
+        // Environment.TickCount64 of the end of the last scheduled flush. 0 = none yet.
         public long LastFlushTicks;
 
         // 1 while a flush cycle owns this table; 0 otherwise.
         public int FlushPending;
+
+        // Scheduled flushes that failed in a row. Written by the flush cycle that owns the table.
+        public int FailedFlushes;
 
         // The last background load started for this entry, with its start time (see StartLoadIfDue).
         // Rate-limits load retries: without it, a persistently failing Kahuna load (all attempts
@@ -77,9 +104,24 @@ public sealed class StatisticsManager
         // Elects the one caller that starts the next background load.
         public readonly object LoadStartLock = new();
 
-        // Per-index entry counts. Same Loaded/delta semantics as RowCount.
-        // Key = index name; value = entry count (or pending delta if !Loaded).
-        public readonly ConcurrentDictionary<string, long> IndexEntries = new(StringComparer.Ordinal);
+        // Environment.TickCount64 of the last time this node read or wrote the stored blob.
+        public long LastSyncTicks;
+
+        // Environment.TickCount64 of the last time the stored blob is known to have changed: a flush of
+        // this node, or a refresh that found something new. 0 = none yet. For one refresh interval after
+        // it, a refresh is due after one flush interval (see IsRefreshDue).
+        public long LastStoredChangeTicks;
+
+        // Revision of the stored blob at the last refresh, or -1 when the blob may have a newer one
+        // than this node read. A refresh that finds the same revision decodes nothing.
+        public long SyncedRevision = -1;
+
+        // 1 while a background refresh of this entry runs; 0 otherwise.
+        public int RefreshRunning;
+
+        // Rows that takeovers added to (or removed from) this node's view since the last change of
+        // AnalyzeGeneration. Guarded by ColumnStatsLock.
+        public long RowsTakenOverSinceGeneration;
 
         // Per-column min/max. Only indexed columns are tracked.
         // Key = column key (StatisticsColumnKeys: the column id, so a rename keeps it); value = running min/max.
@@ -98,15 +140,11 @@ public sealed class StatisticsManager
         // Per-column NULL share. Set wholesale by ANALYZE. Protected by ColumnStatsLock.
         public Dictionary<string, double>? ColumnNullFraction;
 
-        // Row mutations (insert/update/delete) accumulated since the last completed ANALYZE.
-        // Updated with Interlocked; drives auto-analyze staleness. Same Loaded/delta merge
-        // semantics as RowCount: pre-load increments are added to the persisted base on load.
-        public long MutationsSinceAnalyze;
-
-        // HLC timestamp the last successful ANALYZE read (advisory). Guarded by ColumnStatsLock.
+        // HLC timestamp the last successful ANALYZE read. Of two analyses the later one wins.
+        // Guarded by ColumnStatsLock.
         public Kommander.Time.HLCTimestamp LastAnalyzedAt;
 
-        // Generation of the last histogram/NDV publish on this node (see GetAnalyzeGeneration).
+        // Generation of the statistics that cached plans depend on (see GetAnalyzeGeneration).
         public long AnalyzeGeneration;
 
         // Set when the table is dropped: fences a background flush already holding this entry
@@ -119,22 +157,49 @@ public sealed class StatisticsManager
         // rather than believed.
         public long ContentsGeneration;
 
-        // Serializes flushes for this entry so the delta baselines below have a single writer.
+        // Held by a flush, a refresh and an ANALYZE publish, so Synced has one writer at a time.
         public readonly SemaphoreSlim FlushLock = new(1, 1);
 
-        // Counter values already reflected in the persisted blob as of the last successful load
-        // or flush BY THIS NODE. The difference between the live counters and these baselines is
-        // this node's unflushed local delta — the only part a flush may add to the persisted
-        // value. Writing the absolute local view instead would last-writer-wins clobber deltas
-        // flushed by other nodes tracking DML on the same table. Guarded by FlushLock.
-        public long FlushedRowCount;
-        public long FlushedMutations;
-        public Dictionary<string, long> FlushedIndexEntries = new(StringComparer.Ordinal);
-
-        // 1 after an ANALYZE publish: the next flush writes this node's absolute view instead of
-        // delta-merging, because the scan already reconciled the true counts (and the correction
-        // arithmetic in PublishAsync preserved concurrent DML). Consumed with Interlocked.
+        // 1 after an ANALYZE publish: the next flush writes this node's view as it is instead of adding
+        // a change to the stored counters, because the scan counted the rows. Consumed with Interlocked.
         public int ForceAbsoluteFlush;
+
+        // Test-only: the counts were set by a test (see SeedRowCountForTesting). A refresh or a flush
+        // must not replace them with the stored ones.
+        public volatile bool Seeded;
+
+        /// <summary>The estimated row count: the stored rows plus this node's changes that are not in them. Can be negative.</summary>
+        public long LiveRows
+        {
+            get
+            {
+                SyncedCounters synced = Synced;
+                return synced.Stored.Rows + Interlocked.Read(ref OwnRows) - synced.OwnIncluded.Rows;
+            }
+        }
+
+        /// <summary>The mutations since the last ANALYZE, by the rule of <see cref="LiveRows"/>.</summary>
+        public long LiveMutations
+        {
+            get
+            {
+                SyncedCounters synced = Synced;
+                return synced.Stored.Mutations + Interlocked.Read(ref OwnMutations) - synced.OwnIncluded.Mutations;
+            }
+        }
+
+        /// <summary>A copy of the changes this node ran.</summary>
+        public TableCounters ReadOwn() => new(
+            Interlocked.Read(ref OwnRows),
+            Interlocked.Read(ref OwnMutations),
+            new Dictionary<string, long>(OwnIndexEntries, StringComparer.Ordinal));
+
+        /// <summary>All counters of this node's view, by the rule of <see cref="LiveRows"/>.</summary>
+        public TableCounters ReadLive()
+        {
+            SyncedCounters synced = Synced;
+            return synced.Stored.Plus(ReadOwn().Minus(synced.OwnIncluded));
+        }
     }
 
     /// <summary>
@@ -159,18 +224,25 @@ public sealed class StatisticsManager
 
     /// <summary>
     /// Returns this node's generation of the last statistics change for <paramref name="table"/>:
-    /// a histogram/NDV publish, or the completion of the background load of the persisted blob
-    /// (0 when neither happened on this node). The plan cache includes this value in its
-    /// dependency fingerprint so that an ANALYZE — and the arrival of a table's first real row
-    /// estimate — invalidates cached access-path and join-shape decisions; without it, the first
-    /// plan per query shape would be frozen forever regardless of stats refreshes. Per-node by
-    /// design: caches and stats entries are both node-local.
+    /// a histogram/NDV publish on this node or taken over from another one, the completion of the
+    /// background load of the persisted blob, or a row count that the changes of other nodes moved by
+    /// <see cref="TakenOverRowsReplanFactor"/> (0 when none happened on this node). The plan cache
+    /// includes this value in its dependency fingerprint so that an ANALYZE — and the arrival of a
+    /// table's first real row estimate — invalidates cached access-path and join-shape decisions;
+    /// without it, the first plan per query shape would be frozen forever regardless of stats
+    /// refreshes. Per-node by design: caches and stats entries are both node-local.
+    ///
+    /// <para>A statement whose plan is cached may read nothing but this value, so it also starts a
+    /// refresh of an old entry (<see cref="RefreshIfDue"/>).</para>
     /// </summary>
     public long GetAnalyzeGeneration(DatabaseDescriptor database, TableDescriptor table)
     {
-        return _cache.TryGetValue(CacheKey(database.Id, table.Id), out Entry? entry)
-            ? Volatile.Read(ref entry.AnalyzeGeneration)
-            : 0;
+        if (!_cache.TryGetValue(CacheKey(database.Id, table.Id), out Entry? entry))
+            return 0;
+
+        RefreshIfDue(entry, database, table);
+
+        return Volatile.Read(ref entry.AnalyzeGeneration);
     }
 
     /// <summary>
@@ -198,14 +270,32 @@ public sealed class StatisticsManager
     // retry storms; a successful load makes the check moot (Loaded=true).
     private const int LoadRetryBackoffMs = 1_000;
 
+    /// <summary>
+    /// The factor by which the changes of other nodes must move this node's row count before cached plans
+    /// are dropped. Two nodes that load equal shares of a table each see their half first, so the factor
+    /// includes a growth to exactly twice the rows. Smaller changes keep the cached plans: a table that
+    /// grows step by step drops them once per doubling and not at every flush.
+    /// </summary>
+    private const double TakenOverRowsReplanFactor = 2.0;
+
+    // The shortest time between two refreshes of a table whose stored blob changed a short time ago.
+    private const int MinRefreshIntervalMs = 1_000;
+
+    // Scheduled flushes that may fail in a row before the next one waits for a new row change.
+    private const int MaxFailedFlushes = 5;
+
+    // Attempts to lock the stats key. All nodes flush a table at about the same times during a load.
+    private const int StatsKeyLockAttempts = 10;
+
     /// <summary>A background load of one table's persisted statistics and the time it started.</summary>
-    private sealed record LoadAttempt(Task Load, long StartedTicks);
+    internal sealed record LoadAttempt(Task Load, long StartedTicks);
 
     /// <summary>
     /// Returns the estimated row count, or null while this node has not loaded the table's persisted
     /// statistics. A null answer starts a background load (<see cref="StartLoadIfDue"/>). The first
     /// open of a table waits for that load (<see cref="WaitForLoadAsync"/>), so the planner gets null
-    /// only when the load ran past the wait or failed.
+    /// only when the load ran past the wait or failed. An answer from an old copy starts a background
+    /// refresh (<see cref="RefreshIfDue"/>) and does not wait for it.
     /// </summary>
     public long? GetRowCountEstimate(DatabaseDescriptor database, TableDescriptor table)
     {
@@ -213,7 +303,10 @@ public sealed class StatisticsManager
         Entry entry = _cache.GetOrAdd(key, _ => new Entry());
 
         if (entry.Loaded)
-            return entry.RowCount >= 0 ? entry.RowCount : null;
+        {
+            RefreshIfDue(entry, database, table);
+            return Math.Max(0, entry.LiveRows);
+        }
 
         _ = StartLoadIfDue(entry, database, table);
 
@@ -302,6 +395,219 @@ public sealed class StatisticsManager
     }
 
     /// <summary>
+    /// Starts a background read of the stored blob when this node's copy of a loaded table is old, and
+    /// returns at once: the caller goes on with the values the node has. Every planner read of a table
+    /// comes through here, so the check costs two field reads and a clock tick, and one caller at a time
+    /// starts a read. A table that nobody queries is never read.
+    ///
+    /// <para>This is how a node learns what other nodes wrote to a table that it does not write itself:
+    /// their row counts and their <c>ANALYZE</c>. The nodes send each other no message for it: a late
+    /// value costs plan quality and nothing else.</para>
+    /// </summary>
+    private void RefreshIfDue(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        if (!IsRefreshDue(entry, database.Options, Environment.TickCount64))
+            return;
+
+        if (Interlocked.CompareExchange(ref entry.RefreshRunning, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(() => RefreshInBackgroundAsync(entry, database, table));
+    }
+
+    /// <summary>
+    /// Whether the entry is loaded and its last read or write of the stored blob is older than
+    /// <see cref="CamusDBOptions.StatsRefreshIntervalMs"/>. When the blob changed less than one such
+    /// interval ago (<see cref="Entry.LastStoredChangeTicks"/>), the limit is one flush interval: during a
+    /// load, the node that flushes first stores its own share only, the rest arrives with the flushes of the
+    /// others, and an <c>ANALYZE</c> often follows on one of them.
+    /// </summary>
+    private static bool IsRefreshDue(Entry entry, CamusDBOptions options, long now)
+    {
+        int interval = options.StatsRefreshIntervalMs;
+        if (interval <= 0 || !entry.Loaded || entry.Seeded)
+            return false;
+
+        long age = now - Interlocked.Read(ref entry.LastSyncTicks);
+        if (age >= interval)
+            return true;
+
+        return now - Interlocked.Read(ref entry.LastStoredChangeTicks) < interval
+            && options.StatsFlushIntervalMs >= 0
+            && age >= Math.Max(MinRefreshIntervalMs, options.StatsFlushIntervalMs);
+    }
+
+    private async Task RefreshInBackgroundAsync(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        try
+        {
+            await RefreshAsync(entry, database, table).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Stats refresh failed for table {Table}", table.Name);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref entry.RefreshRunning, 0);
+        }
+    }
+
+    /// <summary>
+    /// Reads the stored blob and takes its values over, when a refresh is still due once the entry's
+    /// <see cref="Entry.FlushLock"/> is held: a flush that ran in the meantime did the same work.
+    /// A failed read counts as a read, so the next attempt waits its interval.
+    /// </summary>
+    private async Task RefreshAsync(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        await entry.FlushLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (entry.Dropped || !IsRefreshDue(entry, database.Options, Environment.TickCount64))
+                return;
+
+            // A publish whose write failed left its result in memory only, and taking the stored values
+            // over would undo it. Write it now instead.
+            if (Volatile.Read(ref entry.ForceAbsoluteFlush) == 1)
+            {
+                Interlocked.Exchange(ref entry.LastSyncTicks, Environment.TickCount64);
+                await FlushLockedAsync(database, table, entry).ConfigureAwait(false);
+                return;
+            }
+
+            await SyncWithStoredLockedAsync(entry, database, table).ConfigureAwait(false);
+        }
+        finally
+        {
+            entry.FlushLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Reads the stored blob and takes its values over. The caller holds <see cref="Entry.FlushLock"/>.
+    /// Changes nothing when there is no blob, when the blob or the entry describes contents the relation
+    /// has left behind, when the table was dropped, and while the result of a scan waits to be written: the
+    /// stored values would undo it. Throws when the store does not answer.
+    /// </summary>
+    private async Task SyncWithStoredLockedAsync(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        if (entry.Seeded || Volatile.Read(ref entry.ForceAbsoluteFlush) == 1)
+            return;
+
+        Interlocked.Exchange(ref entry.LastSyncTicks, Environment.TickCount64);
+
+        ReadOnlyKeyValueEntry? stored = await ReadStoredAsync(database, table.Id).ConfigureAwait(false);
+
+        if (stored?.Value is null || stored.Revision == entry.SyncedRevision)
+            return;
+
+        TableStatistics? persisted = MetaJsonSerializer.DeserializeCompat(stored.Value, MetaJsonContext.Default.TableStatistics);
+        long liveGeneration = LiveContentsGeneration(database, table.Id);
+
+        if (persisted is null
+            || entry.Dropped
+            || entry.ContentsGeneration != liveGeneration
+            || persisted.ContentsGeneration != liveGeneration)
+            return;
+
+        persisted = StatisticsColumnKeys.Normalize(persisted, table.Schema.Columns);
+
+        SyncedCounters before = entry.Synced;
+        TableCounters ownIncluded = before.OwnIncluded;
+
+        if (IsNewerAnalysis(persisted, entry))
+        {
+            // The scan of the other node counted some of this node's unwritten changes already.
+            TableCounters own = entry.ReadOwn();
+            double share = ShareCommittedAfter(
+                Interlocked.Read(ref entry.FirstChangeAt), Interlocked.Read(ref entry.LastChangeAt), persisted.LastAnalyzedAt);
+
+            if (share < 1)
+                ownIncluded = own.Minus(own.Minus(before.OwnIncluded).Scaled(share));
+        }
+
+        if (TakeOver(entry, new SyncedCounters(TableCounters.Of(persisted), ownIncluded), persisted))
+            Interlocked.Exchange(ref entry.LastStoredChangeTicks, Environment.TickCount64);
+
+        entry.SyncedRevision = stored.Revision;
+    }
+
+    /// <summary>
+    /// Makes <paramref name="next"/> the base of this node's counters and takes the rest of the blob it
+    /// came from: the wider bounds of each column, and the histograms, distinct counts and NULL shares
+    /// when their <c>ANALYZE</c> is newer than the one this node has. Returns whether the blob held
+    /// anything new. The caller holds <see cref="Entry.FlushLock"/>.
+    ///
+    /// <para>Cached plans are dropped (<see cref="BumpGeneration"/>) for a newer analysis, and for a row
+    /// count that the other nodes moved by <see cref="TakenOverRowsReplanFactor"/>. This node's own
+    /// changes never count for that, so a node that is alone keeps its plans.</para>
+    /// </summary>
+    private static bool TakeOver(Entry entry, SyncedCounters next, TableStatistics persisted)
+    {
+        lock (entry.ColumnStatsLock)
+        {
+            TableCounters fromOthers = next.OthersPart().Minus(entry.Synced.OthersPart());
+            entry.Synced = next;
+            entry.RowsTakenOverSinceGeneration += fromOthers.Rows;
+
+            MergeColumnStats(entry, persisted.ColumnStats);
+
+            bool newerAnalysis = IsNewerAnalysis(persisted, entry);
+            if (newerAnalysis)
+            {
+                entry.Histograms = persisted.Histograms;
+                entry.ColumnNdv = persisted.ColumnNdv;
+                entry.KeyNdv = persisted.KeyNdv;
+                entry.ColumnNullFraction = persisted.ColumnNullFraction;
+                entry.LastAnalyzedAt = persisted.LastAnalyzedAt;
+            }
+
+            long rows = Math.Max(1, entry.LiveRows);
+            long rowsWithoutOthers = Math.Max(1, entry.LiveRows - entry.RowsTakenOverSinceGeneration);
+
+            if (newerAnalysis
+                || rows >= rowsWithoutOthers * TakenOverRowsReplanFactor
+                || rowsWithoutOthers >= rows * TakenOverRowsReplanFactor)
+                BumpGeneration(entry);
+
+            return newerAnalysis || fromOthers.Rows != 0 || fromOthers.Mutations != 0 || fromOthers.IndexEntries.Count > 0;
+        }
+    }
+
+    private static bool IsNewerAnalysis(TableStatistics persisted, Entry entry) =>
+        persisted.LastAnalyzedAt.CompareTo(ReadLastAnalyzedAt(entry)) > 0;
+
+    /// <summary>
+    /// The share of this node's unwritten changes that an <c>ANALYZE</c> with a snapshot at
+    /// <paramref name="scannedAt"/> did not count: 1 when all came after it, 0 when all came before it. The
+    /// first and the last change are known and those between them are not, so a snapshot between the two
+    /// takes the share of the time after it.
+    ///
+    /// <para>The stored count of a new analysis is the number of rows its scan saw. A node that loaded rows
+    /// before the scan and flushes after it would add them a second time.</para>
+    ///
+    /// <para>The change times are readings of this node's hybrid clock, which the messages between the
+    /// nodes keep close to the clock that gave the snapshot its timestamp.</para>
+    /// </summary>
+    internal static double ShareCommittedAfter(long firstChangeAt, long lastChangeAt, Kommander.Time.HLCTimestamp scannedAt)
+    {
+        if (firstChangeAt > scannedAt.L)
+            return 1;
+
+        if (firstChangeAt == 0 || lastChangeAt <= scannedAt.L)
+            return 0;
+
+        return (double)(lastChangeAt - scannedAt.L) / (lastChangeAt - firstChangeAt);
+    }
+
+    // Gives the entry a new AnalyzeGeneration, which drops the cached plans that depend on the old one.
+    private static void BumpGeneration(Entry entry)
+    {
+        entry.RowsTakenOverSinceGeneration = 0;
+        Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+    }
+
+    /// <summary>
     /// Returns the estimated entry count for <paramref name="indexName"/> in <paramref name="table"/>,
     /// or null if no statistics have been collected yet.
     /// </summary>
@@ -311,7 +617,15 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return null;
 
-        return entry.IndexEntries.TryGetValue(indexName, out long count) && count >= 0 ? count : null;
+        SyncedCounters synced = entry.Synced;
+        long unwritten = entry.OwnIndexEntries.GetValueOrDefault(indexName) - synced.OwnIncluded.EntriesOf(indexName);
+
+        if (synced.Stored.IndexEntries.TryGetValue(indexName, out long stored))
+            return Math.Max(0, stored + unwritten);
+
+        // An index that the stored blob does not name: this node knows its own changes only, and a
+        // negative or empty change says nothing about the size.
+        return unwritten > 0 ? unwritten : null;
     }
 
     /// <summary>
@@ -457,7 +771,7 @@ public sealed class StatisticsManager
             if (keyNdvByKey is not null) entry.KeyNdv = keyNdvByKey;
             if (nullFractionByKey is not null) entry.ColumnNullFraction = nullFractionByKey;
 
-            Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+            BumpGeneration(entry);
         }
 
         await FlushAsync(database, table).ConfigureAwait(false);
@@ -483,7 +797,7 @@ public sealed class StatisticsManager
         {
             entry.Histograms = histogramsByKey;
 
-            Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+            BumpGeneration(entry);
         }
 
         await FlushAsync(database, table).ConfigureAwait(false);
@@ -502,7 +816,7 @@ public sealed class StatisticsManager
     public long GetMutationsSinceAnalyze(DatabaseDescriptor database, TableDescriptor table)
     {
         string key = CacheKey(database.Id, table.Id);
-        return _cache.TryGetValue(key, out Entry? entry) ? Interlocked.Read(ref entry.MutationsSinceAnalyze) : 0;
+        return _cache.TryGetValue(key, out Entry? entry) ? Math.Max(0, entry.LiveMutations) : 0;
     }
 
     /// <summary>
@@ -511,7 +825,6 @@ public sealed class StatisticsManager
     /// <c>mutations &gt;= fractionStaleRows · rowCount + minStaleRows</c>:
     ///
     /// <list type="bullet">
-    ///   <item>A never-analyzed table with tracked data (<c>RowCount &lt; 0</c>) is stale.</item>
     ///   <item>Below <paramref name="minStaleRows"/> mutations is never stale — small tables and
     ///         light churn don't trigger constant re-analysis.</item>
     ///   <item>An empty, never-mutated table is not stale.</item>
@@ -536,11 +849,7 @@ public sealed class StatisticsManager
         if (!_cache.TryGetValue(key, out Entry? entry) || !entry.Loaded)
             return false;
 
-        return EvaluateStaleness(
-            Interlocked.Read(ref entry.RowCount),
-            Interlocked.Read(ref entry.MutationsSinceAnalyze),
-            fractionStaleRows,
-            minStaleRows);
+        return EvaluateStaleness(entry.ReadLive(), fractionStaleRows, minStaleRows);
     }
 
     /// <summary>
@@ -549,16 +858,12 @@ public sealed class StatisticsManager
     /// what "stale" means — a probe that answered differently from the cache would make a table's
     /// eligibility for ANALYZE depend on whether this node happened to have it open.
     /// </summary>
-    private static bool EvaluateStaleness(long rowCount, long mutations, double fractionStaleRows, long minStaleRows)
+    private static bool EvaluateStaleness(TableCounters counters, double fractionStaleRows, long minStaleRows)
     {
-        // Has tracked data but no histograms/NDV have ever been built for it.
-        if (rowCount < 0)
-            return true;
-
-        if (mutations < minStaleRows)
+        if (counters.Mutations < minStaleRows)
             return false;
 
-        return mutations >= (long)(fractionStaleRows * rowCount) + minStaleRows;
+        return counters.Mutations >= (long)(fractionStaleRows * Math.Max(0, counters.Rows)) + minStaleRows;
     }
 
     /// <summary>
@@ -573,9 +878,10 @@ public sealed class StatisticsManager
     /// turns a periodic freshness poll into an unbounded memory leak. Do not "simplify" this back onto
     /// the loading path.</para>
     ///
-    /// <para>A table this node already tracks is answered from the live entry, which is both free and
-    /// strictly more accurate: it includes mutations this node has not flushed yet. Only a table with
-    /// no entry pays a point read of the persisted blob, and that read leaves no trace.</para>
+    /// <para>The answer is the stored blob plus the changes this node has not written into it. An entry of
+    /// this node alone is not enough: only one node sweeps, and its entry can miss the mutations that
+    /// the other nodes flushed since it last read the blob, so a table they keep changing would never be
+    /// found. The entry answers alone when the blob cannot be read, or describes other contents.</para>
     /// </summary>
     public async Task<bool> IsStaleWithoutCachingAsync(
         EmbeddedKahuna node,
@@ -587,18 +893,9 @@ public sealed class StatisticsManager
     {
         ArgumentNullException.ThrowIfNull(node);
 
-        // Already tracked here: use it. Reading the persisted blob instead would ignore this node's
-        // unflushed mutations and under-report staleness for exactly the tables that are busiest.
-        if (_cache.TryGetValue(CacheKey(dbId, tableId), out Entry? cached) && cached.Loaded)
-        {
-            return EvaluateStaleness(
-                Interlocked.Read(ref cached.RowCount),
-                Interlocked.Read(ref cached.MutationsSinceAnalyze),
-                fractionStaleRows,
-                minStaleRows);
-        }
+        Entry? tracked = _cache.TryGetValue(CacheKey(dbId, tableId), out Entry? cached) && cached.Loaded ? cached : null;
 
-        TableStatistics? persisted;
+        TableStatistics? persisted = null;
         try
         {
             persisted = await ReadPersistedStatisticsAsync(node, dbId, tableId, cancellationToken).ConfigureAwait(false);
@@ -608,19 +905,20 @@ public sealed class StatisticsManager
             // Advisory metadata: an unreadable blob means "no evidence this table is stale", never a
             // failed discovery tick.
             _logger.LogWarning(ex, "Stats freshness probe failed for table id {TableId}", tableId);
-            return false;
         }
 
-        if (persisted is null)
-            return false; // never persisted: nothing has been tracked, so nothing is stale
+        if (tracked is null)
+        {
+            // Never persisted: nothing has been tracked, so nothing is stale.
+            return persisted is not null
+                && EvaluateStaleness(TableCounters.Of(persisted), fractionStaleRows, minStaleRows);
+        }
 
-        // Mirrors what the cache would hold after a load with no local deltas: the merge clamps both
-        // values at zero (see MergeBaseIntoEntry / MergeStaleness).
-        return EvaluateStaleness(
-            Math.Max(0, persisted.RowCount),
-            Math.Max(0, persisted.MutationsSinceAnalyze),
-            fractionStaleRows,
-            minStaleRows);
+        if (persisted is null || tracked.Seeded || persisted.ContentsGeneration != tracked.ContentsGeneration)
+            return EvaluateStaleness(tracked.ReadLive(), fractionStaleRows, minStaleRows);
+
+        TableCounters unwritten = tracked.ReadOwn().Minus(tracked.Synced.OwnIncluded);
+        return EvaluateStaleness(TableCounters.Of(persisted).Plus(unwritten), fractionStaleRows, minStaleRows);
     }
 
     /// <summary>
@@ -676,14 +974,7 @@ public sealed class StatisticsManager
         Entry entry = GetOrCreateEntry(database, table, key);
 
         if (mutationsConsumed > 0)
-        {
-            long current, next;
-            do
-            {
-                current = Interlocked.Read(ref entry.MutationsSinceAnalyze);
-                next = Math.Max(0, current - mutationsConsumed);
-            } while (Interlocked.CompareExchange(ref entry.MutationsSinceAnalyze, next, current) != current);
-        }
+            Interlocked.Add(ref entry.OwnMutations, -mutationsConsumed);
 
         if (!analyzedAt.IsNull())
         {
@@ -695,61 +986,118 @@ public sealed class StatisticsManager
     }
 
     /// <summary>
-    /// Snapshot of a table's live tracked counters at the moment an <c>ANALYZE</c> scan starts. The
-    /// scan reads a fixed MVCC snapshot, so writes that commit while it runs update these same live
-    /// counters underneath it; <see cref="PublishAsync"/> uses this baseline to apply only the scan's
-    /// <em>correction</em> (scanned − baseline) to the current live value, preserving that concurrent
-    /// churn instead of clobbering it back to snapshot-time values.
+    /// What this node knew about a table at the moment an <c>ANALYZE</c> scan started.
+    /// <see cref="PublishAsync"/> replaces the counters with what the scan counted, and uses this to add
+    /// the changes that committed while it ran and that its snapshot does not hold.
+    ///
+    /// <para>For this node's own changes the start is enough: they are counted apart, so what came after
+    /// the start is known. For the changes of the other nodes it is not. What they flush shortly after
+    /// the start can be older than the snapshot, and the scan counted those rows already. One flush
+    /// interval later everything they had pending at the start is in the stored blob, and what arrives
+    /// from then on is new. <see cref="SettleAnalyzeBaselineAsync"/> records that point.</para>
     /// </summary>
     public sealed class AnalyzeBaseline
     {
-        public required long RowCount { get; init; }
-        public required Dictionary<string, long> IndexCounts { get; init; }
-        public required long Mutations { get; init; }
+        /// <summary>The estimated number of rows at the start of the scan.</summary>
+        public long RowCount { get; }
+
+        /// <summary>The entry the scan measures. A truncate, a refresh or a drop replaces it.</summary>
+        internal Entry Entry { get; }
+
+        /// <summary>The changes this node had run at the start.</summary>
+        internal TableCounters Own { get; }
+
+        /// <summary><see cref="Environment.TickCount64"/> from which the baseline can settle.</summary>
+        internal long SettleDueTicks { get; set; }
+
+        /// <summary>The part of the other nodes in this node's view when the baseline settled, or null before that.</summary>
+        internal TableCounters? SettledOthers { get; set; }
+
+        /// <summary>The last analysis this node knew when the baseline settled.</summary>
+        internal Kommander.Time.HLCTimestamp SettledAnalysis { get; set; }
+
+        internal AnalyzeBaseline(Entry entry, long settleDueTicks)
+        {
+            RowCount = Math.Max(0, entry.LiveRows);
+            Entry = entry;
+            Own = entry.ReadOwn();
+            SettleDueTicks = settleDueTicks;
+        }
     }
 
     /// <summary>
-    /// Captures the live counter baseline for a table before an <c>ANALYZE</c> scan. Forces the entry
-    /// loaded first so <see cref="AnalyzeBaseline.RowCount"/> is the absolute tracked count (not a raw
-    /// pre-load delta), which is what <see cref="PublishAsync"/>'s correction arithmetic requires.
+    /// Captures the baseline of a table before an <c>ANALYZE</c> scan. Loads the entry first, so
+    /// <see cref="AnalyzeBaseline.RowCount"/> is a total. Capture it before the snapshot of the scan is
+    /// taken: the other order loses every change that commits between the two.
     /// </summary>
     public async Task<AnalyzeBaseline> CaptureAnalyzeBaselineAsync(DatabaseDescriptor database, TableDescriptor table)
     {
         await LoadByIdAsync(database, table.Id).ConfigureAwait(false);
         Entry entry = GetOrCreateEntry(database, table, CacheKey(database.Id, table.Id));
 
-        var indexCounts = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (KeyValuePair<string, long> kv in entry.IndexEntries)
-            indexCounts[kv.Key] = kv.Value;
+        // A pending change waits at most one interval for its flush. The second interval covers a flush
+        // that is slow or meets the lock of another node. With flushes off, no point is safe.
+        int flushInterval = database.Options.StatsFlushIntervalMs;
+        long settleDueTicks = flushInterval < 0 ? long.MaxValue : Environment.TickCount64 + 2L * flushInterval;
 
-        return new AnalyzeBaseline
-        {
-            RowCount = Interlocked.Read(ref entry.RowCount),
-            IndexCounts = indexCounts,
-            Mutations = Interlocked.Read(ref entry.MutationsSinceAnalyze),
-        };
+        return new AnalyzeBaseline(entry, settleDueTicks);
     }
 
     /// <summary>
-    /// Atomically publishes one complete statistics generation from a finished <c>ANALYZE</c> scan,
-    /// replacing the three-flush <c>Seed</c>/<c>SetHistograms</c>/<c>SetNdv</c> sequence. Two guarantees:
+    /// Settles the baseline of a running scan once every change that was pending on another node at its
+    /// start has reached the stored blob (see <see cref="AnalyzeBaseline"/>). A scan calls this at its
+    /// batch boundaries: before the time and after the first success it returns at once. A scan that ends
+    /// before the baseline settles publishes without the changes the other nodes flushed while it ran.
+    /// </summary>
+    internal async ValueTask SettleAnalyzeBaselineAsync(DatabaseDescriptor database, TableDescriptor table, AnalyzeBaseline baseline)
+    {
+        if (baseline.SettledOthers is not null || Environment.TickCount64 < baseline.SettleDueTicks)
+            return;
+
+        Entry entry = baseline.Entry;
+
+        await entry.FlushLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await SyncWithStoredLockedAsync(entry, database, table).ConfigureAwait(false);
+            baseline.SettledAnalysis = ReadLastAnalyzedAt(entry);
+            baseline.SettledOthers = entry.Synced.OthersPart();
+        }
+        catch (Exception ex)
+        {
+            baseline.SettleDueTicks = Environment.TickCount64 + LoadRetryBackoffMs;
+            _logger.LogWarning(ex, "Reading the stored statistics of table {Table} during ANALYZE failed", table.Name);
+        }
+        finally
+        {
+            entry.FlushLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Atomically publishes one complete statistics generation from a finished <c>ANALYZE</c> scan.
+    /// Three guarantees:
     ///
     /// <list type="bullet">
-    ///   <item><b>Post-snapshot deltas survive.</b> Row and per-index counts are updated by the scan's
-    ///   <em>correction</em> (<paramref name="scannedRowCount"/> − <see cref="AnalyzeBaseline.RowCount"/>)
-    ///   applied to the current live value, so a write that committed after the scan snapshot but before
-    ///   publication is preserved rather than lost. Min/max is <em>widened</em>, never replaced.
-    ///   Histograms and NDV are rebuilt wholesale (they are not tracked incrementally, so there is no
-    ///   delta to preserve). Index counts for indexes neither scanned nor currently writable
-    ///   (dropped/unreadable) are removed.</item>
-    ///   <item><b>One generation, one transaction.</b> All fields are mutated under the entry lock and
+    ///   <item><b>Changes after the snapshot survive.</b> Row and per-index counts become what the scan
+    ///   counted plus the changes that committed while it ran: those of this node since
+    ///   <paramref name="baseline"/>, and those the other nodes flushed since the baseline settled
+    ///   (<see cref="AnalyzeBaseline"/>). Histograms and NDV are rebuilt wholesale (they are not tracked
+    ///   incrementally, so there is no change to preserve). Index counts for indexes neither scanned nor
+    ///   currently writable (dropped/unreadable) are removed.</item>
+    ///   <item><b>One generation, one transaction.</b> All fields are changed under the entry lock and
     ///   persisted in a single flush, so a concurrent planner and the persisted blob never observe a
     ///   mixture of old and new fields.</item>
+    ///   <item><b>The later snapshot wins.</b> The result is discarded when another node published an
+    ///   <c>ANALYZE</c> with a later snapshot in the meantime, and when the scan read contents that the
+    ///   relation has left behind (<c>TRUNCATE</c>, a materialized-view refresh, a drop).</item>
     /// </list>
     ///
     /// <paramref name="scannedRowCount"/> and <paramref name="scannedIndexCounts"/> must come from a scan
-    /// of the whole table. They correct the live counts, so the counts of a partial scan would replace
-    /// the size of the table with the size of the part.
+    /// of the whole table. They replace the live counts, so the counts of a partial scan would replace
+    /// the size of the table with the size of the part. <paramref name="analyzedAt"/> is the timestamp of
+    /// the scan's snapshot: the other nodes use it to tell which of their unwritten changes the scan
+    /// counted (<see cref="ShareCommittedAfter"/>).
     /// </summary>
     public async Task PublishAsync(
         DatabaseDescriptor database,
@@ -765,9 +1113,74 @@ public sealed class StatisticsManager
         Dictionary<string, double>? columnNullFraction = null)
     {
         await LoadByIdAsync(database, table.Id).ConfigureAwait(false);
-        Entry entry = GetOrCreateEntry(database, table, CacheKey(database.Id, table.Id));
 
-        var writableIndexNames = new HashSet<string>(StringComparer.Ordinal);
+        Entry entry = baseline.Entry;
+        if (!_cache.TryGetValue(CacheKey(database.Id, table.Id), out Entry? current) || !ReferenceEquals(current, entry))
+        {
+            if (_logger.IsEnabled(LogLevel.Information))
+                _logger.LogInformation(
+                    "ANALYZE of table {Table} is not published: the contents it read were replaced while it ran", table.Name);
+            return;
+        }
+
+        // Held to the end of the write: a flush or a refresh between the change and the write would take
+        // the stored counters over on top of the scanned ones.
+        await entry.FlushLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // Take what the other nodes wrote until now. A failed read leaves the last known values.
+            try
+            {
+                await SyncWithStoredLockedAsync(entry, database, table).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Reading the stored statistics of table {Table} before an ANALYZE publish failed", table.Name);
+            }
+
+            if (!ApplyAnalysis(
+                    entry, table, scannedRowCount, scannedMinMax, scannedIndexCounts, histograms, columnNdv, keyNdv,
+                    baseline, analyzedAt, columnNullFraction))
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                    _logger.LogInformation(
+                        "ANALYZE of table {Table} is not published: another node published one with a later snapshot", table.Name);
+                return;
+            }
+
+            // One flush → the whole generation reaches Kahuna in a single transaction.
+            await FlushLockedAsync(database, table, entry).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Storing the ANALYZE result of table {Table} failed", table.Name);
+        }
+        finally
+        {
+            entry.FlushLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Replaces the statistics of <paramref name="entry"/> with the result of a scan (see
+    /// <see cref="PublishAsync"/>) and marks the entry for an absolute write. Returns false, and changes
+    /// nothing, when the entry has an analysis with a later snapshot. The caller holds
+    /// <see cref="Entry.FlushLock"/>.
+    /// </summary>
+    private static bool ApplyAnalysis(
+        Entry entry,
+        TableDescriptor table,
+        long scannedRowCount,
+        Dictionary<string, ColumnMinMax> scannedMinMax,
+        Dictionary<string, long> scannedIndexCounts,
+        Dictionary<string, ColumnHistogram> histograms,
+        Dictionary<string, long> columnNdv,
+        Dictionary<string, long>? keyNdv,
+        AnalyzeBaseline baseline,
+        Kommander.Time.HLCTimestamp analyzedAt,
+        Dictionary<string, double>? columnNullFraction)
+    {
+        HashSet<string> writableIndexNames = new(StringComparer.Ordinal);
         foreach (TableIndexSchema ix in GetWritableIndexes(table))
             writableIndexNames.Add(ix.Name);
 
@@ -781,21 +1194,10 @@ public sealed class StatisticsManager
 
         lock (entry.ColumnStatsLock)
         {
-            // Row count: apply the scan's correction to the live count (preserving concurrent DML).
-            ApplyDelta(ref entry.RowCount, scannedRowCount - baseline.RowCount);
+            if (!analyzedAt.IsNull() && entry.LastAnalyzedAt.CompareTo(analyzedAt) > 0)
+                return false;
 
-            // Per-index counts: same correction, then prune counts for dropped/unreadable indexes.
-            foreach ((string name, long scanned) in scannedIndexCounts)
-            {
-                baseline.IndexCounts.TryGetValue(name, out long baseCount);
-                long correction = scanned - baseCount;
-                entry.IndexEntries.AddOrUpdate(name, Math.Max(0, scanned), (_, live) => Math.Max(0, live + correction));
-            }
-            foreach (string name in entry.IndexEntries.Keys.ToList())
-            {
-                if (!scannedIndexCounts.ContainsKey(name) && !writableIndexNames.Contains(name))
-                    entry.IndexEntries.TryRemove(name, out _);
-            }
+            entry.Synced = CountersOfAnalysis(entry, scannedRowCount, scannedIndexCounts, writableIndexNames, baseline);
 
             // Min/max: replace with the freshly scanned truth. Correcting delete-drift (a deleted
             // extreme that DML tracking never lowers) is the whole point of recomputing bounds, so a
@@ -815,36 +1217,67 @@ public sealed class StatisticsManager
             if (nullFractionByKey is not null)
                 entry.ColumnNullFraction = nullFractionByKey;
 
-            // Staleness: subtract the baseline consumed (so churn during the scan is not lost), record ts.
-            ApplyDelta(ref entry.MutationsSinceAnalyze, -baseline.Mutations);
-
             if (!analyzedAt.IsNull())
                 entry.LastAnalyzedAt = analyzedAt;
 
             entry.Loaded = true;
+            entry.Seeded = false;
 
             // New histogram/NDV generation published: cached plan decisions made against the
             // old statistics are now invalid (the plan cache carries this generation in its deps).
-            Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+            BumpGeneration(entry);
 
-            // The scan reconciled the true counts, so the flush below must overwrite the
-            // persisted counters with this node's view instead of delta-merging onto them.
+            // The scan reconciled the true counts, so the next flush must overwrite the
+            // persisted counters with this node's view instead of adding a change to them.
             Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 1);
         }
 
-        // One flush → the whole generation reaches Kahuna in a single transaction.
-        await FlushAsync(database, table).ConfigureAwait(false);
+        return true;
     }
 
-    // CAS-applies a signed delta to an Interlocked-managed counter, flooring at zero.
-    private static void ApplyDelta(ref long counter, long delta)
+    /// <summary>
+    /// The base of the counters after an <c>ANALYZE</c>: what the scan counted, plus what the other nodes
+    /// flushed since the baseline settled. This node's own changes are included up to the baseline, so
+    /// those that came later stay on top of it. The mutation counter starts again at zero in the same way.
+    ///
+    /// <para>The changes of the other nodes are left out when the baseline did not settle, or when another
+    /// analysis was taken over since then: what arrived includes the correction of that one.</para>
+    /// </summary>
+    private static SyncedCounters CountersOfAnalysis(
+        Entry entry,
+        long scannedRowCount,
+        Dictionary<string, long> scannedIndexCounts,
+        HashSet<string> writableIndexNames,
+        AnalyzeBaseline baseline)
     {
-        long cur, next;
-        do
+        TableCounters others = baseline.SettledOthers is { } settled && baseline.SettledAnalysis.CompareTo(entry.LastAnalyzedAt) == 0
+            ? entry.Synced.OthersPart().Minus(settled)
+            : TableCounters.Zero;
+
+        TableCounters own = entry.ReadOwn();
+        TableCounters live = entry.Synced.Stored.Plus(own.Minus(entry.Synced.OwnIncluded));
+
+        Dictionary<string, long> storedIndexes = new(StringComparer.Ordinal);
+        Dictionary<string, long> ownIncluded = new(own.IndexEntries, StringComparer.Ordinal);
+
+        foreach ((string name, long scanned) in scannedIndexCounts)
         {
-            cur = Interlocked.Read(ref counter);
-            next = Math.Max(0, cur + delta);
-        } while (Interlocked.CompareExchange(ref counter, next, cur) != cur);
+            storedIndexes[name] = scanned + others.EntriesOf(name);
+            ownIncluded[name] = baseline.Own.EntriesOf(name);
+        }
+
+        // An index that takes writes and was not scanned (its backfill runs) keeps its count. Any other
+        // index the scan did not see is gone: it stays out of the stored counts, and including all of this
+        // node's changes for it leaves nothing that a later flush would write under its name.
+        foreach (string name in live.IndexEntries.Keys)
+        {
+            if (!scannedIndexCounts.ContainsKey(name) && writableIndexNames.Contains(name))
+                storedIndexes[name] = live.EntriesOf(name);
+        }
+
+        return new SyncedCounters(
+            new TableCounters(scannedRowCount + others.Rows, others.Mutations, storedIndexes),
+            new TableCounters(baseline.Own.Rows, baseline.Own.Mutations, ownIncluded));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -858,8 +1291,9 @@ public sealed class StatisticsManager
     public void TrackInsert(DatabaseDescriptor database, TableDescriptor table, int delta)
     {
         if (delta <= 0) return;
-        ApplyRowDelta(database, table, delta);
-        AddMutations(database, table, delta);
+        Entry entry = AddRows(database, table, delta);
+        Interlocked.Add(ref entry.OwnMutations, delta);
+        NoteChange(entry, database);
         ScheduleFlush(database, table);
     }
 
@@ -875,11 +1309,8 @@ public sealed class StatisticsManager
     {
         if (delta <= 0) return;
 
-        ApplyRowDelta(database, table, delta);
-        AddMutations(database, table, delta);
-
-        string key = CacheKey(database.Id, table.Id);
-        Entry entry = GetOrCreateEntry(database, table, key);
+        Entry entry = AddRows(database, table, delta);
+        Interlocked.Add(ref entry.OwnMutations, delta);
 
         // Collect the set of writable indexes once to avoid repeated dict lookup.
         IReadOnlyList<TableIndexSchema> writableIndexes = GetWritableIndexes(table);
@@ -888,6 +1319,7 @@ public sealed class StatisticsManager
         foreach (Dictionary<string, ColumnValue> row in rowValues)
             ApplyInsertStats(entry, writableIndexes, columns, row);
 
+        NoteChange(entry, database);
         ScheduleFlush(database, table);
     }
 
@@ -901,20 +1333,15 @@ public sealed class StatisticsManager
     {
         if (delta <= 0) return;
 
-        ApplyRowDelta(database, table, -delta);
-        AddMutations(database, table, delta);
-
-        string key = CacheKey(database.Id, table.Id);
-        Entry entry = GetOrCreateEntry(database, table, key);
+        // The counts can go below zero here: the rows of another node may not have reached this node yet.
+        // The floor is at the readers and in the stored blob.
+        Entry entry = AddRows(database, table, -delta);
+        Interlocked.Add(ref entry.OwnMutations, delta);
 
         foreach (TableIndexSchema index in GetWritableIndexes(table))
-        {
-            entry.IndexEntries.AddOrUpdate(
-                index.Name,
-                addValue: -delta,
-                updateValueFactory: (_, cur) => Math.Max(0, cur - delta));
-        }
+            entry.OwnIndexEntries.AddOrUpdate(index.Name, -delta, (_, cur) => cur - delta);
 
+        NoteChange(entry, database);
         ScheduleFlush(database, table);
     }
 
@@ -934,7 +1361,11 @@ public sealed class StatisticsManager
         // Every updated row is a mutation for staleness purposes, even when no indexed column
         // changed (so no min/max work happens below). Count before the early return.
         if (delta > 0)
-            AddMutations(database, table, delta);
+        {
+            Entry updated = GetOrCreateEntry(database, table, CacheKey(database.Id, table.Id));
+            Interlocked.Add(ref updated.OwnMutations, delta);
+            NoteChange(updated, database);
+        }
 
         if (updatedValues is null || updatedValues.Count == 0)
             return;
@@ -1058,15 +1489,18 @@ public sealed class StatisticsManager
     {
         _cache.TryRemove(CacheKey(database.Id, sourceTableId), out Entry? source);
 
-        Entry adopted = new() { Loaded = true };
+        // Stamped with the generation of the swapped-in contents: a flush drops an entry that describes
+        // any other generation, so without the stamp these counts would never be stored.
+        Entry adopted = new()
+        {
+            Loaded = true,
+            ContentsGeneration = LiveContentsGeneration(database, target.Id),
+            LastSyncTicks = Environment.TickCount64,
+        };
 
         if (source is not null)
         {
-            adopted.RowCount = Math.Max(0, Interlocked.Read(ref source.RowCount));
-            adopted.MutationsSinceAnalyze = Math.Max(0, Interlocked.Read(ref source.MutationsSinceAnalyze));
-
-            foreach (KeyValuePair<string, long> kv in source.IndexEntries)
-                adopted.IndexEntries[kv.Key] = kv.Value;
+            adopted.Synced = new SyncedCounters(source.ReadLive().FlooredAtZero(), TableCounters.Zero);
 
             lock (source.ColumnStatsLock)
             {
@@ -1077,8 +1511,8 @@ public sealed class StatisticsManager
         else
         {
             // Nothing was tracked — a rebuild that wrote no rows. Its row count is known and exact.
-            adopted.RowCount = Math.Max(0, refreshedRowCount);
-            adopted.MutationsSinceAnalyze = Math.Max(0, refreshedRowCount);
+            long rows = Math.Max(0, refreshedRowCount);
+            adopted.Synced = new SyncedCounters(new TableCounters(rows, rows, TableCounters.Zero.IndexEntries), TableCounters.Zero);
         }
 
         // The rebuild reconciled the true counts by construction, exactly as a completed ANALYZE scan
@@ -1133,7 +1567,9 @@ public sealed class StatisticsManager
     /// values on the second, which is worse than reporting nothing at all.</para>
     ///
     /// <para><b>Cache-neutral by design.</b> A table this node already tracks is answered from the
-    /// live entry — free, and strictly fresher, since it includes mutations not yet flushed. A table
+    /// live entry, which includes mutations not yet flushed. When that entry is old, the stored blob is
+    /// read first, so the answer includes what the other nodes stored since (the planner gets the old
+    /// values and does not wait, see <see cref="RefreshIfDue"/>). A table
     /// with <b>no</b> entry is answered by a point read of the persisted blob that <b>creates no
     /// entry</b>, for the same reason <see cref="IsStaleWithoutCachingAsync"/> avoids one: making
     /// every inspected table resident turns introspection into unbounded memory growth across a
@@ -1169,7 +1605,12 @@ public sealed class StatisticsManager
             // number; fall through to the blob, which is a correct base missing only this node's
             // recent writes, and to NULLs if that fails too.
             if (_cache.TryGetValue(cacheKey, out Entry? loaded) && loaded.Loaded)
+            {
+                if (IsRefreshDue(loaded, database.Options, Environment.TickCount64))
+                    await RefreshForDisplayAsync(loaded, database, table).ConfigureAwait(false);
+
                 return WithColumnNames(SnapshotEntry(loaded), table.Schema.Columns);
+            }
         }
 
         TableStatistics? persisted;
@@ -1190,6 +1631,18 @@ public sealed class StatisticsManager
 
         List<TableColumnSchema>? columns = table.Schema.Columns;
         return WithColumnNames(FromPersisted(StatisticsColumnKeys.Normalize(persisted, columns)), columns);
+    }
+
+    private async Task RefreshForDisplayAsync(Entry entry, DatabaseDescriptor database, TableDescriptor table)
+    {
+        try
+        {
+            await RefreshAsync(entry, database, table).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Stats refresh for display failed for table {Table}", table.Name);
+        }
     }
 
     /// <summary>
@@ -1231,17 +1684,17 @@ public sealed class StatisticsManager
             lastAnalyzedAt = entry.LastAnalyzedAt;
         }
 
-        long rowCount = Interlocked.Read(ref entry.RowCount);
+        TableCounters live = entry.ReadLive().FlooredAtZero();
 
         return new TableStatisticsView
         {
-            RowCount = rowCount >= 0 ? rowCount : null,
-            IndexEntryCounts = new Dictionary<string, long>(entry.IndexEntries, StringComparer.Ordinal),
+            RowCount = live.Rows,
+            IndexEntryCounts = live.IndexEntries,
             ColumnStats = columnStats,
             Histograms = histograms,
             ColumnNdv = columnNdv,
             KeyNdv = keyNdv,
-            MutationsSinceAnalyze = Math.Max(0, Interlocked.Read(ref entry.MutationsSinceAnalyze)),
+            MutationsSinceAnalyze = live.Mutations,
             LastAnalyzedAt = lastAnalyzedAt,
             FromLocalCache = true,
         };
@@ -1292,7 +1745,11 @@ public sealed class StatisticsManager
     // Internal tracking helpers
     // ─────────────────────────────────────────────────────────────────────────
 
-    private void ApplyRowDelta(DatabaseDescriptor database, TableDescriptor table, long delta)
+    /// <summary>
+    /// Adds <paramref name="delta"/> to the rows this node changed and returns the entry. The first change of
+    /// a table this node does not track yet starts the load of its stored statistics.
+    /// </summary>
+    private Entry AddRows(DatabaseDescriptor database, TableDescriptor table, long delta)
     {
         string key = CacheKey(database.Id, table.Id);
 
@@ -1303,31 +1760,30 @@ public sealed class StatisticsManager
             return new Entry();
         });
 
-        Interlocked.Add(ref entry.RowCount, delta);
-
-        if (entry.Loaded)
-        {
-            long current = Interlocked.Read(ref entry.RowCount);
-            if (current < 0)
-                Interlocked.CompareExchange(ref entry.RowCount, 0, current);
-        }
+        Interlocked.Add(ref entry.OwnRows, delta);
 
         if (isFirstEntry)
             _ = StartLoadIfDue(entry, database, table);
+
+        return entry;
+    }
+
+    /// <summary>
+    /// Records the time of a change, after its counters moved. The order matters: a flush clears
+    /// <see cref="Entry.FirstChangeAt"/> before it reads the counters, so a change it did not see leaves
+    /// a time behind, and the flush cycle runs again for it.
+    /// </summary>
+    private static void NoteChange(Entry entry, DatabaseDescriptor database)
+    {
+        long at = Math.Max(1, database.Kahuna.Raft.HybridLogicalClock.CurrentL);
+
+        Interlocked.Exchange(ref entry.LastChangeAt, at);
+        if (Interlocked.Read(ref entry.FirstChangeAt) == 0)
+            Interlocked.CompareExchange(ref entry.FirstChangeAt, at, 0);
     }
 
     private Entry GetOrCreateEntry(DatabaseDescriptor database, TableDescriptor table, string key) =>
         _cache.GetOrAdd(key, _ => new Entry());
-
-    // Accumulates row mutations since the last ANALYZE. The count is a monotonically-growing
-    // total (inserts + updates + deletes) — deletes count as churn too, so a table that is fully
-    // rewritten still trips the staleness threshold even though its row count barely moved.
-    private void AddMutations(DatabaseDescriptor database, TableDescriptor table, long count)
-    {
-        if (count <= 0) return;
-        Entry entry = GetOrCreateEntry(database, table, CacheKey(database.Id, table.Id));
-        Interlocked.Add(ref entry.MutationsSinceAnalyze, count);
-    }
 
     /// <summary>
     /// The indexes whose entries DML writes, by the rule DML uses
@@ -1358,7 +1814,7 @@ public sealed class StatisticsManager
                     continue; // null-valued columns don't produce index entries
 
                 // Entry count: +1 for this row's contribution to this index.
-                entry.IndexEntries.AddOrUpdate(index.Name, addValue: 1, updateValueFactory: (_, c) => c + 1);
+                entry.OwnIndexEntries.AddOrUpdate(index.Name, addValue: 1, updateValueFactory: static (_, c) => c + 1);
 
                 // Min/max: expand the tracked range, under the column key.
                 if (StatisticsColumnKeys.KeyOf(columns, col) is { } columnKey)
@@ -1388,55 +1844,30 @@ public sealed class StatisticsManager
             mm.Max = bound;
     }
 
-    private static void MergeBaseIntoEntry(Entry entry, long loadedBase)
-    {
-        long pending, merged;
-        do
-        {
-            pending = Interlocked.Read(ref entry.RowCount);
-            merged = Math.Max(0, loadedBase + pending);
-        } while (Interlocked.CompareExchange(ref entry.RowCount, merged, pending) != pending);
-    }
-
-    private static void MergeIndexCounts(Entry entry, Dictionary<string, long>? persisted)
-    {
-        if (persisted is null) return;
-        foreach (KeyValuePair<string, long> kv in persisted)
-        {
-            entry.IndexEntries.AddOrUpdate(
-                kv.Key,
-                addValue: kv.Value,
-                // in-memory delta (accumulated before load) is added to the persisted base
-                updateValueFactory: (_, delta) => Math.Max(0, kv.Value + delta));
-        }
-    }
-
     private static void MergeColumnStats(Entry entry, Dictionary<string, ColumnMinMax>? persisted)
     {
         if (persisted is null) return;
 
         lock (entry.ColumnStatsLock)
+            WidenBounds(entry.ColumnStats, persisted);
+    }
+
+    // Widens each bound of target to include the bounds of other.
+    private static void WidenBounds(Dictionary<string, ColumnMinMax> target, Dictionary<string, ColumnMinMax> other)
+    {
+        foreach (KeyValuePair<string, ColumnMinMax> kv in other)
         {
-            foreach (KeyValuePair<string, ColumnMinMax> kv in persisted)
+            if (!target.TryGetValue(kv.Key, out ColumnMinMax? existing))
             {
-                if (!entry.ColumnStats.TryGetValue(kv.Key, out ColumnMinMax? existing))
-                {
-                    // No in-memory obs yet — take the persisted value directly.
-                    entry.ColumnStats[kv.Key] = new ColumnMinMax
-                    {
-                        Min = kv.Value.Min,
-                        Max = kv.Value.Max,
-                    };
-                    continue;
-                }
-
-                // Merge: take the wider range of persisted vs. in-memory.
-                if (kv.Value.Min is not null && (existing.Min is null || kv.Value.Min.CompareTo(existing.Min) < 0))
-                    existing.Min = kv.Value.Min;
-
-                if (kv.Value.Max is not null && (existing.Max is null || kv.Value.Max.CompareTo(existing.Max) > 0))
-                    existing.Max = kv.Value.Max;
+                target[kv.Key] = new ColumnMinMax { Min = kv.Value.Min, Max = kv.Value.Max };
+                continue;
             }
+
+            if (kv.Value.Min is not null && (existing.Min is null || kv.Value.Min.CompareTo(existing.Min) < 0))
+                existing.Min = kv.Value.Min;
+
+            if (kv.Value.Max is not null && (existing.Max is null || kv.Value.Max.CompareTo(existing.Max) > 0))
+                existing.Max = kv.Value.Max;
         }
     }
 
@@ -1457,30 +1888,51 @@ public sealed class StatisticsManager
         if (Interlocked.CompareExchange(ref entry.FlushPending, 1, 0) != 0)
             return;
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (interval > 0)
-                {
-                    long elapsed = Environment.TickCount64 - Interlocked.Read(ref entry.LastFlushTicks);
-                    long wait = interval - elapsed;
-                    if (wait > 0)
-                        await Task.Delay((int)Math.Min(wait, interval)).ConfigureAwait(false);
-                }
+        _ = Task.Run(() => RunScheduledFlushAsync(entry, database, table, interval));
+    }
 
-                await FlushInternalAsync(database, table).ConfigureAwait(false);
-                Interlocked.Exchange(ref entry.LastFlushTicks, Environment.TickCount64);
-            }
-            catch (Exception ex)
+    /// <summary>
+    /// Waits for the flush interval of the table to pass and flushes. Schedules itself again when a change
+    /// came while the flush ran, because that change found a pending flush and scheduled none, and when the
+    /// flush failed. Without this the last changes of a load could stay on this node: no later statement
+    /// would flush them, and the other nodes would never count them. After <see cref="MaxFailedFlushes"/>
+    /// failures in a row the next row change starts the cycle again.
+    /// </summary>
+    private async Task RunScheduledFlushAsync(Entry entry, DatabaseDescriptor database, TableDescriptor table, int interval)
+    {
+        bool flushed = false;
+
+        try
+        {
+            if (interval > 0)
             {
-                _logger.LogWarning(ex, "Stats flush failed for table {Table}", table.Name);
+                long elapsed = Environment.TickCount64 - Interlocked.Read(ref entry.LastFlushTicks);
+                long wait = interval - elapsed;
+                if (wait > 0)
+                    await Task.Delay((int)Math.Min(wait, interval)).ConfigureAwait(false);
             }
-            finally
-            {
-                Interlocked.Exchange(ref entry.FlushPending, 0);
-            }
-        });
+
+            // The first write of a table on this node can get here before the load of its stored
+            // statistics, and an entry that is not loaded is not flushed.
+            if (!entry.Loaded && !entry.Dropped)
+                await LoadAndCacheAsync(database, table).ConfigureAwait(false);
+
+            await FlushInternalAsync(database, table).ConfigureAwait(false);
+            flushed = entry.Loaded;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Stats flush failed for table {Table}", table.Name);
+        }
+        finally
+        {
+            entry.FailedFlushes = flushed ? 0 : entry.FailedFlushes + 1;
+            Interlocked.Exchange(ref entry.LastFlushTicks, Environment.TickCount64);
+            Interlocked.Exchange(ref entry.FlushPending, 0);
+        }
+
+        if (!entry.Dropped && entry.FailedFlushes < MaxFailedFlushes && Interlocked.Read(ref entry.FirstChangeAt) != 0)
+            ScheduleFlush(database, table);
     }
 
     private async Task FlushInternalAsync(DatabaseDescriptor database, TableDescriptor table)
@@ -1492,9 +1944,9 @@ public sealed class StatisticsManager
         if (!entry.Loaded || entry.Dropped)
             return;
 
-        // Serialize flushes per entry: the delta baselines (Flushed*) must have a single
-        // writer, and an explicit FlushAsync (ANALYZE publish, close hook) can otherwise run
-        // concurrently with a scheduled background flush.
+        // Serialize flushes per entry: the synced counters must have a single writer, and an
+        // explicit FlushAsync (close hook) can otherwise run concurrently with a scheduled
+        // background flush.
         await entry.FlushLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -1506,62 +1958,24 @@ public sealed class StatisticsManager
         }
     }
 
+    /// <summary>
+    /// Writes this node's part of the statistics into the stored blob, in one transaction under the
+    /// exclusive lock of the stats key, and takes the result over. The caller holds
+    /// <see cref="Entry.FlushLock"/>.
+    ///
+    /// <para>The counters are read, added to and written back: the stored value plus this node's changes
+    /// since its last flush. The merged value is the total of all nodes, so the entry takes it over after
+    /// the commit (<see cref="TakeOver"/>) at no extra read. An entry with the result of a scan
+    /// (<see cref="Entry.ForceAbsoluteFlush"/>) writes its own view instead.</para>
+    ///
+    /// <para>Throws when the write did not happen. The changes then stay with the entry, and the next
+    /// flush writes them.</para>
+    /// </summary>
     private async Task FlushLockedAsync(DatabaseDescriptor database, TableDescriptor table, Entry entry)
     {
-        // Snapshot all stats under the column-stats lock to avoid partial reads.
-        Dictionary<string, long>? indexSnapshot = null;
-        Dictionary<string, ColumnMinMax>? colSnapshot = null;
-        Dictionary<string, ColumnHistogram>? histSnapshot = null;
-        Dictionary<string, long>? colNdvSnapshot = null;
-        Dictionary<string, long>? keyNdvSnapshot = null;
-        Dictionary<string, double>? nullFractionSnapshot = null;
-
-        lock (entry.ColumnStatsLock)
-        {
-            if (entry.IndexEntries.Count > 0)
-                indexSnapshot = new Dictionary<string, long>(entry.IndexEntries, StringComparer.Ordinal);
-
-            if (entry.ColumnStats.Count > 0)
-            {
-                colSnapshot = new Dictionary<string, ColumnMinMax>(entry.ColumnStats.Count, StringComparer.Ordinal);
-                foreach (KeyValuePair<string, ColumnMinMax> kv in entry.ColumnStats)
-                {
-                    colSnapshot[kv.Key] = new ColumnMinMax
-                    {
-                        Min = kv.Value.Min,
-                        Max = kv.Value.Max,
-                    };
-                }
-            }
-
-            // Histograms and NDV dicts are replaced wholesale by ANALYZE — shallow copies suffice.
-            if (entry.Histograms is { Count: > 0 })
-                histSnapshot = new Dictionary<string, ColumnHistogram>(entry.Histograms, StringComparer.Ordinal);
-
-            if (entry.ColumnNdv is { Count: > 0 })
-                colNdvSnapshot = new Dictionary<string, long>(entry.ColumnNdv, StringComparer.Ordinal);
-
-            if (entry.KeyNdv is { Count: > 0 })
-                keyNdvSnapshot = new Dictionary<string, long>(entry.KeyNdv, StringComparer.Ordinal);
-
-            if (entry.ColumnNullFraction is { Count: > 0 })
-                nullFractionSnapshot = new Dictionary<string, double>(entry.ColumnNullFraction, StringComparer.Ordinal);
-        }
-
-        TableStatistics snapshot = new()
-        {
-            RowCount              = Interlocked.Read(ref entry.RowCount),
-            IndexEntryCounts      = indexSnapshot,
-            ColumnStats           = colSnapshot,
-            Histograms            = histSnapshot,
-            ColumnNdv             = colNdvSnapshot,
-            KeyNdv                = keyNdvSnapshot,
-            ColumnNullFraction    = nullFractionSnapshot,
-            MutationsSinceAnalyze = Interlocked.Read(ref entry.MutationsSinceAnalyze),
-            LastAnalyzedAt        = ReadLastAnalyzedAt(entry),
-            ContentsGeneration    = entry.ContentsGeneration,
-            ColumnKeyForm         = TableStatistics.ColumnIdKeys,
-        };
+        // Cleared before the counters are read: see NoteChange. A failure puts it back.
+        long firstChangeAt = Interlocked.Exchange(ref entry.FirstChangeAt, 0);
+        long lastChangeAt = Interlocked.Read(ref entry.LastChangeAt);
 
         // The counters in this entry were measured against a generation the relation has since left.
         // Writing them would republish the very distribution the swap invalidated, under a stamp that
@@ -1570,67 +1984,43 @@ public sealed class StatisticsManager
         if (entry.ContentsGeneration != LiveContentsGeneration(database, table.Id))
             return;
 
-        // Consume the ANALYZE overwrite flag; restored in the catch so a failed flush retries
-        // with the same semantics.
-        bool absolute = Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 0) == 1;
+        TableCounters own = entry.ReadOwn();
+        TableStatistics snapshot = SnapshotForFlush(entry);
 
-        string kahunaKey = KahunaKey(database.Id, table.Id);
-        // Background priority: flushing the statistics blob is maintenance, not user work, so it
-        // yields the door to foreground traffic on a saturated node. A deferred flush costs only
-        // optimizer freshness.
-        KvTransaction tx = await database.Transactions.BeginAsync(
-            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite,
-            priority: TransactionPriority.Background
-        ).ConfigureAwait(false);
+        // Consume the ANALYZE overwrite flag; restored below when the write did not happen, so the
+        // next flush has the same semantics.
+        bool scanned = Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 0) == 1;
+        bool written = false;
+        KvTransaction? tx = null;
+
         try
         {
-            // Fold the write and its lock into the coordinator working set so the commit persists the stats
-            // blob; a fresh id per call is sufficient (no retry loop here).
-            (KeyValueResponseType lockType, _, _, _) =
-                await database.Kahuna.Kahuna.LocateAndTryAcquireExclusiveLock(
-                    tx.TransactionId, kahunaKey, 0, KeyValueDurability.Persistent, CancellationToken.None,
-                    coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()
-                ).ConfigureAwait(false);
+            string kahunaKey = KahunaKey(database.Id, table.Id);
 
-            if (lockType != KeyValueResponseType.Locked)
-            {
-                if (absolute)
-                    Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 1);
-                await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                return;
-            }
+            // Background priority: flushing the statistics blob is maintenance, not user work, so it
+            // yields the door to foreground traffic on a saturated node. A deferred flush costs only
+            // optimizer freshness.
+            tx = await database.Transactions.BeginAsync(
+                CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite,
+                priority: TransactionPriority.Background
+            ).ConfigureAwait(false);
 
-            // Read-merge-write under the exclusive key lock: another node tracking DML on the
-            // same table flushes its own deltas into this blob, and blindly writing our absolute
-            // view would last-writer-wins discard them. Instead, add only this node's unflushed
-            // delta (live − Flushed* baseline) on top of the current persisted counters. An
-            // ANALYZE publish (absolute=true) skips the merge for counters — the scan already
-            // reconciled the truth — but still resolves histograms/NDV by newest analyze.
-            TableStatistics toWrite = snapshot;
-            if (!absolute)
-            {
-                (KeyValueResponseType getType, ReadOnlyKeyValueEntry? persistedEntry) =
-                    await database.Kahuna.Kahuna.LocateAndTryGetValue(
-                        tx.TransactionId, kahunaKey, -1,
-                        Kommander.Time.HLCTimestamp.Zero,
-                        KeyValueDurability.Persistent, CancellationToken.None
-                    ).ConfigureAwait(false);
-                KahunaRetryPolicy.ThrowIfReadRefused(getType);
+            // The nodes that load a table together start their flushes together, so the key is often
+            // held for a moment by another one.
+            await CatalogKeyLock.AcquireExclusiveAsync(
+                database.Kahuna.Kahuna, tx, kahunaKey, StatsKeyLockAttempts, "statistics").ConfigureAwait(false);
 
-                if (getType == KeyValueResponseType.Get && persistedEntry?.Value is not null)
-                {
-                    TableStatistics? persisted = MetaJsonSerializer.DeserializeCompat(
-                        persistedEntry.Value, MetaJsonContext.Default.TableStatistics);
+            // A blob of another contents generation is not a base for this one: it is overwritten.
+            TableStatistics? persisted = scanned || entry.Seeded
+                ? null
+                : await ReadStoredForFlushAsync(database, table, tx, kahunaKey, entry.ContentsGeneration).ConfigureAwait(false);
 
-                    // Merging across generations would add this generation's delta onto the previous
-                    // generation's base. The stale blob is overwritten wholesale instead.
-                    if (persisted is not null && persisted.ContentsGeneration == snapshot.ContentsGeneration)
-                        toWrite = MergeForFlush(snapshot, StatisticsColumnKeys.Normalize(persisted, table.Schema.Columns), entry);
-                }
-            }
+            (TableStatistics toWrite, SyncedCounters synced) = MergeForFlush(entry, snapshot, own, persisted, firstChangeAt, lastChangeAt);
 
             byte[] bytes = MetaJsonSerializer.Serialize(toWrite, MetaJsonContext.Default.TableStatistics);
 
+            // Fold the write into the coordinator working set so the commit persists the stats blob; a
+            // fresh id per call is sufficient (no retry loop here).
             KeyValueResponseType setType = tx.NoteWriteAnswer(await database.Kahuna.Kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, kahunaKey, bytes, null, -1,
                 KeyValueFlags.Set, 0,
@@ -1638,132 +2028,187 @@ public sealed class StatisticsManager
                 coordinatorKey: tx.CoordinatorKey, operationId: TransactionOperationId.NewRandom()
             ).ConfigureAwait(false));
 
-            if (setType == KeyValueResponseType.Set)
-            {
-                // Test-only: fault after the value is staged but before commit, to prove the publish
-                // is a single atomic transaction — the rollback leaves the persisted blob entirely at
-                // its prior generation with no partial fields written.
-                if (FailFlushForTesting)
-                    throw new InvalidOperationException("Injected flush failure (test-only)");
+            if (setType != KeyValueResponseType.Set)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.TransactionMustRetry, $"Failed to write stats key '{kahunaKey}': {setType}");
 
-                // Re-check the drop fence as late as possible: a DROP TABLE that raced this flush
-                // deleted the persisted key, and committing now would resurrect it as an orphan.
-                if (entry.Dropped)
-                {
-                    await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-                    return;
-                }
+            // Test-only: fault after the value is staged but before commit, to prove the publish
+            // is a single atomic transaction — the rollback leaves the persisted blob entirely at
+            // its prior generation with no partial fields written.
+            if (FailFlushForTesting)
+                throw new InvalidOperationException("Injected flush failure (test-only)");
 
-                tx.TrackModified(kahunaKey, KeyValueDurability.Persistent);
-                await database.Transactions.CommitAsync(tx).ConfigureAwait(false);
+            // Re-check the drop fence as late as possible: a DROP TABLE that raced this flush
+            // deleted the persisted key, and committing now would resurrect it as an orphan.
+            if (entry.Dropped)
+                return;
 
-                // Advance the baselines: everything up to this snapshot is now reflected in the
-                // persisted blob and must not be re-added by the next delta-merge.
-                entry.FlushedRowCount  = snapshot.RowCount;
-                entry.FlushedMutations = snapshot.MutationsSinceAnalyze;
-                entry.FlushedIndexEntries = indexSnapshot is not null
-                    ? new Dictionary<string, long>(indexSnapshot, StringComparer.Ordinal)
-                    : new Dictionary<string, long>(StringComparer.Ordinal);
-            }
-            else
-            {
-                if (absolute)
-                    Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 1);
-                await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-            }
+            tx.TrackModified(kahunaKey, KeyValueDurability.Persistent);
+            await database.Transactions.CommitAsync(tx).ConfigureAwait(false);
+            written = true;
+
+            TakeOver(entry, synced, toWrite);
+
+            // This write has a revision this node did not see, so the next refresh reads the blob whole.
+            // The other nodes are likely to write the same table, so that refresh is due soon.
+            entry.SyncedRevision = -1;
+            Interlocked.Exchange(ref entry.LastStoredChangeTicks, Environment.TickCount64);
+            Interlocked.Exchange(ref entry.LastSyncTicks, Environment.TickCount64);
         }
-        catch
+        finally
         {
-            if (absolute)
-                Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 1);
-            await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-            throw;
+            if (!written)
+            {
+                if (scanned)
+                    Interlocked.Exchange(ref entry.ForceAbsoluteFlush, 1);
+
+                if (firstChangeAt != 0)
+                    Interlocked.Exchange(ref entry.FirstChangeAt, firstChangeAt);
+
+                if (tx is not null)
+                    await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+            }
         }
     }
 
     /// <summary>
-    /// Merges this node's local statistics snapshot onto the currently persisted blob for the
-    /// counter fields (persisted value + this node's unflushed delta, floored at zero), takes
-    /// the widest min/max union, and resolves histograms/NDV by whichever side has the newest
-    /// <c>LastAnalyzedAt</c>. Runs under the flush's exclusive key lock, so the read-merge-write
-    /// is atomic with respect to other nodes' flushes.
+    /// The fields of a flush that are copies of the entry: bounds, histograms, distinct counts, NULL
+    /// shares and stamps. <see cref="MergeForFlush"/> fills in the counters. Copied under the column
+    /// lock to avoid partial reads.
     /// </summary>
-    private static TableStatistics MergeForFlush(TableStatistics local, TableStatistics persisted, Entry entry)
+    private static TableStatistics SnapshotForFlush(Entry entry)
     {
-        long persistedRow = persisted.RowCount >= 0 ? persisted.RowCount : 0;
-
-        TableStatistics merged = new()
+        lock (entry.ColumnStatsLock)
         {
-            ContentsGeneration = local.ContentsGeneration,
-            ColumnKeyForm = TableStatistics.ColumnIdKeys,
-            RowCount = Math.Max(0, persistedRow + (local.RowCount - entry.FlushedRowCount)),
-            MutationsSinceAnalyze = Math.Max(0,
-                Math.Max(0, persisted.MutationsSinceAnalyze) + (local.MutationsSinceAnalyze - entry.FlushedMutations)),
+            return new TableStatistics
+            {
+                ColumnStats = entry.ColumnStats.Count > 0 ? CopyBounds(entry.ColumnStats) : null,
+
+                // Histograms and NDV dicts are replaced wholesale by ANALYZE — the references suffice.
+                Histograms            = entry.Histograms is { Count: > 0 } ? entry.Histograms : null,
+                ColumnNdv             = entry.ColumnNdv is { Count: > 0 } ? entry.ColumnNdv : null,
+                KeyNdv                = entry.KeyNdv is { Count: > 0 } ? entry.KeyNdv : null,
+                ColumnNullFraction    = entry.ColumnNullFraction is { Count: > 0 } ? entry.ColumnNullFraction : null,
+                LastAnalyzedAt        = entry.LastAnalyzedAt,
+                ContentsGeneration    = entry.ContentsGeneration,
+                ColumnKeyForm         = TableStatistics.ColumnIdKeys,
+            };
+        }
+    }
+
+    private static Dictionary<string, ColumnMinMax> CopyBounds(Dictionary<string, ColumnMinMax> bounds)
+    {
+        Dictionary<string, ColumnMinMax> copy = new(bounds.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, ColumnMinMax> kv in bounds)
+            copy[kv.Key] = new ColumnMinMax { Min = kv.Value.Min, Max = kv.Value.Max };
+
+        return copy;
+    }
+
+    /// <summary>
+    /// Reads the stored blob inside the transaction of a flush, which holds its lock. Null when there is
+    /// none, or when it describes other contents than <paramref name="contentsGeneration"/>.
+    /// </summary>
+    private static async Task<TableStatistics?> ReadStoredForFlushAsync(
+        DatabaseDescriptor database, TableDescriptor table, KvTransaction tx, string kahunaKey, long contentsGeneration)
+    {
+        (KeyValueResponseType getType, ReadOnlyKeyValueEntry? stored) =
+            await KahunaRetryPolicy.RetryOnMustRetry(
+                static read => read.Kahuna.LocateAndTryGetValue(
+                    read.TransactionId, read.Key, -1,
+                    Kommander.Time.HLCTimestamp.Zero,
+                    KeyValueDurability.Persistent, CancellationToken.None),
+                (database.Kahuna.Kahuna, tx.TransactionId, Key: kahunaKey),
+                CancellationToken.None
+            ).ConfigureAwait(false);
+
+        ThrowIfUnanswered(getType, kahunaKey);
+
+        if (getType != KeyValueResponseType.Get || stored?.Value is null)
+            return null;
+
+        TableStatistics? persisted = MetaJsonSerializer.DeserializeCompat(stored.Value, MetaJsonContext.Default.TableStatistics);
+
+        return persisted is not null && persisted.ContentsGeneration == contentsGeneration
+            ? StatisticsColumnKeys.Normalize(persisted, table.Schema.Columns)
+            : null;
+    }
+
+    /// <summary>
+    /// Builds the blob a flush writes, and the point this node is synced to when the write commits.
+    ///
+    /// <para>The counters are the stored ones plus this node's unwritten changes, floored at zero. What the
+    /// floor cuts off stays with the node: it deleted rows that another node inserted and has not flushed
+    /// yet, and the next flush sets the change off against them. Min and max are the widest union of both
+    /// sides. Histograms, distinct counts and NULL shares are those of the later <c>ANALYZE</c>, as one
+    /// set. When that is the stored one, the changes its scan counted already are left out
+    /// (<see cref="ShareCommittedAfter"/>).</para>
+    ///
+    /// <para>Runs under the exclusive lock of the stats key, so the read, the merge and the write are atomic
+    /// with respect to the flushes of the other nodes. With no <paramref name="persisted"/> blob the view of
+    /// this node is written as it is.</para>
+    /// </summary>
+    private static (TableStatistics ToWrite, SyncedCounters Synced) MergeForFlush(
+        Entry entry,
+        TableStatistics local,
+        TableCounters own,
+        TableStatistics? persisted,
+        long firstChangeAt,
+        long lastChangeAt)
+    {
+        SyncedCounters synced = entry.Synced;
+        TableCounters unwritten = own.Minus(synced.OwnIncluded);
+        TableCounters stored = synced.Stored;
+        TableStatistics merged = local;
+
+        if (persisted is not null)
+        {
+            stored = TableCounters.Of(persisted);
+
+            if (persisted.LastAnalyzedAt.CompareTo(local.LastAnalyzedAt) > 0)
+            {
+                merged = persisted;
+
+                double share = ShareCommittedAfter(firstChangeAt, lastChangeAt, persisted.LastAnalyzedAt);
+                if (share < 1)
+                    unwritten = unwritten.Scaled(share);
+            }
+        }
+
+        TableCounters total = stored.Plus(unwritten);
+        TableCounters floored = total.FlooredAtZero();
+
+        TableStatistics toWrite = new()
+        {
+            RowCount              = floored.Rows,
+            IndexEntryCounts      = floored.IndexEntries.Count > 0 ? floored.IndexEntries : null,
+            MutationsSinceAnalyze = floored.Mutations,
+            ColumnStats           = UnionOfBounds(persisted?.ColumnStats, local.ColumnStats),
+            Histograms            = merged.Histograms,
+            ColumnNdv             = merged.ColumnNdv,
+            KeyNdv                = merged.KeyNdv,
+            ColumnNullFraction    = merged.ColumnNullFraction,
+            LastAnalyzedAt        = merged.LastAnalyzedAt,
+            ContentsGeneration    = local.ContentsGeneration,
+            ColumnKeyForm         = TableStatistics.ColumnIdKeys,
         };
 
-        // Index counts: persisted base + this node's unflushed delta per index. Indexes only the
-        // other node knows about are preserved; indexes only we know about start from our value.
-        Dictionary<string, long> indexCounts = new(StringComparer.Ordinal);
-        if (persisted.IndexEntryCounts is not null)
-        {
-            foreach (KeyValuePair<string, long> kv in persisted.IndexEntryCounts)
-                indexCounts[kv.Key] = kv.Value;
-        }
-        if (local.IndexEntryCounts is not null)
-        {
-            foreach (KeyValuePair<string, long> kv in local.IndexEntryCounts)
-            {
-                entry.FlushedIndexEntries.TryGetValue(kv.Key, out long flushed);
-                indexCounts.TryGetValue(kv.Key, out long persistedCount);
-                indexCounts[kv.Key] = Math.Max(0, persistedCount + (kv.Value - flushed));
-            }
-        }
-        merged.IndexEntryCounts = indexCounts.Count > 0 ? indexCounts : null;
+        return (toWrite, new SyncedCounters(floored, own.Minus(total.Minus(floored))));
+    }
 
-        // Histograms / NDV / analyzed-at travel together: whichever side ran ANALYZE most
-        // recently wins wholesale (they are one generation, never field-mixed).
-        bool persistedAnalyzeNewer = persisted.LastAnalyzedAt.CompareTo(local.LastAnalyzedAt) > 0;
-        TableStatistics analyzeSource = persistedAnalyzeNewer ? persisted : local;
-        merged.Histograms     = analyzeSource.Histograms;
-        merged.ColumnNdv      = analyzeSource.ColumnNdv;
-        merged.KeyNdv         = analyzeSource.KeyNdv;
-        merged.ColumnNullFraction = analyzeSource.ColumnNullFraction;
-        merged.LastAnalyzedAt = analyzeSource.LastAnalyzedAt;
+    // Min/max: widest union of both sides — advisory bounds, so widening is always safe and the next
+    // ANALYZE re-narrows any delete drift.
+    private static Dictionary<string, ColumnMinMax>? UnionOfBounds(
+        Dictionary<string, ColumnMinMax>? persisted, Dictionary<string, ColumnMinMax>? local)
+    {
+        if (persisted is null)
+            return local;
 
-        // Min/max: widest union of both sides — advisory bounds, so widening is always safe and
-        // the next ANALYZE re-narrows any delete drift.
-        Dictionary<string, ColumnMinMax>? colStats = null;
-        if (persisted.ColumnStats is not null || local.ColumnStats is not null)
-        {
-            colStats = new Dictionary<string, ColumnMinMax>(StringComparer.Ordinal);
+        Dictionary<string, ColumnMinMax> union = CopyBounds(persisted);
+        if (local is not null)
+            WidenBounds(union, local);
 
-            if (persisted.ColumnStats is not null)
-            {
-                foreach (KeyValuePair<string, ColumnMinMax> kv in persisted.ColumnStats)
-                    colStats[kv.Key] = new ColumnMinMax { Min = kv.Value.Min, Max = kv.Value.Max };
-            }
-
-            if (local.ColumnStats is not null)
-            {
-                foreach (KeyValuePair<string, ColumnMinMax> kv in local.ColumnStats)
-                {
-                    if (!colStats.TryGetValue(kv.Key, out ColumnMinMax? existing))
-                    {
-                        colStats[kv.Key] = new ColumnMinMax { Min = kv.Value.Min, Max = kv.Value.Max };
-                        continue;
-                    }
-
-                    if (kv.Value.Min is not null && (existing.Min is null || kv.Value.Min.CompareTo(existing.Min) < 0))
-                        existing.Min = kv.Value.Min;
-
-                    if (kv.Value.Max is not null && (existing.Max is null || kv.Value.Max.CompareTo(existing.Max) > 0))
-                        existing.Max = kv.Value.Max;
-                }
-            }
-        }
-        merged.ColumnStats = colStats;
-
-        return merged;
+        return union;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1920,13 +2365,18 @@ public sealed class StatisticsManager
             if (entry.Loaded)
                 return;
 
-            if (LoadGateForTesting is { } gate)
-                await gate.ConfigureAwait(false);
-
             long liveGeneration = LiveContentsGeneration(database, tableId);
             entry.ContentsGeneration = liveGeneration;
 
-            TableStatistics? loaded = await LoadFromKahunaByIdAsync(database, tableId).ConfigureAwait(false);
+            ReadOnlyKeyValueEntry? stored = await ReadStoredAsync(database, tableId).ConfigureAwait(false);
+            TableStatistics? loaded = stored?.Value is null
+                ? null
+                : MetaJsonSerializer.DeserializeCompat(stored.Value, MetaJsonContext.Default.TableStatistics);
+
+            // An ANALYZE published while this read ran, after an earlier load had failed. Its counts are
+            // the newer ones.
+            if (entry.Loaded)
+                return;
 
             // A blob written for a contents generation the relation has left behind describes rows
             // that are no longer readable through this relation. Discard it: the new generation has
@@ -1946,28 +2396,24 @@ public sealed class StatisticsManager
                 // A blob written before column-id keys is keyed by names: bring it to the id keys of the live layout.
                 loaded = StatisticsColumnKeys.Normalize(loaded, LiveColumns(database, tableId));
 
-                MergeBaseIntoEntry(entry, loaded.RowCount >= 0 ? loaded.RowCount : 0);
-                MergeIndexCounts(entry, loaded.IndexEntryCounts);
+                // The blob is the base of the counters. The changes this node ran before the load are not
+                // in it, so they stay on top of it and the next flush writes them.
+                entry.Synced = new SyncedCounters(TableCounters.Of(loaded), TableCounters.Zero);
+                entry.SyncedRevision = stored!.Revision;
+
                 MergeColumnStats(entry, loaded.ColumnStats);
                 MergeHistograms(entry, loaded.Histograms);
                 MergeNdv(entry, loaded.ColumnNdv, loaded.KeyNdv, loaded.ColumnNullFraction);
-                MergeStaleness(entry, loaded.MutationsSinceAnalyze, loaded.LastAnalyzedAt);
-
-                // Record the persisted base as the flush baseline: everything already in the
-                // blob must not be re-added by a later delta-merge flush, while local deltas
-                // accumulated before this load (merged on top above) remain unflushed.
-                entry.FlushedRowCount  = loaded.RowCount >= 0 ? loaded.RowCount : 0;
-                entry.FlushedMutations = Math.Max(0, loaded.MutationsSinceAnalyze);
-                if (loaded.IndexEntryCounts is not null)
-                    entry.FlushedIndexEntries = new Dictionary<string, long>(loaded.IndexEntryCounts, StringComparer.Ordinal);
+                MergeLastAnalyzedAt(entry, loaded.LastAnalyzedAt);
 
                 // A plan built while this table's estimates were still unloaded compared its
                 // neighbours' real counts against the fixed default row count. Bumping the
                 // statistics generation invalidates any such plan cached during the load
                 // window, so the next planning of the same shape sees the real numbers.
-                Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+                BumpGeneration(entry);
             }
 
+            Interlocked.Exchange(ref entry.LastSyncTicks, Environment.TickCount64);
             entry.Loaded = true;
         }
         catch (Exception ex)
@@ -1980,37 +2426,43 @@ public sealed class StatisticsManager
         }
     }
 
-    private async Task<TableStatistics?> LoadFromKahunaByIdAsync(DatabaseDescriptor database, string tableId)
+    /// <summary>
+    /// Reads the stored statistics blob of a table, or null when there is none. Statistics are advisory, so
+    /// this is a non-transactional read-committed point read, with no transaction of its own and no MVCC
+    /// context.
+    ///
+    /// <para>The key is written by every node, so a read often meets a write that is about to commit. Kahuna
+    /// answers <c>MustRetry</c> then, and the read is tried again. Throws when the answer stays open: an
+    /// open answer is no absence, and a caller that took it for one would plan with a table of zero rows.</para>
+    /// </summary>
+    private async Task<ReadOnlyKeyValueEntry?> ReadStoredAsync(DatabaseDescriptor database, string tableId)
     {
+        if (LoadGateForTesting is { } gate)
+            await gate.ConfigureAwait(false);
+
         string kahunaKey = KahunaKey(database.Id, tableId);
 
-        // Statistics are advisory metadata read for planning/cost estimation; a stale or
-        // missing value is harmless. Use a synthetic read-only transaction (HLCTimestamp.Zero)
-        // so Kahuna performs a non-transactional read-committed point read — no
-        // START-TRANSACTION / ROLLBACK round-trips and no MVCC context, matching how the
-        // table scan itself reads rows. Previously this opened a full interactive transaction
-        // per stats load and immediately rolled it back.
-        KvTransaction tx = database.Transactions.CreateReadOnlyTransaction();
-
-        try
-        {
-            (KeyValueResponseType getType, ReadOnlyKeyValueEntry? entry) =
-                await database.Kahuna.Kahuna.LocateAndTryGetValue(
-                    tx.TransactionId, kahunaKey, -1,
+        (KeyValueResponseType getType, ReadOnlyKeyValueEntry? stored) =
+            await KahunaRetryPolicy.RetryOnMustRetry(
+                static read => read.Kahuna.LocateAndTryGetValue(
+                    Kommander.Time.HLCTimestamp.Zero, read.Key, -1,
                     Kommander.Time.HLCTimestamp.Zero,
-                    KeyValueDurability.Persistent, CancellationToken.None
-                ).ConfigureAwait(false);
-            KahunaRetryPolicy.ThrowIfReadRefused(getType);
+                    KeyValueDurability.Persistent, CancellationToken.None),
+                (database.Kahuna.Kahuna, Key: kahunaKey),
+                CancellationToken.None
+            ).ConfigureAwait(false);
 
-            if (getType == KeyValueResponseType.Get && entry?.Value is not null)
-                return MetaJsonSerializer.DeserializeCompat(entry.Value, MetaJsonContext.Default.TableStatistics);
+        ThrowIfUnanswered(getType, kahunaKey);
 
-            return null;
-        }
-        finally
-        {
-            await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
-        }
+        return getType == KeyValueResponseType.Get ? stored : null;
+    }
+
+    // An open answer (MustRetry and its kin) must not be taken for an absent blob.
+    private static void ThrowIfUnanswered(KeyValueResponseType getType, string kahunaKey)
+    {
+        if (getType is not (KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist))
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry, $"Failed to read stats key '{kahunaKey}': {getType}");
     }
 
     // Histograms/NDV are set wholesale by ANALYZE. On load, take the persisted dict when no
@@ -2029,32 +2481,20 @@ public sealed class StatisticsManager
             // Installing loaded histograms is a histogram publish on this node: bump the analyze
             // generation so plans cached before the load (planned rule-based, without histograms)
             // are invalidated and re-planned against the real statistics.
-            Volatile.Write(ref entry.AnalyzeGeneration, Interlocked.Increment(ref globalAnalyzeGeneration));
+            BumpGeneration(entry);
         }
     }
 
-    // Merge persisted staleness state on load. Mutations follow the same base+pending rule as
-    // RowCount (any churn tracked before the load is added to the persisted base). LastAnalyzedAt
-    // is taken from the persisted value only when no in-memory ANALYZE has set it this session.
-    private static void MergeStaleness(Entry entry, long persistedMutations, Kommander.Time.HLCTimestamp persistedLastAnalyzedAt)
+    // Taken from the persisted value only when no in-memory ANALYZE has set it this session.
+    private static void MergeLastAnalyzedAt(Entry entry, Kommander.Time.HLCTimestamp persisted)
     {
-        if (persistedMutations > 0)
-        {
-            long pending, merged;
-            do
-            {
-                pending = Interlocked.Read(ref entry.MutationsSinceAnalyze);
-                merged = Math.Max(0, persistedMutations + pending);
-            } while (Interlocked.CompareExchange(ref entry.MutationsSinceAnalyze, merged, pending) != pending);
-        }
+        if (persisted.IsNull())
+            return;
 
-        if (!persistedLastAnalyzedAt.IsNull())
+        lock (entry.ColumnStatsLock)
         {
-            lock (entry.ColumnStatsLock)
-            {
-                if (entry.LastAnalyzedAt.IsNull())
-                    entry.LastAnalyzedAt = persistedLastAnalyzedAt;
-            }
+            if (entry.LastAnalyzedAt.IsNull())
+                entry.LastAnalyzedAt = persisted;
         }
     }
 
@@ -2087,9 +2527,8 @@ public sealed class StatisticsManager
 
     /// <summary>
     /// Replaces the in-memory row count, column min/max, and index entry counts for
-    /// <paramref name="table"/> with freshly-scanned values from <c>ANALYZE</c>. Does not
-    /// trigger a flush — callers must call <see cref="SetHistogramsAsync"/> or
-    /// <see cref="SetNdvAsync"/> afterwards (both flush internally). Marks the entry as Loaded.
+    /// <paramref name="table"/>. Does not trigger a flush. Marks the entry as Loaded, and keeps a flush or
+    /// a refresh from replacing the values with stored ones. Intended for tests only.
     /// </summary>
     internal void SeedColumnStats(
         DatabaseDescriptor database,
@@ -2101,7 +2540,7 @@ public sealed class StatisticsManager
         string key = CacheKey(database.Id, table.Id);
         Entry entry = _cache.GetOrAdd(key, _ => new Entry());
 
-        Interlocked.Exchange(ref entry.RowCount, rowCount);
+        SeedCounters(entry, rowCount, indexCounts);
 
         List<TableColumnSchema>? columns = table.Schema.Columns;
         lock (entry.ColumnStatsLock)
@@ -2114,22 +2553,33 @@ public sealed class StatisticsManager
             }
         }
 
-        foreach (KeyValuePair<string, long> kv in indexCounts)
-            entry.IndexEntries[kv.Key] = kv.Value;
-
         entry.Loaded = true;
+    }
+
+    // Makes the given values the counters of the entry, whatever this node or another one stored before.
+    private static void SeedCounters(Entry entry, long rowCount, Dictionary<string, long> indexCounts)
+    {
+        TableCounters live = entry.ReadLive();
+
+        Dictionary<string, long> indexEntries = new(live.IndexEntries, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, long> kv in indexCounts)
+            indexEntries[kv.Key] = kv.Value;
+
+        entry.Synced = new SyncedCounters(new TableCounters(rowCount, live.Mutations, indexEntries), entry.ReadOwn());
+        entry.Seeded = true;
     }
 
     /// <summary>
     /// Seeds a known row count for <paramref name="table"/> without a Kahuna round-trip.
-    /// Marks the entry as <c>Loaded</c> so <see cref="GetRowCountEstimate"/> returns it immediately.
+    /// Marks the entry as <c>Loaded</c> so <see cref="GetRowCountEstimate"/> returns it immediately, and
+    /// keeps a flush or a refresh from replacing the count with the stored one.
     /// Intended for unit tests only; do not call from production paths.
     /// </summary>
     internal void SeedRowCountForTesting(DatabaseDescriptor database, TableDescriptor table, long rowCount)
     {
         string key = CacheKey(database.Id, table.Id);
         Entry entry = _cache.GetOrAdd(key, _ => new Entry());
-        Interlocked.Exchange(ref entry.RowCount, rowCount);
+        SeedCounters(entry, rowCount, []);
         entry.Loaded = true;
     }
 
@@ -2147,8 +2597,8 @@ public sealed class StatisticsManager
     internal volatile bool FailFlushForTesting;
 
     /// <summary>
-    /// Test-only: when set, every load of persisted statistics awaits this task before it reads
-    /// Kahuna. A task that does not complete stands for a slow read, and a faulted task for a failed
+    /// Test-only: when set, every load and every refresh of persisted statistics awaits this task before
+    /// it reads Kahuna. A task that does not complete stands for a slow read, and a faulted task for a failed
     /// one. Null in production.
     /// </summary>
     internal volatile Task? LoadGateForTesting;

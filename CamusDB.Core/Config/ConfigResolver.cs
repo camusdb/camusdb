@@ -270,6 +270,7 @@ public static class ConfigResolver
 
 
         StatsFlushIntervalMs = config.StatsFlushIntervalMs,
+        StatsRefreshIntervalMs = config.StatsRefreshIntervalMs,
         StatsAnalyzeSampleRows = config.StatsAnalyzeSampleRows,
         StatsHistogramBuckets = config.StatsHistogramBuckets,
         StatsTopValues = config.StatsTopValues,

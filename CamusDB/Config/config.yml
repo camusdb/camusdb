@@ -413,6 +413,12 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   >0 = flush at most about once per interval
 # stats_flush_interval_ms: 5000
 #
+# In a cluster each node keeps its own copy of the statistics. A statement that finds a copy older than
+# this many milliseconds starts a read of the stored statistics in the background, and is planned with
+# the copy it has. This is how a node learns the row counts and the ANALYZE of the other nodes.
+# 0 = never read them again.
+# stats_refresh_interval_ms: 30000
+#
 # Manual ANALYZE:
 # stats_analyze_sample_rows: the most values per column to hold in memory. ANALYZE always reads the
 #   whole table. Up to this many values the statistics are exact. Past it, the histograms come from

@@ -131,16 +131,16 @@ The values are the answering node's view. Whether that node is tracking the tabl
 values come from.
 
 - A node that is tracking the table answers from its live counters, which **include mutations it has
-  not flushed to storage yet** — fresher than what is persisted.
+  not flushed to storage yet** — fresher than what is persisted. When its copy is due for a refresh, the
+  statement reads the persisted statistics first.
 - A node that is not tracking it point-reads the persisted statistics. That node does not start to
   track the table. This means that inspecting a table does not make it resident.
 
-Statistics are cached per node. An `ANALYZE` run on one node does not invalidate another node's
-cached copy. In a cluster, two nodes may therefore show different values for the same table for a
-while.
-This is the same per-node approximation described under
-[automatic `ANALYZE`](automatic-analyze.md#known-limitations). When you need to confirm that an
-`ANALYZE` published, run the statement on the node that ran it.
+Statistics are cached per node. In a cluster, two nodes may therefore show different values for the same
+table for a while: a node takes over what another one stored at its next flush of the table, or once its copy
+is older than `stats_refresh_interval_ms` (see
+[statistics in a cluster](automatic-analyze.md#statistics-in-a-cluster)). When you need to confirm at once
+that an `ANALYZE` published, run the statement on the node that ran it.
 
 The statistics are advisory. A missing or unreadable statistics blob renders as NULLs. It does not
 cause a statement error.

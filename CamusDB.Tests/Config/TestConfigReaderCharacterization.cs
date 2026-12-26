@@ -426,6 +426,7 @@ public sealed class TestConfigReaderCharacterization
         // These keys ship in the sample config.yml; reading them here locks in that they are accepted
         // and bound (a new tuning knob missing from the allow-list would reject startup).
         ConfigDefinition config = new ConfigReader().Read(
+            "stats_refresh_interval_ms: 12000\n" +
             "stats_analyze_sample_rows: 250000\n" +
             "stats_histogram_buckets: 64\n" +
             "stats_top_values: 50\n" +
@@ -442,6 +443,7 @@ public sealed class TestConfigReaderCharacterization
             "auto_analyze_load_pause_threshold: 8\n" +
             "auto_analyze_ownership_check_rows: 200");
 
+        Assert.That(config.StatsRefreshIntervalMs, Is.EqualTo(12000));
         Assert.That(config.StatsAnalyzeSampleRows, Is.EqualTo(250000));
         Assert.That(config.StatsHistogramBuckets, Is.EqualTo(64));
         Assert.That(config.StatsTopValues, Is.EqualTo(50));

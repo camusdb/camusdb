@@ -95,6 +95,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `distributed_query_execution` | — | `false`; fragments eligible key-range scans across cluster nodes (see [query planning](query-planner.md#part-iv--distributed-ready-plan-properties)) |
 | `broadcast_join_max_build_rows` | — | `10000`; maximum build-side rows for a remote inner-join probe; `0` disables broadcast probes |
 | `stats_flush_interval_ms` | — | `5000` |
+| `stats_refresh_interval_ms` | — | `30000`; the age at which a node reads the stored statistics of a table again, to learn the row counts and the `ANALYZE` results of the other nodes. A statement that finds an older copy starts the read in the background and is planned with the copy it has. A table that nobody queries is not read. For one such interval after the node saw the stored statistics change, the age is `stats_flush_interval_ms` when that is shorter, and at least one second. `0` turns the refresh off. Runtime, cluster (see [statistics in a cluster](automatic-analyze.md#statistics-in-a-cluster)) |
 | `sql_parser_cache_ttl_seconds` | — | `300` |
 | `sql_parser_cache_max_entries` | — | `2048` |
 | `sql_parser_cache_sweep_seconds` | — | `60` |

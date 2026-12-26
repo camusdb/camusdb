@@ -45,6 +45,7 @@ public class TestConfigurationDefaults
     public void DefaultOptionsMatchDocumentedValues()
     {
         Assert.AreEqual(5000, CamusDBOptions.Default.StatsFlushIntervalMs, nameof(CamusDBOptions.Default.StatsFlushIntervalMs));
+        Assert.AreEqual(30_000, CamusDBOptions.Default.StatsRefreshIntervalMs, nameof(CamusDBOptions.Default.StatsRefreshIntervalMs));
         Assert.AreEqual(100_000, CamusDBOptions.Default.StatsAnalyzeSampleRows, nameof(CamusDBOptions.Default.StatsAnalyzeSampleRows));
         Assert.AreEqual(100, CamusDBOptions.Default.StatsHistogramBuckets, nameof(CamusDBOptions.Default.StatsHistogramBuckets));
         Assert.AreEqual(100, CamusDBOptions.Default.StatsTopValues, nameof(CamusDBOptions.Default.StatsTopValues));

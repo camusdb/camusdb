@@ -93,6 +93,23 @@ public sealed record CamusDBOptions
     public int StatsFlushIntervalMs { get; init; } = 5000;
 
     /// <summary>
+    /// The age (in milliseconds) at which a node reads the stored statistics of a table again, to learn
+    /// the row counts and the <c>ANALYZE</c> results of the other nodes. A planner call on an older copy
+    /// starts one read in the background and plans with the values it has, so a statement never waits for
+    /// it, and a table that nobody queries is not read.
+    ///
+    /// <para>A flush takes over what the other nodes stored without a read, so this limit matters most to
+    /// a node that reads a table and does not write it. For one such interval after the stored statistics
+    /// of a table changed, the limit is <see cref="StatsFlushIntervalMs"/> when that is shorter, with a
+    /// minimum of one second.</para>
+    ///
+    /// <c>0</c> turns the refresh off: a node that does not write a table then keeps the statistics it
+    /// loaded until it runs <c>ANALYZE</c> or restarts.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public int StatsRefreshIntervalMs { get; init; } = 30_000;
+
+    /// <summary>
     /// The most values per column that a manual <c>ANALYZE</c> holds in memory. The scan reads the
     /// whole table in every case. Up to this many values, the statistics are exact. Past it, the
     /// histogram comes from a uniform sample of this size and a distinct count from a sketch.

@@ -218,6 +218,13 @@ public class ConfigDefinition
     public int StatsFlushIntervalMs { get; set; } = 5000;
 
     /// <summary>
+    /// Age, in milliseconds, at which a planner call makes a node read the stored statistics of a table
+    /// again in the background, to learn what other nodes wrote. <c>0</c> disables the refresh.
+    /// Maps to <c>CamusDBOptions.StatsRefreshIntervalMs</c>.
+    /// </summary>
+    public int StatsRefreshIntervalMs { get; set; } = 30_000;
+
+    /// <summary>
     /// The most values per column that a manual <c>ANALYZE</c> holds in memory; past it, the histogram
     /// comes from a uniform sample of this size. The scan always reads the whole table. <c>0</c> =
     /// hold every value. Must be <c>&gt;= 0</c>.
@@ -1556,6 +1563,11 @@ public class ConfigDefinition
             throw Invalid(
                 "'stats_flush_interval_ms' must be >= 0 (interval), 0 (immediate), or -1 " +
                 $"(disabled), got {StatsFlushIntervalMs}");
+
+        if (StatsRefreshIntervalMs < 0)
+            throw Invalid(
+                "'stats_refresh_interval_ms' must be > 0 (interval) or 0 (disabled), got " +
+                StatsRefreshIntervalMs);
 
         if (EditionMinDeadlineMs <= 0)
             throw Invalid($"'edition_min_deadline_ms' must be > 0, got {EditionMinDeadlineMs}");

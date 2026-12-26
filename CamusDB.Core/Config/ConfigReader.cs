@@ -51,6 +51,7 @@ public class ConfigReader
         "schema_ack_wait_timeout_ms",
         "schema_ack_live_node_lease_ms",
         "stats_flush_interval_ms",
+        "stats_refresh_interval_ms",
         "stats_analyze_sample_rows",
         "stats_histogram_buckets",
         "stats_top_values",
