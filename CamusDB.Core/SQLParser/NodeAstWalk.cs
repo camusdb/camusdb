@@ -65,6 +65,20 @@ internal static class NodeAstWalk
     }
 
     /// <summary>
+    /// The child of <paramref name="node"/> that is an <see cref="NodeType.Identifier"/> but names no
+    /// column: the function of a call, or the target type of a CAST. Null for any other node.
+    ///
+    /// <para>A table can have a column with that name (<c>length</c>, <c>json</c>), so a walk that looks
+    /// for column references must skip this child.</para>
+    /// </summary>
+    public static NodeAst? FunctionOrTypeName(NodeAst node) => node.nodeType switch
+    {
+        NodeType.ExprFuncCall => node.leftAst,
+        NodeType.ExprCast => node.rightAst,
+        _ => null,
+    };
+
+    /// <summary>
     /// The number of nodes in the tree under <paramref name="ast"/>, itself included, counting every
     /// child slot. A node reached through two slots counts twice, which is what a copy of the tree
     /// costs. Iterative, so a deep tree does not grow the call stack.

@@ -79,23 +79,4 @@ internal static class ExtractCall
         source = arguments.rightAst;
         return true;
     }
-
-    /// <summary>
-    /// True when <paramref name="field"/> can be printed as a bare word after <c>EXTRACT(</c>: it must
-    /// lex as exactly one plain identifier. A keyword (<c>EXTRACT('from' FROM x)</c>) or any other
-    /// text would not re-parse as a bare word, so the renderers print it as a string literal instead,
-    /// which the grammar also accepts.
-    /// </summary>
-    public static bool IsBareWord(string field)
-    {
-        if (field.Length == 0)
-            return false;
-
-        sqlScanner scanner = new();
-        scanner.SetSource(field, 0);
-
-        return scanner.yylex() == (int)Token.TIDENTIFIER
-               && scanner.yylex() == (int)Token.EOF
-               && string.IsNullOrEmpty(scanner.YYError);
-    }
 }

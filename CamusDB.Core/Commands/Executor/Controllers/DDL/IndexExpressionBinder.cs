@@ -88,17 +88,8 @@ internal static partial class IndexExpressionBinder
     {
         RequireIndexableShape(expression, column: null, ExpressionUse.Index);
 
-        // Each name is quoted, so a column whose name is a keyword parses again on the leader.
-        Dictionary<NodeAst, NodeAst> quoted = new(ReferenceEqualityComparer.Instance);
-        foreach (NodeAst identifier in ColumnReferences(expression))
-            quoted[identifier] = Identifier(QuoteName(identifier.yytext!));
-
-        return Renderer.Instance.Render(LowerFunctionNames(NodeAstWalk.Replace(expression, quoted)));
+        return Renderer.AllNamesQuoted.Render(LowerFunctionNames(expression));
     }
-
-    /// <summary>Each part of a possibly qualified name in backquotes: <c>`t`.`email`</c>.</summary>
-    private static string QuoteName(string name) =>
-        string.Join('.', name.Split('.').Select(static part => "`" + part + "`"));
 
     /// <summary>
     /// Resolves the key of the index that <paramref name="ticket"/> adds against
@@ -250,7 +241,6 @@ internal static partial class IndexExpressionBinder
         NodeAst parsed = SQLParserProcessor.ParseCondition(stored.Sql);
 
         Dictionary<NodeAst, NodeAst> toNames = new(ReferenceEqualityComparer.Instance);
-        Dictionary<NodeAst, NodeAst> toQuotedNames = new(ReferenceEqualityComparer.Instance);
         List<string> referenced = [];
 
         foreach (NodeAst identifier in ColumnReferences(parsed))
@@ -266,10 +256,6 @@ internal static partial class IndexExpressionBinder
                     $"Index expression '{stored.Sql}' of table '{tableName}' reads column id '{columnId}', which the table does not have");
 
             toNames[identifier] = Identifier(column.Name);
-
-            // The display text quotes each name, as SHOW CREATE TABLE quotes columns, so a column
-            // whose name is a keyword still parses again.
-            toQuotedNames[identifier] = Identifier(QuoteName(column.Name));
 
             if (!referenced.Contains(column.Name, StringComparer.OrdinalIgnoreCase))
                 referenced.Add(column.Name);
@@ -287,7 +273,7 @@ internal static partial class IndexExpressionBinder
         return new BoundIndexExpression(
             KeyNameOf(stored.Sql, stored.Type),
             named,
-            Renderer.Instance.Render(NodeAstWalk.Replace(parsed, toQuotedNames)),
+            Renderer.AllNamesQuoted.Render(named),
             Canonical(named, static name => name)!,
             stored.Type,
             [.. referenced]);
@@ -367,10 +353,10 @@ internal static partial class IndexExpressionBinder
         foreach (NodeAst identifier in ColumnReferences(parsed))
         {
             if (StoredColumnRef.TryGetColumnId(identifier.yytext, out string columnId) && nameOf(columnId) is { } name)
-                toNames[identifier] = Identifier(QuoteName(name));
+                toNames[identifier] = Identifier(name);
         }
 
-        return toNames.Count == 0 ? sql : Renderer.Instance.Render(NodeAstWalk.Replace(parsed, toNames));
+        return toNames.Count == 0 ? sql : Renderer.AllNamesQuoted.Render(NodeAstWalk.Replace(parsed, toNames));
     }
 
     private static string? CanonicalCore(NodeAst expression, Func<string, string?> resolveColumn)
@@ -678,9 +664,15 @@ internal static partial class IndexExpressionBinder
     /// The renderer for index expressions. A node it cannot print is a construct no index expression
     /// holds, so it reports <see cref="CamusDBErrorCodes.InvalidIndexExpression"/>.
     /// </summary>
-    private sealed class Renderer : SqlAstRenderer
+    private sealed class Renderer(bool quoteAllNames) : SqlAstRenderer
     {
-        public static readonly Renderer Instance = new();
+        /// <summary>For stored and compared text: only a name that needs backquotes gets them.</summary>
+        public static readonly Renderer Instance = new(quoteAllNames: false);
+
+        /// <summary>For display and ticket text: every column name gets backquotes, as in <c>SHOW CREATE TABLE</c>.</summary>
+        public static readonly Renderer AllNamesQuoted = new(quoteAllNames: true);
+
+        protected override string NameText(string name) => quoteAllNames ? SqlIdentifier.QuoteAlways(name) : base.NameText(name);
 
         protected override CamusDBException Unsupported(NodeAst expr) =>
             Refused(null, $"the construct {expr.nodeType} cannot be part of an index expression");

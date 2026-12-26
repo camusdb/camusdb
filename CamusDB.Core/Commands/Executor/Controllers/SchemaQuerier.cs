@@ -286,7 +286,7 @@ internal sealed class SchemaQuerier
     {
         System.Text.StringBuilder builder = new();
 
-        builder.Append("CREATE SEQUENCE ").Append(sequence.Name);
+        builder.Append("CREATE SEQUENCE ").Append(SqlIdentifier.Quote(sequence.Name!));
         builder.Append(" START WITH ").Append(sequence.StartValue);
         builder.Append(" INCREMENT BY ").Append(sequence.Increment);
         builder.Append(" MINVALUE ").Append(sequence.MinValue);

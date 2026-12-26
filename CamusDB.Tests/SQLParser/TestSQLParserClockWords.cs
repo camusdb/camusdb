@@ -136,14 +136,23 @@ public sealed class TestSQLParserClockWords
     }
 
     /// <summary>
-    /// A stored expression is text that parses again, so a column named after a clock word must keep its
-    /// quotes and a call must keep its parentheses.
+    /// A stored expression is text that parses again, so a column named after a clock word or another
+    /// keyword must keep its quotes, a call must keep its parentheses, and a name that needs no quotes
+    /// must get none.
     /// </summary>
     [TestCase("`current_date` > 1", "`current_date` > 1")]
     [TestCase("`LocalTime` IS NULL", "`LocalTime` IS NULL")]
-    [TestCase("t.current_date > 1", "t.current_date > 1")]
+    [TestCase("t.current_date > 1", "t.`current_date` > 1")]
     [TestCase("`localtime`.a > 1", "`localtime`.a > 1")]
     [TestCase("current_date > d", "current_date() > d")]
+    [TestCase("`order` = `t`.`Group`", "`order` = t.`Group`")]
+    [TestCase("`true` = true", "`true` = true")]
+    [TestCase("`null` IS NULL", "`null` IS NULL")]
+    [TestCase("key > `KEY`", "`key` > `KEY`")]
+    [TestCase("`price` > `interval`", "price > interval")]
+    [TestCase("geo.`order`(`select`) > 1", "geo.`order`(`select`) > 1")]
+    [TestCase("lower(`lower`) = 'a'", "lower(lower) = 'a'")]
+    [TestCase("EXTRACT('from' FROM `from`) = 1", "EXTRACT('from' FROM `from`) = 1")]
     public void ARenderedExpressionParsesBackToTheSameTree(string condition, string rendered)
     {
         NodeAst parsed = SQLParserProcessor.ParseCondition(condition);

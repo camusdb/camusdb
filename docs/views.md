@@ -357,7 +357,7 @@ SHOW CREATE VIEW v;
 Views are stored re-rendered. This lets renames rewrite them as targeted AST edits, and gives
 `CREATE OR REPLACE` a canonical form to compare against. PostgreSQL's `pg_get_viewdef` also does not
 return the original text. The printed DDL is guaranteed to re-parse to the same query. You can send
-it straight back to the server.
+it straight back to the server. A name that is a keyword is printed in backquotes (`` `order` ``).
 
 ---
 

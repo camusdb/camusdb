@@ -44,11 +44,7 @@ internal static partial class IndexExpressionBinder
     {
         RequireIndexableShape(expression, column: null, ExpressionUse.ColumnUsing(columnName));
 
-        Dictionary<NodeAst, NodeAst> quoted = new(ReferenceEqualityComparer.Instance);
-        foreach (NodeAst identifier in ColumnReferences(expression))
-            quoted[identifier] = Identifier(QuoteName(identifier.yytext!));
-
-        return Renderer.Instance.Render(LowerFunctionNames(NodeAstWalk.Replace(expression, quoted)));
+        return Renderer.AllNamesQuoted.Render(LowerFunctionNames(expression));
     }
 
     /// <summary>

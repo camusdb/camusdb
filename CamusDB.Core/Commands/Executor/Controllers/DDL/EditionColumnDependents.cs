@@ -308,12 +308,17 @@ internal static class EditionColumnDependents
         NodeAst body = SQLParserProcessor.Parse(sql);
 
         List<NodeAst> references = [];
+        HashSet<NodeAst> notColumns = new(ReferenceEqualityComparer.Instance);
         NodeAstWalk.Any(body, node =>
         {
+            if (NodeAstWalk.FunctionOrTypeName(node) is { } name)
+                notColumns.Add(name);
+
             if (node.nodeType == NodeType.Identifier && node.yytext is { } text && matches(LastPart(text)))
                 references.Add(node);
             return false;
         });
+        references.RemoveAll(notColumns.Contains);
 
         List<int> plain = [];
         if (references.Count == 0)

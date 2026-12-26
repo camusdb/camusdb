@@ -274,7 +274,7 @@ internal static class CheckConstraintColumnRules
                 continue;
 
             replacements ??= new(ReferenceEqualityComparer.Instance);
-            replacements[reference] = Identifier(RenderName(newName));
+            replacements[reference] = Identifier(newName);
         }
 
         return replacements;
@@ -424,28 +424,6 @@ internal static class CheckConstraintColumnRules
             result[i] = renames.TryGetValue(referenced[i], out string? newName) ? newName : referenced[i];
 
         return result;
-    }
-
-    /// <summary>
-    /// The text of a column name in a condition. A name that parses back as the same bare identifier is
-    /// written plain, so <c>CHECK (b &gt; 0)</c> reads as the user would write it. Any other name, such
-    /// as a keyword (<c>value</c>, <c>true</c>), is written in backquotes, which the parser reads as an
-    /// identifier.
-    /// </summary>
-    private static string RenderName(string name)
-    {
-        try
-        {
-            NodeAst parsed = SQLParserProcessor.ParseCondition(name);
-            if (parsed.nodeType == NodeType.Identifier && string.Equals(parsed.yytext, name, StringComparison.Ordinal))
-                return name;
-        }
-        catch (CamusDBException)
-        {
-            // Not a bare identifier: quoted below.
-        }
-
-        return "`" + name + "`";
     }
 
     private static NodeAst Identifier(string text) =>

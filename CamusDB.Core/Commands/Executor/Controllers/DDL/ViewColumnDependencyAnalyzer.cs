@@ -207,8 +207,14 @@ internal static class ViewColumnDependencyAnalyzer
             return;
         }
 
+        // A column with the name of the called function or of the cast type is not read here.
+        NodeAst? notAColumn = NodeAstWalk.FunctionOrTypeName(node);
+
         foreach (NodeAst? child in Children(node))
-            CollectColumns(schema, child, scope, columnIds);
+        {
+            if (notAColumn is null || !ReferenceEquals(child, notAColumn))
+                CollectColumns(schema, child, scope, columnIds);
+        }
     }
 
     private static void Resolve(string identifier, Scope scope, HashSet<string> columnIds)

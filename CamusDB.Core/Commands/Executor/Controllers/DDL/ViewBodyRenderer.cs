@@ -52,25 +52,6 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
     /// <summary>Renders a single scalar expression (a projection item, a predicate) to canonical SQL.</summary>
     public static string RenderExpression(NodeAst expr) => Instance.Render(expr);
 
-    /// <summary>
-    /// Whether the text appended to <paramref name="sb"/> from <paramref name="start"/> onwards is
-    /// exactly <paramref name="text"/>. Ordinal, so an alias that differs only in case is kept — the
-    /// case a view publishes its columns in is part of what it publishes.
-    /// </summary>
-    private static bool Spans(StringBuilder sb, int start, string text)
-    {
-        if (sb.Length - start != text.Length)
-            return false;
-
-        for (int i = 0; i < text.Length; i++)
-        {
-            if (sb[start + i] != text[i])
-                return false;
-        }
-
-        return true;
-    }
-
     protected override CamusDBException Unsupported(NodeAst expr) => new(
         CamusDBErrorCodes.InvalidInput,
         $"View body contains an expression that cannot be represented ({expr.nodeType})");
@@ -97,19 +78,21 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
 
             case NodeType.ExprAlias:
                 {
-                    int start = sb.Length;
+                    string alias = expr.rightAst!.yytext ?? throw Unsupported(expr);
+
                     RenderNode(sb, expr.leftAst!);
 
-                    string? alias = expr.rightAst!.yytext;
-
-                    // An alias that repeats what it aliases carries nothing, so it is not printed.
+                    // An alias that repeats the column it aliases carries nothing, so it is not printed.
                     // Stored bodies alias every projection — that is what pins a view's published
                     // column names against a base-column rename — and echoing all of them back would
                     // turn every ordinary view into "SELECT id AS id, total AS total".
-                    if (alias is not null && Spans(sb, start, alias))
+                    // Only a column counts: the text of a literal can equal the name (true AS `true`),
+                    // and that alias is the only name the output has. The comparison is ordinal, so an
+                    // alias that differs only in case is kept: a view publishes its columns in that case.
+                    if (expr.leftAst is { nodeType: NodeType.Identifier } column && string.Equals(column.yytext, alias, StringComparison.Ordinal))
                         return true;
 
-                    sb.Append(" AS ").Append(alias);
+                    sb.Append(" AS ").Append(NameText(alias));
                     return true;
                 }
 
@@ -317,7 +300,7 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
 
         try
         {
-            sb.Append("(WITH RECURSIVE ").Append(rendered);
+            sb.Append("(WITH RECURSIVE ").Append(NameText(rendered));
 
             if (marker.leftAst is not null)
             {
@@ -328,14 +311,14 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
 
             sb.Append(" AS (");
             RenderSetOperationInto(sb, recursive);
-            sb.Append(") SELECT * FROM ").Append(rendered);
+            sb.Append(") SELECT * FROM ").Append(NameText(rendered));
         }
         finally
         {
             workTableNames = outer;
         }
 
-        sb.Append(") AS ").Append(derived.rightAst!.yytext);
+        sb.Append(") AS ").Append(NameText(derived.rightAst!.yytext!));
 
         if (derived.extendedThree is not null)
         {
@@ -372,7 +355,7 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
             sb.Append(')');
         }
 
-        sb.Append(") AS ").Append(derived.rightAst!.yytext);
+        sb.Append(") AS ").Append(NameText(derived.rightAst!.yytext!));
         if (derived.extendedThree is not null)
         {
             sb.Append('(');
@@ -502,13 +485,13 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
         switch (from.nodeType)
         {
             case NodeType.Identifier:
-                sb.Append(from.yytext);
+                sb.Append(NameText(from.yytext!));
                 return;
 
             case NodeType.TableReference:
-                sb.Append(from.leftAst!.yytext);
-                if (from.rightAst?.yytext is not null)
-                    sb.Append(" AS ").Append(from.rightAst.yytext);
+                sb.Append(NameText(from.leftAst!.yytext!));
+                if (from.rightAst?.yytext is { } tableAlias)
+                    sb.Append(" AS ").Append(NameText(tableAlias));
                 if (from.extendedOne is not null)
                     throw new CamusDBException(
                         CamusDBErrorCodes.InvalidInput,
@@ -517,12 +500,13 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
                 return;
 
             case NodeType.TableFunctionReference:
-                // fn(args) [AS alias[(column)]]: re-parses to the same relation and column names.
+                // fn(args) [AS alias[(column)]]: re-parses to the same relation and column names. The
+                // grammar takes a plain word as the function name, so that name needs no backquotes.
                 sb.Append(from.leftAst!.yytext).Append('(');
                 RenderFunctionArguments(sb, from.rightAst);
                 sb.Append(')');
-                if (from.extendedOne?.yytext is not null)
-                    sb.Append(" AS ").Append(from.extendedOne.yytext);
+                if (from.extendedOne?.yytext is { } functionAlias)
+                    sb.Append(" AS ").Append(NameText(functionAlias));
                 if (from.extendedTwo is not null)
                 {
                     sb.Append('(');
@@ -541,13 +525,13 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
 
                 if (workTableNames is not null && workTableNames.TryGetValue(name, out string? renamed))
                 {
-                    sb.Append(renamed).Append(" AS ").Append(alias ?? name);
+                    sb.Append(NameText(renamed)).Append(" AS ").Append(NameText(alias ?? name));
                     return;
                 }
 
-                sb.Append(name);
+                sb.Append(NameText(name));
                 if (alias is not null)
-                    sb.Append(" AS ").Append(alias);
+                    sb.Append(" AS ").Append(NameText(alias));
                 return;
             }
 
@@ -581,7 +565,7 @@ internal sealed class ViewBodyRenderer : SqlAstRenderer
 
                 sb.Append('(');
                 RenderSelectInto(sb, from.leftAst!);
-                sb.Append(") AS ").Append(from.rightAst!.yytext);
+                sb.Append(") AS ").Append(NameText(from.rightAst!.yytext!));
                 if (from.extendedThree is not null)
                 {
                     sb.Append('(');

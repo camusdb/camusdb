@@ -38,6 +38,21 @@ public sealed class TestViewBodyRenderer
         return once;
     }
 
+    /// <summary>
+    /// A name that is a keyword keeps its backquotes in every position, and a plain name gets none. The
+    /// alias of a literal is kept although its name equals the text of the literal: it is the only name
+    /// that the output column has.
+    /// </summary>
+    [TestCase("SELECT `order`, t.`group` FROM `table` AS t WHERE `true` = true")]
+    [TestCase("SELECT true AS `true`, NULL AS `null`, 1 AS n FROM t")]
+    [TestCase("SELECT `order` AS `Order`, `true` AS `false` FROM t")]
+    [TestCase("SELECT `select`.a FROM (SELECT a FROM t) AS `select`")]
+    [TestCase("SELECT n FROM generate_series(1, 3) AS `in`(n)")]
+    [TestCase("SELECT `as`.`index` FROM (VALUES (1), (2)) AS `as`(`index`)")]
+    [TestCase("SELECT `left`.a FROM t AS `left` INNER JOIN `right` ON `left`.a = `right`.a")]
+    [TestCase("SELECT COUNT(*) AS `limit` FROM t GROUP BY `group` HAVING `group` > 1 ORDER BY `limit` DESC")]
+    public void AKeywordNameKeepsItsBackquotes(string sql) => Assert.AreEqual(sql, AssertFixedPoint(sql));
+
     [Test]
     public void SimpleProjectionAndPredicate()
     {

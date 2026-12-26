@@ -89,6 +89,15 @@ These are the checks that any statement gets. See
 condition is not validated when it loads. This means that a constraint stored before these checks
 existed is not affected.
 
+A column whose name is a keyword must be in backquotes in the condition, as in all other SQL
+(``CHECK (`order` IN ('a', 'b'))``). The stored condition and `SHOW CREATE TABLE` keep the backquotes.
+Without them, ``CHECK (`true`)`` would read the literal `true` and refuse no row.
+
+Earlier versions removed the backquotes. A check on a column named `true`, `false` or `null` was
+stored as a condition on the literal, and it is not enforced. An upgrade does not repair that text,
+because it does not show which one the user wrote. Look for such a condition in the output of
+`SHOW CREATE TABLE`, for example `CHECK (true)`. Drop the constraint, then add it again.
+
 Anything else that the WHERE grammar supports is allowed in a check. For example, a check can use
 comparisons, arithmetic, `BETWEEN`, `LIKE`/`ILIKE` and the regex operators (see below). It can also
 use `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IN (literal list)`, deterministic function calls and `CAST`.
@@ -233,7 +242,7 @@ INSERT INTO t (id, b) VALUES (1, -5);   -- CADB0303
 SHOW CREATE TABLE t;                    -- ... CONSTRAINT `t_a_check` CHECK (b > 0)
 ```
 
-A new name that is a keyword is written in backquotes in the condition (``CHECK (`order` > 0)``).
+A new name that is a keyword is written in backquotes in the new condition (``CHECK (`order` > 0)``).
 The auto-generated constraint name (`t_a_check`) does not change.
 
 `ALTER TABLE … DROP COLUMN` refuses a column that a CHECK reads, with `CADB0530` and the name of the
@@ -366,6 +375,8 @@ For this reason, checks use a dedicated **`CheckConditionRenderer`**. It differs
   precedence can never be regrouped. Atomic/self-delimiting operands are left unwrapped: `price > 0`
   is rendered as `price > 0`, and `(a OR b) AND c` is rendered with its parentheses.
 - It renders IN-lists and function arguments in full, and does the same for CAST target types.
+- It puts backquotes around a name that the lexer reads as a keyword. The AST holds a name without its
+  backquotes. `SqlIdentifier` decides which names need them, and view bodies use the same rule.
 - It **throws** for anything it cannot represent faithfully. The DDL layer then returns an error for
   the constraint, and a string that would re-parse differently is not persisted.
 
@@ -545,6 +556,7 @@ and doesn't parse them would silently disable enforcement.
 | Named / droppable NOT NULL | `CommandsExecutor/TestNotNullConstraints.cs` |
 | `SHOW CREATE TABLE` rendering | `CommandsExecutor/TestShowCreateTableRoundTrip.cs` |
 | RENAME / DROP COLUMN of a checked column, standalone and cluster | `CommandsExecutor/TestCheckConstraintColumnChanges.cs` |
+| Column, table and alias names that are keywords, in a check and in a view body | `CommandsExecutor/TestKeywordNamesInStoredSql.cs` |
 | NOT NULL reopen, date/type coercion, precedence & IN-list fidelity, per-operator NULL end-to-end, ALTER-reject-leaves-unchanged, forwarding-DTO round-trip | `CommandsExecutor/TestCheckConstraintsFixes.cs` |
 
 Changes to NULL semantics or to the condition renderer have a broad blast radius. The same applies to

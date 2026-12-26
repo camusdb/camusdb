@@ -59,6 +59,19 @@ internal class SqlAstRenderer
         $"Expression cannot be represented as SQL text ({expr.nodeType})");
 
     /// <summary>
+    /// The text of a column, table or alias name, qualified or not. The tree holds a name without its
+    /// backquotes, so every name must be written through this method: a name that is a keyword would
+    /// otherwise parse back as the keyword. A function name goes through <see cref="FunctionNameText"/>.
+    /// </summary>
+    protected virtual string NameText(string name) => SqlIdentifier.Quote(name);
+
+    /// <summary>
+    /// The text of a function name in a call. The grammar takes backquotes in the qualified form only
+    /// (<c>geo.`order`(x)</c>), so an unqualified name is always a plain word and is written as it is.
+    /// </summary>
+    private static string FunctionNameText(string name) => name.Contains('.') ? SqlIdentifier.Quote(name) : name;
+
+    /// <summary>
     /// True for nodes that are self-delimiting as an operand and never need wrapping parentheses:
     /// leaves (identifiers, literals) and constructs that carry their own bracketing (function
     /// calls, CAST, CASE, <c>ARRAY[…]</c>, and a parenthesized subquery). A subscript counts too:
@@ -92,7 +105,7 @@ internal class SqlAstRenderer
         {
             // ── leaves ───────────────────────────────────────────────────────────
             case NodeType.Identifier:
-                sb.Append(ClockCall.QuoteReference(expr.yytext ?? throw Unsupported(expr)));
+                sb.Append(NameText(expr.yytext ?? throw Unsupported(expr)));
                 return;
 
             case NodeType.Integer:
@@ -234,11 +247,12 @@ internal class SqlAstRenderer
             // ── function call ───────────────────────────────────────────────────
             case NodeType.ExprFuncCall:
                 // extract('year', x) prints in the standard EXTRACT(year FROM x) form; both re-parse
-                // to this same node.
+                // to this same node. A field that is not a plain word prints as a string literal,
+                // which the grammar also accepts there.
                 if (ExtractCall.TryDeconstruct(expr, out string extractField, out NodeAst extractSource))
                 {
                     sb.Append("EXTRACT(");
-                    if (ExtractCall.IsBareWord(extractField))
+                    if (SqlIdentifier.IsBareWord(extractField))
                         sb.Append(extractField);
                     else
                         sb.Append(SqlStringLiteral.Quote(extractField));
@@ -248,7 +262,7 @@ internal class SqlAstRenderer
                     return;
                 }
 
-                sb.Append(expr.leftAst?.yytext ?? throw Unsupported(expr)).Append('(');
+                sb.Append(FunctionNameText(expr.leftAst?.yytext ?? throw Unsupported(expr))).Append('(');
                 if (expr.rightAst is not null)
                 {
                     // COUNT(*) keeps its star; every other call renders its argument list.

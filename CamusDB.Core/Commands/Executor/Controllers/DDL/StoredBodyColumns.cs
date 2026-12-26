@@ -266,8 +266,18 @@ internal static class StoredBodyColumns
                 : new NodeAst(NodeType.ExprAlias, inner, node.rightAst, null, null, null, null, null, null);
         }
 
-        NodeAst? left = Rewrite(schema, node.leftAst, scope, viewName, aliasSlot);
-        NodeAst? right = Rewrite(schema, node.rightAst, scope, viewName, aliasSlot);
+        // A column can have the name of the called function or of the cast type. A token in that place
+        // would change the call or the cast when the column is renamed, so the name stays as it is. A
+        // body stored by an earlier version can hold such a token, so the token-to-name direction
+        // still reads it.
+        NodeAst? skipped = viewName is null ? NodeAstWalk.FunctionOrTypeName(node) : null;
+
+        NodeAst? left = skipped is not null && ReferenceEquals(skipped, node.leftAst)
+            ? skipped
+            : Rewrite(schema, node.leftAst, scope, viewName, aliasSlot);
+        NodeAst? right = skipped is not null && ReferenceEquals(skipped, node.rightAst)
+            ? skipped
+            : Rewrite(schema, node.rightAst, scope, viewName, aliasSlot);
         NodeAst? one = Rewrite(schema, node.extendedOne, scope, viewName, aliasSlot);
         NodeAst? two = Rewrite(schema, node.extendedTwo, scope, viewName, aliasSlot);
         NodeAst? three = Rewrite(schema, node.extendedThree, scope, viewName, aliasSlot);

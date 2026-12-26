@@ -72,14 +72,40 @@ public static class SQLParserProcessor
     /// extracts the WHERE subtree, so any condition the engine can evaluate in a WHERE clause
     /// is also valid here.
     /// </para>
+    /// <para>
+    /// A syntax error names the expression and gives no position. The position that the parser reports
+    /// is one in the wrapped text, which the user never wrote.
+    /// </para>
     /// </summary>
     public static NodeAst ParseCondition(string expression)
     {
-        NodeAst ast = Parse($"SELECT 1 FROM t WHERE ({expression})");
+        NodeAst ast;
+
+        try
+        {
+            ast = Parse($"SELECT 1 FROM t WHERE ({expression})");
+        }
+        catch (CamusDBException e) when (e.Code == CamusDBErrorCodes.SqlSyntaxError)
+        {
+            throw new CamusDBException(e.Code, $"Could not parse the expression '{expression}': {WithoutPosition(e.Message)}", e);
+        }
+
         return ast.extendedOne
             ?? throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
                 $"Could not parse CHECK condition expression: {expression}");
+    }
+
+    /// <summary>A parser message without the <c>(line 1, col 24) </c> that it starts with.</summary>
+    private static string WithoutPosition(string message)
+    {
+        const string end = ") ";
+
+        if (!message.StartsWith("(line ", StringComparison.Ordinal))
+            return message;
+
+        int close = message.IndexOf(end, StringComparison.Ordinal);
+        return close < 0 ? message : message[(close + end.Length)..];
     }
 
     /// <summary>

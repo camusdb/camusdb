@@ -57,24 +57,4 @@ internal static class ClockCall
     /// <summary>The name node for a clock word in a position that takes only a name, such as a select alias.</summary>
     public static NodeAst Name(string word) =>
         new(NodeType.Identifier, null, null, null, null, null, null, null, word);
-
-    /// <summary>
-    /// The text of a column reference for a stored expression. A name that starts with a clock word gets
-    /// backquotes on that word, because the bare word parses back as a clock call: a CHECK on the column
-    /// <c>`current_date`</c> would then compare the clock. Any other text is returned unchanged.
-    /// </summary>
-    public static string QuoteReference(string reference)
-    {
-        int dot = reference.IndexOf('.');
-        ReadOnlySpan<char> first = dot < 0 ? reference : reference.AsSpan(0, dot);
-
-        return IsClockWord(first) ? $"`{first}`{reference.AsSpan(first.Length)}" : reference;
-    }
-
-    private static bool IsClockWord(ReadOnlySpan<char> word) =>
-        word.Equals("current_date", StringComparison.OrdinalIgnoreCase)
-        || word.Equals("current_timestamp", StringComparison.OrdinalIgnoreCase)
-        || word.Equals("localtimestamp", StringComparison.OrdinalIgnoreCase)
-        || word.Equals("current_time", StringComparison.OrdinalIgnoreCase)
-        || word.Equals("localtime", StringComparison.OrdinalIgnoreCase);
 }
