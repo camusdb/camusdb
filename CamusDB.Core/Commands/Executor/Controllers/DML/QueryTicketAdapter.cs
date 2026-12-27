@@ -268,6 +268,11 @@ internal static class QueryTicketAdapter
     /// <para>Anything else becomes an expression clause. It used to raise
     /// <c>InvalidInternalOperation</c> here, which reported a caller's valid-looking SQL as an engine
     /// fault.</para>
+    ///
+    /// <para>A key that names a select-list item, by its alias or by its position, can hold a correlated
+    /// subquery, because the bind stages prepared that item: the sorter runs the subquery for each row, and the
+    /// projection reads the value that the sorter computed (<see cref="CorrelatedSortKeyCells"/>). A subquery
+    /// that the statement wrote in the ORDER BY itself has no such preparation and is refused.</para>
     /// </summary>
     private static QueryOrderBy ResolveOrderClause(
         OrderByItem item,
@@ -275,8 +280,9 @@ internal static class QueryTicketAdapter
         IReadOnlyList<NodeAst>? groupBy,
         bool sortAfterProjection)
     {
-        // A column of a *, named by its position: the binder resolved it to the key of its cell, which
-        // is the same key before and after the projection, because the projection keeps the keys of a *.
+        // A position that the binder resolved to the key of a cell. For a column of a * it is the same key
+        // before and after the projection, because the projection keeps the keys of a *. For an item of a
+        // query that sorts after the projection it is the key of the output cell.
         if (item.RowKey is { } rowKey)
             return new QueryOrderBy(rowKey, item.Direction);
 
@@ -317,7 +323,7 @@ internal static class QueryTicketAdapter
                 "ORDER BY expression must appear in the select list or GROUP BY clause when the query groups or aggregates");
         }
 
-        RequirePerRowOrderExpression(expression);
+        RequirePerRowOrderExpression(expression, QueryProjectionResolver.IsSelectListItem(expression, projections));
 
         return new QueryOrderBy(DescribeOrderExpression(expression), item.Direction, expression);
     }
@@ -333,9 +339,11 @@ internal static class QueryTicketAdapter
     /// <para>These raise <c>InvalidInput</c> so an unsupported query reads as a rejected statement,
     /// never as an internal fault.</para>
     /// </summary>
-    private static void RequirePerRowOrderExpression(NodeAst expression)
+    /// <param name="isSelectListItem">True when the key names a select-list item, whose subqueries are
+    /// prepared.</param>
+    private static void RequirePerRowOrderExpression(NodeAst expression, bool isSelectListItem)
     {
-        if (ContainsSubquery(expression))
+        if (!isSelectListItem && ContainsSubquery(expression))
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInput,
                 "ORDER BY does not support subqueries");
@@ -391,7 +399,11 @@ internal static class QueryTicketAdapter
         return false;
     }
 
-    private static bool SortAfterProjection(SelectQuery query) =>
+    /// <summary>
+    /// True when the sort of <paramref name="query"/> reads output rows: a grouped query, or a DISTINCT query
+    /// with a select list other than a lone <c>*</c>. Every other query sorts its input rows.
+    /// </summary>
+    internal static bool SortAfterProjection(SelectQuery query) =>
         query.GroupBy is { Count: > 0 }
         || (query.IsDistinct && !IsFullProjection(query.Projections));
 

@@ -702,10 +702,19 @@ the items to its left in the same `FROM` (see [LATERAL](./joins.md#lateral)).
   information, see [differences from PostgreSQL](postgresql-differences.md#correlated-subqueries).
 
 Two positions do not take a subquery at all: a subquery in `ORDER BY` or `GROUP BY` is an error
-(`CADB0400`). In a `SELECT` without grouping, an `ORDER BY` position that names a scalar-subquery
-column of the select list is the same error. So is the alias of a correlated scalar-subquery column.
-The alias of an uncorrelated one works. To sort by a correlated one, select from a derived table and
-sort by the alias there.
+(`CADB0400`). To sort by a subquery, put it in the select list. Then name that column in the
+`ORDER BY`, by its alias or by its position. For example,
+`SELECT id, (SELECT COUNT(*) FROM r WHERE r.d_id = d.id) AS n FROM d ORDER BY n DESC LIMIT 10` works,
+and so does `ORDER BY 2 DESC`.
+
+- The rows are in the order of the value that the column returns, also when the subquery calls a
+  volatile function such as `random()`. The sort computes a correlated subquery once for each row,
+  and the select list returns the same value.
+- A correlated subquery that is a sort key is evaluated for each row that the `WHERE` keeps, also
+  with a `LIMIT`. Without `DISTINCT`, a correlated subquery that is not a sort key is evaluated after
+  the sort, only for the rows up to the end of the `LIMIT`.
+- With `FOR UPDATE`, each row is read again after it is locked, and the select list computes the
+  subquery for that row. The returned value can therefore differ from the value that ordered the row.
 
 A scalar subquery in a select list names its output column after its single inner column, as in
 PostgreSQL. That name is the alias or the column name. It can also be the name of a nested scalar
@@ -731,7 +740,9 @@ the table name removed. For example, `SELECT v AS id FROM r ORDER BY id` sorts b
 - Two outputs with the same expression are one meaning: `SELECT id, id FROM r ORDER BY id` and
   `SELECT r.id, id FROM r ORDER BY id` sort by `id`.
 - A position (`ORDER BY 2`), a qualified name (`ORDER BY r.id`) and an expression (`ORDER BY id + 0`)
-  are not output names. This means that they cannot be ambiguous.
+  are not output names. This means that they cannot be ambiguous. A position names one column, also
+  when another output column has the same name: `SELECT DISTINCT id, 0 - id AS id FROM r ORDER BY 2`
+  sorts by the second column.
 
 ## Quantified comparisons: `ANY`, `SOME` and `ALL`
 

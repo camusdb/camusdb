@@ -333,13 +333,61 @@ internal static class QueryProjectionResolver
         if (expression.nodeType != NodeType.Identifier || name.Length == 0 || name.Contains('.'))
             return false;
 
-        foreach (ProjectionItem projection in projections)
+        return !IsSelectListItem(expression, projections);
+    }
+
+    /// <summary>
+    /// True when <paramref name="expression"/> is the expression node of a select-list item, the same node
+    /// object. An ORDER BY position resolves to that node, so this tells a key that names an item from a key
+    /// that the statement wrote in the ORDER BY itself, also when both have the same text.
+    /// </summary>
+    internal static bool IsSelectListItem(NodeAst expression, IReadOnlyList<ProjectionItem> projections) =>
+        IndexOfSelectListItem(expression, projections) >= 0;
+
+    /// <summary>The index of the item that <see cref="IsSelectListItem"/> finds, or -1.</summary>
+    internal static int IndexOfSelectListItem(NodeAst expression, IReadOnlyList<ProjectionItem> projections)
+    {
+        for (int i = 0; i < projections.Count; i++)
         {
-            if (ReferenceEquals(QueryExpressionClassifier.UnwrapAlias(projection.Expression), expression))
-                return false;
+            if (ReferenceEquals(QueryExpressionClassifier.UnwrapAlias(projections[i].Expression), expression))
+                return i;
         }
 
-        return true;
+        return -1;
+    }
+
+    /// <summary>
+    /// The ORDER BY of a query after a bind stage replaced select-list items: a key that is the expression
+    /// node of an item (<see cref="IsSelectListItem"/>) becomes the new expression of that item. The subquery
+    /// stages rewrite the select list and not the ORDER BY, so without this a position would keep the subquery
+    /// as the statement wrote it, while the item holds its value or its prepared form. Both lists must have
+    /// the same length and order. Returns the same list instance when no key changed.
+    /// </summary>
+    internal static IReadOnlyList<OrderByItem>? FollowSelectList(
+        IReadOnlyList<OrderByItem>? orderBy,
+        IReadOnlyList<ProjectionItem> before,
+        IReadOnlyList<ProjectionItem> after)
+    {
+        if (orderBy is null || ReferenceEquals(before, after))
+            return orderBy;
+
+        OrderByItem[]? followed = null;
+
+        for (int i = 0; i < orderBy.Count; i++)
+        {
+            for (int j = 0; j < before.Count; j++)
+            {
+                if (ReferenceEquals(before[j].Expression, after[j].Expression)
+                    || !ReferenceEquals(QueryExpressionClassifier.UnwrapAlias(before[j].Expression), orderBy[i].Expression))
+                    continue;
+
+                followed ??= [.. orderBy];
+                followed[i] = orderBy[i] with { Expression = QueryExpressionClassifier.UnwrapAlias(after[j].Expression) };
+                break;
+            }
+        }
+
+        return followed ?? orderBy;
     }
 
     private static bool TryResolveProjectionOrderColumn(

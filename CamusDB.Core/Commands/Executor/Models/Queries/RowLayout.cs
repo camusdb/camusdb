@@ -107,6 +107,12 @@ public sealed class RowLayout
     public string NameAt(int ordinal) => OutputNames[ordinal];
 
     /// <summary>
+    /// A layout with the slots of this one, then one slot for each of <paramref name="names"/>. Every name that
+    /// resolves here, an alias name included, resolves to the same slot there.
+    /// </summary>
+    public RowLayout Append(IReadOnlyList<string> names) => new([.. OutputNames, .. names], nameToOrdinal);
+
+    /// <summary>
     /// Factory for the single-table case: the layout's names are just the bare column names in
     /// the order they appear in the schema.
     /// </summary>

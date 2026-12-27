@@ -1195,7 +1195,8 @@ internal sealed class QueryBinder
 
         foreach (OrderByItem item in resolvedOrderBy)
         {
-            // A column of a *, named by its position: its cell is known, so nothing is left to check.
+            // A position whose cell is known (a column of a *, or an item with its own row key): nothing is
+            // left to check. The select list checks the expression of an item.
             if (item.RowKey is not null)
                 continue;
 
@@ -1253,6 +1254,10 @@ internal sealed class QueryBinder
     /// names an item after the <c>*</c> becomes that item's expression, as a position before the <c>*</c>
     /// already did in the query creator.
     ///
+    /// <para>A query that sorts after the projection reads its sort keys from the output cells, and two output
+    /// columns can have one name (<c>SELECT DISTINCT id, 0 - id AS id … ORDER BY 2</c>). A position that names
+    /// the later one gets the row key of its cell (<see cref="WithRowKeysOfRepeatedNames"/>).</para>
+    ///
     /// <para><b>Why the query keeps its positions.</b> The stages around the binder keep copies of the query
     /// as it was before the bind (the bind pipeline rebuilds the bound query from its own copy after the
     /// EXISTS preparation), so a rewrite of the bound query would be lost. The binder therefore resolves the
@@ -1260,14 +1265,17 @@ internal sealed class QueryBinder
     /// (<c>QueryTicketAdapter.ToQueryTicket</c>). Both reach the same columns, because both read the same
     /// sources.</para>
     /// </summary>
-    /// <returns>The ORDER BY of <paramref name="bound"/>, the same list when it holds no such position, or null
-    /// when the query has no ORDER BY.</returns>
+    /// <returns>The ORDER BY of <paramref name="bound"/>, the same list when no key changed, or null when the
+    /// query has no ORDER BY.</returns>
     internal static IReadOnlyList<OrderByItem>? ResolveOrderByPositions(BoundSelectQuery bound)
     {
         SelectQuery query = bound.Query;
 
-        if (query.OrderBy is not { } orderBy || !HasUnresolvedPosition(orderBy))
-            return query.OrderBy;
+        if (query.OrderBy is not { } orderBy)
+            return null;
+
+        if (!HasUnresolvedPosition(orderBy))
+            return WithRowKeysOfRepeatedNames(bound, orderBy, starColumns: null);
 
         List<DerivedColumnSchema> starColumns = DerivedTableSchemaBuilder.ExpandStar(bound);
         List<OrderByItem> resolved = new(orderBy.Count);
@@ -1279,7 +1287,67 @@ internal sealed class QueryBinder
                 : item);
         }
 
-        return resolved;
+        return WithRowKeysOfRepeatedNames(bound, resolved, starColumns);
+    }
+
+    /// <summary>
+    /// For a query that sorts after the projection, gives a key that names a select-list item by its position
+    /// the row key of that item (<see cref="OrderByItem.RowKey"/>) when an earlier output column has the same
+    /// name. The sort would otherwise look the item up by its name and read the cell of the earlier column. A
+    /// scalar subquery takes the name of its inner column, so <c>SELECT DISTINCT id, (SELECT r.w AS id …)</c>
+    /// has two such columns with no alias in the select list. A bare name never gets here with this conflict:
+    /// it is ambiguous (<see cref="QueryProjectionResolver.RejectAmbiguousOrderName"/>).
+    ///
+    /// <para>The keys come from <see cref="QueryProjectionResolver.GetRowKeys"/> with the columns of the
+    /// <c>*</c>, as the projector computes them.</para>
+    /// </summary>
+    private static IReadOnlyList<OrderByItem> WithRowKeysOfRepeatedNames(
+        BoundSelectQuery bound,
+        IReadOnlyList<OrderByItem> orderBy,
+        List<DerivedColumnSchema>? starColumns)
+    {
+        IReadOnlyList<ProjectionItem> projections = bound.Query.Projections;
+
+        if (!QueryTicketAdapter.SortAfterProjection(bound.Query))
+            return orderBy;
+
+        string[]? rowKeys = null;
+        OrderByItem[]? keyed = null;
+
+        for (int i = 0; i < orderBy.Count; i++)
+        {
+            int item = orderBy[i].RowKey is null
+                ? QueryProjectionResolver.IndexOfSelectListItem(orderBy[i].Expression, projections)
+                : -1;
+
+            if (item < 0)
+                continue;
+
+            if (rowKeys is null)
+            {
+                NodeAst[] expressions = new NodeAst[projections.Count];
+
+                for (int j = 0; j < expressions.Length; j++)
+                {
+                    expressions[j] = projections[j].Expression;
+
+                    if (expressions[j].nodeType == NodeType.ExprAllFields)
+                        starColumns ??= DerivedTableSchemaBuilder.ExpandStar(bound);
+                }
+
+                rowKeys = QueryProjectionResolver.GetRowKeys(expressions, starColumns?.Select(static column => column.RowKey));
+            }
+
+            string name = QueryProjectionResolver.GetOutputNameFromProjectionExpression(projections[item].Expression, item);
+
+            if (string.Equals(rowKeys[item], name, StringComparison.Ordinal))
+                continue;
+
+            keyed ??= [.. orderBy];
+            keyed[i] = orderBy[i] with { RowKey = rowKeys[item] };
+        }
+
+        return keyed ?? orderBy;
     }
 
     private static bool HasUnresolvedPosition(IReadOnlyList<OrderByItem> orderBy)
@@ -1373,11 +1441,12 @@ internal sealed class QueryBinder
     /// (<see cref="QueryTicketAdapter.IsUngroupedAggregate"/>), but the statement must still make sense.
     /// An output alias, an aggregate and a constant are valid keys. A column outside an aggregate is not,
     /// because that row has no one value for the column. The error does not depend on LIMIT or on the
-    /// table contents, because this runs at bind time.
+    /// table contents, because this runs at bind time. A subquery is refused when the statement wrote it in the
+    /// ORDER BY; a position that names a subquery item of the select list is a valid key.
     /// </summary>
     private static void ValidateUngroupedAggregateOrderKey(NodeAst key, SelectQuery query, QueryRowNameResolver rowNames)
     {
-        if (QueryTicketAdapter.ContainsSubquery(key))
+        if (QueryTicketAdapter.ContainsSubquery(key) && !QueryProjectionResolver.IsSelectListItem(key, query.Projections))
             throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ORDER BY does not support subqueries");
 
         if (QueryProjectionResolver.TryResolvePostAggregateOrderColumn(key, query.Projections, null, out _))

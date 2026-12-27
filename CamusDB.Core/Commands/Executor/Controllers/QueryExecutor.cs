@@ -654,7 +654,8 @@ internal sealed class QueryExecutor
                 Trace(QueryPlanStepType.SortBy);
                 cursor = querySorter.SortResultset(
                     plan.Ticket, RequireInput(input), QueryExecutionContext.For(plan.Database, plan.Ticket), sortNode.BoundedLimit,
-                    kthThreshold: childThreshold);
+                    kthThreshold: childThreshold,
+                    database: plan.Database);
                 break;
 
             case AggregateNode aggregateNode:

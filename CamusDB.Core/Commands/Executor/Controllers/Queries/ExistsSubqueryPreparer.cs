@@ -69,8 +69,9 @@ internal sealed class ExistsSubqueryPreparer
 
     /// <summary>
     /// Prepares the WHERE and the select list of <paramref name="query"/>, whose FROM bound to
-    /// <paramref name="outerTableSources"/> and <paramref name="outerDerivedSources"/>. Returns the same
-    /// query instance and no registry when neither clause holds a subquery to prepare.
+    /// <paramref name="outerTableSources"/> and <paramref name="outerDerivedSources"/>. An ORDER BY position
+    /// that names a prepared item follows it, so the sort and the projection read one prepared node. Returns the
+    /// same query instance and no registry when neither clause holds a subquery to prepare.
     /// </summary>
     public async ValueTask<(SelectQuery Query, ExistsSubqueryRegistry? Registry, List<SemiJoinSpec>? Lifted)> PrepareAsync(
         DatabaseDescriptor database,
@@ -136,7 +137,15 @@ internal sealed class ExistsSubqueryPreparer
         if (ReferenceEquals(preparedWhere, query.Where) && ReferenceEquals(preparedProjections, query.Projections) && preparation.Registry is null)
             return (query, null, lifted);
 
-        return (query with { Where = preparedWhere, Projections = preparedProjections }, preparation.Registry, lifted);
+        return (
+            query with
+            {
+                Where = preparedWhere,
+                Projections = preparedProjections,
+                OrderBy = QueryProjectionResolver.FollowSelectList(query.OrderBy, query.Projections, preparedProjections),
+            },
+            preparation.Registry,
+            lifted);
     }
 
     /// <summary>

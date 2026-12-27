@@ -18,7 +18,8 @@ internal sealed class QueryProjector
     /// <summary>
     /// Evaluates the select list for each row of <paramref name="dataCursor"/>. An item with a correlated
     /// subquery runs that subquery for each row first, and the item reads its value, see
-    /// <see cref="CorrelatedSubqueryValues"/>. Every other item evaluates as before, with no extra cost.
+    /// <see cref="CorrelatedSubqueryValues"/>. A subquery that a sort key needed already has its value on the
+    /// row and does not run again. Every other item evaluates as before, with no extra cost.
     /// </summary>
     /// <param name="database">The database a correlated subquery reads. Only a select list that holds one
     /// needs it; a RETURNING list has none.</param>
@@ -86,8 +87,11 @@ internal sealed class QueryProjector
         RowLayout? starKeysLayout = null;
         StarLayout? starLayout = null;
 
-        // Over a windowed SELECT's derived table, a * must not expand to the hidden window columns.
-        bool skipHidden = QueryPostScanPipeline.IsWindowedSource(ticket);
+        // A * must not expand to a hidden cell: a window column of a windowed SELECT's derived table, or the
+        // value of a correlated subquery that the sort below computed.
+        HiddenCells hidden = new(
+            Windows: QueryPostScanPipeline.IsWindowedSource(ticket),
+            SubqueryValues: correlated is not null);
 
         await foreach (QueryResultRow resultRow in dataCursor)
         {
@@ -98,7 +102,7 @@ internal sealed class QueryProjector
             {
                 starRowKeys = QueryProjectionResolver.GetRowKeys(ticket.Projection, resultRow.Row.Keys);
                 starKeysLayout = inputLayout;
-                starLayout = inputLayout is null ? null : StarLayout.Build(ticket.Projection, starRowKeys, inputLayout, skipHidden);
+                starLayout = inputLayout is null ? null : StarLayout.Build(ticket.Projection, starRowKeys, inputLayout, hidden);
             }
 
             Dictionary<string, ColumnValue>? parameters = correlated is null
@@ -121,7 +125,7 @@ internal sealed class QueryProjector
                 {
                     foreach (KeyValuePair<string, ColumnValue> keyValue in resultRow.Row)
                     {
-                        if (skipHidden && WindowQueryRewriter.IsHiddenColumn(keyValue.Key))
+                        if (hidden.Contains(keyValue.Key))
                             continue;
 
                         projected[keyValue.Key] = keyValue.Value;
@@ -135,6 +139,20 @@ internal sealed class QueryProjector
 
             yield return new(resultRow.RowId, projected);
         }
+    }
+
+    /// <summary>
+    /// The kinds of hidden cell that an input row of the select list can hold. A <c>*</c> leaves out each one.
+    /// </summary>
+    /// <param name="Windows">The rows come from a windowed SELECT's derived table
+    /// (<see cref="QueryPostScanPipeline.IsWindowedSource"/>).</param>
+    /// <param name="SubqueryValues">The select list has a correlated subquery, so a sort below can have put its
+    /// value on the row (<see cref="CorrelatedSortKeyCells"/>).</param>
+    private readonly record struct HiddenCells(bool Windows, bool SubqueryValues)
+    {
+        public bool Contains(string columnName) =>
+            (Windows && WindowQueryRewriter.IsHiddenColumn(columnName))
+            || (SubqueryValues && CorrelatedSubqueryValues.IsHiddenCell(columnName));
     }
 
     /// <summary>
@@ -260,7 +278,7 @@ internal sealed class QueryProjector
     /// <para>The output is the same as the dictionary that the star path builds for a dictionary row, in
     /// keys, key order and values. A key takes the position of its first write and the value of its last
     /// write: that is the case of a column that two <c>*</c> items expand, or of two input slots with one
-    /// name. A hidden window column is left out when <c>skipHidden</c> is true. The output layout has no
+    /// name. A hidden cell (<see cref="HiddenCells"/>) is left out. The output layout has no
     /// alias names, because the dictionary has only the keys it writes; a join input's bare-name aliases
     /// therefore do not resolve on the output row, the same as before.</para>
     ///
@@ -283,7 +301,7 @@ internal sealed class QueryProjector
             this.itemSlot = itemSlot;
         }
 
-        public static StarLayout Build(IReadOnlyList<NodeAst> projection, string[] rowKeys, RowLayout input, bool skipHidden)
+        public static StarLayout Build(IReadOnlyList<NodeAst> projection, string[] rowKeys, RowLayout input, HiddenCells hidden)
         {
             Dictionary<string, int> slotOf = new(input.Count + projection.Count, StringComparer.OrdinalIgnoreCase);
             List<string> names = new(input.Count + projection.Count);
@@ -300,7 +318,7 @@ internal sealed class QueryProjector
                     {
                         string name = input.OutputNames[ordinal];
 
-                        if (skipHidden && WindowQueryRewriter.IsHiddenColumn(name))
+                        if (hidden.Contains(name))
                             continue;
 
                         if (slotOf.TryGetValue(name, out int existing))

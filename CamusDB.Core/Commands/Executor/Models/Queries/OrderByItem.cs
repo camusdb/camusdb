@@ -36,8 +36,10 @@ public sealed record OrderByItem(NodeAst Expression, OrderType Direction)
     public int? OutputPosition { get; init; }
 
     /// <summary>
-    /// The row key of the <c>*</c> column that <see cref="OutputPosition"/> names, set by the binder.
-    /// The sort reads this cell directly; nothing resolves <see cref="Expression"/> for such an item.
+    /// The row key of the output column that a position names, set by the binder: for a column of a
+    /// <c>*</c>, and for a select-list item whose name an earlier output column has, when the query sorts
+    /// after the projection. The sort reads this cell directly; nothing resolves <see cref="Expression"/>
+    /// for such an item.
     /// </summary>
     public string? RowKey { get; init; }
 }

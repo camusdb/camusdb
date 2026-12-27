@@ -179,13 +179,9 @@ internal static class QueryHavingEvaluator
 
         if (ticket.OrderBy is not null && ticket.GroupBy is { Count: > 0 })
         {
-            HashSet<string> outputNames = new(StringComparer.Ordinal);
-
-            if (ticket.Projection is not null)
-            {
-                for (int i = 0; i < ticket.Projection.Count; i++)
-                    outputNames.Add(QueryProjectionResolver.GetOutputNameFromProjectionExpression(ticket.Projection[i], i));
-            }
+            // The row keys, as in the grouped workspace: a sort key can be the row key of an item whose
+            // name an earlier item has, and the workspace adds no hidden column for it.
+            HashSet<string> outputNames = new(ticket.ProjectionRowKeys, StringComparer.Ordinal);
 
             foreach (QueryOrderBy orderClause in ticket.OrderBy)
             {

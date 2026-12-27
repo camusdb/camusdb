@@ -134,7 +134,9 @@ internal sealed class SubqueryRewriter
     /// <see cref="ExistsSubqueryPreparer"/>, which runs after binding. Its select list keeps a correlated
     /// subquery too, unless the query groups, aggregates or has a window function (see
     /// <see cref="SelectListPosition"/>). Its HAVING and JOIN ON predicates have no per-row stage, so a
-    /// correlated subquery there is refused. Every uncorrelated subquery is folded now. The derived tables of the
+    /// correlated subquery there is refused. Every uncorrelated subquery is folded now. An ORDER BY position that
+    /// names a rewritten item follows it (<see cref="QueryProjectionResolver.FollowSelectList"/>). A subquery that
+    /// the statement wrote in the ORDER BY stays, and <c>QueryTicketAdapter</c> refuses it. The derived tables of the
     /// source tree are not entered: each nested SELECT runs this stage for itself when the binder
     /// binds it through the pipeline. Returns the same query instance when nothing was rewritten;
     /// callers that cache a binding rely on that.
@@ -174,7 +176,14 @@ internal sealed class SubqueryRewriter
             return query;
         }
 
-        return query with { Where = where, Projections = projections, Having = having, Source = source };
+        return query with
+        {
+            Where = where,
+            Projections = projections,
+            Having = having,
+            Source = source,
+            OrderBy = QueryProjectionResolver.FollowSelectList(query.OrderBy, query.Projections, projections),
+        };
     }
 
     /// <summary>

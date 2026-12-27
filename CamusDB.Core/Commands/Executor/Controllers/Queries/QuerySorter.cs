@@ -64,13 +64,20 @@ internal sealed class QuerySorter
     /// </summary>
     private const string SortKeyPrefix = "~sort";
 
+    /// <summary>
+    /// Sorts <paramref name="dataCursor"/> by the ORDER BY of <paramref name="ticket"/>. See the class summary
+    /// for the paths.
+    /// </summary>
+    /// <param name="database">The database that a correlated subquery in a sort key reads. Only an ORDER BY
+    /// that names a select-list item with such a subquery needs it.</param>
     internal async IAsyncEnumerable<QueryResultRow> SortResultset(
         QueryTicket ticket,
         IAsyncEnumerable<QueryResultRow> dataCursor,
         QueryExecutionContext context,
         long? boundedLimit = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default,
-        AggregateTopKThreshold? kthThreshold = null)
+        AggregateTopKThreshold? kthThreshold = null,
+        DatabaseDescriptor? database = null)
     {
         // Executed as part of a plan the token arrives on the context; driven directly it arrives
         // on the enumerator. See QueryExecutionContext.Effective for which one wins.
@@ -131,7 +138,7 @@ internal sealed class QuerySorter
         if (boundedLimit is { } bound)
         {
             IAsyncEnumerable<RankedRow> ranked = EvaluateSortKeysAsync(
-                ticket, ticket.OrderBy, dataCursor, cancellationToken);
+                ticket, ticket.OrderBy, dataCursor, database, cancellationToken);
 
             CancellationToken token = cancellationToken;
             int k = (int)bound;
@@ -152,7 +159,7 @@ internal sealed class QuerySorter
             yield break;
         }
 
-        await foreach (QueryResultRow row in SortByComputedKeysAsync(ticket, ticket.OrderBy, dataCursor, context, cancellationToken).ConfigureAwait(false))
+        await foreach (QueryResultRow row in SortByComputedKeysAsync(ticket, ticket.OrderBy, dataCursor, context, database, cancellationToken).ConfigureAwait(false))
             yield return row;
     }
 
@@ -180,6 +187,7 @@ internal sealed class QuerySorter
         IReadOnlyList<QueryOrderBy> orderBy,
         IAsyncEnumerable<QueryResultRow> dataCursor,
         QueryExecutionContext context,
+        DatabaseDescriptor? database,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         bool canSpill = context.Options.SpillEnabled;
@@ -191,7 +199,7 @@ internal sealed class QuerySorter
         bool overflowed = false;
 
         await using IAsyncEnumerator<RankedRow> entries = EvaluateSortKeysAsync(
-            ticket, orderBy, dataCursor, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            ticket, orderBy, dataCursor, database, cancellationToken).GetAsyncEnumerator(cancellationToken);
 
         while (await entries.MoveNextAsync().ConfigureAwait(false))
         {
@@ -281,21 +289,33 @@ internal sealed class QuerySorter
     /// non-deterministic expression could then give one row two different keys in two comparisons.
     /// When a path spills, the keys go to disk as carrier columns, so a spilled key is not evaluated
     /// again either.</para>
+    ///
+    /// <para>A key can hold a correlated subquery, when it names a select-list item. Each subquery runs here
+    /// for its row, and its value leaves the sort as a hidden cell of the row, which the projection reads
+    /// (<see cref="CorrelatedSortKeyCells"/>). So the subquery runs once, and the value that the client gets
+    /// is the value that ordered the row.</para>
     /// </summary>
     private static async IAsyncEnumerable<RankedRow> EvaluateSortKeysAsync(
         QueryTicket ticket,
         IReadOnlyList<QueryOrderBy> orderBy,
         IAsyncEnumerable<QueryResultRow> cursor,
+        DatabaseDescriptor? database,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        CorrelatedSortKeyCells? subqueries = CorrelatedSortKeyCells.For(ticket, orderBy, database);
+
         await foreach (QueryResultRow row in cursor.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             ColumnValue[] keys = new ColumnValue[orderBy.Count];
 
-            for (int i = 0; i < orderBy.Count; i++)
-                keys[i] = EvaluateKey(ticket, orderBy[i], row);
+            Dictionary<string, ColumnValue>? parameters = subqueries is null
+                ? ticket.Parameters
+                : await subqueries.RunForRowAsync(row).ConfigureAwait(false);
 
-            yield return new RankedRow(row, keys);
+            for (int i = 0; i < orderBy.Count; i++)
+                keys[i] = EvaluateKey(ticket, orderBy[i], row, parameters);
+
+            yield return new RankedRow(subqueries is null ? row : subqueries.Attach(row, parameters!), keys);
         }
     }
 
@@ -869,10 +889,16 @@ internal sealed class QuerySorter
     /// from here, and so do the carrier columns made from them, so the two paths cannot compute
     /// different keys for the same row.
     /// </summary>
-    private static ColumnValue EvaluateKey(QueryTicket ticket, QueryOrderBy clause, QueryResultRow row) =>
+    /// <param name="parameters">The statement parameters, and for a key with a correlated subquery also the
+    /// value of that subquery for this row.</param>
+    private static ColumnValue EvaluateKey(
+        QueryTicket ticket,
+        QueryOrderBy clause,
+        QueryResultRow row,
+        Dictionary<string, ColumnValue>? parameters) =>
         clause.Expression is null
             ? ReadColumnKey(row, clause.ColumnName)
-            : SqlExecutor.EvalExpr(clause.Expression, row.Row, ticket.Parameters, ticket.RowNameResolver);
+            : SqlExecutor.EvalExpr(clause.Expression, row.Row, parameters, ticket.RowNameResolver);
 
     /// <summary>
     /// Reads a column key for the carrier, applying the same qualified-to-bare fallback the

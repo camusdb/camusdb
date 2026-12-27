@@ -96,6 +96,10 @@ internal static class CorrelatedSubqueryValues
     /// Runs each correlated subquery of <paramref name="expression"/> for <paramref name="row"/> and adds its
     /// value to <paramref name="rowParameters"/> under its hidden name. A subquery inside the tested value of
     /// another one runs first.
+    ///
+    /// <para>A subquery that already has its value for this row does not run again: a node that two sort keys
+    /// name is in <paramref name="rowParameters"/>, and a value that the sort computed is a hidden cell of
+    /// <paramref name="row"/> (<see cref="CorrelatedSortKeyCells"/>).</para>
     /// </summary>
     internal static async ValueTask AddForRowAsync(
         NodeAst expression,
@@ -108,6 +112,17 @@ internal static class CorrelatedSubqueryValues
 
         foreach (NodeAst node in CollectInEvaluationOrder(expression, registry))
         {
+            string name = HiddenNameOf(node)!;
+
+            if (rowParameters.ContainsKey(name))
+                continue;
+
+            if (row.TryGetValue(name, out ColumnValue? computed))
+            {
+                rowParameters[name] = computed;
+                continue;
+            }
+
             ColumnValue value;
 
             try
@@ -120,9 +135,25 @@ internal static class CorrelatedSubqueryValues
                 DeferredErrors.AddOrUpdate(value, ExceptionDispatchInfo.Capture(error));
             }
 
-            rowParameters[HiddenNameOf(node)!] = value;
+            rowParameters[name] = value;
         }
     }
+
+    /// <summary>
+    /// The hidden names of the correlated subqueries of <paramref name="expression"/>, in the order in which
+    /// <see cref="AddForRowAsync"/> runs them.
+    /// </summary>
+    internal static IEnumerable<string> HiddenNamesOf(NodeAst expression, ExistsSubqueryRegistry registry) =>
+        CollectInEvaluationOrder(expression, registry).Select(static node => HiddenNameOf(node)!);
+
+    /// <summary>True when <paramref name="value"/> stands for the error of a subquery and is not its value.</summary>
+    internal static bool IsDeferredError(ColumnValue value) => DeferredErrors.TryGetValue(value, out _);
+
+    /// <summary>
+    /// True when <paramref name="columnName"/> is a hidden cell that carries the value of a correlated
+    /// subquery (<see cref="CorrelatedSortKeyCells"/>). A <c>*</c> must not put it out.
+    /// </summary>
+    internal static bool IsHiddenCell(string columnName) => columnName.StartsWith(ParameterPrefix, StringComparison.Ordinal);
 
     /// <summary>
     /// The hidden values of <paramref name="rowParameters"/> as plain cells, for a buffer that can spill them to

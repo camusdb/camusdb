@@ -90,7 +90,7 @@ internal static class QueryPostScanPipeline
         }
 
         if (ticket.OrderBy is not null && ticket.OrderBy.Count > 0)
-            cursor = querySorter.SortResultset(ticket, cursor, context);
+            cursor = querySorter.SortResultset(ticket, cursor, context, database: database);
 
         if (ticket.Projection is not null && ticket.Projection.Count > 0)
         {
