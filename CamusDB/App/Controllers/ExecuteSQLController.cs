@@ -222,36 +222,52 @@ public sealed class ExecuteSQLController : CommandsController
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ExecuteSQLQuery request is not valid");
 
-            (CamusIsolationLevel? reqLevel, CamusTransactionMode? reqMode, KeyValueTransactionLocking? reqLocking, TransactionPriority? reqPriority) = ParseRequestLevelMode(request);
-
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
 
-            // Resolved once, before any retry body: a prepared handle must not be re-looked-up
-            // mid-replay, where a concurrent close would turn a conflict into a 404.
-            ResolvedSql resolved = Resolve(request, principal);
-            string sql = resolved.Sql;
-            writesRows = WritesRows(resolved.RootType);
+            CamusIsolationLevel? reqLevel;
+            CamusTransactionMode? reqMode;
+            KeyValueTransactionLocking? reqLocking;
+            TransactionPriority? reqPriority;
+            ResolvedSql resolved;
+            string sql;
 
-            LogExecutingSqlRedacted(sql);
-
-            // A server-level query reads the registry, the auth catalog or this process's own
-            // state, so it needs neither a database context nor a transaction.
-            if (resolved.ServerLevel)
+            try
             {
-                QuerySchemaHolder schemaHolder = new();
-                ExecuteSQLTicket ticket = new(
-                    txnState: null!,
-                    database: resolved.Database,
-                    sql: sql,
-                    parameters: resolved.Parameters,
+                (reqLevel, reqMode, reqLocking, reqPriority) = ParseRequestLevelMode(request);
+
+                // Resolved once, before any retry body: a prepared handle must not be re-looked-up
+                // mid-replay, where a concurrent close would turn a conflict into a 404.
+                resolved = Resolve(request, principal);
+                sql = resolved.Sql;
+                writesRows = WritesRows(resolved.RootType);
+
+                LogExecutingSqlRedacted(sql);
+
+                // A server-level query reads the registry, the auth catalog or this process's own
+                // state, so it needs neither a database context nor a transaction.
+                if (resolved.ServerLevel)
+                {
+                    QuerySchemaHolder schemaHolder = new();
+                    ExecuteSQLTicket ticket = new(
+                        txnState: null!,
+                        database: resolved.Database,
+                        sql: sql,
+                        parameters: resolved.Parameters,
                         principal: principal,
                         cancellationToken: requestAborted,
                         discardReturningRows: request.DiscardReturningRows
-                );
-                (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(ticket, schemaOut: schemaHolder).ConfigureAwait(false);
-                List<QueryResultRow> rows = await BufferedResultCollector.CollectAsync(cursor, options).ConfigureAwait(false);
-                PositionalRowSet rowSet = new(rows, schemaHolder.Schema, request.JsonbAsText);
-                return new JsonResult(new ExecuteSQLQueryResponse("ok", rowSet.Count, ColumnSchemaDto.FromSchema(schemaHolder.Schema, rows, request.JsonbAsText), rowSet) { ServerTimeMs = stopwatch.Elapsed.TotalMilliseconds });
+                    );
+                    (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(ticket, schemaOut: schemaHolder).ConfigureAwait(false);
+                    List<QueryResultRow> rows = await BufferedResultCollector.CollectAsync(cursor, options).ConfigureAwait(false);
+                    PositionalRowSet rowSet = new(rows, schemaHolder.Schema, request.JsonbAsText);
+                    return new JsonResult(new ExecuteSQLQueryResponse("ok", rowSet.Count, ColumnSchemaDto.FromSchema(schemaHolder.Schema, rows, request.JsonbAsText), rowSet) { ServerTimeMs = stopwatch.Elapsed.TotalMilliseconds });
+                }
+            }
+            catch (Exception e)
+            {
+                // A statement that fails before it runs on its transaction ends that transaction too.
+                await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
+                throw;
             }
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle. Advice is
@@ -447,7 +463,17 @@ public sealed class ExecuteSQLController : CommandsController
             // Resolving a prepared handle belongs in the setup phase: an unknown or expired handle
             // must fail before the 200 header goes out, so it stays a clean JSON 404 instead of an
             // in-band trailer error the client can only discover at the end of the stream.
-            resolved = Resolve(request, principal);
+            try
+            {
+                resolved = Resolve(request, principal);
+            }
+            catch (Exception e)
+            {
+                // A statement that fails before it runs on its transaction ends that transaction too.
+                await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
+                throw;
+            }
+
             sql = resolved.Sql;
             LogExecutingSqlRedacted(sql);
         }
@@ -482,11 +508,21 @@ public sealed class ExecuteSQLController : CommandsController
                     database: resolved.Database,
                     sql: sql,
                     parameters: resolved.Parameters,
-                        principal: principal,
-                        cancellationToken: ct,
-                        discardReturningRows: request.DiscardReturningRows
+                    principal: principal,
+                    cancellationToken: ct,
+                    discardReturningRows: request.DiscardReturningRows
                 );
-                (_, total) = await StreamQueryRowsAsync(ticket, ndjson, ct).ConfigureAwait(false);
+
+                try
+                {
+                    (_, total) = await StreamQueryRowsAsync(ticket, ndjson, ct).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    // The query runs without the transaction the request names, and its failure still ends it.
+                    await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
+                    throw;
+                }
             }
             // Explicit (caller-supplied) transaction — client owns commit/rollback and retry.
             else if (request.TxnIdPT > 0)
@@ -798,18 +834,34 @@ public sealed class ExecuteSQLController : CommandsController
 
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
 
-            // Resolved once, before the retry body below — see Resolve.
-            ResolvedSql resolved = Resolve(request, principal);
+            ResolvedSql resolved;
+            CamusIsolationLevel? reqLevel2;
+            CamusTransactionMode? reqMode2;
+            KeyValueTransactionLocking? reqLocking2;
+            TransactionPriority? reqPriority2;
 
-            LogExecutingSqlRedacted(resolved.Sql);
+            try
+            {
+                // Resolved once, before the retry body below — see Resolve.
+                resolved = Resolve(request, principal);
 
-            (CamusIsolationLevel? reqLevel2, CamusTransactionMode? reqMode2, KeyValueTransactionLocking? reqLocking2, TransactionPriority? reqPriority2) = ParseRequestLevelMode(request);
+                LogExecutingSqlRedacted(resolved.Sql);
+
+                (reqLevel2, reqMode2, reqLocking2, reqPriority2) = ParseRequestLevelMode(request);
+            }
+            catch (Exception e)
+            {
+                // A statement that fails before it runs on its transaction ends that transaction too.
+                await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
+                throw;
+            }
 
             // Clients route no-rows statements to whichever endpoint they use for non-SELECT SQL,
             // so a database-scoped statement can arrive here as easily as at /execute-sql-ddl. It
             // returns no descriptor, so it must bypass both the transaction and the commit below. Sent in an
             // open transaction, it takes the path of that transaction: the engine runs a GRANT on a function
-            // there and refuses the others, which commit at once and which a ROLLBACK could not undo.
+            // there and refuses the others, which commit at once and which a ROLLBACK could not undo. A cancel,
+            // a kill or a flush runs here beside an open transaction, which stays open even when it fails.
             if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
                 && !(request.TxnIdPT > 0 && StatementScope.TakesOpenTransaction(resolved.RootType)))
             {
@@ -955,21 +1007,26 @@ public sealed class ExecuteSQLController : CommandsController
             if (request == null)
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "ExecuteSQL-DDL request is not valid");
 
-            // DDL cannot be prepared: schema statements are one-shot, so a handle would buy nothing
-            // and would need a lifetime nothing here can give it.
-            if (!string.IsNullOrEmpty(request.StatementId) || request.PositionalParameters is { Count: > 0 })
-                throw PreparedStatementBinder.NotSupportedHere("/execute-sql-ddl");
-
             Principal? principal = await ResolveRequestPrincipalAsync().ConfigureAwait(false);
 
             KvTransaction? txnState = null;
             bool newTransaction = false;
             RunningStatement statement = default;
 
+            // True for a cancel, a kill or a flush sent with an open transaction. It runs beside that
+            // transaction, which stays open even when the statement fails.
+            bool runsBesideTransaction = false;
+
             try
             {
+                // DDL cannot be prepared: schema statements are one-shot, so a handle would buy nothing
+                // and would need a lifetime nothing here can give it.
+                if (!string.IsNullOrEmpty(request.StatementId) || request.PositionalParameters is { Count: > 0 })
+                    throw PreparedStatementBinder.NotSupportedHere("/execute-sql-ddl");
+
                 string sql = request.Sql ?? "";
                 NodeAst ast = executor.ParseSql(sql);
+                runsBesideTransaction = StatementScope.RunsBesideOpenTransaction(ast.nodeType);
 
                 // Database-scoped statements need neither a context database nor a transaction:
                 // CommandExecutor handles them before databaseOpener.Open and returns no descriptor,
@@ -1007,10 +1064,12 @@ public sealed class ExecuteSQLController : CommandsController
 
                 return new JsonResult(new ExecuteDDLSQLResponse("ok", result.ModifiedRows, result.Warning));
             }
-            catch (Exception)
+            catch (Exception e)
             {
                 if (txnState is not null)
                     await transactions.RollbackIfNotCompletedAsync(txnState).ConfigureAwait(false);
+                else if (!runsBesideTransaction)
+                    await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
 
                 throw;
             }

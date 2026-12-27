@@ -874,6 +874,64 @@ public sealed class HttpTransactionCoordinator : ITransactionActivitySource
     }
 
     /// <summary>
+    /// Ends the explicit transaction that a failed request named by its handle. A transport calls this for
+    /// a failure that the engine did not see on the transaction: SQL that does not parse, a request field
+    /// that is not allowed, a table that a row request cannot open, a server-level query that fails. A
+    /// failed statement aborts its transaction wherever it fails; without this call, a client that ignores
+    /// the error would commit the writes before and after it. Does nothing when
+    /// <paramref name="txnIdPT"/> is 0 (the request named no transaction) or the handle is not tracked.
+    ///
+    /// <para><b>Authenticate first.</b> A handle is no proof of identity. A caller that failed
+    /// authentication must not reach this method, or it could end the transaction of another client.</para>
+    ///
+    /// <para><b>Failures that leave the transaction open.</b>
+    /// <see cref="CamusDBErrorCodes.UnknownPreparedStatement"/>: the client prepares the statement again and
+    /// replays it on the same transaction, which is the documented answer to that code.
+    /// <see cref="CamusDBErrorCodes.TransactionAlreadyCompleted"/>: a commit or rollback owned the
+    /// transaction when the statement arrived. For the same reason nothing happens while another finalize
+    /// holds the claim, or after a commit that got no answer: the client can still send that commit
+    /// again.</para>
+    ///
+    /// <para>The transaction is marked rollback-only before the rollback, so no commit can store its writes
+    /// when the rollback fails. A failed rollback is logged and not thrown: the client must read the error
+    /// of its own request.</para>
+    /// </summary>
+    public async Task RollbackAfterFailedRequestAsync(long txnIdPT, uint txnIdCounter, Exception failure)
+    {
+        if (txnIdPT <= 0)
+            return;
+
+        if (failure is CamusDBException { Code: CamusDBErrorCodes.UnknownPreparedStatement or CamusDBErrorCodes.TransactionAlreadyCompleted })
+            return;
+
+        if (!active.TryGetValue((txnIdPT, txnIdCounter), out ActiveTransaction? entry) || !entry.TryBeginFinalize())
+            return;
+
+        KvTransaction tx = entry.Transaction;
+
+        // Read under the claim, so no commit can start between this check and the mark.
+        if (tx.Status != KvTransactionStatus.Active)
+        {
+            ReleaseAfterFailedFinalize(entry, tx);
+            return;
+        }
+
+        tx.MarkRollbackOnly(failure);
+
+        try
+        {
+            // No token of the request: a rollback that a disconnect cuts leaves its locks to expire.
+            await entry.Manager.RollbackIfNotCompletedAsync(tx, CancellationToken.None).ConfigureAwait(false);
+            Unregister(tx);
+        }
+        catch (Exception e)
+        {
+            ReleaseAfterFailedFinalize(entry, tx);
+            logger.LogWarning(e, "The rollback of transaction {TransactionId} after a failed request did not finish; it can no longer commit", tx.UniqueId);
+        }
+    }
+
+    /// <summary>
     /// Registers a transaction under its wire key. The key is the identity's (physical, counter)
     /// pair — the wire handle has no node component — so it is collision-free only because every
     /// tracked identity is minted by this node's clock (see <c>KvTransactionsManager.MintTrackingId</c>).

@@ -494,7 +494,8 @@ the client's call.
 
 For a **transactional** op, any failure ends the transaction, retryable or not. The server rolls the
 transaction back when the op fails, as the unary path does. The reason is that the statement may have
-staged some of its changes before it failed. A later `COMMIT` on that handle fails, and a `ROLLBACK`
+staged some of its changes before it failed. The rule also covers a statement that never ran, such as
+one with a syntax error. A later `COMMIT` on that handle fails, and a `ROLLBACK`
 succeeds as a no-op. To retry, replay the entire unit of work: a fresh `START` (new handle), then all
 its statements and a new `COMMIT`. Replaying the one failed op is not enough. A `COMMIT` that returns
 `CADB0509` (finalize unresolved) is the exception: re-send the *same* `COMMIT` for the *same* handle
@@ -516,7 +517,8 @@ id and is idempotent.
 - `positional_parameters` is refused unless `statement_id` is set; the count must equal the declared
   parameter count exactly.
 - A handle is valid **only on the stream that minted it**. After a stream is rebuilt, executions
-  return `CADB0520` — prepare again and replay. Handles are not migrated to another stream.
+  return `CADB0520` — prepare again and replay. Handles are not migrated to another stream. This code does
+  not end the explicit transaction the op names.
 - Only `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `SHOW …` may be prepared. A DDL statement or a
   unary RPC that sets `statement_id` returns an error.
 

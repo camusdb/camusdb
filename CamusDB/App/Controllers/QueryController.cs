@@ -179,19 +179,28 @@ public sealed class QueryController : CommandsController
             ).ConfigureAwait(false);
             using RunningStatement statement = resumed;
 
-            QueryByIdTicket ticket = new(
-                txnState: txnState,
-                databaseName: request.DatabaseName ?? "",
-                tableName: request.TableName ?? "",
-                id: request.Id ?? ""
-            );
+            try
+            {
+                QueryByIdTicket ticket = new(
+                    txnState: txnState,
+                    databaseName: request.DatabaseName ?? "",
+                    tableName: request.TableName ?? "",
+                    id: request.Id ?? ""
+                );
 
-            List<IReadOnlyDictionary<string, ColumnValue>> rows = new();
+                List<IReadOnlyDictionary<string, ColumnValue>> rows = new();
 
-            await foreach (Dictionary<string, ColumnValue> row in await executor.QueryById(ticket))
-                rows.Add(row);
+                await foreach (Dictionary<string, ColumnValue> row in await executor.QueryById(ticket))
+                    rows.Add(row);
 
-            return new JsonResult(new QueryResponse("ok", rows.Count, rows));
+                return new JsonResult(new QueryResponse("ok", rows.Count, rows));
+            }
+            catch (Exception e)
+            {
+                // Without an explicit transaction the read used a snapshot, and there is nothing to end.
+                await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
+                throw;
+            }
         }
         catch (CamusDBException e)
         {
