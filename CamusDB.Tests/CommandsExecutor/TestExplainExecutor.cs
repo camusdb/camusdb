@@ -498,9 +498,7 @@ public class TestExplainExecutor : SharedNodeBaseTest
     [Test]
     public async Task TestExplainWithInSubquery_ReturnsExplainRows()
     {
-        // Documents pinned behaviour: the inner subquery (SELECT year FROM valid_years)
-        // is materialized against storage during EXPLAIN. The outer table (robots) is
-        // NOT scanned — EXPLAIN rows are returned, not data rows.
+        // The IN runs as a semi join. EXPLAIN reads neither table: it returns plan rows, not data rows.
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsAndYears();
 
         List<QueryResultRow> rows = await ExplainAsync(executor, database, dbname,

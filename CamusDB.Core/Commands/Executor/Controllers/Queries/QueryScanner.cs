@@ -71,7 +71,8 @@ internal sealed class QueryScanner
 
         // Adaptive: only the strict-win, memory-safe case — a residual filter, and no downstream operator
         // that retains rows across scan iterations (a borrowed row holds its full KV bytes for its life).
-        if (plan.ExecutionFilter is null)
+        // The filter that runs correlated subqueries counts: it passes one row at a time and rejects rows.
+        if (!plan.FiltersRows)
             return false;
 
         foreach (QueryPlanStep step in plan.Steps)
@@ -130,7 +131,7 @@ internal sealed class QueryScanner
         RowEncoder.RowDecodeState decodeState =
             new()
             {
-                SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.ExecutionFilter is not null,
+                SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.FiltersRows,
                 BorrowedDecode = ShouldUseBorrowedDecode(plan),
             };
 
@@ -535,7 +536,7 @@ internal sealed class QueryScanner
         int visibilityVersion = plan.TableSchemaVersion;
         CamusDBOptions options = plan.Database.Options;
         IReadOnlySet<string>? requiredColumns = plan.ScanRequiredColumns;
-        bool slotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null;
+        bool slotBackedDecode = options.SlotBackedDecode || plan.FiltersRows;
 
         // Linked, not standalone: the finally below cancels this source to stop straggler decode
         // tasks on an early break, and the link adds the client's disconnect as a second reason to
@@ -776,7 +777,7 @@ internal sealed class QueryScanner
         int visibilityVersion = plan.TableSchemaVersion;
         CamusDBOptions options = plan.Database.Options;
         IReadOnlySet<string>? requiredColumns = plan.ScanRequiredColumns;
-        bool slotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null;
+        bool slotBackedDecode = options.SlotBackedDecode || plan.FiltersRows;
         long? maxRows = plan.ScanRowLimit;
         IReadOnlyList<PlacementSpan> spans = gather.Placement.Spans;
 
@@ -1180,7 +1181,7 @@ internal sealed class QueryScanner
         RowEncoder.RowDecodeState decodeState =
             new()
             {
-                SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.ExecutionFilter is not null,
+                SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.FiltersRows,
                 BorrowedDecode = ShouldUseBorrowedDecode(plan),
             };
         int batchSize = plan.Database.Options.IndexScanFetchBatchSize;

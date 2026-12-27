@@ -26,6 +26,9 @@ public enum QueryPlanStepType
     /// <summary>The lock step of <c>SELECT … FOR UPDATE</c> (<see cref="Plans.LockRowsNode"/>).</summary>
     LockRows,
 
+    /// <summary>The conjuncts that run a correlated subquery, above the semi joins (<see cref="Plans.SubqueryFilterNode"/>).</summary>
+    SubqueryFilter,
+
     /// <summary>
     /// The candidate rows of a jsonb predicate, read from a GIN index (<see cref="Plans.GinIndexScanNode"/>).
     /// Like an IN-list scan it has no index step fields; the node carries the entries.

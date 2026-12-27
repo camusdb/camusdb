@@ -203,7 +203,8 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
     internal IAsyncEnumerable<QueryResultRow> ExecuteJoinPlan(QueryPlan plan)
     {
         // The semi and anti join nodes sit above the join tree. The filter after the last join runs
-        // below them, so a row it drops is never probed.
+        // below them, so a row it drops is never probed. The conjuncts that run a correlated subquery run
+        // above them, because each evaluation can cost a query.
         PhysicalPlanNode joinRoot = plan.Root;
         while (joinRoot is SemiJoinNode { Input: { } below })
             joinRoot = below;
@@ -211,9 +212,12 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
         IAsyncEnumerable<QueryResultRow> cursor = ExecuteJoinTree(joinRoot, plan);
 
         if (plan.ExecutionFilter is not null)
-            cursor = ApplyWhere(cursor, plan.ExecutionFilter, plan);
+            cursor = services.Filterer.FilterRows(plan, cursor, plan.ExecutionFilter);
 
         cursor = ApplySemiJoins(plan.Root, joinRoot, cursor, plan);
+
+        if (plan.SubqueryFilter is not null)
+            cursor = services.Filterer.FilterRows(plan, cursor, plan.SubqueryFilter);
 
         cursor = QueryPostScanPipeline.Apply(
             plan.Database,
@@ -407,18 +411,6 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInternalOperation,
                     $"Unsupported join plan node: {node.GetType().Name}");
-        }
-    }
-
-    private async IAsyncEnumerable<QueryResultRow> ApplyWhere(
-        IAsyncEnumerable<QueryResultRow> cursor,
-        NodeAst where,
-        QueryPlan plan)
-    {
-        await foreach (QueryResultRow row in cursor.ConfigureAwait(false))
-        {
-            if (await services.Filterer.MeetWhereAsync(where, row.Row, plan.Ticket, plan.Database).ConfigureAwait(false))
-                yield return row;
         }
     }
 }

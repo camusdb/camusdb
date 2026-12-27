@@ -116,6 +116,9 @@ internal static class SubqueryNodeScan
         return false;
     }
 
+    /// <summary>True for a node that is a subquery of any kind.</summary>
+    public static bool IsSubquery(NodeType nodeType) => Matches(nodeType, SubqueryNodeKinds.All);
+
     private static bool Matches(NodeType nodeType, SubqueryNodeKinds kinds) => nodeType switch
     {
         NodeType.ExprScalarSubquery => (kinds & SubqueryNodeKinds.Scalar) != 0,

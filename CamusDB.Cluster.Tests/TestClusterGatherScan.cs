@@ -345,6 +345,30 @@ public sealed class TestClusterGatherScan
                     "Each remote fragment must stop after at most limit survivors");
             }
 
+            // ── A correlated subquery above the gather ──────────────────────────────────
+            // The spans evaluate the range on num, and the subquery drops rows after the gather. So a
+            // span must not stop at the LIMIT, and must not aggregate its rows. The subquery keeps the
+            // 25 rows with bucket = 3 of the 100 rows in the range.
+            const string keptBySubquery =
+                "FROM readings WHERE (SELECT MAX(i.bucket) FROM readings i WHERE i.id = readings.id) = 3 AND num >= 50 AND num < 150";
+
+            long shippedBefore = cluster.FragmentTransport.RowsReturned;
+
+            foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            {
+                List<QueryResultRow> kept = await RunSql(node, db, $"SELECT num {keptBySubquery} LIMIT 20");
+                Assert.AreEqual(
+                    Enumerable.Range(50, 100).Where(n => n % 4 == 3).Take(20).Select(n => (long)n),
+                    kept.Select(r => r.Row["num"].LongValue),
+                    $"Node {node.Index}: LIMIT counts the rows that the subquery keeps");
+
+                List<QueryResultRow> counted = await RunSql(node, db, $"SELECT COUNT(*) AS total {keptBySubquery}");
+                Assert.AreEqual(25L, counted[0].Row["total"].LongValue, $"Node {node.Index}: the aggregate reads the rows that the subquery keeps");
+            }
+
+            // A span that fails runs again on this node, and only its rows tell that it ran remotely.
+            Assert.Greater(cluster.FragmentTransport.RowsReturned, shippedBefore, "The range on num must run in the spans although the WHERE has a subquery");
+
             // ── Partial aggregation below the gather ────────────────────────────────────
             // A decomposable aliased aggregate ships ONE partial row per remote span instead
             // of the span's rows, and the merged result is exact. num spans 0..199, so the

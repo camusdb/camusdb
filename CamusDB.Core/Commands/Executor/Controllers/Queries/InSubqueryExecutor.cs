@@ -9,6 +9,7 @@
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries.Spill;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.SQLParser;
 using CamusDB.Core.Statistics;
 using CamusDB.Core.Transactions;
@@ -58,6 +59,27 @@ internal sealed class InSubqueryExecutor
     }
 
     /// <summary>
+    /// Binds the subquery with every check of <see cref="MaterializeAsync"/> and gives the planner's estimate
+    /// of its rows. It reads no row of the subquery. For a plain EXPLAIN, see <see cref="ExplainedSubqueryBind"/>.
+    /// </summary>
+    public async Task<SubqueryListFacts> EstimateAsync(
+        DatabaseDescriptor database,
+        NodeAst selectAst,
+        KvTransaction txnState,
+        Dictionary<string, ColumnValue>? parameters,
+        Func<DatabaseDescriptor, SelectBindResult, QueryTicket, long?> estimateRows,
+        CancellationToken cancellationToken)
+    {
+        SubqueryOutputType outputType = new();
+
+        (SelectBindResult bound, QueryTicket ticket) = await queryExecutor.BindSelectAsync(
+            database, selectAst, txnState, parameters, requireSingleColumn: true, outputType, isExistsBody: false, cancellationToken).ConfigureAwait(false);
+
+        long rows = estimateRows(database, bound, ticket) ?? CostEstimator.DefaultTableRowCount;
+        return new SubqueryListFacts(rows, ElapsedMs: null, outputType.Type);
+    }
+
+    /// <summary>
     /// Collects the one column of <paramref name="rows"/> as a value set. A NULL value is not kept: the set
     /// records that it saw one, and that it saw no row at all, because <c>IN</c> and <c>NOT IN</c> answer
     /// UNKNOWN or a constant from those facts. A correlated subquery runs this once for each outer row,
@@ -69,13 +91,13 @@ internal sealed class InSubqueryExecutor
     {
         SpillableValueList valueList = new(context);
         bool containsNull = false;
-        bool anyRow = false;
+        long rowCount = 0;
 
         try
         {
             await foreach (QueryResultRow row in rows.ConfigureAwait(false))
             {
-                anyRow = true;
+                rowCount++;
                 ColumnValue value = SubqueryQueryExecutor.ExtractSingleColumnValue(row);
 
                 if (value.Type == ColumnType.Null)
@@ -96,13 +118,13 @@ internal sealed class InSubqueryExecutor
             throw;
         }
 
-        if (!anyRow)
+        if (rowCount == 0)
         {
             await valueList.DisposeAsync().ConfigureAwait(false);
             return new InSubqueryMaterialization(new SpillableValueList(context), ContainsNull: false, IsEmpty: true);
         }
 
-        return new InSubqueryMaterialization(valueList, containsNull, IsEmpty: false);
+        return new InSubqueryMaterialization(valueList, containsNull, IsEmpty: false) { RowCount = rowCount };
     }
 
     public async Task<IAsyncEnumerable<ColumnValue>> ExecuteAsync(

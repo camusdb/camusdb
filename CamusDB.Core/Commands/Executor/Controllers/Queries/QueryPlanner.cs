@@ -162,7 +162,10 @@ public sealed class QueryPlanner
             // scan-level ScanRowLimit — a filter does not disqualify it: each span may stop
             // after limit+offset SURVIVORS, because span-order concatenation means the global
             // LIMIT cut can never need more than that many rows from any single span.
-            MaxSurvivors = ComputeFragmentSurvivorCap(ticket, scanNode.OutputOrdering is not null),
+            // A subquery filter runs above the gather, so it drops rows the cap already counted.
+            MaxSurvivors = plan.SubqueryFilter is null
+                ? ComputeFragmentSurvivorCap(ticket, scanNode.OutputOrdering is not null)
+                : null,
         };
     }
 
@@ -208,6 +211,25 @@ public sealed class QueryPlanner
         }
 
         return cap <= 0 ? 0 : cap;
+    }
+
+    /// <summary>
+    /// True when no semi or anti join of the statement can raise an error for a row
+    /// (<see cref="FilterConjunctOrder.CannotFail(SemiJoinSpec, Dictionary{string, ColumnValue}?)"/>), so all of
+    /// them can run before the subquery conjuncts of the WHERE. Also true when it has none.
+    /// </summary>
+    internal static bool SemiJoinsCannotFail(QueryTicket ticket)
+    {
+        if (ticket.SemiJoinSpecs is null)
+            return true;
+
+        foreach (SemiJoinSpec spec in ticket.SemiJoinSpecs)
+        {
+            if (!FilterConjunctOrder.CannotFail(spec, ticket.Parameters))
+                return false;
+        }
+
+        return true;
     }
 
     private static NodeAst Identifier(string name) =>
@@ -688,7 +710,8 @@ public sealed class QueryPlanner
         {
             (scanNode, scanStep, absorbedInListConjunct) = BuildScanNode(database, table, ticket, analysis);
         }
-        plan.ExecutionFilter = PredicateAnalyzer.BuildExecutionFilter(analysis, scanStep, table, absorbedInListConjunct);
+        (plan.ExecutionFilter, plan.SubqueryFilter) =
+            PredicateAnalyzer.BuildExecutionFilters(analysis, scanStep, table, absorbedInListConjunct, ticket.Where, ticket.Parameters);
 
         // Populate OutputOrdering on the scan node when the chosen index scan guarantees the
         // requested ORDER BY ordering. The planner then uses this property to
@@ -708,7 +731,7 @@ public sealed class QueryPlanner
         // A row-locking read must not cut its scan by the LIMIT: a row the lock step skips or re-checks
         // away does not use up the LIMIT, so the scan has to be able to supply the next one.
         plan.ScanRowLimit = ticket.RowLocking is null
-            ? TryComputeScanRowLimit(ticket, plan.ExecutionFilter, scanSatisfiesOrderBy)
+            ? TryComputeScanRowLimit(ticket, plan.FiltersRows, scanSatisfiesOrderBy)
             : null;
 
         // The streaming DISTINCT / GROUP BY overrides below may swap the scan for a full ordered index
@@ -815,6 +838,14 @@ public sealed class QueryPlanner
         if (plan.ExecutionFilter is not null)
             root = new FilterNode(plan.ExecutionFilter, root);
 
+        // A semi join reads its inner table once, and a subquery conjunct can run a query for each row, so
+        // the semi joins run first. Not when one of them can raise an error: the WHERE can use the subquery
+        // conjunct to keep a row away from it.
+        bool subqueriesLast = plan.SubqueryFilter is not null && SemiJoinsCannotFail(ticket);
+
+        if (plan.SubqueryFilter is not null && !subqueriesLast)
+            root = new SubqueryFilterNode(plan.SubqueryFilter, root);
+
         // Wrap the scan with a semi or anti join node for each lifted IN / NOT IN / EXISTS / NOT EXISTS.
         // The rows of a single-table plan use bare names.
         if (ticket.SemiJoinSpecs is { Count: > 0 })
@@ -822,6 +853,9 @@ public sealed class QueryPlanner
             foreach (SemiJoinSpec spec in ticket.SemiJoinSpecs)
                 root = new SemiJoinNode(root, spec, qualifiedOuterRows: false);
         }
+
+        if (subqueriesLast)
+            root = new SubqueryFilterNode(plan.SubqueryFilter!, root);
 
         if (hasGroupBy)
         {
@@ -1041,7 +1075,7 @@ public sealed class QueryPlanner
 
     private static long? TryComputeScanRowLimit(
         QueryTicket ticket,
-        NodeAst? executionFilter,
+        bool filtersRows,
         bool scanSatisfiesOrderBy)
     {
         if (ticket.Limit is null)
@@ -1058,7 +1092,7 @@ public sealed class QueryPlanner
 
         // A scan-level cap truncates BEFORE filtering, so any residual filter disqualifies it.
         // (The fragment survivor cap below has no such clause: a fragment filters first.)
-        if (executionFilter is not null)
+        if (filtersRows)
             return null;
 
         // IN / NOT IN rewrites filter rows in SemiJoinNode *above* the scan, and the rewrite

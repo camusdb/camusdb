@@ -12,7 +12,8 @@ namespace CamusDB.Core.CommandsExecutor.Models.Plans;
 
 /// <summary>
 /// Residual row filter applied after a scan. Emitted when predicate analysis leaves
-/// conjuncts that are not satisfied by the chosen index scan.
+/// conjuncts that are not satisfied by the chosen index scan. The conjuncts that hold a correlated
+/// subquery, and those that must run after them, are in a <see cref="SubqueryFilterNode"/>.
 /// </summary>
 public sealed class FilterNode : PhysicalPlanNode
 {

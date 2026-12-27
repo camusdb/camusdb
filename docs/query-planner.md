@@ -238,7 +238,9 @@ which have no bind pipeline. In the `WHERE` of an `UPDATE` or `DELETE` and in th
 outer query. The locate scan then evaluates it for each row, at the statement timestamp; a `SET` value
 reads the value that the locate scan computed for its row.
 *Note:* because this stage executes inner subqueries, a query with a subquery does touch storage during
-planning — relevant to `EXPLAIN` (see Part III).
+planning — relevant to `EXPLAIN` (see Part III). A plain `EXPLAIN` does not run the `IN` and `NOT IN`
+subqueries: `ExplainedSubqueryBind` marks its flow, and the rewriter then binds the subquery, takes the
+planner's row estimate and builds a membership node with no values (`SubqueryListFacts`).
 
 ## Stage 3 — Binding
 
@@ -310,7 +312,7 @@ type of a `COALESCE` or a `CASE` by node identity. An error of a subquery is sto
 thrown when the evaluator reads that value. This means that a `CASE` branch that is not evaluated does
 not fail. In a join, a `WHERE` conjunct that contains a correlated subquery is not pushed to one table's
 scan. The outer columns it reads are not visible in the predicate. For this reason, it is evaluated after
-the join, where all columns are present.
+the join, where all columns are present, in the plan's `SubqueryFilter` (§4b).
 
 ## Stage 4 — Physical Planning
 
@@ -325,13 +327,15 @@ and join.
 
 1. `PredicateAnalyzer.Analyze` classifies the WHERE predicate (§4b).
 2. `IndexScanSelector` picks the best scan node (§4c).
-3. `PredicateAnalyzer.BuildExecutionFilter` assembles the residual runtime filter (predicates the scan
-   did not absorb) into one `NodeAst` AND-tree stored as `QueryPlan.ExecutionFilter`.
+3. `PredicateAnalyzer.BuildExecutionFilters` assembles the residual runtime filter (predicates the scan
+   did not absorb) in evaluation order, and splits it into two `NodeAst` AND-trees:
+   `QueryPlan.ExecutionFilter`, which reads only the row, and `QueryPlan.SubqueryFilter`, which starts at
+   the first correlated subquery (§4b).
 4. If the chosen index scan already satisfies `ORDER BY`, the scan node's `OutputOrdering` is set
    and the `SortNode` is **elided** — this is the single source of truth for sort elision.
 5. `TryComputeScanRowLimit` pushes `LIMIT` (+ `OFFSET`) into the scan when this is safe. It is safe
    when all of the following are true.
-   - There is no filter.
+   - There is no filter, and no subquery filter.
    - There is no aggregation, GROUP BY or HAVING.
    - There is no DISTINCT.
    - The scan satisfies ORDER BY.
@@ -341,13 +345,14 @@ operators depends on the query shape.
 
 | Query shape | Operator chain (leaf → root) |
 |-------------|------------------------------|
-| Ungrouped SELECT | `Scan → [Filter] → [Sort] → [Limit] → [Aggregate] → [HavingFilter] → [Project]` |
-| GROUP BY | `Scan → [Filter] → Aggregate → [HavingFilter] → [Sort] → [Project] → [Limit]` |
-| SELECT DISTINCT | `Scan → [Filter] → [Aggregate] → [HavingFilter] → [Project] → Distinct → [Sort] → [Limit]` |
+| Ungrouped SELECT | `Scan → [Filter] → [SubqueryFilter] → [Sort] → [Limit] → [Aggregate] → [HavingFilter] → [Project]` |
+| GROUP BY | `Scan → [Filter] → [SubqueryFilter] → Aggregate → [HavingFilter] → [Sort] → [Project] → [Limit]` |
+| SELECT DISTINCT | `Scan → [Filter] → [SubqueryFilter] → [Aggregate] → [HavingFilter] → [Project] → Distinct → [Sort] → [Limit]` |
 
 (The "Ungrouped SELECT" row also applies to *global* aggregates, which have no `GROUP BY`: limit is
 applied before the single-group aggregate.) `FilterNode` is a tree node that does not become a step. Its
 predicate is the inline `ExecutionFilter` applied during the scan, which avoids a separate streaming pass.
+`SubqueryFilterNode` is an operator of its own. Semi and anti joins run between the two filters (§4e).
 
 **Phase C — Post-plan passes**
 
@@ -369,6 +374,7 @@ All extend `PhysicalPlanNode` (`Models/Plans/PhysicalPlanNode.cs`): a single `In
 | `IndexLookupNode` | `QueryFromIndex` | Point lookup on a unique index |
 | `IndexRangeScanNode` | `RangeScanFromIndex` | Bounded range scan on an index |
 | `FilterNode` | _(inline ExecutionFilter)_ | Residual row predicate applied during scan |
+| `SubqueryFilterNode` | `SubqueryFilter` | The conjuncts from the first correlated subquery on, applied above the scan and the semi joins |
 | `AggregateNode` | `Aggregate` | Grouped or global aggregation |
 | `HavingFilterNode` | `HavingFilter` | Post-aggregate row filter |
 | `SortNode` | `SortBy` | In-memory N-key sort |
@@ -401,9 +407,27 @@ All extend `PhysicalPlanNode` (`Models/Plans/PhysicalPlanNode.cs`): a single `In
    subquery predicates). Always re-evaluated per row.
 
 `CollectAndConjuncts` splits an `AND` tree into individual terms. For example, `year >= 2001 AND year < 2005`
-yields two comparisons that `IndexScanSelector` fuses into one range scan. `BuildExecutionFilter`
+yields two comparisons that `IndexScanSelector` fuses into one range scan. `BuildExecutionFilters`
 reconstructs an AND-tree from the *unabsorbed* comparisons;
 `IndexScanBoundAnalysis.IsComparisonAbsorbedByScan` decides which are made redundant by the scan bounds.
+
+**Evaluation order (`FilterConjunctOrder`).** The evaluator stops an `AND` at its first false side, so the
+order decides how many rows reach a correlated subquery, which can cost one query for each row.
+
+1. The conjuncts that read only the row and cannot raise an error run first
+   (`FilterConjunctOrder.CannotFail`): comparisons with a constant, then comparisons of two columns, then
+   `IN` lists, then the others.
+2. The other conjuncts keep their written order. These hold a correlated subquery, or can raise an error
+   (a division, a cast, a function call). A guard thus stays in front of the expression that it guards.
+3. A conjunct with a per-call volatile function (`random()`, `gen_id()`) is a barrier. No conjunct moves
+   past it, so the number of calls stays the one that the text shows.
+
+The order is split at the first conjunct with a correlated subquery. The part before it is the
+`ExecutionFilter`. The scan evaluates it, and a fragment of a distributed scan can evaluate it on another
+node. The part from there on is the `SubqueryFilter`. It drops rows above the scan, so a plan with one
+pushes no `LIMIT` into its scan, no survivor cap into a fragment, and no partial aggregate below a gather.
+In a join plan the post-join filter is split by the same rules. A conjunct that `JoinQueryPlanner` pushed
+to the scan of one table runs before the join, whatever its written place.
 
 **Constants are rewritten into the column's type before any selector sees them**
 (`CoerceConstantsForColumns`). The row evaluator compares a mixed Integer64/Float64 pair by widening both
@@ -759,7 +783,10 @@ pipeline and keep their own subquery paths.
 sorting and the limit; the outer rows are keyed by bare names. In a join plan, `JoinQueryPlanner`
 puts them above the join tree, outside the join-order search; the outer rows are keyed `alias.column`.
 `QueryJoinExecutor.ExecuteJoinPlan` runs the post-join filter below them, so a row the filter drops is
-never probed. A plan with a semi or anti join pushes no `LIMIT` into its scan. The specs are rebuilt
+never probed. A `SubqueryFilterNode` runs above them: a probe of a hash table or an index costs less than a
+query for each row, so the subquery runs only for the rows that the semi and anti joins keep. This is a
+fixed rule with no cost comparison. It has one exception: when the inner filter or the residual of a semi or
+anti join can raise an error, the subquery filter stays below, because it can be the guard. A plan with a semi or anti join pushes no `LIMIT` into its scan. The specs are rebuilt
 from the ticket on each execution, so the plan caches keep only the scan decision and the join order.
 The inner table is a schema dependency of the plan.
 
@@ -929,7 +956,7 @@ a stable vocabulary that is reused across the codebase.
 
 ```
 table-scan, index-lookup, index-range-scan, index-in-list, filter, having-filter, aggregate, sort,
-limit, project, distinct, hash-semi-join, hash-anti-join, hash-null-aware-anti-join,
+subquery-filter, limit, project, distinct, hash-semi-join, hash-anti-join, hash-null-aware-anti-join,
 index-semi-join, index-anti-join, index-null-aware-anti-join, nested-loop-join,
 index-nested-loop-join, hash-join, merge-join, derived-table-scan, function-scan
 ```
@@ -955,7 +982,10 @@ An unknown option word (e.g. `EXPLAIN (VERBOSE)`) returns an `InvalidInput` erro
 as a default explain.
 
 *Caveat:* because stage 2b/3b execute uncorrelated subqueries during planning, `EXPLAIN` of a query that
-contains a subquery does read storage for the inner query. The outer query is not executed.
+contains an uncorrelated scalar subquery, `EXISTS`, or `ANY`/`ALL` comparison does read storage for the
+inner query. The outer query is not executed. An `IN` or `NOT IN` subquery is not run: the outer plan gets an
+`UnknownValueList` with the planner's row estimate, `EXPLAIN` prints `values=~<n>, subquery=not-run`, and
+the statement can choose another plan when the real count is far from the estimate.
 
 ## EXPLAIN ANALYZE
 
@@ -970,12 +1000,16 @@ Extra result columns: `actual_rows`, `rows_read`, `actual_time_ms` (on each node
 [`explain.md`](./explain.md#operator-times)),
 `kv_lookups`, `kv_scan_entries`.
 
-The instrumentation follows four design rules.
+The instrumentation follows five design rules.
 
 - **Gated and zero-cost when off.** Counters and timers are only allocated/updated when `QueryPlan.CollectRuntimeStats`
   is set (only EXPLAIN ANALYZE sets it). A normal `SELECT` pays no extra cost.
 - **Filter rows are folded into the scan.** The `actual_rows` of a `filter` row is the child scan's
-  post-filter emit count; its KV counters are 0 (storage cost is charged to the scan).
+  post-filter emit count; its KV counters are 0 (storage cost is charged to the scan). A
+  `subquery-filter` is an operator of its own, with its own rows and time.
+- **The run of an `IN` subquery is shown on the node that tests its list.** The bind stage runs it, so its
+  time is in `planning-ms` and in no node's time. `subquery-rows=` and `subquery-ms=` say how much of it
+  that subquery took (`SubqueryListFacts`).
 - **Join plans are instrumented too.** A join plan is executed by `QueryJoinExecutor.ExecuteJoinPlan`.
   The join executor allocates no `PlanNodeStats`. For this reason, `ExplainExecutor` attaches one to
   each node before the cursor opens. A join node has one plan input, its left side. This means that its

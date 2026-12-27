@@ -557,7 +557,8 @@ internal sealed class QueryExecutor
     /// EXPLAIN consume) instead of the flattened <see cref="QueryPlan.Steps"/> list, so operators
     /// that exist only as tree nodes (e.g. future exchange/gather operators) can execute without
     /// a step-list encoding. <see cref="FilterNode"/> produces no operator of its own: row
-    /// filtering runs inside the scan via <see cref="QueryPlan.ExecutionFilter"/>. Join node
+    /// filtering runs inside the scan via <see cref="QueryPlan.ExecutionFilter"/>. A
+    /// <see cref="SubqueryFilterNode"/> is an operator, because its conjuncts run queries. Join node
     /// types never reach this method — multi-source plans execute through
     /// <see cref="QueryJoinExecutor"/>.
     /// </summary>
@@ -691,6 +692,11 @@ internal sealed class QueryExecutor
             case LockRowsNode lockRows:
                 Trace(QueryPlanStepType.LockRows);
                 cursor = QueryRowLocker.LockRowsAsync(plan, this, RequireInput(input), lockRows);
+                break;
+
+            case SubqueryFilterNode subqueryFilter:
+                Trace(QueryPlanStepType.SubqueryFilter);
+                cursor = queryFilterer.FilterRows(plan, RequireInput(input), subqueryFilter.Predicate);
                 break;
 
             case SemiJoinNode semiJoinNode:
@@ -1393,7 +1399,7 @@ internal sealed class QueryExecutor
         // cells the filter rejects or the projection never reads.
         RowEncoder.RowDecodeState decodeState = new()
         {
-            SlotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null,
+            SlotBackedDecode = options.SlotBackedDecode || plan.FiltersRows,
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
 
@@ -1511,7 +1517,7 @@ internal sealed class QueryExecutor
         // cells the filter rejects or the projection never reads.
         RowEncoder.RowDecodeState decodeState = new()
         {
-            SlotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null,
+            SlotBackedDecode = options.SlotBackedDecode || plan.FiltersRows,
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
         int batchSize = options.IndexScanFetchBatchSize;
@@ -1626,7 +1632,7 @@ internal sealed class QueryExecutor
         // backing avoids materializing cells the filter rejects or the projection never reads.
         RowEncoder.RowDecodeState decodeState = new()
         {
-            SlotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null,
+            SlotBackedDecode = options.SlotBackedDecode || plan.FiltersRows,
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);
@@ -1866,7 +1872,7 @@ internal sealed class QueryExecutor
 
         RowEncoder.RowDecodeState decodeState = new()
         {
-            SlotBackedDecode = options.SlotBackedDecode || plan.ExecutionFilter is not null,
+            SlotBackedDecode = options.SlotBackedDecode || plan.FiltersRows,
             BorrowedDecode = QueryScanner.ShouldUseBorrowedDecode(plan),
         };
         IReadOnlySet<string>? requiredColumns = IndexEntryCheck.RequiredColumns(plan.ScanRequiredColumns, index);

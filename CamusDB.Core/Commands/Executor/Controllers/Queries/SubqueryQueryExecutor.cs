@@ -174,6 +174,37 @@ internal sealed class SubqueryQueryExecutor
         bool isExistsBody,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
+        (SelectBindResult bound, QueryTicket queryTicket) = await BindSelectAsync(
+            database, selectAst, txnState, parameters, requireSingleColumn, outputType, isExistsBody, ct).ConfigureAwait(false);
+
+        // A stored definition binds its subqueries and reads no row of them: its result must not
+        // depend on the data. See StoredDefinitionBind.
+        if (StoredDefinitionBind.IsActive)
+            yield break;
+
+        IAsyncEnumerable<QueryResultRow> cursor = bound.Bound.IsMultiSource
+            ? queryJoinExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
+            : queryExecutor.Query(database, bound.Bound.PrimaryTable, queryTicket);
+
+        await foreach (QueryResultRow row in cursor.WithCancellation(ct).ConfigureAwait(false))
+            yield return row;
+    }
+
+    /// <summary>
+    /// The part of a subquery's execution before its first read: the shape checks, the bind, which also
+    /// authorizes the tables, the output type, the schema pins and the query ticket. A plain EXPLAIN stops
+    /// here (see <see cref="ExplainedSubqueryBind"/>).
+    /// </summary>
+    internal async ValueTask<(SelectBindResult Bound, QueryTicket Ticket)> BindSelectAsync(
+        DatabaseDescriptor database,
+        NodeAst selectAst,
+        KvTransaction txnState,
+        Dictionary<string, ColumnValue>? parameters,
+        bool requireSingleColumn,
+        SubqueryOutputType? outputType,
+        bool isExistsBody,
+        CancellationToken ct)
+    {
         if (selectAst.nodeType != NodeType.Select)
         {
             throw new CamusDBException(
@@ -232,17 +263,7 @@ internal sealed class SubqueryQueryExecutor
         // carry the same schema pins a top-level SELECT of them would take.
         SelectStatementExecutor.PinSchemaVersions(database, bound.Bound.Sources, txnState);
 
-        // A stored definition binds its subqueries and reads no row of them: its result must not
-        // depend on the data. See StoredDefinitionBind.
-        if (StoredDefinitionBind.IsActive)
-            yield break;
-
-        IAsyncEnumerable<QueryResultRow> cursor = bound.Bound.IsMultiSource
-            ? queryJoinExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
-            : queryExecutor.Query(database, bound.Bound.PrimaryTable, queryTicket);
-
-        await foreach (QueryResultRow row in cursor.WithCancellation(ct).ConfigureAwait(false))
-            yield return row;
+        return (bound, queryTicket);
     }
 
     /// <summary>

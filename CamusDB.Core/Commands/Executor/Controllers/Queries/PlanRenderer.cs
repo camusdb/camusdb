@@ -11,6 +11,7 @@ using System.Text;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Plans;
+using CamusDB.Core.CommandsExecutor.Models.Predicates;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
 
@@ -128,6 +129,7 @@ public static class PlanRenderer
             IndexInListScanNode n => RenderIndexInListScan(n),
             GinIndexScanNode n => $"gin-scan(index={n.Index.Name}, groups={n.Query.Groups.Count}, entries={n.RequirementCount})",
             FilterNode n => RenderFilter(n),
+            SubqueryFilterNode n => $"subquery-filter({RenderExpr(n.Predicate)})",
             HavingFilterNode n => RenderHavingFilter(n),
             AggregateNode n => RenderAggregate(n),
             SortNode n => RenderSort(n),
@@ -209,12 +211,14 @@ public static class PlanRenderer
 
     /// <summary>
     /// <c>index-in-list(index=…, values=N)</c>; with an equality prefix also <c>prefix=K</c>, the
-    /// number of leading key columns each seek fixes before the list value.
+    /// number of leading key columns each seek fixes before the list value. For a subquery that a plain
+    /// EXPLAIN did not run, <c>values=~N, subquery=not-run</c> with the estimated number of values.
     /// </summary>
     private static string RenderIndexInListScan(IndexInListScanNode node)
     {
         string prefix = node.Prefix.Count > 0 ? $", prefix={node.Prefix.Count}" : "";
-        return $"index-in-list(index={node.Index.Name}{RenderIndexExpressions(node.Index)}{prefix}, values={node.Values.Count})";
+        string values = node.Values is UnknownValueList ? $"values=~{node.Values.Count}, subquery=not-run" : $"values={node.Values.Count}";
+        return $"index-in-list(index={node.Index.Name}{RenderIndexExpressions(node.Index)}{prefix}, {values})";
     }
 
     /// <summary>
@@ -908,8 +912,8 @@ public static class PlanRenderer
 
             NodeType.ExprInSubquery => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprInSubquery))} IN (SELECT ...)",
             NodeType.ExprNotInSubquery => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprNotInSubquery))} NOT IN (SELECT ...)",
-            NodeType.ExprInMembership => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprInMembership))} IN (...)",
-            NodeType.ExprNotInMembership => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprNotInMembership))} NOT IN (...)",
+            NodeType.ExprInMembership => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprInMembership))} IN {RenderMembershipList(expr)}",
+            NodeType.ExprNotInMembership => $"{RenderOperand(expr.leftAst!, Precedence(NodeType.ExprNotInMembership))} NOT IN {RenderMembershipList(expr)}",
             NodeType.ExprQuantifiedComparison =>
                 $"{RenderExpr(expr.leftAst!)} {QuantifiedComparison.OperatorText(QuantifiedComparison.OperatorOf(expr))} "
                 + $"{QuantifiedComparison.QuantifierOf(expr)} ({RenderExpr(expr.rightAst!)})",
@@ -922,6 +926,10 @@ public static class PlanRenderer
     }
 
     // ── helpers ────────────────────────────────────────────────────────────
+
+    /// <summary>The list of a membership test: its values, or the subquery that a plain EXPLAIN did not run.</summary>
+    private static string RenderMembershipList(NodeAst membership) =>
+        SubqueryListFacts.Of(membership) is { Ran: false } ? "(SELECT ...)" : "(...)";
 
     /// <summary>Renders a CASE for EXPLAIN: <c>CASE [op] WHEN c THEN r … [ELSE e] END</c> (human-readable).</summary>
     private static string RenderCase(NodeAst expr)

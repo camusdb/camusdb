@@ -250,7 +250,14 @@ internal sealed class JoinQueryPlanner
         plan.PredicateAnalysis = PredicateAnalyzer.Analyze(ticket.Where, ticket.Parameters);
         // The filter that goes with the tree: a conjunct-mode tree already evaluates the WHERE
         // conjuncts it moved into its joins.
-        plan.ExecutionFilter = choice.PostJoinFilter;
+        ExecutionFilters filters = FilterConjunctOrder.ForPostJoin(choice.PostJoinFilter, bound, ticket.Parameters);
+
+        // The subquery conjuncts run after the semi joins, by the rule of the single-table planner. When a
+        // semi join can raise an error, all conjuncts run before it.
+        if (filters.Subquery is not null && !QueryPlanner.SemiJoinsCannotFail(ticket))
+            filters = new ExecutionFilters(filters.Both(), null);
+
+        (plan.ExecutionFilter, plan.SubqueryFilter) = filters;
         plan.Root = WrapSemiJoins(
             BuildJoinTree(orderedSource, bound, pushdown, database, _stats, choice.StepEstimates, leafParameters, keepBoundedLeaves),
             bound,
@@ -1405,7 +1412,7 @@ internal sealed class JoinQueryPlanner
                 {
                     PhysicalPlanNode indexNode = QueryPlanner.ToScanNode(step.Value);
                     NodeAst? residual = PredicateAnalyzer.BuildExecutionFilter(
-                        analysis, step, boundSource.Table, null);
+                        analysis, step, boundSource.Table, null, scanFilter, leafParameters);
 
                     if (indexNode is IndexRangeScanNode rsn)
                     {
@@ -1430,7 +1437,7 @@ internal sealed class JoinQueryPlanner
                 // executor already serves. Under Serializable read-write that scan locks the one index
                 // key, present or absent, and the row it finds, exactly as the single-table lookup does.
                 NodeAst? residual = PredicateAnalyzer.BuildExecutionFilter(
-                    analysis, step, boundSource.Table, null);
+                    analysis, step, boundSource.Table, null, scanFilter, leafParameters);
 
                 return new IndexRangeScanNode(uniqueIndex, lookupKey, true, lookupKey, true)
                 {
@@ -1460,7 +1467,7 @@ internal sealed class JoinQueryPlanner
                     continue;
 
                 NodeAst? residual = PredicateAnalyzer.BuildExecutionFilter(
-                    analysis, scanStep: null, boundSource.Table, inList.Conjunct);
+                    analysis, scanStep: null, boundSource.Table, inList.Conjunct, scanFilter, leafParameters);
 
                 var inListNode = new IndexInListScanNode(bestIndex, inList.ColumnName, inList.Values, prefix)
                 {

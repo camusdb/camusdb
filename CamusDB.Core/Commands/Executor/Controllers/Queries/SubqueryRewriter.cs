@@ -5,6 +5,8 @@
  * file that was distributed with this source code.
  */
 
+using System.Diagnostics;
+
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.DML;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -406,6 +408,11 @@ internal sealed class SubqueryRewriter
         return exists ? NodeAst.True : NodeAst.False;
     }
 
+    /// <summary>
+    /// Runs an uncorrelated <c>IN</c> or <c>NOT IN</c> subquery and replaces it with a membership test over
+    /// its values. EXPLAIN gets the facts of the run on the node, and a plain EXPLAIN does not run it (see
+    /// <see cref="ExplainedSubqueryBind"/>).
+    /// </summary>
     private async Task<NodeAst> RewriteInSubqueryAsync(
         DatabaseDescriptor database,
         NodeAst expr,
@@ -434,6 +441,18 @@ internal sealed class SubqueryRewriter
         if (correlated)
             return ReferenceEquals(lhs, expr.leftAst) ? expr : WithLeft(expr, lhs);
 
+        ExplainedSubqueryBind? explain = ExplainedSubqueryBind.Current;
+
+        if (explain is { EstimateRows: { } estimateRows })
+        {
+            SubqueryListFacts estimate = await inExecutor.EstimateAsync(
+                database, expr.rightAst, ticket.TxnState, ticket.Parameters, estimateRows, ticket.CancellationToken).ConfigureAwait(false);
+
+            return SubqueryResultTypes.Remember(SubqueryValueListAst.BuildNotRun(lhs, negated, estimate), estimate.Type);
+        }
+
+        long started = explain is null ? 0 : Stopwatch.GetTimestamp();
+
         await using InSubqueryMaterialization materialization = await inExecutor.MaterializeAsync(
             database,
             expr.rightAst,
@@ -444,6 +463,13 @@ internal sealed class SubqueryRewriter
         NodeAst membership = negated
             ? await SubqueryValueListAst.BuildNotInMembershipAsync(lhs, materialization).ConfigureAwait(false)
             : await SubqueryValueListAst.BuildInMembershipAsync(lhs, materialization).ConfigureAwait(false);
+
+        if (explain is not null)
+        {
+            membership = SubqueryListFacts.Attach(
+                membership,
+                new SubqueryListFacts(materialization.RowCount, Stopwatch.GetElapsedTime(started).TotalMilliseconds, materialization.OutputType));
+        }
 
         return SubqueryResultTypes.Remember(membership, materialization.OutputType);
     }

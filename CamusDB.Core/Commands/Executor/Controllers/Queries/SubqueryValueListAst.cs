@@ -73,6 +73,24 @@ internal static class SubqueryValueListAst
             yytext: null);
 
     /// <summary>
+    /// Builds the membership node of a subquery that a plain EXPLAIN did not run: no values, and
+    /// <paramref name="facts"/> with the estimated number of them. No statement evaluates it.
+    /// </summary>
+    public static NodeAst BuildNotRun(NodeAst lhs, bool negated, SubqueryListFacts facts) =>
+        SubqueryListFacts.Attach(
+            new NodeAst(
+                negated ? NodeType.ExprNotInMembership : NodeType.ExprInMembership,
+                lhs,
+                rightAst: null,
+                extendedOne: BoolAst(false),
+                extendedTwo: BoolAst(false),
+                extendedThree: null,
+                extendedFour: null,
+                extendedFive: null,
+                yytext: null),
+            facts);
+
+    /// <summary>
     /// Builds the <c>ExprValueSet</c> node that holds everything the subquery returned, for the
     /// ordered quantified comparisons (<c>x &lt; ANY (SELECT …)</c> and the rest).
     ///

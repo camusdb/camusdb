@@ -495,13 +495,15 @@ internal static class CostEstimator
                 });
             }
 
-            case FilterNode filterNode:
+            case FilterNode or SubqueryFilterNode:
             {
+                NodeAst predicate = node is SubqueryFilterNode subqueryFilter ? subqueryFilter.Predicate : ((FilterNode)node).Predicate;
+
                 // Use histogram-based selectivity when stats and primary table are available.
                 double filterSel;
                 if (stats is not null && primaryTable is not null)
                 {
-                    filterSel = CardinalityEstimator.EstimateFilterSelectivity(filterNode.Predicate, parameters, database, primaryTable, stats, trace);
+                    filterSel = CardinalityEstimator.EstimateFilterSelectivity(predicate, parameters, database, primaryTable, stats, trace);
                 }
                 else
                 {
@@ -1339,7 +1341,7 @@ internal static class CostEstimator
                 return irsSrc.Table;
             if (current is IndexInListScanNode { BoundSource: { } ilsSrc })
                 return ilsSrc.Table;
-            if (current is FilterNode or ProjectNode or LimitNode or SortNode)
+            if (current is FilterNode or SubqueryFilterNode or ProjectNode or LimitNode or SortNode)
             {
                 current = current.Input;
                 continue;

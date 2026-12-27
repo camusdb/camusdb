@@ -160,6 +160,23 @@ internal sealed class QueryFilterer
         }
     }
 
+    /// <summary>
+    /// The rows of <paramref name="input"/> that <paramref name="predicate"/> keeps, in the order they come.
+    /// It is the operator of a <see cref="Models.Plans.SubqueryFilterNode"/>, and of the two filters of a
+    /// join plan, which have no node.
+    /// </summary>
+    internal async IAsyncEnumerable<QueryResultRow> FilterRows(
+        QueryPlan plan,
+        IAsyncEnumerable<QueryResultRow> input,
+        NodeAst predicate)
+    {
+        await foreach (QueryResultRow row in input.ConfigureAwait(false))
+        {
+            if (await MeetWhereAsync(predicate, row.Row, plan.Ticket, plan.Database).ConfigureAwait(false))
+                yield return row;
+        }
+    }
+
     internal async IAsyncEnumerable<QueryResultRow> FilterHavingResultset(
         DatabaseDescriptor database,
         QueryTicket ticket,

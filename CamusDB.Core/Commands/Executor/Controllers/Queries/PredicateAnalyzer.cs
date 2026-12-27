@@ -524,6 +524,9 @@ public static class PredicateAnalyzer
         if (column is null)
             return inList;
 
+        if (inList.Values is UnknownValueList unknown)
+            return CanSeekEveryValue(unknown, column) ? inList : null;
+
         for (int i = 0; i < inList.Values.Count; i++)
         {
             if (IsUuidOrIdOnStringColumn(inList.Values[i], column.Type)
@@ -609,6 +612,26 @@ public static class PredicateAnalyzer
         }
 
         return values is null ? inList : inList with { Values = values };
+    }
+
+    /// <summary>
+    /// The rule of <see cref="CoerceInListConstants"/> for a list whose values are not known, from the type of
+    /// the subquery's column alone. A column of unknown type is taken as one that fits.
+    /// </summary>
+    private static bool CanSeekEveryValue(UnknownValueList values, TableColumnSchema column)
+    {
+        if (values.Type is not { } type)
+            return true;
+
+        if (!ComparisonTypeRule.HasRule(type, column.Type))
+            return false;
+
+        return column.Type switch
+        {
+            ColumnType.String => !StringOperandCoercion.IsTarget(type) && !TemporalComparison.IsTemporal(type),
+            ColumnType.Numeric => type is not (ColumnType.Float64 or ColumnType.Float32),
+            _ => true,
+        };
     }
 
     /// <summary>
@@ -746,34 +769,80 @@ public static class PredicateAnalyzer
         }
     }
 
+    /// <summary>
+    /// The conjuncts that <paramref name="scanStep"/> does not absorb, as one conjunction in the order of
+    /// <see cref="FilterConjunctOrder"/>. For a filter with no correlated subquery, such as the filter of a
+    /// join leaf; see <see cref="BuildExecutionFilters"/>.
+    /// </summary>
     public static NodeAst? BuildExecutionFilter(
         PredicateAnalysis analysis,
         QueryPlanStep? scanStep,
         TableDescriptor table,
-        NodeAst? absorbedInListConjunct = null)
+        NodeAst? absorbedInListConjunct = null,
+        NodeAst? written = null,
+        Dictionary<string, ColumnValue>? parameters = null) =>
+        CombineConjuncts(OrderUnabsorbedConjuncts(analysis, scanStep, table, absorbedInListConjunct, written, parameters));
+
+    /// <summary>
+    /// The conjuncts that <paramref name="scanStep"/> does not absorb, as the filter the scan evaluates and
+    /// the filter that runs correlated subqueries (<see cref="ExecutionFilters"/>).
+    /// </summary>
+    /// <param name="absorbedInListConjunct">The IN conjunct an IN-list scan took, or null.</param>
+    /// <param name="written">The WHERE as written, which gives the conjuncts that must not change places their order.</param>
+    internal static ExecutionFilters BuildExecutionFilters(
+        PredicateAnalysis analysis,
+        QueryPlanStep? scanStep,
+        TableDescriptor table,
+        NodeAst? absorbedInListConjunct,
+        NodeAst? written,
+        Dictionary<string, ColumnValue>? parameters) =>
+        FilterConjunctOrder.Split(OrderUnabsorbedConjuncts(analysis, scanStep, table, absorbedInListConjunct, written, parameters));
+
+    private static List<NodeAst> OrderUnabsorbedConjuncts(
+        PredicateAnalysis analysis,
+        QueryPlanStep? scanStep,
+        TableDescriptor table,
+        NodeAst? absorbedInListConjunct,
+        NodeAst? written,
+        Dictionary<string, ColumnValue>? parameters)
     {
-        HashSet<NodeAst> conjuncts = new(ReferenceEqualityComparer.Instance);
-
-        foreach (NodeAst conjunct in analysis.ResidualConjuncts)
-            conjuncts.Add(conjunct);
-
-        foreach (AnalyzedColumnComparison comparison in analysis.ColumnComparisons)
-            conjuncts.Add(comparison.Conjunct);
+        // Made at the first conjunct: a point lookup absorbs its whole WHERE and orders nothing.
+        FilterConjunctOrder? order = null;
 
         foreach (AnalyzedComparison comparison in analysis.IndexableComparisons)
         {
             if (scanStep is null || !IndexScanBoundAnalysis.IsComparisonAbsorbedByScan(comparison, scanStep, table))
-                conjuncts.Add(comparison.Conjunct);
+                AddAnalyzed(comparison.ColumnName, comparison.Conjunct);
         }
+
+        foreach (AnalyzedColumnComparison comparison in analysis.ColumnComparisons)
+            Order().Add(comparison.Conjunct);
 
         // IN-list comparisons: include as residual filter unless absorbed by an IndexInListScanNode.
         foreach (AnalyzedInList inList in analysis.InListComparisons)
         {
             if (!ReferenceEquals(inList.Conjunct, absorbedInListConjunct))
-                conjuncts.Add(inList.Conjunct);
+                AddAnalyzed(inList.ColumnName, inList.Conjunct);
         }
 
-        return CombineConjuncts(conjuncts);
+        foreach (NodeAst conjunct in analysis.ResidualConjuncts)
+            Order().Add(conjunct);
+
+        return order?.ToList() ?? [];
+
+        FilterConjunctOrder Order() =>
+            order ??= new FilterConjunctOrder(written, ConditionalResultTypes.LookupFor(table.Schema), parameters);
+
+        // CoerceConstantsForColumns keeps a comparison only when its constant has a comparison rule with the
+        // column, so it cannot fail. A comparison on an index expression still evaluates the expression on
+        // the row, and the expression can.
+        void AddAnalyzed(string columnName, NodeAst conjunct)
+        {
+            if (DDL.IndexExpressionBinder.IsKeyName(columnName))
+                Order().Add(conjunct);
+            else
+                Order().AddSafe(conjunct);
+        }
     }
 
     /// <summary>
@@ -829,6 +898,12 @@ public static class PredicateAnalyzer
 
         if (conjunct.leftAst?.nodeType != NodeType.Identifier || conjunct.leftAst.yytext is null)
             return false;
+
+        if (SubqueryListFacts.Of(conjunct) is { Ran: false } notRun)
+        {
+            result = new AnalyzedInList(conjunct.leftAst.yytext, new UnknownValueList(notRun.Rows, notRun.Type?.Type), conjunct);
+            return true;
+        }
 
         if (conjunct.rightAst is null)
             return false;

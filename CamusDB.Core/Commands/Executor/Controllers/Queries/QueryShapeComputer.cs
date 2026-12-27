@@ -221,12 +221,14 @@ internal static class QueryShapeComputer
                 // For all binary/unary structural nodes emit type + recursive children.
                 // All seven child slots are covered so no two structurally distinct nodes
                 // can collapse to the same canonical string (shape-collision safety).
+                // The facts that EXPLAIN (ANALYZE) keeps about an IN subquery are left out: they are no
+                // part of the query, and the id it prints must be the id of the statement.
                 sb.Append(expr.nodeType).Append('(');
                 if (expr.leftAst      is not null) AppendExpr(expr.leftAst,      sb);
                 if (expr.rightAst     is not null) { sb.Append(','); AppendExpr(expr.rightAst,     sb); }
                 if (expr.extendedOne  is not null) { sb.Append(','); AppendExpr(expr.extendedOne,  sb); }
                 if (expr.extendedTwo  is not null) { sb.Append(','); AppendExpr(expr.extendedTwo,  sb); }
-                if (expr.extendedThree is not null) { sb.Append(','); AppendExpr(expr.extendedThree, sb); }
+                if (expr.extendedThree is not null && SubqueryListFacts.Of(expr) is not { Ran: true }) { sb.Append(','); AppendExpr(expr.extendedThree, sb); }
                 if (expr.extendedFour  is not null) { sb.Append(','); AppendExpr(expr.extendedFour,  sb); }
                 if (expr.extendedFive  is not null) { sb.Append(','); AppendExpr(expr.extendedFive,  sb); }
                 sb.Append(')');

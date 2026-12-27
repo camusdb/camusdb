@@ -35,10 +35,14 @@ statement timestamp, as the `SELECT` does.
 >   the transaction ends. All checks of the statement apply, and `NOWAIT` fails it as it fails the
 >   statement. In autocommit, it is executed in a writable transaction.
 
-> **Subquery note:** planning a statement that contains an uncorrelated subquery executes that
-> inner subquery once (it is materialized during planning). This means that `EXPLAIN` of such a
-> statement does read storage for the inner query. The outer query is not executed unless
-> `ANALYZE` is given.
+> **Subquery note:** a statement runs an uncorrelated subquery one time before it plans the outer
+> query, and it plans with the result.
+> - Plain `EXPLAIN` does not run an `IN` or `NOT IN` subquery. It plans that subquery, and uses its
+>   estimated row count in the outer plan. See
+>   [IN subquery in a plain EXPLAIN](#in-subquery-in-a-plain-explain).
+> - Plain `EXPLAIN` does run an uncorrelated scalar subquery, an uncorrelated `EXISTS`, and the
+>   subquery of a comparison with `ANY` or `ALL`. These read storage. The outer query is not executed.
+> - `EXPLAIN (ANALYZE)` runs each of them, as the statement does.
 
 > **FROM-less limitation:** a [FROM-less `SELECT`](./fromless-select.md) does not build a plan
 > tree. `EXPLAIN` renders a fixed, uncosted `constant-source` → `project` (→ `limit`) shape. As for
@@ -213,7 +217,7 @@ how the join order was chosen. `EXPLAIN` shows these values only with `ANALYZE`.
 
 | Suffix | Meaning |
 |--------|---------|
-| `planning-ms=<ms>` | The time of the bind and plan stages. It includes the subqueries that the bind stage executes to fold into literals. |
+| `planning-ms=<ms>` | The time of the bind and plan stages. It includes the subqueries that the bind stage executes to fold into literals. The part of an `IN` subquery is the `subquery-ms=` of the node that tests its values (see [IN subquery under ANALYZE](#in-subquery-under-analyze)). |
 | `join-order=cost-based` | The cost-based search chose the join order. |
 | `join-order=greedy` | The cost-based search passed its step budget, and the greedy order of the enumerator was built and costed instead. The greedy order starts with the smallest table and, at each step, adds the connected table with the smallest estimated result. |
 | `join-order=heuristic` | The cost-based search did not choose the order. The cause is one of these: the search is off, the statistics are not loaded, the join has more than 30 tables, or no order avoids a cross product. |
@@ -316,7 +320,8 @@ An index with expression key parts ([expression-indexes.md](expression-indexes.m
 
 | Node name                | When it appears | Key detail fields |
 |--------------------------|-----------------|-------------------|
-| `filter`                 | Residual predicate not satisfied by the chosen index | `<expr>` |
+| `filter`                 | Residual predicate not satisfied by the chosen index | `<expr>`, with the conjuncts in the order they are evaluated |
+| `subquery-filter`        | The conjuncts of the `WHERE` that hold a correlated subquery, and the conjuncts that must run after them. It is a stage of its own above the scan, and usually above a semi or anti join. Only a query of one table shows it (see [Order of the filters](#order-of-the-filters)) | `<expr>`, with the conjuncts in the order they are evaluated |
 | `aggregate`              | `GROUP BY` or aggregate functions | `group=[<exprs>], aggs=[<calls>]`, and `top_k=[<alias> DESC\|ASC, k: <n>]` for a top-k grouping (see [Aggregate with GROUP BY](#aggregate-with-group-by)) |
 | `having-filter`          | `HAVING` clause applied after aggregation | `<expr>` |
 | `sort`                   | `ORDER BY` not satisfied by scan ordering | `<col> ASC/DESC, ...` |
@@ -351,8 +356,9 @@ Several of these nodes follow rules that the tables do not show.
   `@{FORCE_INDEX=<name>}` on the inner table forces `index`. Under `ANALYZE` the
   detail adds `ran=<method>`, the method the node used: `hash`, `grace-hash` (the hash table spilled),
   `nested-loop-fallback` or `index`. A conjunct under `OR`, `NOT` or `CASE`, and a subquery that does not
-  qualify, keeps the general path: no join node appears, and the subquery is materialized or evaluated
-  for each row in a `filter`. See [query-planner.md §4e](./query-planner.md#4e-semi-and-anti-joins--semijoinnode).
+  qualify, keeps the general path, and no join node appears. An uncorrelated subquery is materialized. A
+  correlated subquery is evaluated for each row that reaches the `subquery-filter`. See
+  [query-planner.md §4e](./query-planner.md#4e-semi-and-anti-joins--semijoinnode).
 - A `distinct` row shows `streaming: true` when the input arrives in index order covering
   all (NOT NULL) DISTINCT columns; otherwise `hash`.
 - `hash-join` `build=<alias>` names the side materialised into the in-memory hash table; the
@@ -876,3 +882,87 @@ loop, and the filter is not a separate pipeline stage. This changes the counters
 - `actual_time_ms` is `NULL` (filter evaluation time is not separately measured; it is
   included in the scan's wall clock, reported only on the root node). When the filter is the
   root node, it carries the total time of the plan, as each root node does.
+
+A `subquery-filter` is a separate pipeline stage. Its `actual_rows` is the count of the rows that it
+keeps, and its `actual_time_ms` includes the subqueries that it ran. The `actual_rows` of the node
+below it is the count of the rows that it tested.
+
+## Order of the filters
+
+The conjuncts of a `WHERE` do not run in the written order. An `AND` stops at its first conjunct that is
+not TRUE, so the order decides how many rows reach a subquery. `EXPLAIN` shows the conjuncts in the order
+they run.
+
+1. A conjunct that reads only the row and cannot raise an error runs first, in the `filter`. In that
+   group, comparisons with a constant come first, then comparisons of two columns, then `IN` lists, then
+   the other conjuncts.
+2. The other conjuncts keep their written order. These are the conjuncts with a correlated subquery, and
+   the conjuncts that can raise an error, such as a division, a cast or a function call.
+3. A conjunct that calls a function with a new value for each call, such as `random()`, stays in its
+   place, and no conjunct moves past it.
+
+Rule 2 keeps a guard in front of the expression that it guards. In `WHERE b <> 0 AND 10 / b > 1`, the
+division does not run for a row where `b` is 0. The same is true when the guard is a subquery.
+
+The `subquery-filter` starts at the first conjunct with a correlated subquery. It runs above a semi or
+anti join, so a subquery runs only for the rows that the join keeps. When the condition of a semi or anti
+join can raise an error, the `subquery-filter` runs below the join.
+
+A query with a join uses the same order for the conjuncts that stay after the last join. They have no row
+in its plan, as [Join plans](#join-plans) says for all work after the last join.
+
+```sql
+EXPLAIN (ANALYZE)
+SELECT ps_suppkey FROM partsupp
+WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%')
+  AND ps_availqty > (SELECT NUMERIC '0.5' * SUM(l_quantity) FROM lineitem
+                     WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey
+                       AND l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01');
+```
+
+```
+node             detail                                                          actual_rows
+---------------  --------------------------------------------------------------  -----------
+project                                                                          45
+subquery-filter  ps_availqty > (SELECT ...)                                      45
+hash-semi-join   outer=partsupp.ps_partkey, inner=part.p_partkey,                60
+                 inner-filter=p_name LIKE 'forest%', ran=hash
+table-scan       table=partsupp                                                  8000
+```
+
+The table has 8,000 rows. The subquery ran for the 60 rows that the semi join kept.
+
+Some conjuncts leave this order, so a guard in another conjunct does not protect an expression from them:
+
+- An index scan evaluates the conjuncts that it takes before all others.
+- In a join, the scan of one table evaluates the conjuncts that read only that table, before the join.
+- An `IN` or `EXISTS` that becomes a semi join runs after the `filter`.
+
+To make sure that an expression is evaluated only after its guard, write both in one `CASE`.
+
+## IN subquery in a plain EXPLAIN
+
+An uncorrelated `IN` subquery that does not become a semi join is a list of values in the outer plan.
+Plain `EXPLAIN` does not have the values. It checks the subquery, plans it and uses its estimated row
+count.
+
+- An `index-in-list` row shows `values=~<n>, subquery=not-run`. The `~` says that `<n>` is an estimate.
+- A `filter` row shows `<column> IN (SELECT ...)`.
+
+The statement plans with the real values. When the estimate is far from the real count, the statement can
+have a different plan. It also has a different `shape=` id, because the id depends on the length of a list.
+`EXPLAIN (ANALYZE)` shows the plan and the id of the statement.
+
+## IN subquery under ANALYZE
+
+`EXPLAIN (ANALYZE)` runs the subquery as the statement does. The row that tests its values gets two more
+fields. That row is an `index-in-list`, a `filter` or a `subquery-filter`. In a join plan it can also be
+the scan of a table, or the join that filters its right side.
+
+| Field | Meaning |
+|-------|---------|
+| `subquery-rows=<n>` | The rows that the subquery returned, with duplicates and NULL values. `values=` counts the distinct values. |
+| `subquery-ms=<ms>` | The time to plan and run the subquery. It is a part of `planning-ms`, and it is not in the `actual_time_ms` of any node. |
+
+When one row tests the lists of two or more subqueries, the fields are the sums. A list that only the filter
+after the last join tests has no row, so only `planning-ms` holds its time.

@@ -140,10 +140,10 @@ internal static class QueryTicketAdapter
             ReferenceEqualityComparer.Instance);
 
         // A list analyzed from an OR chain of equalities has no IN node: the filter evaluates the
-        // chain itself and never asks for a set.
+        // chain itself and never asks for a set. EXPLAIN evaluates no list whose values it did not read.
         foreach (AnalyzedInList inList in analysis.InListComparisons)
         {
-            if (inList.Conjunct.nodeType == NodeType.ExprInMembership)
+            if (inList.Conjunct.nodeType == NodeType.ExprInMembership && inList.Values is not UnknownValueList)
                 sets[inList.Conjunct] = new PreparedInSet(inList.Values, inList.ContainsNull);
         }
 

@@ -415,12 +415,32 @@ internal sealed class PlanEquivalenceOracle : IOracle
                     if (line.Contains("index-nested-loop-join(", StringComparison.Ordinal) && line.Contains(", left=(", StringComparison.Ordinal))
                         SecondPlanOperators[MultiColumnProbe] = SecondPlanOperators.GetValueOrDefault(MultiColumnProbe) + 1;
                 }
+
+                // A filter is not part of the access path, so the loop over it does not count this one. The
+                // place of the filter among the semi joins and the row filter decides which rows reach a subquery.
+                int subqueryFilter = plans[1].IndexOf(SubqueryFilter + "(", StringComparison.Ordinal);
+
+                if (subqueryFilter >= 0)
+                {
+                    SecondPlanOperators[SubqueryFilter] = SecondPlanOperators.GetValueOrDefault(SubqueryFilter) + 1;
+
+                    string below = plans[1][(subqueryFilter + SubqueryFilter.Length)..];
+
+                    if (below.Contains("-semi-join(", StringComparison.Ordinal) || below.Contains("-anti-join(", StringComparison.Ordinal))
+                        SecondPlanOperators[SubqueryFilterOverSemiJoin] = SecondPlanOperators.GetValueOrDefault(SubqueryFilterOverSemiJoin) + 1;
+                }
             }
         }
     }
 
     /// <summary>The name in <see cref="SecondPlanOperators"/> of an index nested loop that binds two or more key columns.</summary>
     private const string MultiColumnProbe = "index-nested-loop-join by several key columns";
+
+    /// <summary>The operator that runs the conjuncts with a correlated subquery, as EXPLAIN names it.</summary>
+    private const string SubqueryFilter = "subquery-filter";
+
+    /// <summary>The name in <see cref="SecondPlanOperators"/> of a <see cref="SubqueryFilter"/> with a semi or anti join below it.</summary>
+    private const string SubqueryFilterOverSemiJoin = "subquery-filter over a semi or anti join";
 
     public static IEnumerable<TableRef> Sources(FromItem from) => from switch
     {

@@ -1308,11 +1308,7 @@ internal static class CardinalityEstimator
             long? ndv = stats.GetColumnNdv(database, table, colKey);
             JoinKeyDistribution? distribution = EqualityDistribution(hist, ndv);
 
-            double total = 0.0;
-            foreach (ColumnValue val in values)
-                total += EqualitySelectivity(TryGetBound(val), hist, ndv, distribution);
-
-            double sel = Math.Min(1.0, total);
+            double sel = Math.Min(1.0, SumOfEqualities(values, hist, ndv, distribution));
             long rows = Math.Max(1L, (long)(trc * prefixSelectivity * sel));
             if (trace is not null)
             {
@@ -1637,6 +1633,27 @@ internal static class CardinalityEstimator
         return value;
     }
 
+    /// <summary>
+    /// The sum of the equality selectivities of the values of an IN list; each value contributes
+    /// independently. A list whose values are not known (<see cref="UnknownValueList"/>) takes the average
+    /// share of a value for each of them, because no value can be looked up in the statistics.
+    /// </summary>
+    private static double SumOfEqualities(
+        IReadOnlyList<ColumnValue> values,
+        ColumnHistogram? hist,
+        long? ndv,
+        JoinKeyDistribution? distribution)
+    {
+        if (values is UnknownValueList)
+            return values.Count * (ndv is > 0 ? 1.0 / ndv.Value : FallbackSelectivity);
+
+        double total = 0.0;
+        foreach (ColumnValue val in values)
+            total += EqualitySelectivity(TryGetBound(val), hist, ndv, distribution);
+
+        return total;
+    }
+
     private static double InListSelectivity(
         AnalyzedInList inList,
         DatabaseDescriptor database,
@@ -1654,12 +1671,7 @@ internal static class CardinalityEstimator
         long? ndv = stats.GetColumnNdv(database, table, columnName);
         JoinKeyDistribution? distribution = EqualityDistribution(hist, ndv);
 
-        // Sum individual equality selectivities — each value contributes independently.
-        double total = 0.0;
-        foreach (ColumnValue val in inList.Values)
-            total += EqualitySelectivity(TryGetBound(val), hist, ndv, distribution);
-
-        double value = Math.Min(1.0, total);
+        double value = Math.Min(1.0, SumOfEqualities(inList.Values, hist, ndv, distribution));
         trace?.Factors.Add(new EstimateFactor
         {
             Rule = EstimateRule.InList,

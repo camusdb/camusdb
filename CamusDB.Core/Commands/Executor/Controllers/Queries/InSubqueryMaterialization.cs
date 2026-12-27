@@ -32,5 +32,8 @@ internal sealed record InSubqueryMaterialization(
     /// </summary>
     public Models.ExpressionType? OutputType { get; init; }
 
+    /// <summary>The number of rows the subquery returned, NULL values included.</summary>
+    public long RowCount { get; init; }
+
     public ValueTask DisposeAsync() => Values.DisposeAsync();
 }

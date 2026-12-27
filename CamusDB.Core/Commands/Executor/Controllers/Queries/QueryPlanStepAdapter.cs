@@ -291,6 +291,11 @@ internal static class QueryPlanStepAdapter
                 stepNodes.Add(node);
                 return;
 
+            case SubqueryFilterNode:
+                steps.Add(new QueryPlanStep(QueryPlanStepType.SubqueryFilter));
+                stepNodes.Add(node);
+                return;
+
             case SemiJoinNode:
                 steps.Add(new QueryPlanStep(QueryPlanStepType.SemiJoinProbe));
                 stepNodes.Add(node);

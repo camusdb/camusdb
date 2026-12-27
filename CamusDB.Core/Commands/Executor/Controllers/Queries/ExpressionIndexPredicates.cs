@@ -178,7 +178,16 @@ internal static class ExpressionIndexPredicates
 
             if (conjunct.nodeType == NodeType.ExprInMembership)
             {
-                if (conjunct.leftAst is null || conjunct.rightAst is null || KeyNameOf(conjunct.leftAst) is not { } keyName)
+                if (conjunct.leftAst is null || KeyNameOf(conjunct.leftAst) is not { } keyName)
+                    return false;
+
+                if (SubqueryListFacts.Of(conjunct) is { Ran: false } notRun)
+                {
+                    inList = new AnalyzedInList(keyName, new UnknownValueList(notRun.Rows, notRun.Type?.Type), conjunct);
+                    return true;
+                }
+
+                if (conjunct.rightAst is null)
                     return false;
 
                 List<ColumnValue> values = [];

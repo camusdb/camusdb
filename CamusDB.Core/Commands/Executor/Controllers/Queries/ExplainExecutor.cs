@@ -24,17 +24,14 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// Executes EXPLAIN statements by running parse→bind→plan (without execution) and
 /// returning one result row per physical plan node.
 ///
-/// KNOWN LIMITATION — subquery materialization during EXPLAIN:
-/// The prepare pipeline calls SubqueryRewriter.RewriteSelectQueryAsync (which executes the
-/// uncorrelated subqueries of the WHERE, the select list, the HAVING and the JOIN ON predicates
-/// against storage to fold them into literals) and ExistsSubqueryPreparer.PrepareAsync (which
-/// may run uncorrelated EXISTS checks of the WHERE). As a result, EXPLAIN SELECT ... WHERE x IN
-/// (SELECT ...) performs real storage reads for the inner subquery, even though the outer table
-/// is never scanned.
+/// <para><b>Subqueries.</b> A plain EXPLAIN does not run an uncorrelated <c>IN</c> or <c>NOT IN</c>
+/// subquery. It binds and plans the subquery, and plans the statement with the estimated number of its
+/// values, so the statement can choose another plan when that estimate is wrong. EXPLAIN (ANALYZE) runs it
+/// and shows its rows and its time. See <see cref="ExplainedSubqueryBind"/>.</para>
 ///
-/// This is reads-only (no mutation) and affects only queries that contain subqueries.
-/// A plan-only mode that leaves subquery nodes symbolic is deferred until the subquery
-/// infrastructure grows a dry-run flag (candidate for a future task).
+/// <para>The bind stages still run an uncorrelated scalar subquery, a comparison with <c>ANY</c> or
+/// <c>ALL</c>, and an uncorrelated <c>EXISTS</c>, because the plan depends on the value: an index seek reads
+/// the constant. So EXPLAIN of a statement with one of them reads the inner tables. It writes nothing.</para>
 /// </summary>
 internal sealed class ExplainExecutor
 {
@@ -114,6 +111,8 @@ internal sealed class ExplainExecutor
         // (their names only) — unlike a real query, EXPLAIN does not pre-materialize them.
         if (selectAst.rightAst is null)
             return RenderFromlessPlan(selectAst, stage).ToAsyncEnumerable();
+
+        using ExplainedSubqueryBind.Scope planOnly = ExplainedSubqueryBind.Enter(EstimateSubqueryRows);
 
         QueryPlan plan = await BuildPlanAsync(database, selectAst, ticket, lockingClause: lockingClause).ConfigureAwait(false);
         AttachSetOperationOperands(plan, ticket, traceEstimates: false, analyze: false);
@@ -283,6 +282,8 @@ internal sealed class ExplainExecutor
                 "EXPLAIN (ANALYZE) is not supported for a FROM-less SELECT (there is no table access to measure). " +
                 "Use plain EXPLAIN to inspect the plan.");
 
+        using ExplainedSubqueryBind.Scope measured = ExplainedSubqueryBind.Enter(estimateRows: null);
+
         // Bind and plan, timed together: the planning time a client waits for before the first row.
         Stopwatch planning = Stopwatch.StartNew();
         QueryPlan plan = await BuildPlanAsync(database, selectAst, ticket, traceEstimates: true, lockingClause).ConfigureAwait(false);
@@ -301,7 +302,8 @@ internal sealed class ExplainExecutor
     /// <param name="planningMs">
     /// The time of the bind and plan stages, printed on the plan-info row. It includes the subqueries
     /// that the bind stage runs to fold them into literals (see the class summary), because a client
-    /// waits for them before the first row too.
+    /// waits for them before the first row too. The part of an <c>IN</c> list is <c>subquery-ms=</c> on the
+    /// line that tests the list.
     /// </param>
     private async IAsyncEnumerable<QueryResultRow> RunAnalyzedPlan(QueryPlan plan, double planningMs)
     {
@@ -568,6 +570,10 @@ internal sealed class ExplainExecutor
     /// fact, but it is shown only here: it is useful only beside <c>actual_rows</c>, and plain
     /// EXPLAIN output stays unchanged.
     ///
+    /// <para>A node that tests a column against an <c>IN</c> subquery shows <c>subquery-rows=</c> and
+    /// <c>subquery-ms=</c>, the rows and the time of the run that made the list
+    /// (<see cref="AppendSubqueryLists"/>). The run is part of <c>planning-ms</c> and not of the node's time.</para>
+    ///
     /// <para>A nested-loop join with a <c>LATERAL</c> right side also shows its body:
     /// <c>lateral-runs=</c>, the left rows that ran the body; <c>lateral-kept-reads=</c>, when above zero,
     /// the left rows that read the kept rows of an earlier run with the same left values; and
@@ -595,6 +601,8 @@ internal sealed class ExplainExecutor
             detail += ", lateral-ms=" + PlanNodeStats.TicksToMs(stats.LateralTicks).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
         }
 
+        detail = AppendSubqueryLists(detail, node);
+
         if (node.JoinOrderEstimatedRows is { } searchRows)
             detail += ", join-order-est-rows=" + searchRows.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
 
@@ -604,6 +612,97 @@ internal sealed class ExplainExecutor
                 $", locked={stats.RowsLocked}, skipped-held={stats.RowsSkippedHeld}, recheck-dropped={stats.RowsDroppedByRecheck}");
 
         return detail;
+    }
+
+    /// <summary>
+    /// Appends the rows and the time of the <c>IN</c> subqueries whose lists <paramref name="node"/> tests, in
+    /// its seeks, its filter or the filter of its right side. Several lists on one node are added together.
+    /// </summary>
+    private static string AppendSubqueryLists(string detail, PhysicalPlanNode node)
+    {
+        bool any = false;
+        long rows = 0;
+        double elapsedMs = 0;
+
+        switch (node)
+        {
+            case IndexInListScanNode inList:
+                Add(inList.SourceConjunct);
+                Add(inList.ExecutionFilter);
+                break;
+
+            case FilterNode filter:
+                Add(filter.Predicate);
+                break;
+
+            case SubqueryFilterNode subqueryFilter:
+                Add(subqueryFilter.Predicate);
+                break;
+
+            case TableScanNode scan:
+                Add(scan.ExecutionFilter);
+                break;
+
+            case IndexRangeScanNode range:
+                Add(range.ExecutionFilter);
+                break;
+
+            case DerivedTableScanNode derived:
+                Add(derived.ExecutionFilter);
+                break;
+
+            case NestedLoopJoinNode nestedLoop:
+                Add(nestedLoop.RightExecutionFilter);
+                break;
+
+            case IndexNestedLoopJoinNode indexJoin:
+                Add(indexJoin.RightExecutionFilter);
+                break;
+
+            case HashJoinNode hash:
+                Add(hash.BuildExecutionFilter);
+                break;
+
+            case MergeJoinNode merge:
+                Add(merge.RightExecutionFilter);
+                break;
+        }
+
+        return any
+            ? detail + string.Create(System.Globalization.CultureInfo.InvariantCulture, $", subquery-rows={rows}, subquery-ms={elapsedMs:0.###}")
+            : detail;
+
+        void Add(NodeAst? predicate)
+        {
+            if (predicate is null)
+                return;
+
+            NodeAstWalk.Any(predicate, tested =>
+            {
+                if (tested.nodeType is NodeType.ExprInMembership or NodeType.ExprNotInMembership
+                    && SubqueryListFacts.Of(tested) is { ElapsedMs: { } ms } facts)
+                {
+                    any = true;
+                    rows += facts.Rows;
+                    elapsedMs += ms;
+                }
+
+                return false;
+            });
+        }
+    }
+
+    /// <summary>
+    /// The estimated rows of a subquery that a plain EXPLAIN binds and does not run, or null with no
+    /// estimate. The plan-time leaf lookup of a join is skipped, because it reads rows.
+    /// </summary>
+    private long? EstimateSubqueryRows(DatabaseDescriptor database, SelectBindResult bound, QueryTicket queryTicket)
+    {
+        QueryPlan plan = bound.Bound.IsMultiSource
+            ? joinQueryPlanner.GetPlan(database, bound.Bound, queryTicket, null)
+            : queryPlanner.GetPlan(database, bound.Bound.PrimaryTable, queryTicket);
+
+        return plan.Root.EstimatedCardinality;
     }
 
     /// <summary>

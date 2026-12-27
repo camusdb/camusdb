@@ -91,7 +91,9 @@ that the wider of two tables has, or a column of a `VALUES` list.
 
 A configuration name is no evidence that a check compared two different plans. For this reason, each
 passed check also takes the EXPLAIN of both plans. The report gives the count of checks whose second
-plan had another access path, and how often each operator was the second plan. The probe memo of the
+plan had another access path, and how often each operator was the second plan. It also counts the plans
+with a `subquery-filter`, the filter that runs correlated subqueries, and those where that filter is
+above a semi or anti join. The probe memo of the
 index nested loop can't be switched off, and no arm turns it off.
 
 ## What the fuzzer cannot find

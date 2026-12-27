@@ -67,8 +67,23 @@ public sealed class QueryPlan
     /// </summary>
     public string? BroadcastJoinSkipReason { get; internal set; }
 
-    /// <summary>Row filter applied during scan execution after index selection.</summary>
+    /// <summary>
+    /// The conjuncts that read only the row and that no index scan absorbed, in evaluation order. A
+    /// single-table plan evaluates them inside its scan; a join plan evaluates them after its last join and
+    /// before its semi joins.
+    /// </summary>
     public NodeAst? ExecutionFilter { get; internal set; }
+
+    /// <summary>
+    /// The conjuncts that hold a correlated subquery, and the conjuncts that must run after one, in
+    /// evaluation order; null when there are none. They run after <see cref="ExecutionFilter"/> and the semi
+    /// joins (see <see cref="Plans.SubqueryFilterNode"/>). A plan rule that depends on whether rows are
+    /// dropped after the scan must read both properties: see <see cref="FiltersRows"/>.
+    /// </summary>
+    public NodeAst? SubqueryFilter { get; internal set; }
+
+    /// <summary>True when the plan has a filter, in the scan or above it.</summary>
+    internal bool FiltersRows => ExecutionFilter is not null || SubqueryFilter is not null;
 
     /// <summary>Bound multi-source query when executing joins.</summary>
     public BoundSelectQuery? BoundQuery { get; internal set; }
