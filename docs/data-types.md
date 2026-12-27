@@ -926,7 +926,8 @@ The following examples apply the rule.
 - `CASE WHEN c THEN 1 ELSE '2' END` fails. A quoted literal is a `string`, and it does not become a
   number. PostgreSQL reads `'2'` as an integer here; GoogleSQL does not. Write `CAST('2' AS INT64)`.
 - `COALESCE(date_col, '2026-01-01')` is a `date`: a quoted literal does become a `date` or a
-  `datetime`, as in GoogleSQL. The literal is parsed when the statement is bound. This means that
+  `datetime`, as in GoogleSQL. The result is a `date` in all rows, also in a row where `date_col` is
+  `NULL` and the literal is the result. The literal is parsed when the statement is bound. This means that
   `COALESCE(date_col, 'soon')` returns `CADB0400` before any row is read.
 
 **Only a literal becomes a date.** A `string` column with a `date` column fails:
@@ -986,6 +987,9 @@ PostgreSQL. Both functions follow these rules.
 - The values compare as `<` and `>` compare them: `NaN` is above `Infinity`, and strings compare in the
   string order. For example, `LEAST('apple', 'Cherry')` is `'Cherry'`. Of two equal values the first
   one wins.
+- Each argument is converted to the common type before the comparison. For example, the string literals in
+  `GREATEST(datetime_col, '2026-02-01T01:00:00+05:00', '2026-02-01T00:00:00Z')` compare as datetimes and
+  not as text, also in a row where `datetime_col` is NULL.
 - All arguments are evaluated, because each one can be the result.
 
 To declare `string(N)` / `array(T)` over HTTP, the create-table column carries `maxLength` and

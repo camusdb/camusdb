@@ -198,10 +198,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         => InvokeStreamingAsync(async () =>
         {
             CancellationToken ct = context.CancellationToken;
-            RejectStatementId(request, "ExecuteQuery");
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             string sql = request.Sql ?? "";
-            NodeAst ast = executor.ParseSql(sql);
+            NodeAst ast = await ParseUnaryAsync(request, "ExecuteQuery").ConfigureAwait(false);
             QueryStreamSink sink = new(responseStream);
 
             // A write with a RETURNING list (INSERT, UPDATE or DELETE), and a SELECT … FOR UPDATE, whose
@@ -222,7 +221,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                     cancellationToken: ct,
                     discardReturningRows: request.DiscardReturningRows
                 );
-                await StreamQueryAsync(ticket, sink, ct).ConfigureAwait(false);
+                await StreamServerLevelQueryAsync(request, ticket, sink, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -351,6 +350,34 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             throw new CamusDBException(CamusDBErrorCodes.TransactionMustRetry, ex.Message);
         }
     }
+
+    /// <summary>
+    /// Runs a server-level query, which reads no database and takes no transaction. When the request names
+    /// an explicit transaction all the same, a failure ends it, as the failure of any other query does.
+    /// </summary>
+    private async Task StreamServerLevelQueryAsync(SqlRequest request, ExecuteSQLTicket ticket, IQueryRowSink sink, CancellationToken ct)
+    {
+        try
+        {
+            await StreamQueryAsync(ticket, sink, ct).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            await EndTransactionOfAsync(request, e).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends the explicit transaction <paramref name="request"/> names, if any, after a failure that the
+    /// engine did not see on it (<see cref="HttpTransactionCoordinator.RollbackAfterFailedRequestAsync"/>).
+    /// Call it only for an authenticated request, and before the error is answered, so the client's next
+    /// request finds the transaction ended.
+    /// </summary>
+    private Task EndTransactionOfAsync(SqlRequest request, Exception failure) =>
+        request.TxnHandle is { TxnIdPt: > 0 } handle
+            ? transactions.RollbackAfterFailedRequestAsync(handle.TxnIdPt, handle.TxnIdCounter, failure)
+            : Task.CompletedTask;
 
     /// <summary>
     /// Runs a query inside a client-owned transaction and returns the resolved database so the
@@ -532,7 +559,6 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         => InvokeAsync(async () =>
         {
             CancellationToken ct = context.CancellationToken;
-            RejectStatementId(request, "ExecuteNonQuery");
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             (CamusIsolationLevel? reqLevel, CamusTransactionMode? reqMode, KeyValueTransactionLocking? reqLocking, EnginePriority? reqPriority) =
                 ParseLevelMode(request);
@@ -540,8 +566,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             // Mirrors the REST non-query path: a database-scoped statement returns no descriptor, so
             // it must bypass both the transaction and the commit rather than be handed a null. Sent in an open
             // transaction, it takes the path of that transaction: the engine runs a GRANT on a function there and
-            // refuses the others, which commit at once and which a ROLLBACK could not undo.
-            NodeAst root = executor.ParseSql(request.Sql ?? "");
+            // refuses the others, which commit at once and which a ROLLBACK could not undo. A cancel, a kill or a
+            // flush runs beside an open transaction, which stays open even when the statement fails.
+            NodeAst root = await ParseUnaryAsync(request, "ExecuteNonQuery").ConfigureAwait(false);
 
             if (StatementScope.IsDatabaseScopedMutation(root.nodeType)
                 && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(root.nodeType)))
@@ -666,10 +693,9 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         => InvokeAsync(async () =>
         {
             CancellationToken ct = context.CancellationToken;
-            RejectStatementId(request, "ExecuteDdl");
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             string sql = request.Sql ?? "";
-            NodeAst ast = executor.ParseSql(sql);
+            NodeAst ast = await ParseUnaryAsync(request, "ExecuteDdl").ConfigureAwait(false);
 
             // Sent in an open transaction, a database-scoped statement resumes it and starts none: the engine runs a
             // GRANT on a function there and refuses the others, which commit at once and which a ROLLBACK could not undo.
@@ -1603,7 +1629,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         QueryStageClock? stageClock = QueryStageProfile.Current;
         ResolvedStatement resolved;
         using (QueryStageProfile.Measure(QueryStage.Resolve))
-            resolved = ResolveStatement(request, prepared);
+            resolved = await ResolveBatchStatementAsync(request, prepared).ConfigureAwait(false);
         string sql = resolved.Sql;
         BatchQuerySink sink = new(writer, requestId);
 
@@ -1624,7 +1650,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
                 txnState: null!, database: resolved.Database, sql: sql,
                 parameters: resolved.Parameters, principal: principal,
                 cancellationToken: ct, discardReturningRows: request.DiscardReturningRows);
-            await StreamQueryAsync(ticket, sink, ct).ConfigureAwait(false);
+            await StreamServerLevelQueryAsync(request, ticket, sink, ct).ConfigureAwait(false);
         }
         else if (request.TxnHandle is { TxnIdPt: > 0 } handle)
         {
@@ -1785,7 +1811,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         Principal? principal,
         CancellationToken ct)
     {
-        ResolvedStatement resolved = ResolveStatement(request, prepared);
+        ResolvedStatement resolved = await ResolveBatchStatementAsync(request, prepared).ConfigureAwait(false);
         (CamusIsolationLevel? reqLevel, CamusTransactionMode? reqMode, KeyValueTransactionLocking? reqLocking, EnginePriority? reqPriority) =
             ParseLevelMode(request);
         NonQueryReply reply;
@@ -1798,7 +1824,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         // One of these sent inside an explicit transaction takes the path of that transaction below. The
         // engine runs a GRANT on a function there, and refuses the others: they commit at once, so a later
         // ROLLBACK could not undo them. The refusal rolls the transaction back as any failed statement does.
-        // A cancel, a kill or a flush runs beside the transaction, on this path.
+        // A cancel, a kill or a flush runs beside the transaction, on this path, and the transaction stays
+        // open even when that statement fails.
         if (StatementScope.IsDatabaseScopedMutation(resolved.RootType)
             && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(resolved.RootType)))
         {
@@ -2513,6 +2540,42 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             PreparedStatementBinder.Bind(statement, request.PositionalParameters, FromProtoValue),
             statement.RootNodeType,
             statement.ServerLevel);
+    }
+
+    /// <summary>
+    /// <see cref="ResolveStatement"/> for an op that may name an explicit transaction. A statement that
+    /// cannot be resolved never runs on the transaction, so its failure ends the transaction here.
+    /// </summary>
+    private async ValueTask<ResolvedStatement> ResolveBatchStatementAsync(SqlRequest request, StreamPreparedStatements prepared)
+    {
+        try
+        {
+            return ResolveStatement(request, prepared);
+        }
+        catch (Exception e)
+        {
+            await EndTransactionOfAsync(request, e).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Parses the SQL of a unary request, and refuses the prepared-statement fields that only the batch
+    /// stream accepts. A failure ends the explicit transaction the request names, because the statement
+    /// never runs on it. Call it after the caller is authenticated.
+    /// </summary>
+    private async ValueTask<NodeAst> ParseUnaryAsync(SqlRequest request, string rpc)
+    {
+        try
+        {
+            RejectStatementId(request, rpc);
+            return executor.ParseSql(request.Sql ?? "");
+        }
+        catch (Exception e)
+        {
+            await EndTransactionOfAsync(request, e).ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>

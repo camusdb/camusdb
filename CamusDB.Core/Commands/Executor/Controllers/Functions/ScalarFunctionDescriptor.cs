@@ -50,6 +50,15 @@ internal delegate ColumnValue ScalarLazyEvaluatorDelegate(
     QueryRowNameResolver? rowNameResolver,
     ScalarFunctionArguments.EvaluateExpressionDelegate evaluateExpression);
 
+/// <summary>
+/// Evaluator for a function that compares its arguments with each other and returns one of them.
+/// <paramref name="declaredType"/> is the common type the statement check recorded for the call, or null
+/// when no check recorded one. The values alone do not show it: in a row where a DATETIME column is NULL,
+/// only the string literals beside it remain, and they must compare as datetimes and not as text.
+/// </summary>
+internal delegate ColumnValue ScalarCommonTypeEvaluatorDelegate(
+    string calledName, IReadOnlyList<ColumnValue> arguments, ExpressionType? declaredType);
+
 internal sealed class ScalarFunctionDescriptor
 {
     public required string Name { get; init; }
@@ -89,6 +98,14 @@ internal sealed class ScalarFunctionDescriptor
     /// <see cref="Queries.ConditionalResultTypes"/>, still reads the statement and not this path.
     /// </summary>
     public ScalarLazyEvaluatorDelegate? LazyEvaluator { get; init; }
+
+    /// <summary>
+    /// Set instead of using <see cref="Evaluator"/> alone when the function compares its arguments by
+    /// their common type (<c>GREATEST</c>, <c>LEAST</c>). When present the evaluator dispatches here with
+    /// the type the statement check recorded for the call. <see cref="Evaluator"/> is then only reached
+    /// from paths that have no call node, and it knows only the types of the values.
+    /// </summary>
+    public ScalarCommonTypeEvaluatorDelegate? CommonTypeEvaluator { get; init; }
 
     /// <summary>
     /// The type of the result for the given argument types. A CTAS or a derived table declares a

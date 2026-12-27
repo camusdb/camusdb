@@ -77,7 +77,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// Autocommit with Serializable retry when the resolved isolation level demands it.
     /// </summary>
     public override Task<NonQueryReply> InsertRow(InsertRowRequest request, ServerCallContext context)
-        => InvokeAsync(context, Privilege.Insert, async () =>
+        => InvokeAsync(context, Privilege.Insert, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             KeyValueTransactionLocking? reqLocking = ToLocking(request.Locking);
@@ -162,7 +162,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
         RowQueryRequest request,
         IServerStreamWriter<QueryStreamMessage> responseStream,
         ServerCallContext context)
-        => InvokeStreamingAsync(context, Privilege.Select, async () =>
+        => InvokeStreamingAsync(context, Privilege.Select, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             List<EngineQueryFilter>? filters = ToFilters(request.Filters);
@@ -227,7 +227,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
         RowByIdRequest request,
         IServerStreamWriter<QueryStreamMessage> responseStream,
         ServerCallContext context)
-        => InvokeStreamingAsync(context, Privilege.Select, async () =>
+        => InvokeStreamingAsync(context, Privilege.Select, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
 
@@ -297,7 +297,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// using plain (non-expression) values and filter-based row selection.
     /// </summary>
     public override Task<NonQueryReply> UpdateRows(UpdateRowsRequest request, ServerCallContext context)
-        => InvokeAsync(context, Privilege.Update, async () =>
+        => InvokeAsync(context, Privilege.Update, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             KeyValueTransactionLocking? reqLocking = ToLocking(request.Locking);
@@ -388,7 +388,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// single filter targeting the row's id.
     /// </summary>
     public override Task<NonQueryReply> UpdateById(UpdateByIdRequest request, ServerCallContext context)
-        => InvokeAsync(context, Privilege.Update, async () =>
+        => InvokeAsync(context, Privilege.Update, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             KeyValueTransactionLocking? reqLocking = ToLocking(request.Locking);
@@ -477,7 +477,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// Deletes rows matching the supplied filters. Mirrors <c>DeleteController.Delete</c> exactly.
     /// </summary>
     public override Task<NonQueryReply> DeleteRows(DeleteRowsRequest request, ServerCallContext context)
-        => InvokeAsync(context, Privilege.Delete, async () =>
+        => InvokeAsync(context, Privilege.Delete, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             KeyValueTransactionLocking? reqLocking = ToLocking(request.Locking);
@@ -560,7 +560,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// on the <c>id</c> column. Equivalent to <see cref="DeleteRows"/> with a single filter.
     /// </summary>
     public override Task<NonQueryReply> DeleteById(RowByIdRequest request, ServerCallContext context)
-        => InvokeAsync(context, Privilege.Delete, async () =>
+        => InvokeAsync(context, Privilege.Delete, request.TxnHandle, async () =>
         {
             CancellationToken ct = context.CancellationToken;
             KeyValueTransactionLocking? reqLocking = ToLocking(request.Locking);
@@ -702,7 +702,12 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
     /// helper. It is published before the body opens the table for the result schema, so a refused
     /// caller receives neither rows nor column definitions.</para>
     /// </summary>
-    private async Task<T> InvokeAsync<T>(ServerCallContext context, Privilege required, Func<Task<T>> body)
+    /// <param name="handle">
+    /// The explicit transaction the request names, or null. Any failure of <paramref name="body"/> ends it,
+    /// also one before the engine runs a statement on it, such as a table that cannot be opened. A caller
+    /// that fails authentication never gets that far.
+    /// </param>
+    private async Task<T> InvokeAsync<T>(ServerCallContext context, Privilege required, TxnHandle? handle, Func<Task<T>> body)
     {
         try
         {
@@ -718,7 +723,15 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
                 AuthorizationContext.Current = default;
             }
 
-            return await body().ConfigureAwait(false);
+            try
+            {
+                return await body().ConfigureAwait(false);
+            }
+            catch (Exception e) when (handle is { TxnIdPt: > 0 })
+            {
+                await transactions.RollbackAfterFailedRequestAsync(handle.TxnIdPt, handle.TxnIdCounter, e).ConfigureAwait(false);
+                throw;
+            }
         }
         catch (RpcException)
         {
@@ -740,8 +753,8 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
         }
     }
 
-    private Task InvokeStreamingAsync(ServerCallContext context, Privilege required, Func<Task> body)
-        => InvokeAsync(context, required, async () => { await body().ConfigureAwait(false); return true; });
+    private Task InvokeStreamingAsync(ServerCallContext context, Privilege required, TxnHandle? handle, Func<Task> body)
+        => InvokeAsync(context, required, handle, async () => { await body().ConfigureAwait(false); return true; });
 
     /// <summary>
     /// Resolves the caller from the <c>authorization</c> metadata, the same way

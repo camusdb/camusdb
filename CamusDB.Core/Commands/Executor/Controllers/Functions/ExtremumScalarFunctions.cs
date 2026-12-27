@@ -23,8 +23,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Functions;
 /// <see cref="CamusDBErrorCodes.InvalidInput"/>. The type does not depend on which argument wins, so
 /// <c>GREATEST(3, 2.5)</c> is the FLOAT64 3.0. The statement checks see the call as a conditional
 /// (<see cref="Queries.ConditionalResultTypes"/>): a pair of known types with no common type fails when the
-/// statement is bound, and the evaluator widens the value to the recorded type, so a NULL column still gives
-/// its declared type to the result.</para>
+/// statement is bound, and the evaluator widens the values to the recorded type before it compares them, so a
+/// NULL column still gives its declared type to the comparison and to the result.</para>
 ///
 /// <para><b>The comparison</b> is the one of the <c>&lt;</c> and <c>&gt;</c> operators
 /// (<see cref="SQLExecutorBaseCreator.EvalComparison"/>), on values already widened to the result type:
@@ -42,7 +42,8 @@ internal static class ExtremumScalarFunctions
             MinArity = 1,
             MaxArity = int.MaxValue,
             IsVolatile = false,
-            Evaluator = static (calledName, arguments) => Evaluate(calledName, arguments, NodeType.ExprGreaterThan),
+            Evaluator = static (calledName, arguments) => Evaluate(calledName, arguments, null, NodeType.ExprGreaterThan),
+            CommonTypeEvaluator = static (calledName, arguments, declaredType) => Evaluate(calledName, arguments, declaredType, NodeType.ExprGreaterThan),
             InferReturnType = static types => InferReturnType("GREATEST", types),
         });
 
@@ -52,19 +53,24 @@ internal static class ExtremumScalarFunctions
             MinArity = 1,
             MaxArity = int.MaxValue,
             IsVolatile = false,
-            Evaluator = static (calledName, arguments) => Evaluate(calledName, arguments, NodeType.ExprLessThan),
+            Evaluator = static (calledName, arguments) => Evaluate(calledName, arguments, null, NodeType.ExprLessThan),
+            CommonTypeEvaluator = static (calledName, arguments, declaredType) => Evaluate(calledName, arguments, declaredType, NodeType.ExprLessThan),
             InferReturnType = static types => InferReturnType("LEAST", types),
         });
     }
 
     /// <summary>
     /// The extreme value of <paramref name="arguments"/>: the one that beats every other one by
-    /// <paramref name="beats"/> (<c>&gt;</c> for GREATEST, <c>&lt;</c> for LEAST), widened to the common type of the
-    /// values that are not NULL. NULL when every argument is NULL.
+    /// <paramref name="beats"/> (<c>&gt;</c> for GREATEST, <c>&lt;</c> for LEAST), widened to the common type of
+    /// <paramref name="declaredType"/> and the values that are not NULL. NULL when every argument is NULL.
+    ///
+    /// <para>The declared type takes part before the comparison. A NULL date column leaves only the string
+    /// literals beside it, and text order is not time order: <c>'2026-02-01T01:00:00+05:00'</c> is after
+    /// <c>'2026-02-01T00:00:00Z'</c> as text and before it as a datetime.</para>
     /// </summary>
-    private static ColumnValue Evaluate(string calledName, IReadOnlyList<ColumnValue> arguments, NodeType beats)
+    private static ColumnValue Evaluate(string calledName, IReadOnlyList<ColumnValue> arguments, ExpressionType? declaredType, NodeType beats)
     {
-        ExpressionType? resultType = null;
+        ExpressionType? resultType = declaredType;
 
         foreach (ColumnValue argument in arguments)
         {
@@ -110,7 +116,7 @@ internal static class ExtremumScalarFunctions
                 best = value;
         }
 
-        return best!;
+        return best ?? ColumnValue.Null;
     }
 
     /// <summary>

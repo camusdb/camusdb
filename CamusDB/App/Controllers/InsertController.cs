@@ -42,7 +42,12 @@ public sealed class InsertController : CommandsController
                 throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Insert request is not valid");
 
             if (request.Values is null)
-                throw new CamusDBException(CamusDBErrorCodes.InvalidInput, "Insert values are not valid");
+            {
+                // A refused request ends the transaction, as a failed SQL statement does.
+                CamusDBException refusal = new(CamusDBErrorCodes.InvalidInput, "Insert values are not valid");
+                await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, refusal).ConfigureAwait(false);
+                throw refusal;
+            }
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle.
             if (request.TxnIdPT > 0)

@@ -62,6 +62,12 @@ internal static class ScalarFunctionEvaluator
         if (descriptor.StatementEvaluator is not null)
             return descriptor.StatementEvaluator(functionName, arguments, parameters);
 
+        if (descriptor.CommonTypeEvaluator is not null)
+            return descriptor.CommonTypeEvaluator(
+                functionName,
+                arguments,
+                Queries.ConditionalResultTypes.TryGetRecordedResultType(funcCallExpr, rowNameResolver, out ExpressionType declared) ? declared : null);
+
         return descriptor.Evaluator(functionName, arguments);
     }
 

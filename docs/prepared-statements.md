@@ -196,6 +196,9 @@ execution once**. The error is returned in the following cases.
 - the handle belongs to a different principal. This case returns the same error on purpose. An
   ownership-specific error would confirm to a caller that a handle it does not own exists).
 
+`CADB0520` does not end an explicit transaction, so the replay can run on the same `txnIdPT` and
+`txnIdCounter`. Every other failure of an execution ends the transaction, as for an inline statement.
+
 Behind a load balancer, either use sticky sessions or accept one re-prepare per node per statement.
 After warm-up, the steady state is one registration per node. On the streaming endpoint the
 handle is resolved before any bytes are written. This means that a 404 arrives as a normal JSON

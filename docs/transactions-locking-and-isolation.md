@@ -858,6 +858,21 @@ handle. The engine rule is the guarantee underneath: a caller that reaches the e
 extension that catches its own SQL error, or a future transport that forgets the rollback cannot
 commit, and cannot run anything else on the aborted transaction.
 
+Some requests fail before their statement reaches the engine, and the transports roll the transaction
+back for those too (`HttpTransactionCoordinator.RollbackAfterFailedRequestAsync`). Examples are a
+syntax error, a `SET TRANSACTION` that the parser refuses, `positionalParameters` without a
+`statementId`, and a server-level query that fails, such as `SHOW TABLES FROM` a database that does not
+exist.
+
+These failures leave the transaction open:
+
+- `CADB0520` (unknown prepared statement). Prepare the statement again and replay it on the same
+  transaction ([prepared-statements.md](prepared-statements.md)).
+- A `FLUSH`, `CANCEL QUERY` or `KILL TRANSACTION` that fails. These statements run beside the
+  transaction (§9.8).
+- A request that fails authentication, or whose body is not valid JSON. The server cannot tie it to a
+  transaction of the caller. Send `ROLLBACK` if you do not correct the request and send it again.
+
 ### 9.5 Commit timestamp
 
 The commit of an explicit transaction reports its **commit timestamp**. This is the HLC timestamp
@@ -1160,7 +1175,8 @@ Other server-level statements are not refused:
   `PUBLIC` is part of the transaction, so `COMMIT` and `ROLLBACK` apply to it. A grant to a user commits at
   once ([sql-authentication.md](sql-authentication.md) §4).
 - `FLUSH PRIVILEGES`, `FLUSH SESSIONS`, `CANCEL QUERY` and `KILL TRANSACTION` change no data that a
-  `ROLLBACK` could restore. They run at once, beside the transaction, and the transaction stays open.
+  `ROLLBACK` could restore. They run at once, beside the transaction, and the transaction stays open,
+  also when one of them fails.
 
 ---
 
