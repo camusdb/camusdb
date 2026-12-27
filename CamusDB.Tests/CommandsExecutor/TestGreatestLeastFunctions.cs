@@ -43,12 +43,13 @@ public sealed class TestGreatestLeastFunctions : SharedNodeBaseTest
         await database.Transactions.CommitAsync(tx);
     }
 
-    private static async Task<List<QueryResultRow>> ExecQuery(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)
+    private static async Task<List<QueryResultRow>> ExecQuery(
+        DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql, Dictionary<string, ColumnValue>? parameters = null)
     {
         KvTransaction tx = await database.Transactions.BeginAsync();
         try
         {
-            ExecuteSQLTicket ticket = new(txnState: tx, database: dbname, sql: sql, parameters: null);
+            ExecuteSQLTicket ticket = new(txnState: tx, database: dbname, sql: sql, parameters: parameters);
             (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(ticket);
             List<QueryResultRow> rows = await cursor.ToListAsync();
             await database.Transactions.CommitAsync(tx);
@@ -153,6 +154,49 @@ public sealed class TestGreatestLeastFunctions : SharedNodeBaseTest
         List<QueryResultRow> filtered = await ExecQuery(database, executor, dbname,
             "SELECT id FROM pairs WHERE GREATEST(a, 0) > 4 OR LEAST(s, 'b') = 'apple' ORDER BY id");
         CollectionAssert.AreEqual(new long[] { 1, 2 }, filtered.Select(r => r.Row["id"].LongValue).ToArray());
+    }
+
+    /// <summary>
+    /// Text order and time order differ for these literals: the text with the offset is the larger string and
+    /// the earlier instant. A NULL column leaves only the strings, which must still compare as datetimes.
+    /// </summary>
+    [Test]
+    public async Task StringsBesideANullDateTimeColumnCompareAsDateTimes()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await ExecDdl(database, executor, dbname, "CREATE TABLE events (id int64 PRIMARY KEY, at datetime)");
+        await ExecNonQuery(database, executor, dbname, "INSERT INTO events (id, at) VALUES (1, NULL)");
+
+        const string earlier = "2026-02-01T01:00:00+05:00";
+        const string later = "2026-02-01T00:00:00Z";
+
+        Dictionary<string, ColumnValue> parameters = new()
+        {
+            ["@earlier"] = new ColumnValue(ColumnType.String, earlier),
+            ["@later"] = new ColumnValue(ColumnType.String, later),
+            ["@bad"] = new ColumnValue(ColumnType.String, "abc"),
+        };
+
+        foreach (string arguments in new[] { $"at, '{earlier}', '{later}'", $"'{later}', '{earlier}', at", "at, @earlier, @later", "@later, at, @earlier" })
+        {
+            IReadOnlyDictionary<string, ColumnValue> row = (await ExecQuery(database, executor, dbname,
+                $"SELECT GREATEST({arguments}) AS g, LEAST({arguments}) AS l FROM events", parameters))[0].Row;
+
+            Assert.AreEqual("2026-02-01T00:00:00.0000000Z", row["g"].IsoValue, arguments);
+            Assert.AreEqual("2026-01-31T20:00:00.0000000Z", row["l"].IsoValue, arguments);
+        }
+
+        // An argument that would lose the comparison is parsed too, as it is in a row with a value.
+        foreach (string call in new[] { "GREATEST(at, @later, @bad)", "LEAST(at, @later, @bad)" })
+        {
+            CamusDBException? error = Assert.ThrowsAsync<CamusDBException>(() =>
+                ExecQuery(database, executor, dbname, $"SELECT {call} FROM events", parameters));
+            Assert.AreEqual(CamusDBErrorCodes.InvalidInput, error!.Code, call);
+            StringAssert.StartsWith("Cannot convert 'abc'", error.Message, call);
+        }
+
+        ColumnValue none = (await ExecQuery(database, executor, dbname, "SELECT GREATEST(at, at) AS g FROM events"))[0].Row["g"];
+        Assert.AreEqual(ColumnType.Null, none.Type, "a typed call with only NULL arguments is NULL");
     }
 
     [Test]

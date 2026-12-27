@@ -664,16 +664,10 @@ internal abstract class SQLExecutorBaseCreator
                 // argument hides the declared type of its column, so a type the statement check recorded
                 // (from the column types) widens the result too: COALESCE(int_col, float_col) is FLOAT64
                 // also in a row where float_col is NULL.
-                if (called.Type != ColumnType.Null
-                    && ConditionalResultTypes.TryGetRecordedResultType(expr, rowNameResolver, out ExpressionType recorded))
-                {
-                    if (!ResultTypeRule.TryCombine(recorded, ExpressionType.Of(called), out ExpressionType combined))
-                        throw ResultTypeRule.NoCommonType(ConditionalResultTypes.ConstructName(expr), recorded, ExpressionType.Of(called));
-
-                    return ResultTypeRule.Widen(called, combined.Type);
-                }
-
-                return called;
+                return called.Type != ColumnType.Null
+                    && ConditionalResultTypes.TryGetRecordedResultType(expr, rowNameResolver, out ExpressionType recorded)
+                    ? ConditionalResultTypes.ToResultType(expr, called, recorded)
+                    : called;
 
             case NodeType.ExprCast:
                 return EvalCastNode(expr, row, parameters, rowNameResolver, queryRow);

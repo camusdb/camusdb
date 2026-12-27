@@ -282,7 +282,125 @@ internal sealed class TestConditionalResultTypes : BaseTest
         Assert.AreEqual(ColumnType.Date, schema.Schema.Single().Type);
     }
 
+    // The calls that return the literal in a row where the column is NULL.
+    private static readonly string[] CommonTypeCalls = ["COALESCE", "IFNULL", "NVL", "GREATEST", "LEAST"];
+
+    [Test]
+    public async Task AStringLiteral_IsParsed_InARowWhereTheTemporalColumnIsNull()
+    {
+        (string db, CommandExecutor executor) = await Seed(rows: 1);
+        await NonQuery(executor, db, "INSERT INTO t (id) VALUES (2)", null);
+
+        foreach (string call in CommonTypeCalls)
+        {
+            foreach ((string column, string literal, ColumnType type, string expected) in new[]
+                     {
+                         ("d", "2026-02-01", ColumnType.Date, "2026-02-01"),
+                         ("dt", "2026-02-01T08:00:00+02:00", ColumnType.DateTime, "2026-02-01T06:00:00.0000000Z"),
+                     })
+            {
+                string form = $"{call}({column}, '{literal}')";
+
+                foreach (string sql in new[]
+                         {
+                             $"SELECT id, {form} AS v FROM t ORDER BY id",
+                             $"SELECT id, v FROM (SELECT id, {form} AS v FROM t) q ORDER BY id",
+                         })
+                {
+                    List<IReadOnlyDictionary<string, ColumnValue>> rows = await Query(executor, db, sql, null);
+
+                    Assert.AreEqual(new[] { type, type }, rows.Select(r => r["v"].Type).ToArray(), sql);
+                    Assert.AreEqual(expected, rows[1]["v"].IsoValue, sql);
+                }
+
+                List<IReadOnlyDictionary<string, ColumnValue>> found =
+                    await Query(executor, db, $"SELECT id FROM t WHERE {column} IS NULL AND {form} = '{literal}'", null);
+                Assert.AreEqual(new long[] { 2 }, found.Select(r => r["id"].LongValue).ToArray(), $"WHERE {form}");
+            }
+        }
+    }
+
+    [Test]
+    public async Task AStringLiteral_IsParsed_WhereTheColumnIsNull_InUpdateAndDelete()
+    {
+        foreach (string call in CommonTypeCalls)
+        {
+            (string db, CommandExecutor executor) = await Seed(rows: 0);
+            await NonQuery(executor, db, "INSERT INTO t (id) VALUES (1), (2)", null);
+
+            await NonQuery(executor, db, $"UPDATE t SET d = {call}(d, '2026-02-01') WHERE id = 1", null);
+            Assert.AreEqual("2026-02-01", (await Query(executor, db, "SELECT d FROM t WHERE id = 1", null))[0]["d"].IsoValue, call);
+
+            await NonQuery(executor, db, $"UPDATE t SET n = 7 WHERE {call}(d, '2026-03-01') = '2026-03-01' AND d IS NULL", null);
+            Assert.AreEqual(1, await Count(executor, db, "WHERE n = 7 AND id = 2"), call);
+
+            await NonQuery(executor, db, $"DELETE FROM t WHERE {call}(dt, '2026-03-01T00:00:00Z') = '2026-03-01 00:00'", null);
+            Assert.AreEqual(0, await Count(executor, db, ""), call);
+        }
+    }
+
+    [Test]
+    public async Task AStringLiteral_IsParsed_WhereTheColumnIsNull_InACheckAndAnExpressionIndex()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabase();
+
+        foreach (string call in CommonTypeCalls)
+        {
+            string table = $"u_{call.ToLowerInvariant()}";
+
+            await Ddl(executor, db, $"CREATE TABLE {table} (id int64 PRIMARY KEY NOT NULL, d date, e date, " +
+                $"CONSTRAINT {table}_d CHECK ({call}(d, '2026-02-01') < CAST('2026-05-01' AS DATE)), " +
+                $"CONSTRAINT {table}_e CHECK ({call}(e, '2026-02-01') > CAST('2026-01-01' AS DATE)))");
+            await Ddl(executor, db, $"CREATE INDEX {table}_x ON {table} ({call}(d, '2026-02-01'))");
+
+            await NonQuery(executor, db, $"INSERT INTO {table} (id, d) VALUES (1, NULL), (2, CAST('2026-02-01' AS DATE))", null);
+
+            List<IReadOnlyDictionary<string, ColumnValue>> rows =
+                await Query(executor, db, $"SELECT id FROM {table} WHERE {call}(d, '2026-02-01') = CAST('2026-02-01' AS DATE) ORDER BY id", null);
+            Assert.AreEqual(new long[] { 1, 2 }, rows.Select(r => r["id"].LongValue).ToArray(), call);
+        }
+
+        // The condition reads the parsed date, so it still refuses a NULL column when the literal fails it.
+        await Ddl(executor, db, "CREATE TABLE w (id int64 PRIMARY KEY NOT NULL, d date, " +
+            "CONSTRAINT w_d CHECK (COALESCE(d, '2026-06-01') < CAST('2026-05-01' AS DATE)))");
+        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(() => NonQuery(executor, db, "INSERT INTO w (id) VALUES (1)", null))!;
+        Assert.AreEqual(CamusDBErrorCodes.CheckConstraintViolation, ex.Code, ex.Message);
+    }
+
+    [Test]
+    public async Task AStringParameter_IsParsed_InARowWhereTheTemporalColumnIsNull()
+    {
+        (string db, CommandExecutor executor) = await Seed(rows: 0);
+        await NonQuery(executor, db, "INSERT INTO t (id) VALUES (1)", null);
+
+        Dictionary<string, ColumnValue> good = new() { ["@p"] = new ColumnValue(ColumnType.String, "2026-05-05") };
+        Dictionary<string, ColumnValue> bad = new() { ["@p"] = new ColumnValue(ColumnType.String, "not a date") };
+
+        foreach (string call in CommonTypeCalls)
+        {
+            ColumnValue value = (await Query(executor, db, $"SELECT {call}(d, @p) AS v FROM t", good))[0]["v"];
+            Assert.AreEqual(ColumnType.Date, value.Type, call);
+            Assert.AreEqual("2026-05-05", value.IsoValue, call);
+
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(() => Query(executor, db, $"SELECT {call}(d, @p) AS v FROM t", bad), call)!;
+            Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code, call);
+            StringAssert.StartsWith("Cannot convert 'not a date'", ex.Message, call);
+        }
+    }
+
+    [Test]
+    public async Task AStringColumn_BesideADate_IsStillRefused_WhereTheDateIsNull()
+    {
+        (string db, CommandExecutor executor) = await Seed(rows: 0);
+        await NonQuery(executor, db, "INSERT INTO t (id, s) VALUES (1, '2026-02-01')", null);
+
+        foreach (string call in CommonTypeCalls)
+            AssertNoCommonType(() => Query(executor, db, $"SELECT {call}(d, s) AS v FROM t", null), call);
+    }
+
     [TestCase("SELECT COALESCE(d, 'abc') AS v FROM t")]
+    [TestCase("SELECT GREATEST(d, 'abc') AS v FROM t")]
+    [TestCase("SELECT NVL(d, '2026-13-45') AS v FROM t")]
     [TestCase("SELECT CASE WHEN false THEN d ELSE 'abc' END AS v FROM t")]
     [TestCase("SELECT IF(true, d, '2026-13-45') AS v FROM t")]
     [TestCase("SELECT id FROM t WHERE IFNULL(dt, 'soon') IS NULL")]
