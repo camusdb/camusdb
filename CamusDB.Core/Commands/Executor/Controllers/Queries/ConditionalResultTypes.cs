@@ -453,11 +453,21 @@ internal static class ConditionalResultTypes
         else
             known = LiteralResultType(node);
 
-        if (known is not { } resultType)
-            return value;
+        return known is { } resultType ? ToResultType(node, value, resultType) : value;
+    }
 
-        // A string value here has a type only its value shows (a literal, or a parameter), so it may
-        // take a date or datetime result type and is parsed, as a literal is.
+    /// <summary>
+    /// Converts <paramref name="value"/>, a value that is not NULL and that <paramref name="node"/>
+    /// returns for one row, to <paramref name="resultType"/>, the type known for the node. Throws when the
+    /// two have no common type.
+    ///
+    /// <para>A string value is read as a literal, so a DATE or DATETIME result type parses it. When the
+    /// statement was bound, a STRING column beside a date was refused, so a string that arrives here is a
+    /// literal, a parameter, or an input whose type only its value shows. The string is the result in the
+    /// rows where the date column is NULL: <c>COALESCE(date_col, '2026-01-01')</c>.</para>
+    /// </summary>
+    internal static ColumnValue ToResultType(NodeAst node, ColumnValue value, ExpressionType resultType)
+    {
         ExpressionType valueType = ExpressionType.Of(value) with { IsStringLiteral = value.Type == ColumnType.String };
 
         if (!ResultTypeRule.TryCombine(resultType, valueType, out ExpressionType combined))
