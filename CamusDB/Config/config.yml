@@ -832,6 +832,12 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   # time. See docs/configuration.md.
 #   durable_merge_adjacent_settles: true
 #   durable_one_phase_bundle_entry: true
+#   # One durable round for a commit that writes on several partitions, where it otherwise waits for two.
+#   # On by default in cluster mode, off in standalone mode. During a rolling upgrade from a build with
+#   # Kahuna.Core below 1.23.0, set it false on every node until the last node is upgraded, then remove
+#   # it. Also set it false before a return to such a build. Turning it off is safe at any time. See
+#   # docs/configuration.md.
+#   durable_staged_commit: true
 #
 #   # MVCC revision retention. Every version of every row is a physical row; without pruning, history
 #   # grows without bound. Unset: prune by age, aligned with the effective PITR window, so a restore

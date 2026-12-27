@@ -82,6 +82,9 @@ public static class EmbeddedKahunaOptionsBuilder
     /// written before the ledger existed, or one mid rolling upgrade across Kahuna versions, must set
     /// <c>kahuna.one_phase_apply_time_validation: false</c> until that is no longer true — see the
     /// comment on the field below and docs/configuration.md.</para>
+    ///
+    /// <para>Commits a transaction over several partitions in one durable round by default
+    /// (<see cref="DefaultClusterDurableStagedCommit"/>). The standalone baselines keep the two rounds.</para>
     /// </summary>
     public static EmbeddedKahunaOptions ClusterBaseline(ConfigDefinition config, CamusDBOptions options)
     {
@@ -155,6 +158,10 @@ public static class EmbeddedKahunaOptionsBuilder
             // materialization record is written. See DefaultDurableMaterializeOnResolve for the evidence and
             // the rolling-upgrade rule. Override with kahuna.durable_materialize_on_resolve.
             DurableMaterializeOnResolve = DefaultDurableMaterializeOnResolve,
+            // One durable round for a commit over several partitions. See DefaultClusterDurableStagedCommit
+            // for the measurement and the rule for a return to an older build. Override with
+            // kahuna.durable_staged_commit.
+            DurableStagedCommit = DefaultClusterDurableStagedCommit,
             // With join_existing the peer list is the SEED list of the running cluster rather than
             // the founding roster: the node contacts a seed, enters the committed roster as a
             // learner, and is promoted once caught up. ConfigDefinition.Validate has already
@@ -597,6 +604,12 @@ public static class EmbeddedKahunaOptionsBuilder
         if (kahuna.DurableOnePhaseBundleEntry is bool onePhaseBundleEntry)
             baseline.DurableOnePhaseBundleEntry = onePhaseBundleEntry;
 
+        // One durable round for a commit over several partitions: on in the cluster baseline
+        // (DefaultClusterDurableStagedCommit), off in the standalone ones. An explicit value always wins,
+        // and an explicit false is the first step of a return to a build before Kahuna.Core 1.23.0.
+        if (kahuna.DurableStagedCommit is bool stagedCommit)
+            baseline.DurableStagedCommit = stagedCommit;
+
         // Per-page scan retry budget. Kahuna's default already sits below the shipped client command
         // deadline (5 s vs 10 s) so the named failure is observable; a deployment that raises its client
         // deadline may raise this with it, keeping the budget strictly below the deadline.
@@ -978,6 +991,31 @@ public static class EmbeddedKahunaOptionsBuilder
     /// on every node until the last one is upgraded, then removes the key. An explicit value always wins.
     /// </summary>
     internal const bool DefaultDurableMaterializeOnResolve = true;
+
+    /// <summary>
+    /// The cluster baseline's value for <c>kahuna.durable_staged_commit</c>: on. Kahuna's own default is
+    /// off, so the value is stated here. A transaction that writes on several partitions then waits for one
+    /// durable round where it otherwise waits for two. Measured on Kahuna.Core 1.23.0, Serializable, three
+    /// nodes on one NVMe drive, against the two rounds: 1.86x the throughput for transfers between two
+    /// tables with leaders on different nodes at 8 workers, 1.21x and 1.25x for a bank and a fan-out load
+    /// over six tables at 32 workers, and 0.99x (median of three pairs) for commits on one partition. With
+    /// each of the three nodes killed in turn under load, no commit was lost or torn and no row stayed
+    /// blocked, with both kinds of locking.
+    ///
+    /// <para><b>Rolling upgrade.</b> A build before Kahuna.Core 1.23.0 reads a staged record as undecided,
+    /// so it can abort a transaction that was reported as committed. A rolling upgrade from such a build
+    /// sets the key to false on every node until the last one is upgraded, then removes it. A coordinator
+    /// also keeps two rounds until every replica of the written partitions confirms that it applies the
+    /// staged state. That check does not cover an older node that becomes a replica later.</para>
+    ///
+    /// <para><b>Return to an older build.</b> Set the key to false on every node first. An older build is
+    /// safe only when no log and no backup segment that it can read holds a staged record.</para>
+    ///
+    /// <para>It takes effect only with <c>kahuna.one_phase_apply_time_validation</c> on. With that key off,
+    /// every such commit keeps two rounds. The standalone baselines keep Kahuna's default: the
+    /// measurements and the fault runs are from clusters.</para>
+    /// </summary>
+    internal const bool DefaultClusterDurableStagedCommit = true;
 
     /// <summary>
     /// Core of the proportional sizing for a machine with no GC heap limit, where the native and the

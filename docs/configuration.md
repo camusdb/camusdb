@@ -518,6 +518,48 @@ entry. Two operating rules apply:
 With both keys on, a two-row transaction writes between one and two entries: one for the bundle and a
 share of a merged settle entry.
 
+### Commits over several partitions
+
+A transaction that writes on several partitions waits for two durable rounds before the client gets its
+answer: the prepares, then the decision. Tables with different placement groups can be on different
+partitions, so this applies to most transactions that write several tables.
+
+`kahuna.durable_staged_commit` (default **on** in cluster mode, **off** in standalone mode) reduces the wait
+to one round. The first round writes the transaction record as staged, beside the prepares. The transaction
+is committed when the record and each prepare are durable and accepted, and the client gets its answer then.
+The decision is written after the answer. Measured on three nodes with one drive, the key is worth 1.86x the
+throughput for transfers between two tables with leaders on different nodes, and 1.21x to 1.25x for a load
+over six tables.
+
+- **Some commits keep two rounds**: a Serializable transaction that scanned a range, and a transaction with
+  a read or a lock on a partition that it does not write. Commits on one partition do not change.
+- **A read of a written key directly after the answer can wait** until the decision is recorded, normally
+  one round. If the coordinator node stops before that, the wait lasts until another node concludes the
+  transaction.
+- **Set the key to `false` during a rolling upgrade** from a build before Kahuna.Core 1.23.0. An older node
+  reads a staged record as undecided, and it can then abort a transaction that was reported as committed.
+  Pin `durable_staged_commit: false` on all nodes until the last one is upgraded. Then remove the key.
+  A coordinator also uses one round only while each replica of the written partitions confirmed that it
+  applies the staged state. This check does not cover an older node that becomes a replica later, or a node
+  that starts again on an older build.
+- **Turning it off is safe at any time.** A node of a current build concludes the staged transactions of
+  earlier commits whatever its own value, so the key can differ between nodes during the change.
+
+**Return to an older build.** After a cluster used one round, an older build is safe only when no log and no
+backup that it can read holds a staged record. Before you go back to a build before Kahuna.Core 1.23.0:
+
+1. Set `durable_staged_commit: false` in the `kahuna:` block on all nodes and restart them one at a time.
+2. Wait until the Raft logs of all partitions no longer hold entries from before the change. A checkpoint
+   with log compaction removes them.
+3. Do not restore a backup or a log segment from before the change with the older build.
+
+When you cannot confirm step 2, move the data with a logical dump
+([logical-dump-and-reimport.md](logical-dump-and-reimport.md)).
+
+The key needs `kahuna.one_phase_apply_time_validation`, which is on by default. With that key off, for example
+during an upgrade from a build without the committed-head ledger, each of these commits keeps two rounds. The
+counter `kahuna.durable_tx.staged_gate` shows how many commits took one round, and why the others did not.
+
 ### Persistent MVCC revision retention
 
 Each version of a row is a physical row in the KV store. If history is not pruned, a hot table's

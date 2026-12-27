@@ -144,6 +144,7 @@ internal static class KahunaConfigReadBack
             [nameof(KahunaOptionsConfig.DurableMaterializeOnResolve)] = Field(nameof(EmbeddedKahunaOptions.DurableMaterializeOnResolve), o => o.DurableMaterializeOnResolve),
             [nameof(KahunaOptionsConfig.DurableMergeAdjacentSettles)] = Field(nameof(EmbeddedKahunaOptions.DurableMergeAdjacentSettles), o => o.DurableMergeAdjacentSettles),
             [nameof(KahunaOptionsConfig.DurableOnePhaseBundleEntry)] = Field(nameof(EmbeddedKahunaOptions.DurableOnePhaseBundleEntry), o => o.DurableOnePhaseBundleEntry),
+            [nameof(KahunaOptionsConfig.DurableStagedCommit)] = Field(nameof(EmbeddedKahunaOptions.DurableStagedCommit), o => o.DurableStagedCommit),
             [nameof(KahunaOptionsConfig.StagedBaseFenceRetentionMs)] = Field(nameof(EmbeddedKahunaOptions.StagedBaseFenceRetentionMs), o => o.StagedBaseFenceRetentionMs),
             [nameof(KahunaOptionsConfig.ScanPageRetryBudgetMs)] = Field(nameof(EmbeddedKahunaOptions.ScanPageRetryBudgetMs), o => o.ScanPageRetryBudgetMs),
             [nameof(KahunaOptionsConfig.PersistentRevisionRetentionCount)] = Field(nameof(EmbeddedKahunaOptions.PersistentRevisionRetentionCount), o => o.PersistentRevisionRetentionCount),

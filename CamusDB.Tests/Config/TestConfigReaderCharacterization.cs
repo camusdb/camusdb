@@ -283,10 +283,13 @@ public sealed class TestConfigReaderCharacterization
         Assert.That(new ConfigReader().Read("kahuna:\n  durable_merge_adjacent_settles: false").Kahuna.DurableMergeAdjacentSettles, Is.False);
         Assert.That(new ConfigReader().Read("kahuna:\n  durable_one_phase_bundle_entry: true").Kahuna.DurableOnePhaseBundleEntry, Is.True);
         Assert.That(new ConfigReader().Read("kahuna:\n  durable_one_phase_bundle_entry: false").Kahuna.DurableOnePhaseBundleEntry, Is.False);
+        Assert.That(new ConfigReader().Read("kahuna:\n  durable_staged_commit: true").Kahuna.DurableStagedCommit, Is.True);
+        Assert.That(new ConfigReader().Read("kahuna:\n  durable_staged_commit: false").Kahuna.DurableStagedCommit, Is.False);
 
         KahunaOptionsConfig unset = new ConfigReader().Read("kahuna:\n  key_value_write_linger_ms: 1").Kahuna;
         Assert.That(unset.DurableMergeAdjacentSettles, Is.Null, "unset must stay unset so Kahuna's own default applies");
         Assert.That(unset.DurableOnePhaseBundleEntry, Is.Null, "unset must stay unset so Kahuna's own default applies");
+        Assert.That(unset.DurableStagedCommit, Is.Null, "unset must stay unset so the default of the mode applies");
     }
 
     [Test]

@@ -354,8 +354,8 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
     public void CommitShapeSwitches_UnsetStayOffOnEveryBaseline()
     {
         // The bundle entry is read only by Kahuna.Core 1.19.0 or later, so no baseline turns it on for a
-        // cluster that may still have an older node. The merged settles stay off with it until the
-        // shape has run under faults.
+        // cluster that may still have an older node. The merged settles stay off with it until the shape
+        // has run under faults.
         ConfigDefinition config = new() { DataDir = "/data/camus", Mode = "cluster", InitialPartitions = 3 };
 
         EmbeddedKahunaOptions cluster = EmbeddedKahunaOptionsBuilder.BuildCluster(config, CamusDBOptions.Default);
@@ -372,13 +372,45 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
     }
 
     [Test]
+    public void DurableStagedCommit_UnsetIsOnInAClusterAndOffStandalone()
+    {
+        ConfigDefinition config = new() { DataDir = "/data/camus", Mode = "cluster", InitialPartitions = 3 };
+
+        EmbeddedKahunaOptions cluster = EmbeddedKahunaOptionsBuilder.BuildCluster(config, CamusDBOptions.Default);
+        EmbeddedKahunaOptions standaloneRocksDb =
+            EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/staged-commit-db", new KahunaOptionsConfig(), CamusDBOptions.Default);
+        EmbeddedKahunaOptions standalone =
+            EmbeddedKahunaOptionsBuilder.BuildStandalone("/tmp/staged-commit-db", new KahunaOptionsConfig(), CamusDBOptions.Default);
+
+        Assert.That(new EmbeddedKahunaOptions().DurableStagedCommit, Is.False, "Kahuna's own default; the cluster baseline states its value");
+        Assert.That(cluster.DurableStagedCommit, Is.True);
+        Assert.That(cluster.OnePhaseApplyTimeValidation, Is.True, "a commit takes one round only with this check on");
+        Assert.That(standaloneRocksDb.DurableStagedCommit, Is.False);
+        Assert.That(standalone.DurableStagedCommit, Is.False);
+    }
+
+    [Test]
+    public void DurableStagedCommit_AnExplicitValueBeatsBothBaselines()
+    {
+        KahunaOptionsConfig on = new() { DurableStagedCommit = true };
+        KahunaOptionsConfig off = new() { DurableStagedCommit = false };
+
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(new ConfigDefinition { DataDir = "/data/camus", Kahuna = on }, CamusDBOptions.Default).DurableStagedCommit, Is.True);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/staged-commit-db", on, CamusDBOptions.Default).DurableStagedCommit, Is.True);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(new ConfigDefinition { DataDir = "/data/camus", Kahuna = off }, CamusDBOptions.Default).DurableStagedCommit, Is.False);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/staged-commit-db", off, CamusDBOptions.Default).DurableStagedCommit, Is.False);
+    }
+
+    [Test]
     public void CommitShapeSwitches_FlowThroughOneAtATime()
     {
-        // Each key reaches its own Kahuna option and leaves the other one alone, on the cluster and on
-        // the standalone baseline. An explicit false is a value too.
-        KahunaOptionsConfig mergeOnly = new() { DurableMergeAdjacentSettles = true };
-        KahunaOptionsConfig bundleOnly = new() { DurableOnePhaseBundleEntry = true };
-        KahunaOptionsConfig bothOff = new() { DurableMergeAdjacentSettles = false, DurableOnePhaseBundleEntry = false };
+        // Each key reaches its own Kahuna option and leaves the others alone, on the cluster and on
+        // the standalone baseline. An explicit false is a value too. The staged commit is stated in every
+        // case, because its unset value differs between the two baselines.
+        KahunaOptionsConfig mergeOnly = new() { DurableMergeAdjacentSettles = true, DurableStagedCommit = false };
+        KahunaOptionsConfig bundleOnly = new() { DurableOnePhaseBundleEntry = true, DurableStagedCommit = false };
+        KahunaOptionsConfig stagedOnly = new() { DurableStagedCommit = true };
+        KahunaOptionsConfig allOff = new() { DurableMergeAdjacentSettles = false, DurableOnePhaseBundleEntry = false, DurableStagedCommit = false };
 
         foreach (Func<KahunaOptionsConfig, EmbeddedKahunaOptions> build in new Func<KahunaOptionsConfig, EmbeddedKahunaOptions>[]
         {
@@ -388,10 +420,16 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
         {
             Assert.That(build(mergeOnly).DurableMergeAdjacentSettles, Is.True);
             Assert.That(build(mergeOnly).DurableOnePhaseBundleEntry, Is.False);
+            Assert.That(build(mergeOnly).DurableStagedCommit, Is.False);
             Assert.That(build(bundleOnly).DurableMergeAdjacentSettles, Is.False);
             Assert.That(build(bundleOnly).DurableOnePhaseBundleEntry, Is.True);
-            Assert.That(build(bothOff).DurableMergeAdjacentSettles, Is.False);
-            Assert.That(build(bothOff).DurableOnePhaseBundleEntry, Is.False);
+            Assert.That(build(bundleOnly).DurableStagedCommit, Is.False);
+            Assert.That(build(stagedOnly).DurableMergeAdjacentSettles, Is.False);
+            Assert.That(build(stagedOnly).DurableOnePhaseBundleEntry, Is.False);
+            Assert.That(build(stagedOnly).DurableStagedCommit, Is.True);
+            Assert.That(build(allOff).DurableMergeAdjacentSettles, Is.False);
+            Assert.That(build(allOff).DurableOnePhaseBundleEntry, Is.False);
+            Assert.That(build(allOff).DurableStagedCommit, Is.False);
         }
     }
 

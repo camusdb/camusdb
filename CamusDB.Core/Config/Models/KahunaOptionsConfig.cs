@@ -111,6 +111,7 @@ public sealed class KahunaOptionsConfig
         "durable_materialize_on_resolve",
         "durable_merge_adjacent_settles",
         "durable_one_phase_bundle_entry",
+        "durable_staged_commit",
         "staged_base_fence_retention_ms",
         "scan_page_retry_budget_ms",
         "persistent_revision_retention_count",
@@ -921,6 +922,36 @@ public sealed class KahunaOptionsConfig
     /// default (off).
     /// </summary>
     public bool? DurableOnePhaseBundleEntry { get; set; }
+
+    /// <summary>
+    /// When true, a transaction that writes on several partitions commits in one durable round. The
+    /// record goes to the log as staged, beside the prepares, and the client gets its answer when the
+    /// record and every prepare are durable and accepted. The decision is written after the answer. When
+    /// off, the client waits for two rounds: the prepares, then the decision.
+    ///
+    /// <para>The option needs <see cref="OnePhaseApplyTimeValidation"/>, which every CamusDB baseline
+    /// turns on. A commit with a predicate read, or with a read or a lock on a partition that it does not
+    /// write, keeps the two rounds. A commit on one partition does not change.</para>
+    ///
+    /// <para>Three rules:</para>
+    /// <list type="bullet">
+    /// <item><description><b>False during a rolling upgrade from a build before Kahuna.Core 1.23.0.</b>
+    /// Such a build reads a staged record as undecided and does not judge a staged prepare. Set false on
+    /// every node until the last one is upgraded, then remove the key. A coordinator takes one round only
+    /// while every replica of the written partitions confirmed the staged state, which catches most
+    /// mistakes; it does not cover an older node that becomes a replica later.</description></item>
+    /// <item><description><b>False before a return to such a build.</b> An older build is safe only when no
+    /// log and no backup segment that it can read holds a staged record.</description></item>
+    /// <item><description><b>Off is safe at any time.</b> A node of a current build concludes the staged
+    /// transactions of earlier commits whatever its own value, so the key can differ between nodes during
+    /// a change.</description></item>
+    /// </list>
+    ///
+    /// Maps to <see cref="Kahuna.EmbeddedKahunaOptions.DurableStagedCommit"/>. Unset is on in cluster mode
+    /// (<see cref="Storage.Kv.EmbeddedKahunaOptionsBuilder.DefaultClusterDurableStagedCommit"/>) and off in
+    /// standalone mode.
+    /// </summary>
+    public bool? DurableStagedCommit { get; set; }
 
     /// <summary>
     /// Milliseconds the prepare-apply staged-base fence remembers a key's last transactionally committed
