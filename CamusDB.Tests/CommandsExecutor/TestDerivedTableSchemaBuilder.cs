@@ -89,12 +89,12 @@ public class TestDerivedTableSchemaBuilder
         return columns[0].Type;
     }
 
-    // ── Compound aggregate typing (the NA5 derived-table fix) ─────────────────
+    // ── Expressions over an aggregate ─────────────────────────────────────────
 
     [Test]
     public void Coalesce_OfIntegerSum_TypedInteger64()
     {
-        // COALESCE(SUM(amount), 0) — without compound inference this falls back to ColumnType.Null.
+        // COALESCE(SUM(amount), 0) — the type of the aggregate reaches the function around it.
         NodeAst expr = FuncCall("coalesce", ArgList(FuncCall("sum", Ident("amount")), IntLit(0)));
         Assert.AreEqual(ColumnType.Integer64, InferDerivedColumnType(expr));
     }
@@ -110,7 +110,7 @@ public class TestDerivedTableSchemaBuilder
     [Test]
     public void SumPlusOne_ArithmeticTopped_TypedInteger64()
     {
-        // SUM(amount) + 1 — ExprAdd top; handled by the hoisted compound check, not the ExprFuncCall branch.
+        // SUM(amount) + 1 — the arithmetic rule reads the type of the aggregate.
         NodeAst expr = Add(FuncCall("sum", Ident("amount")), IntLit(1));
         Assert.AreEqual(ColumnType.Integer64, InferDerivedColumnType(expr));
     }
@@ -140,7 +140,29 @@ public class TestDerivedTableSchemaBuilder
         Assert.AreEqual(ColumnType.Integer64, InferDerivedColumnType(expr));
     }
 
-    // ── Non-compound baselines (unchanged behavior) ───────────────────────────
+    /// <summary>
+    /// The node around an aggregate decides the type, by the same rules as over a column. Arithmetic over an
+    /// operand of no numeric type keeps a numeric hint, because a SUM beside an operator returns a number.
+    /// </summary>
+    [TestCase("COUNT(*) > 0", ColumnType.Bool)]
+    [TestCase("MAX(amount) IS NULL", ColumnType.Bool)]
+    [TestCase("NOT (SUM(amount) > 0)", ColumnType.Bool)]
+    [TestCase("CAST(SUM(amount) AS STRING)", ColumnType.String)]
+    [TestCase("MAX(label) || 'x'", ColumnType.String)]
+    [TestCase("-SUM(famount)", ColumnType.Float64)]
+    [TestCase("ARRAY[MAX(amount), 1]", ColumnType.Array)]
+    [TestCase("CASE WHEN COUNT(*) > 0 THEN 'some' ELSE 'none' END", ColumnType.String)]
+    [TestCase("CASE WHEN COUNT(*) > 0 THEN MAX(famount) END", ColumnType.Float64)]
+    [TestCase("SUM(label) + 1", ColumnType.Integer64)]
+    [TestCase("SUM(label) + 0.5", ColumnType.Float64)]
+    public void ExpressionsOverAnAggregate_DeclareTheTypeOfTheirNode(string expression, ColumnType expected)
+    {
+        NodeAst select = SQLParserProcessor.Parse($"SELECT {expression} AS v FROM sales");
+
+        Assert.AreEqual(expected, InferDerivedColumnType(select.leftAst!), expression);
+    }
+
+    // ── Expressions with no aggregate ─────────────────────────────────────────
 
     [Test]
     public void BareSum_TypedFromArgument()

@@ -38,7 +38,14 @@ internal static class ScalarFunctionEvaluator
         {
             ScalarFunctionArguments.ValidateArity(functionName, descriptor.MinArity, descriptor.MaxArity, shape.Arguments.Length);
 
-            return descriptor.LazyEvaluator(functionName, shape.Arguments, row, parameters, rowNameResolver, evaluateExpression);
+            ColumnValue first = descriptor.LazyEvaluator(functionName, shape.Arguments, row, parameters, rowNameResolver, evaluateExpression);
+
+            // COALESCE, IFNULL and NVL check the types of their argument values themselves. A NULL argument
+            // hides the declared type of its column, so the type known for the call converts the result too:
+            // COALESCE(int_col, float_col) is FLOAT64 also in a row where float_col is NULL.
+            return Queries.ConditionalResultTypes.IsCoalesceCall(funcCallExpr)
+                ? Queries.ConditionalResultTypes.Apply(funcCallExpr, first, rowNameResolver)
+                : first;
         }
 
         IReadOnlyList<ColumnValue> arguments = ScalarFunctionArguments.EvaluateArguments(
@@ -66,7 +73,7 @@ internal static class ScalarFunctionEvaluator
             return descriptor.CommonTypeEvaluator(
                 functionName,
                 arguments,
-                Queries.ConditionalResultTypes.TryGetRecordedResultType(funcCallExpr, rowNameResolver, out ExpressionType declared) ? declared : null);
+                Queries.ConditionalResultTypes.KnownResultType(funcCallExpr, rowNameResolver));
 
         return descriptor.Evaluator(functionName, arguments);
     }

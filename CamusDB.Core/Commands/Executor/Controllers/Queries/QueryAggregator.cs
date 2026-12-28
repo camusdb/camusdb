@@ -672,28 +672,9 @@ internal sealed class QueryAggregator
             bool isCompound = !isAggregate && QueryExpressionClassifier.IsCompoundAggregateProjection(expression);
             NodeAst? funcCall = isAggregate ? GetAggregateFuncCall(expression) : null;
 
-            IReadOnlyList<(NodeAst AggregateNode, string Placeholder)>? compoundAggregates = null;
-            NodeAst? rewrittenExpression = null;
-
-            if (isCompound)
-            {
-                // Unwrap alias before extraction so RewrittenExpression has no alias wrapper:
-                // EvalExpr cannot evaluate ExprAlias nodes. The alias is already captured in
-                // OutputName and is re-applied by the caller that stores the result.
-                NodeAst inner = QueryExpressionClassifier.UnwrapAlias(expression);
-                var (aggregates, rewritten) = QueryAggregateExtractor.Extract(inner);
-                compoundAggregates = aggregates;
-                rewrittenExpression = rewritten;
-            }
-
-            analyzed.Add(new AnalyzedProjection(
-                expression,
-                rowKeys[i],
-                isAggregate,
-                funcCall,
-                isCompound,
-                compoundAggregates,
-                rewrittenExpression));
+            analyzed.Add(isCompound
+                ? AnalyzedProjection.Compound(expression, rowKeys[i], ticket)
+                : new AnalyzedProjection(expression, rowKeys[i], isAggregate, funcCall));
         }
 
         return analyzed;
@@ -959,8 +940,9 @@ internal sealed class QueryAggregator
     /// Describes one projection column after analysis. Bare aggregates populate
     /// <see cref="IsAggregate"/>/<see cref="FuncCall"/>. Compound aggregate expressions
     /// (e.g. <c>COALESCE(SUM(x),0)</c>, <c>SUM(a)/SUM(b)</c>) populate
-    /// <see cref="IsCompound"/>, <see cref="CompoundAggregates"/>, and
-    /// <see cref="RewrittenExpression"/>. Plain (non-aggregate) projections leave all
+    /// <see cref="IsCompound"/>, <see cref="CompoundAggregates"/>,
+    /// <see cref="RewrittenExpression"/>, and <see cref="RewrittenTypes"/> when the binding
+    /// recorded a type inside the expression. Plain (non-aggregate) projections leave all
     /// aggregate fields null/false.
     /// </summary>
     internal readonly record struct AnalyzedProjection(
@@ -970,11 +952,25 @@ internal sealed class QueryAggregator
         NodeAst? FuncCall,
         bool IsCompound,
         IReadOnlyList<(NodeAst AggregateNode, string Placeholder)>? CompoundAggregates,
-        NodeAst? RewrittenExpression)
+        NodeAst? RewrittenExpression,
+        QueryRowNameResolver? RewrittenTypes)
     {
         /// <summary>Backward-compatible constructor for plain and bare-aggregate projections.</summary>
         public AnalyzedProjection(NodeAst expression, string outputName, bool isAggregate, NodeAst? funcCall)
-            : this(expression, outputName, isAggregate, funcCall, false, null, null) { }
+            : this(expression, outputName, isAggregate, funcCall, false, null, null, null) { }
+
+        /// <summary>
+        /// A compound aggregate expression, split into its aggregate calls and the scalar expression over
+        /// their results. The alias is removed first, because <c>EvalExpr</c> cannot evaluate an
+        /// <c>ExprAlias</c> node; <paramref name="outputName"/> already carries it.
+        /// </summary>
+        public static AnalyzedProjection Compound(NodeAst expression, string outputName, QueryTicket ticket)
+        {
+            (IReadOnlyList<(NodeAst AggregateNode, string Placeholder)> aggregates, NodeAst rewritten) = QueryAggregateExtractor.Extract(
+                QueryExpressionClassifier.UnwrapAlias(expression), ticket.RowNameResolver, out QueryRowNameResolver? rewrittenTypes);
+
+            return new AnalyzedProjection(expression, outputName, false, null, true, aggregates, rewritten, rewrittenTypes);
+        }
     }
 
     /// <summary>
@@ -1423,9 +1419,9 @@ internal sealed class QueryAggregator
         /// scalar expressions against the resolved placeholder values, and returns
         /// the complete output row. An aggregate that several projections read is finalized once.
         ///
-        /// The synthetic row is evaluated with <c>rowNameResolver: null</c> because the
-        /// placeholder names (null-char prefix) would cause <see cref="QueryRowNameResolver"/>
-        /// to throw <c>UnknownColumn</c>. Non-aggregate column references (e.g. <c>bucket</c>
+        /// The synthetic row is evaluated with <see cref="AnalyzedProjection.RewrittenTypes"/> and not
+        /// with the resolver of the query, which would throw <c>UnknownColumn</c> for the placeholder
+        /// names (null-char prefix). Non-aggregate column references (e.g. <c>bucket</c>
         /// in <c>bucket + SUM(amount)</c>) are pre-captured into <see cref="outputValues"/> by
         /// <see cref="AddRow"/> on the first row of each group, keyed by their unqualified
         /// identifier name — the same key the rewritten expression looks up at evaluation time.
@@ -1465,7 +1461,7 @@ internal sealed class QueryAggregator
                         projections[i].RewrittenExpression!,
                         syntheticRow,
                         ticket.Parameters,
-                        rowNameResolver: null);
+                        projections[i].RewrittenTypes);
                 }
             }
 

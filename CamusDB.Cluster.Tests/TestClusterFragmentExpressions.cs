@@ -242,6 +242,24 @@ public sealed class TestClusterFragmentExpressions
     }
 
     /// <summary>
+    /// An expression over an aggregate has the type that the statement shows, also over the rows that a
+    /// peer sends. The coordinator evaluates it, with the types that the binding recorded for it, and the
+    /// peer evaluates the filter with the types in the fragment. <c>MAX(whole)</c> is NULL over the odd
+    /// numbers, so only the declared types show that the division there is a float division.
+    /// </summary>
+    [Test]
+    public async Task AnExpressionOverAnAggregate_HasTheDeclaredType_OverASplitTable()
+    {
+        await AssertSameResultsAfterSplitAsync(
+        [
+            "SELECT COALESCE(MAX(whole), MAX(ratio), 1) / 4 AS x FROM readings WHERE COALESCE(whole, ratio) / 4 > 12.1",
+            "SELECT bucket, COALESCE(MAX(whole), 7, MAX(ratio)) / 4 AS x FROM readings r WHERE r.num > 3 GROUP BY bucket",
+            "SELECT bucket, CASE WHEN COUNT(*) > 0 THEN 7 ELSE MAX(ratio) END / 4 AS x FROM readings r WHERE r.num > 3 GROUP BY bucket",
+            "SELECT bucket FROM readings r WHERE r.num > 3 GROUP BY bucket HAVING COALESCE(MAX(whole), 7, MAX(ratio)) / 4 < 1.8",
+        ]);
+    }
+
+    /// <summary>
     /// A broadcast join sends its ON predicate and the filter of its probe side. Both can hold a result
     /// type, and the ON predicate can take it from the columns of the build side, which the peer of the
     /// probe side does not know.
