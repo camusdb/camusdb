@@ -113,6 +113,7 @@ public sealed class KahunaOptionsConfig
         "durable_one_phase_bundle_entry",
         "durable_staged_commit",
         "staged_base_fence_retention_ms",
+        "commit_admission_lag_ms",
         "scan_page_retry_budget_ms",
         "persistent_revision_retention_count",
         "persistent_revision_retention_age_seconds",
@@ -971,6 +972,30 @@ public sealed class KahunaOptionsConfig
     public int? StagedBaseFenceRetentionMs { get; set; }
 
     /// <summary>
+    /// The commit admission window: how many milliseconds the timestamp of a commit may trail the time of
+    /// the Raft entry that carries it. Every replica refuses an older commit when it applies the entry, and
+    /// the client gets the retryable <c>CADB0502</c>; nothing was committed. After an entry at time T, no
+    /// later entry of the partition can commit at or below T minus this value. Zero turns the check off.
+    ///
+    /// <para>While it is on, the leader of an idle data partition writes one small entry per period (half of
+    /// the value, between 100 ms and 1 s), so an idle cluster keeps writing to its log.</para>
+    ///
+    /// <para>Two rules:</para>
+    /// <list type="bullet">
+    /// <item><description><b>Every node first, then the key.</b> Every node must run a Kahuna build that
+    /// reads the bound before any node has this on. An older node applies a commit that the others refuse,
+    /// which forks the state machine.</description></item>
+    /// <item><description><b>Same value on every node.</b> The verdict follows the bound written in the
+    /// entry, so different values do not fork the data, but a node with a smaller value promises that no
+    /// older commit can arrive before that is true.</description></item>
+    /// </list>
+    ///
+    /// Maps to <see cref="Kahuna.EmbeddedKahunaOptions.CommitAdmissionLagMs"/>; unset keeps Kahuna's default
+    /// of 0 (off).
+    /// </summary>
+    public int? CommitAdmissionLagMs { get; set; }
+
+    /// <summary>
     /// Milliseconds one Kahuna range-scan page may keep answering transient before the scan fails
     /// loudly with the range and cursor named, instead of retrying in silence. Must stay
     /// <b>below</b> the smallest client command deadline in front of the scan (the shipped client
@@ -1501,6 +1526,10 @@ public sealed class KahunaOptionsConfig
             throw InvalidConfig(
                 $"'kahuna.staged_base_fence_retention_ms' must be > 0, got {StagedBaseFenceRetentionMs}");
 
+        if (CommitAdmissionLagMs is < 0 or > MaxCommitAdmissionLagMs)
+            throw InvalidConfig(
+                $"'kahuna.commit_admission_lag_ms' must be between 0 (off) and {MaxCommitAdmissionLagMs}, got {CommitAdmissionLagMs}");
+
         // Must be positive: a non-positive budget would restore the unbounded silent scan retry loop this
         // setting exists to rule out.
         if (ScanPageRetryBudgetMs is <= 0)
@@ -1609,6 +1638,9 @@ public sealed class KahunaOptionsConfig
                 $"'kahuna.leader_balancer_report_interval_ms' ({effectiveReportInterval}), " +
                 "or every load report expires before the balancer reads it");
     }
+
+    // Kahuna's own upper bound for the commit admission lag; its validator refuses a larger value at start.
+    private const int MaxCommitAdmissionLagMs = 3_600_000;
 
     // Match EmbeddedKahunaOptions defaults (PitrWindow 1h, BaseSnapshotInterval 30m) so the effective
     // cross-check above reflects what the node will actually run with when a key is left unset.

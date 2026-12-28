@@ -186,6 +186,32 @@ public sealed class TestFinalizeFollowUp
         Assert.AreEqual(0, kahuna.RollbackRequests);
     }
 
+    /// <summary>
+    /// The commit admission window refuses a commit whose timestamp is too old for its log entry. Nothing
+    /// was committed and a new attempt takes a new timestamp, so the client must get the code that says so,
+    /// with the cause in the message.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task ACommitRefusedByTheAdmissionWindow_IsARetryableConflictThatNamesTheWindow()
+    {
+        (EmbeddedKahuna node, ScriptedFinalizeKahuna kahuna, KvTransactionsManager mgr) = await CreateAsync("FU-09");
+        await using EmbeddedKahuna __ = node;
+        using KvTransactionsManager ___ = mgr;
+
+        kahuna.CommitAnswer = _ => new TransactionCommitAnswer(
+            KeyValueResponseType.Aborted, null, CommitRefusalClass.CommitTimestampOutsideWindow, "the timestamp was too old");
+
+        KvTransaction tx = await BeginAsync(mgr);
+        CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(async () => await mgr.CommitAsync(tx));
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionConflict, refused!.Code, refused.Message);
+        StringAssert.Contains(nameof(CommitRefusalClass.CommitTimestampOutsideWindow), refused.Message);
+        Assert.IsTrue(SerializableRetryHelper.IsRetryable(refused));
+        Assert.AreEqual(1, kahuna.CommitRequests, "the same transaction cannot commit with a second request");
+        Assert.AreEqual(KvTransactionStatus.RolledBack, tx.Status);
+    }
+
     [Test]
     [NonParallelizable]
     public async Task TheNodeFinishesARollbackThatReturnedWithNoOutcome_AndALaterRollbackReturns()

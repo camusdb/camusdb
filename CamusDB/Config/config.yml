@@ -816,6 +816,12 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   staged_base_fence_retention_ms: 600000  # how long a key's last committed head is remembered. Must
 #                                           # comfortably exceed the longest transaction lifetime: a
 #                                           # transaction that began before it is refused
+#   # Commit admission window, off by default (0). With a value, every replica refuses a commit whose
+#   # timestamp is more than this many milliseconds older than its Raft entry; the client gets the
+#   # retryable CADB0502. An idle data partition then writes one small entry per second or faster. Give
+#   # every node the same value, and turn it on only when every node runs a build that reads the key.
+#   # See docs/configuration.md.
+#   commit_admission_lag_ms: 5000
 #   # Materialize on resolve: the commit's settle installs the committed values on every replica instead
 #   # of writing a materialization record per key (about two Raft entries fewer per two-row transaction).
 #   # On by default in CamusDB. Every node must run Kahuna 1.10.1 or later before any node has it on, so a

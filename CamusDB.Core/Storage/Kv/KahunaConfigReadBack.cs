@@ -146,6 +146,7 @@ internal static class KahunaConfigReadBack
             [nameof(KahunaOptionsConfig.DurableOnePhaseBundleEntry)] = Field(nameof(EmbeddedKahunaOptions.DurableOnePhaseBundleEntry), o => o.DurableOnePhaseBundleEntry),
             [nameof(KahunaOptionsConfig.DurableStagedCommit)] = Field(nameof(EmbeddedKahunaOptions.DurableStagedCommit), o => o.DurableStagedCommit),
             [nameof(KahunaOptionsConfig.StagedBaseFenceRetentionMs)] = Field(nameof(EmbeddedKahunaOptions.StagedBaseFenceRetentionMs), o => o.StagedBaseFenceRetentionMs),
+            [nameof(KahunaOptionsConfig.CommitAdmissionLagMs)] = Field(nameof(EmbeddedKahunaOptions.CommitAdmissionLagMs), o => o.CommitAdmissionLagMs),
             [nameof(KahunaOptionsConfig.ScanPageRetryBudgetMs)] = Field(nameof(EmbeddedKahunaOptions.ScanPageRetryBudgetMs), o => o.ScanPageRetryBudgetMs),
             [nameof(KahunaOptionsConfig.PersistentRevisionRetentionCount)] = Field(nameof(EmbeddedKahunaOptions.PersistentRevisionRetentionCount), o => o.PersistentRevisionRetentionCount),
             [nameof(KahunaOptionsConfig.PersistentRevisionRetentionAgeSeconds)] = Field(nameof(EmbeddedKahunaOptions.PersistentRevisionRetentionAge), o => Seconds(o.PersistentRevisionRetentionAge)),

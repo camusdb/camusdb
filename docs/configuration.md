@@ -560,6 +560,26 @@ The key needs `kahuna.one_phase_apply_time_validation`, which is on by default. 
 during an upgrade from a build without the committed-head ledger, each of these commits keeps two rounds. The
 counter `kahuna.durable_tx.staged_gate` shows how many commits took one round, and why the others did not.
 
+### Commit admission window
+
+`kahuna.commit_admission_lag_ms` (default **0**, off; maximum 3,600,000) limits how old the timestamp of a
+commit can be when its Raft entry is written. Each replica compares the two when it applies the entry, and
+refuses a commit that is older than the limit. After that, no later entry of the partition can commit below
+the entry's time minus the limit.
+
+- **A refused commit is retryable.** The client gets `CADB0502` with the text `CommitTimestampOutsideWindow`.
+  Nothing was committed. An autocommit statement is retried by the server. A transaction that the client
+  opened must be started again by the client.
+- **An idle partition writes to its log.** The leader of each idle data partition writes one small entry per
+  period. The period is half of the limit, but at least 100 ms and at most 1 s.
+- **Upgrade all nodes before you set the key.** A node on a build that does not read the limit applies a
+  commit that the other nodes refuse, and its data is then different.
+- **Same value on all nodes of the group.**
+- **Recommended value: 5000.** If the leader freezes for longer than the limit, the commits that were in
+  flight are refused.
+- **A node that restarts under load can take longer to catch up.** With the limit on, the leader more often
+  sends it a full snapshot. The node applies no new entries until the snapshot is installed.
+
 ### Persistent MVCC revision retention
 
 Each version of a row is a physical row in the KV store. If history is not pruned, a hot table's
@@ -959,6 +979,7 @@ form an invalid combination silently.
 | Negative `kahuna.storage_compaction_rate_mbps` / `kahuna.storage_max_background_compactions` | `InvalidConfig` |
 | `kahuna.start_election_timeout_ms` ≥ `kahuna.end_election_timeout_ms` | `InvalidConfig` |
 | `kahuna.staged_base_fence_retention_ms` ≤ 0 | `InvalidConfig` |
+| `kahuna.commit_admission_lag_ms` < 0 or > 3600000 | `InvalidConfig` |
 | `kahuna.persistent_revision_retention_count` < 0, or `..._age_seconds` < 0 | `InvalidConfig` |
 | `kahuna.persistent_revision_retention_age_seconds` in (0, effective `kahuna.pitr_window_seconds`) | `InvalidConfig` |
 | effective `kahuna.recent_heartbeat_ms` ≥ effective `kahuna.heartbeat_interval_ms` (the window is a quarter of the cadence while unset) | `InvalidConfig` |

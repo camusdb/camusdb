@@ -587,6 +587,12 @@ public static class EmbeddedKahunaOptionsBuilder
         if (kahuna.StagedBaseFenceRetentionMs is int stagedBaseFenceRetention)
             baseline.StagedBaseFenceRetentionMs = stagedBaseFenceRetention;
 
+        // The commit admission window: off in every baseline, because a commit slower than the bound is
+        // refused, and because a build that does not read the bound must not share a group with one that
+        // does. Every node needs the same value.
+        if (kahuna.CommitAdmissionLagMs is int commitAdmissionLag)
+            baseline.CommitAdmissionLagMs = commitAdmissionLag;
+
         // Materialize on resolve: on in both baselines (DefaultDurableMaterializeOnResolve). An explicit
         // value always wins, and an explicit false is what a rolling upgrade pins until every node runs a
         // build that installs on a materializing settle (Kahuna.Core 1.10.1 or later); an older node

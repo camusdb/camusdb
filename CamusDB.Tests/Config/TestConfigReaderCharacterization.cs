@@ -251,6 +251,25 @@ public sealed class TestConfigReaderCharacterization
     }
 
     [Test]
+    public void ReadsCommitAdmissionLag_AndRejectsOutOfRange()
+    {
+        Assert.That(new ConfigReader().Read("kahuna:\n  commit_admission_lag_ms: 5000").Kahuna.CommitAdmissionLagMs, Is.EqualTo(5_000));
+        Assert.That(new ConfigReader().Read("kahuna:\n  commit_admission_lag_ms: 0").Kahuna.CommitAdmissionLagMs, Is.EqualTo(0));
+        Assert.That(new ConfigReader().Read("kahuna:\n  commit_admission_lag_ms: 3600000").Kahuna.CommitAdmissionLagMs, Is.EqualTo(3_600_000));
+        Assert.That(new ConfigReader().Read("kahuna:\n  key_value_write_linger_ms: 1").Kahuna.CommitAdmissionLagMs, Is.Null,
+            "unset must stay unset so Kahuna's own default applies");
+
+        foreach (int refused in new[] { -1, 3_600_001 })
+        {
+            CamusDBException ex = Assert.Throws<CamusDBException>(
+                () => new ConfigReader().Read($"kahuna:\n  commit_admission_lag_ms: {refused}"))!;
+
+            Assert.That(ex.Code, Is.EqualTo(CamusDBErrorCodes.InvalidConfig));
+            Assert.That(ex.Message, Does.Contain("kahuna.commit_admission_lag_ms"));
+        }
+    }
+
+    [Test]
     public void ReadsKeyValueWriteLingerAndBatchItems_AndRejectsOutOfRange()
     {
         ConfigDefinition config = new ConfigReader().Read("kahuna:\n  key_value_write_linger_ms: 4\n  key_value_write_max_batch_items: 1024");

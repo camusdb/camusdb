@@ -226,6 +226,8 @@ internal sealed class TestConfigVariableEffectiveValues
 
         Assert.AreEqual("false", Describe(CamusDBOptions.Default, isClusterMode: false)["kahuna.durable_staged_commit"].Default);
         Assert.AreEqual("true", Describe(CamusDBOptions.Default, isClusterMode: true)["kahuna.durable_staged_commit"].Default);
+
+        Assert.AreEqual("0", Describe(CamusDBOptions.Default, isClusterMode: true)["kahuna.commit_admission_lag_ms"].Default);
     }
 
     /// <summary>

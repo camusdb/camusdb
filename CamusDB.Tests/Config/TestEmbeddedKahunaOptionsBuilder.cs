@@ -402,6 +402,22 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
     }
 
     [Test]
+    public void CommitAdmissionLag_IsOffWhenUnsetAndFlowsThroughOnEveryBaseline()
+    {
+        foreach (Func<KahunaOptionsConfig, EmbeddedKahunaOptions> build in new Func<KahunaOptionsConfig, EmbeddedKahunaOptions>[]
+        {
+            kahuna => EmbeddedKahunaOptionsBuilder.BuildCluster(new ConfigDefinition { DataDir = "/data/camus", Kahuna = kahuna }, CamusDBOptions.Default),
+            kahuna => EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/admission-lag-db", kahuna, CamusDBOptions.Default),
+            kahuna => EmbeddedKahunaOptionsBuilder.BuildStandalone("/tmp/admission-lag-db", kahuna, CamusDBOptions.Default),
+        })
+        {
+            Assert.That(build(new KahunaOptionsConfig()).CommitAdmissionLagMs, Is.Zero,
+                "a commit slower than the bound is refused, so no baseline may turn it on");
+            Assert.That(build(new KahunaOptionsConfig { CommitAdmissionLagMs = 3_000 }).CommitAdmissionLagMs, Is.EqualTo(3_000));
+        }
+    }
+
+    [Test]
     public void CommitShapeSwitches_FlowThroughOneAtATime()
     {
         // Each key reaches its own Kahuna option and leaves the others alone, on the cluster and on
