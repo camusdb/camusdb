@@ -95,38 +95,14 @@ internal sealed class RowUpserter
 
         KvTransaction tx = ticket.TxnState;
 
-        List<TableIndexSchema> arbiters = ResolveArbiters(table, clause);
+        (List<TableIndexSchema> arbiters, Dictionary<string, NodeAst>? setValues,
+            Extensions.StatementTriggers? updateTriggers, StatementExpressionTypes? updateExpressionTypes) =
+            CheckClause(database, table, tx, ticket.TableName, clause, parameters);
 
-        // Checked before any trigger runs or any key is locked: a statement that can update must hold
-        // UPDATE as well as the INSERT the table open already checked.
-        if (clause.Updates)
-            RequireUpdatePrivilege(database, table);
-
-        Dictionary<string, NodeAst>? setValues = clause.Action == OnConflictAction.Upsert
-            ? BuildUpsertAssignments(table, clause, arbiters[0])
-            : clause.SetValues;
-
-        Extensions.StatementTriggers? updateTriggers = null;
-        ForeignKeyStatementChecker updateKeys = ForeignKeyStatementChecker.None;
-        StatementExpressionTypes? updateExpressionTypes = null;
-
-        if (setValues is not null)
-        {
-            updateTriggers = rowUpdater.CreateStatementTriggers(database, table, tx);
-
-            // The structural checks of UPDATE: every assigned column exists and is writable, no
-            // primary-key column is assigned, and a literal NULL into a NOT NULL column is refused
-            // unless a BEFORE UPDATE trigger may repair it.
-            updateExpressionTypes = RowUpdater.Validate(
-                table,
-                new UpdateTicket(tx, ticket.DatabaseName, ticket.TableName, null, setValues, clause.Where, null, parameters),
-                checkNotNull: updateTriggers is not { HasBefore: true });
-
-            ValidateQualifiers(table, ticket.TableName, setValues, clause.Where);
-
-            updateKeys = await rowUpdater.CreateStatementCheckerAsync(
+        ForeignKeyStatementChecker updateKeys = setValues is null
+            ? ForeignKeyStatementChecker.None
+            : await rowUpdater.CreateStatementCheckerAsync(
                 database, table, tx, setValues, assignsEveryColumn: updateTriggers is { HasBefore: true }).ConfigureAwait(false);
-        }
 
         // The types of the DO UPDATE's SET values and WHERE, current until the statement returns.
         using StatementExpressionTypes.Scope updateExpressionTypesScope = StatementExpressionTypes.Enter(updateExpressionTypes);
@@ -311,6 +287,77 @@ internal sealed class RowUpserter
             await updateTriggers.FireAfterAsync().ConfigureAwait(false);
 
         return new UpsertCounts(inserted, updated);
+    }
+
+    /// <summary>
+    /// What <see cref="CheckClause"/> decided for one statement: the indexes that decide a conflict, the SET list
+    /// (null when a conflicting row stays as it is), the UPDATE triggers of the table, and the expression types of
+    /// the SET values and the WHERE.
+    /// </summary>
+    private readonly record struct CheckedClause(
+        List<TableIndexSchema> Arbiters,
+        Dictionary<string, NodeAst>? SetValues,
+        Extensions.StatementTriggers? UpdateTriggers,
+        StatementExpressionTypes? ExpressionTypes);
+
+    /// <summary>
+    /// The checks of the clause that need no proposed row, for <c>INSERT … SELECT</c>. It calls them before it
+    /// reads its source, so a wrong clause fails before the source query runs, and also when the source has no
+    /// row. <see cref="Upsert"/> makes the same checks again on the table as it is after the source was read.
+    /// </summary>
+    internal void RequireValidClause(
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        KvTransaction tx,
+        string tableName,
+        OnConflictClause clause,
+        Dictionary<string, ColumnValue>? parameters)
+    {
+        MaterializedViewAccessGuard.RequireWritable(table);
+        CheckClause(database, table, tx, tableName, clause, parameters);
+    }
+
+    /// <summary>
+    /// Resolves the arbiters and the assignments of the clause, and refuses what the statement alone shows to
+    /// be wrong: a conflict target with no unique index, a missing UPDATE privilege, and each error that
+    /// <see cref="RowUpdater.Validate"/> finds in the SET values and the WHERE. Nothing here reads a row, so the
+    /// error does not depend on whether a row conflicts.
+    /// </summary>
+    private CheckedClause CheckClause(
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        KvTransaction tx,
+        string tableName,
+        OnConflictClause clause,
+        Dictionary<string, ColumnValue>? parameters)
+    {
+        List<TableIndexSchema> arbiters = ResolveArbiters(table, clause);
+
+        // Checked before any trigger runs or any key is locked: a statement that can update must hold
+        // UPDATE as well as the INSERT the table open already checked.
+        if (clause.Updates)
+            RequireUpdatePrivilege(database, table);
+
+        Dictionary<string, NodeAst>? setValues = clause.Action == OnConflictAction.Upsert
+            ? BuildUpsertAssignments(table, clause, arbiters[0])
+            : clause.SetValues;
+
+        if (setValues is null)
+            return new CheckedClause(arbiters, SetValues: null, UpdateTriggers: null, ExpressionTypes: null);
+
+        Extensions.StatementTriggers? updateTriggers = rowUpdater.CreateStatementTriggers(database, table, tx);
+
+        // The checks of UPDATE: every assigned column exists and is writable, no primary-key column is
+        // assigned, every bare name is a column, and a literal NULL into a NOT NULL column is refused
+        // unless a BEFORE UPDATE trigger may repair it.
+        StatementExpressionTypes? expressionTypes = RowUpdater.Validate(
+            table,
+            new UpdateTicket(tx, database.Name, tableName, null, setValues, clause.Where, null, parameters),
+            checkNotNull: updateTriggers is not { HasBefore: true });
+
+        ValidateQualifiers(table, tableName, setValues, clause.Where);
+
+        return new CheckedClause(arbiters, setValues, updateTriggers, expressionTypes);
     }
 
     /// <summary>
@@ -653,6 +700,7 @@ internal sealed class RowUpserter
     /// Refuses a qualified reference in the SET list or the WHERE that names anything other than the
     /// target table or <c>excluded</c>, or a column the table does not have. Checked once, before any
     /// row is written, so the error does not depend on whether a conflict happens.
+    /// <see cref="RowUpdater.Validate"/> refuses an unknown bare name.
     /// </summary>
     private static void ValidateQualifiers(TableDescriptor table, string tableName, Dictionary<string, NodeAst> setValues, NodeAst? where)
     {

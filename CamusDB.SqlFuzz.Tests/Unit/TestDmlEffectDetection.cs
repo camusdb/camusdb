@@ -227,7 +227,7 @@ internal sealed class TestDmlEffectDetection
         ? StatementOutcome.FromException(sql, new CamusDBException(CamusDBErrorCodes.UnknownColumn, "Unknown column: tf.c1"))
         : null;
 
-    /// <summary>A write whose columns are qualified with the table name and that the engine refuses, while the SELECT of the prediction reads the same names.</summary>
+    /// <summary>A write that the engine refuses for a column name, while the SELECT of the prediction reads the same names.</summary>
     [Test]
     public async Task AWriteThatRefusesANameItsSelectReadsIsAFinding()
     {
@@ -235,6 +235,9 @@ internal sealed class TestDmlEffectDetection
         Expr where = new BinaryExpr(BinaryOp.Gt, c1, I(1), FuzzType.Bool);
         await AssertDetects(() => new WriteCheck(new DeleteStmt("tf", where, TableQualified: true), Schema()), () => (sql, _) => RefuseName(sql, "DELETE"), "dml:effect:delete");
         await AssertDetects(() => new WriteCheck(new UpdateStmt("tf", [new Assignment("c1", c1)], where, TableQualified: true), Schema()), () => (sql, _) => RefuseName(sql, "UPDATE"), "dml:effect:update");
+        await AssertDetects(
+            () => new WriteCheck(new InsertStmt("tf", ["c0", "c1", "c2"], [[I(1), I(7), S("u")]], new OnConflictClause(["c0"], [new Assignment("c1", C1)])), Schema()),
+            () => (sql, _) => RefuseName(sql, "INSERT"), "dml:effect:upsert");
     }
 
     /// <summary>A shrink step can remove the assigned column from the table. The engine then refuses the write with cause.</summary>
@@ -242,9 +245,16 @@ internal sealed class TestDmlEffectDetection
     public async Task AWriteThatAssignsARemovedColumnIsNoFinding()
     {
         (FuzzArm db, SqlRunner runner) = await FreshAsync(Rows);
-        WriteCheck check = new(new UpdateStmt("tf", [new Assignment("c9", I(1))], new BinaryExpr(BinaryOp.Gt, C1, I(1), FuzzType.Bool)), Schema());
-        CheckResult result = await RoundContext.RunGuardedAsync(check, new CheckContext(runner));
-        Assert.That(result.Status, Is.EqualTo(CheckStatus.Pass), result.Detail);
+        foreach (Statement write in new Statement[]
+        {
+            new UpdateStmt("tf", [new Assignment("c9", I(1))], new BinaryExpr(BinaryOp.Gt, C1, I(1), FuzzType.Bool)),
+            new InsertStmt("tf", ["c0", "c1"], [[I(1), I(7)]], new OnConflictClause(["c0"], [new Assignment("c9", I(1))])),
+        })
+        {
+            CheckResult result = await RoundContext.RunGuardedAsync(new WriteCheck(write, Schema()), new CheckContext(runner));
+            Assert.That(result.Status, Is.EqualTo(CheckStatus.Pass), result.Detail);
+        }
+
         await engine.DropDatabaseAsync(db.DatabaseName);
     }
 

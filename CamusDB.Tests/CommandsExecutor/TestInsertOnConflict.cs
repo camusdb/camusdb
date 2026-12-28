@@ -502,6 +502,52 @@ public sealed class TestInsertOnConflict : SharedNodeBaseTest
         Assert.AreEqual(CamusDBErrorCodes.UnknownColumn, ex.Code);
     }
 
+    /// <summary>
+    /// A wrong DO UPDATE fails and writes nothing, whether its row conflicts (key 1), does not conflict (key 100),
+    /// or an <c>INSERT … SELECT</c> proposes no row at all.
+    /// </summary>
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = nope", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = excluded.n WHERE nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = COALESCE(n, nope)", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = excluded.nope", CamusDBErrorCodes.UnknownColumn, "Unknown column 'excluded.nope'")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = kv.nope", CamusDBErrorCodes.UnknownColumn, "Unknown column 'kv.nope'")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column 'nope' in column list")]
+    [TestCase("ON CONFLICT (k) DO UPDATE SET n = tag", CamusDBErrorCodes.UnknownType, "Type String cannot be assigned to n (Integer64)")]
+    [TestCase("ON CONFLICT (n) DO UPDATE SET n = 1", CamusDBErrorCodes.InvalidInput, "No unique index of table 'kv' matches the ON CONFLICT columns (n)")]
+    [TestCase("ON CONFLICT (nope) DO NOTHING", CamusDBErrorCodes.InvalidInput, "No unique index of table 'kv' matches the ON CONFLICT columns (nope)")]
+    public async Task AWrongClauseIsRefusedWithAndWithoutAConflict(string clause, string code, string message)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await Setup();
+
+        foreach (string source in new[]
+        {
+            "VALUES (1, 0)",
+            "VALUES (100, 0)",
+            "SELECT k, n FROM kv",
+            "SELECT k + 100, n FROM kv",
+            "SELECT k, n FROM kv WHERE FALSE",
+        })
+        {
+            CamusDBException ex = await RunFails(executor, database, dbname, $"INSERT INTO kv (k, n) {source} {clause}");
+            Assert.AreEqual((code, message), (ex.Code, ex.Message), source);
+        }
+
+        CollectionAssert.AreEqual(
+            new[] { "1|a@x|10|old", "2|b@x|20|old" }, await Rows(executor, database, dbname, AllRows, AllColumns));
+    }
+
+    [Test]
+    public async Task BareNamesInDoUpdateReadTheStoredRowInAnyLetterCase()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await Setup();
+
+        await Run(executor, database, dbname,
+            "INSERT INTO kv (k, n) SELECT k, 5 FROM kv ON CONFLICT (k) DO UPDATE SET n = N + excluded.N, tag = concat(`Tag`, '!') WHERE EMAIL = 'b@x'");
+
+        CollectionAssert.AreEqual(
+            new[] { "1|a@x|10|old", "2|b@x|25|old!" }, await Rows(executor, database, dbname, AllRows, AllColumns));
+    }
+
     // -----------------------------------------------------------------------
     // UPSERT
     // -----------------------------------------------------------------------

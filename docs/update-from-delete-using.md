@@ -57,8 +57,8 @@ UPDATE input_state s
   table name qualifies it, with or without a relation list. When the target has an alias, the table name
   does not qualify it, as in PostgreSQL.
 - A qualifier that no relation of the statement has returns error `CADB0400` (`Unknown alias 'x'`). A
-  qualified name with a column that the relation does not have returns `CADB0404`. Both errors occur
-  also when no row matches.
+  column name that no relation of the statement has returns `CADB0404`, with a qualifier or without one.
+  Both errors occur also when no row matches.
 - A bare name reads the relation that has a column of that name. A bare name that the target and
   another relation both have is ambiguous, and the statement returns error `CADB0400`.
 - The target can appear in the relation list again only with an alias on one side. That is a self

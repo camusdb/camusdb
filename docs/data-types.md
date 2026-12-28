@@ -818,9 +818,9 @@ The check has the following details.
 
 A mistake that the statement alone shows fails before any row is read. The error is the same over an empty
 table, under `LIMIT 0` or under `WHERE FALSE` as over a table with rows. It is also the same in a branch that is not evaluated, such
-as the right side of `a = 'x' AND FALSE`. An unknown column has always worked this way, and the following
-mistakes now work the same way.
+as the right side of `a = 'x' AND FALSE`. The following mistakes work this way.
 
+- A name in an expression that is not a column (`CADB0404`).
 - A function name that does not exist (`CADB0407`), or a wrong argument count (`CADB0400`).
 - A comparison of two types that cannot be compared: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `NOT IN`, a simple `CASE`,
   `NULLIF`, `ANY`, `SOME`, `ALL`.

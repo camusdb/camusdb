@@ -74,7 +74,11 @@ Two rows can be referenced in `SET` and in the `DO UPDATE … WHERE`.
 
 Each `SET` expression reads the stored row as it was before the update. This means that
 `SET a = b, b = a` swaps two values. A qualifier other than the table name or `excluded` is an
-`UnknownColumn` error.
+`UnknownColumn` error, and so is a column that the table does not have.
+
+An error that the clause alone shows, such as an unknown column or a value of the wrong type, does not
+depend on the rows. The statement fails and writes nothing also when no proposed row conflicts, or when the
+source query of an `INSERT … SELECT` returns no row.
 
 A scalar, `IN` or `EXISTS` subquery that does not read the conflicting row is evaluated once, before
 the first row is written. A correlated subquery is refused.

@@ -79,8 +79,9 @@ internal readonly record struct WriteResult(string? Problem, string? Error, int 
 /// <list type="bullet">
 /// <item>A write that fails leaves the table exactly as it was: no changed row, no lost row, and no new
 /// row (a multi-row INSERT that keeps its first row and then fails is a finding).</item>
-/// <item>An UPDATE or a DELETE does not refuse a column name that its prediction read. The prediction is a
-/// SELECT with the same WHERE and the same values, so the two must resolve the same names.</item>
+/// <item>An UPDATE, a DELETE or an UPSERT with DO UPDATE does not refuse a column name that its prediction
+/// read. The prediction is a SELECT with the same WHERE and the same values, so the two must resolve the same
+/// names.</item>
 /// <item>DELETE removes the rows its WHERE selected before it ran, and no other row.</item>
 /// <item>UPDATE gives each selected row the values the assignments had on the old row, and leaves the
 /// other columns and the other rows as they were.</item>
@@ -141,15 +142,15 @@ internal static class WriteEffect
     }
 
     /// <summary>
-    /// The problem of an UPDATE or a DELETE that failed with an unknown column although its prediction ran.
-    /// A column that the SET assigns is not in the prediction, so an assigned column that the table does not
-    /// have (a shrink step can remove it) is no problem.
+    /// The problem of an UPDATE, a DELETE or an UPSERT that failed with an unknown column although its
+    /// prediction ran. A column that the SET assigns or that the INSERT lists is not in the prediction, so such a
+    /// column that the table does not have (a shrink step can remove it) is no problem.
     /// </summary>
     private static string? RefusedName(WriteSpec spec, IReadOnlyList<string> columns, SqlFuzzRows? prediction, string error)
     {
-        if (error != CamusDBErrorCodes.UnknownColumn || prediction is null || spec.Kind is not ("update" or "update-from" or "delete" or "delete-using"))
+        if (error != CamusDBErrorCodes.UnknownColumn || prediction is null || spec.Kind is not ("update" or "update-from" or "delete" or "delete-using" or "upsert"))
             return null;
-        return spec.AssignedColumns.All(c => IndexOf(columns, c) >= 0)
+        return spec.AssignedColumns.Concat(spec.ProposedColumns ?? []).All(c => IndexOf(columns, c) >= 0)
             ? $"the write refused a column name ({error}) that a SELECT with the same WHERE and values reads"
             : null;
     }

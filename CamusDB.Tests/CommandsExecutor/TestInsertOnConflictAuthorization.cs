@@ -122,6 +122,13 @@ internal sealed class TestInsertOnConflictAuthorization : BaseTest
         AssertDenied(() => NonQuery(ex, db, "INSERT INTO t (id, v) VALUES (1, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v", user));
         AssertDenied(() => NonQuery(ex, db, "UPSERT INTO t (id, v) VALUES (1, 40)", user));
 
+        // Also when the source query proposes no row.
+        await ServerDdl(ex, $"GRANT SELECT ON {db}.t TO u", root);
+        Principal reader = await Login(ex, "u", "pw");
+        await NonQuery(ex, db, "INSERT INTO t (id, v) SELECT id, v FROM t WHERE FALSE ON CONFLICT (id) DO NOTHING", reader);
+        AssertDenied(() => NonQuery(ex, db, "INSERT INTO t (id, v) SELECT id, v FROM t WHERE FALSE ON CONFLICT (id) DO UPDATE SET v = excluded.v", reader));
+        AssertDenied(() => NonQuery(ex, db, "UPSERT INTO t (id, v) SELECT id, v FROM t WHERE FALSE", reader));
+
         Assert.AreEqual(10, await Value(ex, db, root));
     }
 

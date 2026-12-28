@@ -30,6 +30,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// Tests of an UPDATE and a DELETE that qualify a column with the name of their own table, with no alias
 /// and no relation list. Each statement must do exactly what its form with bare names does, with the same
 /// plan. The plan and the count of rows read come from the <see cref="StatementProbe"/> of the statement.
+/// The fixture also tests that such a statement refuses a name it does not know, bare or qualified.
 /// </summary>
 [NonParallelizable]
 public sealed class TestDmlTableQualifier : SharedNodeBaseTest
@@ -185,11 +186,29 @@ public sealed class TestDmlTableQualifier : SharedNodeBaseTest
     [TestCase("UPDATE accounts SET balance = 0 WHERE deltas.account_id = 1", CamusDBErrorCodes.InvalidInput, "Unknown alias 'deltas'")]
     [TestCase("DELETE FROM accounts WHERE id = 77 AND accounts.nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: accounts.nope")]
     [TestCase("DELETE FROM accounts WHERE id = 77 AND other.id = 1", CamusDBErrorCodes.InvalidInput, "Unknown alias 'other'")]
+    // Bare names.
+    [TestCase("UPDATE accounts SET balance = 0 WHERE nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = 0 WHERE id = 77 AND nope = 1 LIMIT 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = 0 WHERE id = 77 AND nope = 1 RETURNING id", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = nope WHERE TRUE", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = nope WHERE FALSE", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = 0, owner = concat(owner, nope) WHERE FALSE", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("UPDATE accounts SET balance = CASE WHEN TRUE THEN 1 ELSE nope END WHERE id = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id = 77 AND nope = 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id = 77 AND nope = 1 LIMIT 1", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id = 77 AND nope = 1 RETURNING id", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id = 1 OR `nope` IS NULL", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id IN (77, nope)", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    [TestCase("DELETE FROM accounts WHERE id = 77 AND nope IN (SELECT account_id FROM deltas)", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
+    // A name inside a subquery can be a column of the target, but not a name that neither table has.
+    [TestCase("DELETE FROM accounts WHERE id = 77 AND EXISTS (SELECT 1 FROM deltas WHERE account_id = nope)", CamusDBErrorCodes.UnknownColumn, "Unknown column: nope")]
     // With an alias, only the alias qualifies the target.
     [TestCase("UPDATE accounts AS a SET balance = 0 WHERE accounts.id = 2", CamusDBErrorCodes.InvalidInput, "Unknown alias 'accounts'")]
     [TestCase("DELETE FROM accounts AS a WHERE accounts.id = 2", CamusDBErrorCodes.InvalidInput, "Unknown alias 'accounts'")]
     // The table is looked up before its names, as in a SELECT.
     [TestCase("UPDATE missing SET balance = 0 WHERE other.id = 2", CamusDBErrorCodes.TableDoesntExist, "Table 'missing' doesn't exist")]
+    [TestCase("DELETE FROM missing WHERE nope = 2", CamusDBErrorCodes.TableDoesntExist, "Table 'missing' doesn't exist")]
     // The column that a SET assigns is a bare name.
     [TestCase("UPDATE accounts SET accounts.balance = 0 WHERE accounts.id = 2", CamusDBErrorCodes.UnknownColumn, "Unknown column 'accounts.balance' in column list")]
     public async Task AnUnknownNameIsRefusedWithAndWithoutRows(string sql, string code, string message)
@@ -211,5 +230,9 @@ public sealed class TestDmlTableQualifier : SharedNodeBaseTest
         Assert.That(await Run("DELETE FROM open_accounts WHERE open_accounts.id = 3"), Does.StartWith("0 changed: "));
         Assert.That(await Run("UPDATE open_accounts SET balance = 0 WHERE accounts.id = 2"),
             Is.EqualTo($"{CamusDBErrorCodes.UnknownColumn} Unknown relation 'accounts' in a write through view 'open_accounts'"));
+
+        // A bare name that the view does not have is refused with the name of the view, also for a column of the table.
+        foreach (string sql in new[] { "UPDATE open_accounts SET balance = 0 WHERE closed AND FALSE", "DELETE FROM open_accounts WHERE closed AND FALSE" })
+            Assert.That(await Run(sql), Is.EqualTo($"{CamusDBErrorCodes.UnknownColumn} Column 'closed' does not exist in view 'open_accounts'"), sql);
     }
 }
