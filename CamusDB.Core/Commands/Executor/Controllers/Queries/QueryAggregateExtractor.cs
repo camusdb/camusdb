@@ -6,6 +6,8 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
@@ -62,11 +64,36 @@ internal static class QueryAggregateExtractor
     /// </list>
     /// </returns>
     public static (IReadOnlyList<(NodeAst AggregateNode, string Placeholder)> Aggregates, NodeAst Rewritten)
-        Extract(NodeAst expression)
+        Extract(NodeAst expression) => Extract(expression, types: null, out _);
+
+    /// <summary>
+    /// <see cref="Extract(NodeAst)"/> for an expression of a bound query. The binding records the result
+    /// type of each conditional and the element type of each <c>ARRAY[…]</c> by node identity
+    /// (<see cref="ConditionalResultTypes"/>), and the rewritten tree has new nodes. Each recorded type is
+    /// therefore copied to the node that replaces the original. Without it the type would come from the
+    /// values: <c>COALESCE(MAX(d), '2026-02-01')</c> would be a DATE in a group with a date and a STRING in
+    /// a group without one.
+    /// </summary>
+    /// <param name="types">The resolver of the binding, or null when the query has none.</param>
+    /// <param name="rewrittenTypes">The resolver to evaluate the rewritten tree with, or null when the
+    /// binding recorded no type in <paramref name="expression"/>.</param>
+    public static (IReadOnlyList<(NodeAst AggregateNode, string Placeholder)> Aggregates, NodeAst Rewritten)
+        Extract(NodeAst expression, QueryRowNameResolver? types, out QueryRowNameResolver? rewrittenTypes)
     {
         List<(NodeAst AggregateNode, string Placeholder)> aggregates = [];
-        NodeAst rewritten = Rewrite(expression, aggregates);
+        rewrittenTypes = null;
+        NodeAst rewritten = Rewrite(expression, aggregates, types, ref rewrittenTypes);
         return (aggregates, rewritten);
+    }
+
+    /// <summary>Copies the types that <paramref name="types"/> has for <paramref name="original"/> to <paramref name="rewritten"/>.</summary>
+    private static void CopyTypes(NodeAst original, NodeAst rewritten, QueryRowNameResolver types, ref QueryRowNameResolver? rewrittenTypes)
+    {
+        if (types.TryGetConditionalResultType(original, out ExpressionType resultType))
+            (rewrittenTypes ??= QueryRowNameResolver.ForRowKeys()).RecordConditionalResultType(rewritten, resultType);
+
+        if (types.TryGetArrayElementType(original, out ExpressionType elementType))
+            (rewrittenTypes ??= QueryRowNameResolver.ForRowKeys()).RecordArrayElementType(rewritten, elementType);
     }
 
     /// <summary>
@@ -83,7 +110,9 @@ internal static class QueryAggregateExtractor
     /// </summary>
     private static NodeAst Rewrite(
         NodeAst node,
-        List<(NodeAst, string)> aggregates)
+        List<(NodeAst, string)> aggregates,
+        QueryRowNameResolver? types,
+        ref QueryRowNameResolver? rewrittenTypes)
     {
         // If this node is itself an aggregate call, replace it with a placeholder.
         if (node.nodeType == NodeType.ExprFuncCall
@@ -110,24 +139,24 @@ internal static class QueryAggregateExtractor
             return new NodeAst(NodeType.Identifier, null, null, null, null, null, null, null, placeholder);
         }
 
-        return node.nodeType switch
+        NodeAst rewritten = node.nodeType switch
         {
             NodeType.ExprAlias => node.leftAst is null
                 ? node
-                : With(node, Rewrite(node.leftAst, aggregates), node.rightAst),
+                : With(node, Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes), node.rightAst),
 
             NodeType.ExprFuncCall => With(node,
                 node.leftAst,
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates)),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes)),
 
             NodeType.ExprArgumentList => new NodeAst(
                 NodeType.ExprArgumentList,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes),
                 null, null, null, null, null, null),
 
             NodeType.ExprCast => With(node,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
                 node.rightAst),
 
             NodeType.ExprAdd or NodeType.ExprSub or NodeType.ExprMult or NodeType.ExprDiv
@@ -144,35 +173,35 @@ internal static class QueryAggregateExtractor
             or NodeType.ExprRegexNotMatch or NodeType.ExprRegexNotMatchCi
             or NodeType.ExprList => new NodeAst(
                 node.nodeType,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes),
                 null, null, null, null, null, null),
 
             // Not in the group above: rebuilding it with the plain constructor would drop the
             // operator marker in extendedOne and the quantifier word in yytext. With() keeps both.
             NodeType.ExprQuantifiedComparison => With(node,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates)),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes)),
 
             // An IN list keeps two flags in extendedOne and extendedTwo (the removed NULLs and the
             // emptiness of a subquery list), so With() rebuilds it. The tested value may be an
             // aggregate (HAVING COUNT(*) IN (1, 2)); the items are rewritten as the ExprList above.
             NodeType.ExprInMembership or NodeType.ExprNotInMembership => With(node,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates)),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes)),
 
             NodeType.ExprNot or NodeType.ExprNegate or NodeType.ExprBitNot or NodeType.ExprIsNull or NodeType.ExprIsNotNull
                 or NodeType.ExprIsTrue or NodeType.ExprIsNotTrue
                 or NodeType.ExprIsFalse or NodeType.ExprIsNotFalse => With(node,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
                 null),
 
             NodeType.ExprBetween => new NodeAst(
                 NodeType.ExprBetween,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
                 null,
-                node.extendedOne is null ? null : Rewrite(node.extendedOne, aggregates),
-                node.extendedTwo is null ? null : Rewrite(node.extendedTwo, aggregates),
+                node.extendedOne is null ? null : Rewrite(node.extendedOne, aggregates, types, ref rewrittenTypes),
+                node.extendedTwo is null ? null : Rewrite(node.extendedTwo, aggregates, types, ref rewrittenTypes),
                 null, null, null, null),
 
             // CASE: rewrite the operand (simple CASE), the WHEN/THEN chain, and the ELSE result so an
@@ -181,20 +210,25 @@ internal static class QueryAggregateExtractor
             // yytext carries the "IF" marker of an IF(cond, a, b), which errors and rendering use.
             NodeType.ExprCase => new NodeAst(
                 NodeType.ExprCase,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates),
-                node.extendedOne is null ? null : Rewrite(node.extendedOne, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes),
+                node.extendedOne is null ? null : Rewrite(node.extendedOne, aggregates, types, ref rewrittenTypes),
                 null, null, null, null, node.yytext),
 
             NodeType.ExprCaseWhen or NodeType.ExprCaseWhenList => new NodeAst(
                 node.nodeType,
-                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates),
-                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates),
+                node.leftAst is null ? null : Rewrite(node.leftAst, aggregates, types, ref rewrittenTypes),
+                node.rightAst is null ? null : Rewrite(node.rightAst, aggregates, types, ref rewrittenTypes),
                 null, null, null, null, null, null),
 
             // Leaf nodes and subqueries are returned unchanged.
             _ => node,
         };
+
+        if (types is not null)
+            CopyTypes(node, rewritten, types, ref rewrittenTypes);
+
+        return rewritten;
     }
 
     /// <summary>

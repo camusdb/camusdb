@@ -64,7 +64,7 @@ internal static class NullScalarFunctions
             IsVolatile = false,
             LazyEvaluator = EvaluateUntilNotNull,
             Evaluator = static (calledName, _) => throw NotLazy(calledName),
-            InferReturnType = InferCoalesceReturnType,
+            InferReturnType = static types => InferCoalesceReturnType("COALESCE", types),
         });
 
         registry.Register(new ScalarFunctionDescriptor
@@ -76,7 +76,7 @@ internal static class NullScalarFunctions
             IsVolatile = false,
             LazyEvaluator = EvaluateUntilNotNull,
             Evaluator = static (calledName, _) => throw NotLazy(calledName),
-            InferReturnType = InferCoalesceReturnType,
+            InferReturnType = static types => InferCoalesceReturnType("IFNULL", types),
         });
 
         registry.Register(new ScalarFunctionDescriptor
@@ -184,7 +184,7 @@ internal static class NullScalarFunctions
     /// builder then falls back to the argument-free inference (the binding's check reports the real
     /// error, see <see cref="Queries.ConditionalResultTypes"/>).
     /// </summary>
-    private static ColumnType InferCoalesceReturnType(IReadOnlyList<ColumnType> argumentTypes)
+    private static ColumnType InferCoalesceReturnType(string construct, IReadOnlyList<ColumnType> argumentTypes)
     {
         ColumnType result = ColumnType.Null;
 
@@ -193,7 +193,7 @@ internal static class NullScalarFunctions
             if (ResultTypeRule.Combine(result, t) is not { } combined)
                 throw new CamusDBException(
                     CamusDBErrorCodes.InvalidInput,
-                    $"No common type for the results of COALESCE: {result} and {t}; write a CAST to make the types agree");
+                    $"No common type for the results of {construct}: {result} and {t}; write a CAST to make the types agree");
 
             result = combined;
         }

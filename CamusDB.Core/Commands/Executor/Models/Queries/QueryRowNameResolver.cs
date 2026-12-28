@@ -134,6 +134,23 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
         }
     }
 
+    /// <summary>
+    /// True for a resolver of <see cref="ForRowKeys"/>. It has no sources, and each name is its own row key.
+    /// </summary>
+    private readonly bool namesAreRowKeys;
+
+    private QueryRowNameResolver()
+        : this([]) => namesAreRowKeys = true;
+
+    /// <summary>
+    /// A resolver for a tree that reads a row by the names the tree holds, such as an expression over
+    /// aggregates whose aggregate calls are placeholders
+    /// (<see cref="Controllers.Queries.QueryAggregateExtractor"/>). No table has a placeholder as a column,
+    /// so the resolver of the query would refuse it. This one exists to carry the types that the binding
+    /// recorded, because the rewritten tree has nodes of its own.
+    /// </summary>
+    internal static QueryRowNameResolver ForRowKeys() => new();
+
     private void RegisterSources(IEnumerable<BoundTableSource> tables, IEnumerable<BoundDerivedTableSource> derived)
     {
         foreach (BoundTableSource source in tables)
@@ -185,6 +202,9 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
     {
         if (lookupKeyMemo.TryGetValue(identifier, out string? cachedKey))
             return cachedKey;
+
+        if (namesAreRowKeys)
+            return identifier;
 
         string lookupKey = TrySplitQualified(identifier, out string alias, out string columnName)
             ? ResolveQualifiedColumn(alias, columnName, identifier)

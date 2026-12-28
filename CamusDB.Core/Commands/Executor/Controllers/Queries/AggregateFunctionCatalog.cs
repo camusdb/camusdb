@@ -6,6 +6,7 @@
  */
 
 using System.Collections.Frozen;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.Extensions;
@@ -129,6 +130,69 @@ internal static class AggregateFunctionCatalog
             return aggregate;
 
         throw new CamusDBException(CamusDBErrorCodes.InvalidAstStmt, "Function not found '" + name + "'");
+    }
+
+    /// <summary>
+    /// The type that a call of the aggregate <paramref name="name"/> returns for every group that has a
+    /// value, or null when the statement does not show it. <see cref="ConditionalResultTypes"/> reads it to
+    /// type a conditional over an aggregate before any row is read, such as
+    /// <c>COALESCE(MAX(d), '2026-02-01')</c>. It must agree with the accumulators of
+    /// <see cref="QueryAggregator"/>: a SUM keeps the type of its input, an average is NUMERIC only over
+    /// NUMERIC values, and MIN and MAX return one of their inputs.
+    /// </summary>
+    /// <param name="argument">The static type of the only argument, or null when it is not known or the
+    /// call does not have exactly one.</param>
+    /// <param name="builtInOnly">True to type a built-in only, for a type that outlives the statement or is
+    /// shared between databases (<see cref="Functions.ScalarFunctionEvaluator.DeclaredResultType"/>).</param>
+    public static ExpressionType? DeclaredResultType(string name, ExpressionType? argument, bool builtInOnly)
+    {
+        if (!BuiltIns.TryGetValue(name, out QueryAggregationType kind))
+            return DeclaredStateResultType(name, builtInOnly);
+
+        if (kind == QueryAggregationType.Count)
+            return new ExpressionType(ColumnType.Integer64);
+
+        if (argument is not { } input)
+            return null;
+
+        // Every value is NULL, and so is the result.
+        if (input.Type == ColumnType.Null)
+            return ExpressionType.Null;
+
+        return kind switch
+        {
+            // The result is a value of the group, also when the argument is a literal.
+            QueryAggregationType.Min or QueryAggregationType.Max => input with { IsStringLiteral = false },
+            QueryAggregationType.Sum when input.Type is ColumnType.Integer64 or ColumnType.Float64 or ColumnType.Numeric => new ExpressionType(input.Type),
+            QueryAggregationType.Average when input.Type == ColumnType.Numeric => new ExpressionType(ColumnType.Numeric),
+            QueryAggregationType.Average when input.Type is ColumnType.Integer64 or ColumnType.Float64 => new ExpressionType(ColumnType.Float64),
+            _ => null,
+        };
+    }
+
+    // The return type of the Finish method. An extension that this node does not load gives no type; the
+    // call reports that error when the query is analyzed.
+    private static ExpressionType? DeclaredStateResultType(string name, bool builtInOnly)
+    {
+        if (!BuiltInStateAggregates.TryGetValue(name, out ExtensionAggregate? aggregate))
+        {
+            if (builtInOnly || !IsExtensionAggregate(name))
+                return null;
+
+            try
+            {
+                aggregate = ResolveStateAggregate(name);
+            }
+            catch (CamusDBException)
+            {
+                return null;
+            }
+        }
+
+        if (aggregate.ReturnType != ColumnType.Array)
+            return new ExpressionType(aggregate.ReturnType);
+
+        return aggregate.ReturnElementType is { } element ? new ExpressionType(ColumnType.Array, element) : null;
     }
 
     /// <summary>True for a built-in whose per-partition results merge by re-aggregation (COUNT, SUM, MIN, MAX).</summary>

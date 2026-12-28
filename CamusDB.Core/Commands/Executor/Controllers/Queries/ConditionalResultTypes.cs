@@ -26,8 +26,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <item><b>When a statement is bound</b> (<see cref="Check"/>), every conditional expression in it
 ///   is typed from the statement: literals, casts, column references through a
 ///   <see cref="ColumnTypeLookup"/>, arithmetic over those, nested conditionals, and a call of a
-///   function whose argument types are known, by its declared type
-///   (<see cref="ScalarFunctionEvaluator.DeclaredResultType"/>), as in PostgreSQL. A pair with no
+///   function or an aggregate whose argument types are known, by its declared type
+///   (<see cref="ScalarFunctionEvaluator.DeclaredResultType"/>,
+///   <see cref="AggregateFunctionCatalog.DeclaredResultType"/>), as in PostgreSQL. A pair with no
 ///   common type is <see cref="CamusDBErrorCodes.InvalidInput"/>, even when the branch never runs and
 ///   over an empty table, as in GoogleSQL. The result type is recorded on the binding's
 ///   <see cref="QueryRowNameResolver"/> for a SELECT, and on a <see cref="StatementExpressionTypes"/>
@@ -466,15 +467,17 @@ internal static class ConditionalResultTypes
         if (value.Type == ColumnType.Null)
             return value;
 
-        ExpressionType? known = null;
-
-        if (TryGetRecordedResultType(node, resolver, out ExpressionType recorded))
-            known = recorded;
-        else
-            known = LiteralResultType(node);
-
-        return known is { } resultType ? ToResultType(node, value, resultType) : value;
+        return KnownResultType(node, resolver) is { } resultType ? ToResultType(node, value, resultType) : value;
     }
+
+    /// <summary>
+    /// The result type known for the conditional <paramref name="node"/> before its inputs are evaluated:
+    /// the recorded type (<see cref="TryGetRecordedResultType"/>), or else the type its literals and casts
+    /// give (<see cref="LiteralResultType"/>). A SELECT with no FROM and the VALUES of an INSERT have no
+    /// record, so <c>SELECT COALESCE(CAST(NULL AS DATE), '2026-02-01')</c> is a DATE through the second.
+    /// </summary>
+    internal static ExpressionType? KnownResultType(NodeAst node, QueryRowNameResolver? resolver) =>
+        TryGetRecordedResultType(node, resolver, out ExpressionType recorded) ? recorded : LiteralResultType(node);
 
     /// <summary>
     /// Converts <paramref name="value"/>, a value that is not NULL and that <paramref name="node"/>
@@ -486,7 +489,7 @@ internal static class ConditionalResultTypes
     /// literal, a parameter, or an input whose type only its value shows. The string is the result in the
     /// rows where the date column is NULL: <c>COALESCE(date_col, '2026-01-01')</c>.</para>
     /// </summary>
-    internal static ColumnValue ToResultType(NodeAst node, ColumnValue value, ExpressionType resultType)
+    private static ColumnValue ToResultType(NodeAst node, ColumnValue value, ExpressionType resultType)
     {
         ExpressionType valueType = ExpressionType.Of(value) with { IsStringLiteral = value.Type == ColumnType.String };
 
@@ -626,16 +629,19 @@ internal static class ConditionalResultTypes
         }
     }
 
-    /// <summary>Which function calls <see cref="TypeOf"/> gives a type.</summary>
+    /// <summary>
+    /// Which calls of functions and aggregates <see cref="TypeOf"/> gives a type. With any value but
+    /// <see cref="None"/>, a scalar subquery whose column is such a call has a type too.
+    /// </summary>
     internal enum CallTyping
     {
         /// <summary>No call: its type is the job of the per-row check.</summary>
         None,
 
-        /// <summary>A call of a built-in function, by its declared type.</summary>
+        /// <summary>A call of a built-in function or aggregate, by its declared type.</summary>
         BuiltIn,
 
-        /// <summary>A call of a built-in function or of an extension function, by its declared type.</summary>
+        /// <summary>A call of a function or aggregate, built-in or of an extension, by its declared type.</summary>
         All,
     }
 
@@ -682,14 +688,14 @@ internal static class ConditionalResultTypes
             case NodeType.Float: return new(ColumnType.Float64);
             case NodeType.String: return ExpressionType.StringLiteral;
             case NodeType.Bool: return new(ColumnType.Bool);
-            case NodeType.Null: return SubqueryResultTypes.TypeOf(target) ?? ExpressionType.Null;
+            case NodeType.Null: return SubqueryType(target, calls) ?? ExpressionType.Null;
 
             // A statement parameter has no static type. The placeholder that stands for an outer column in
             // a correlated subquery has the type of that column, see CorrelatedSubqueryBody.
             case NodeType.Placeholder: return SubqueryResultTypes.TypeOf(target);
 
             // A correlated scalar subquery keeps its node, with the type of its column, see ExistsSubqueryPreparer.
-            case NodeType.ExprScalarSubquery: return SubqueryResultTypes.TypeOf(target);
+            case NodeType.ExprScalarSubquery: return SubqueryType(target, calls);
             case NodeType.BytesLiteral: return new(ColumnType.Bytes);
             case NodeType.ObjectIdLiteral: return new(ColumnType.Id);
 
@@ -758,6 +764,23 @@ internal static class ConditionalResultTypes
     }
 
     /// <summary>
+    /// The type of the column of a scalar subquery, recorded on the node that stands for it. A column that
+    /// is a call, such as <c>MAX(d)</c>, has only a declared type, which counts when
+    /// <paramref name="calls"/> asks for the types of calls. Then <c>COALESCE((SELECT MAX(d) FROM t),
+    /// '2026-02-01')</c> is a DATE whether or not the subquery has a value. A declared String can be the
+    /// fallback of the schema builder, so it reads as unknown.
+    /// </summary>
+    private static ExpressionType? SubqueryType(NodeAst target, CallTyping calls)
+    {
+        if (SubqueryResultTypes.TypeOf(target) is { } known)
+            return known;
+
+        return calls != CallTyping.None && SubqueryResultTypes.DeclaredTypeOf(target) is { Type: not ColumnType.String } declared
+            ? declared
+            : null;
+    }
+
+    /// <summary>
     /// The declared type of the call <paramref name="call"/> when the type of each of its arguments is
     /// known, or null otherwise. A string literal argument reads as STRING, as the call receives it.
     /// </summary>
@@ -767,6 +790,13 @@ internal static class ConditionalResultTypes
             return null;
 
         List<NodeAst> arguments = Arguments(call.rightAst);
+
+        if (AggregateFunctionCatalog.IsAggregate(name))
+            return AggregateFunctionCatalog.DeclaredResultType(
+                name,
+                arguments.Count == 1 ? TypeOf(arguments[0], lookup, calls) : null,
+                builtInOnly: calls == CallTyping.BuiltIn);
+
         ColumnType[] argumentTypes = arguments.Count == 0 ? [] : new ColumnType[arguments.Count];
 
         for (int i = 0; i < arguments.Count; i++)

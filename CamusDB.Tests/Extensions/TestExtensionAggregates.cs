@@ -108,6 +108,27 @@ public sealed class TestExtensionAggregates : ExtensionTestBase
     }
 
     [Test]
+    public async Task AConditional_ReadsTheReturnTypeOfTheAggregate()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabaseWithRichFixture();
+        await Seed(executor, db);
+
+        // Group c has no value, so only the declared type of the aggregate shows that the result is a FLOAT64.
+        List<Dictionary<string, ColumnValue>> rows = await ExecQuery(executor, db,
+            "SELECT grp, COALESCE(rx_geomean(x), 0) AS g FROM nums GROUP BY grp ORDER BY grp");
+        CollectionAssert.AreEqual(new[] { ColumnType.Float64, ColumnType.Float64, ColumnType.Float64 }, rows.Select(r => r["g"].Type));
+        Assert.AreEqual(0.0, rows[2]["g"].FloatValue);
+
+        TableColumnSchema column = await CtasColumn(executor, db,
+            "CREATE TABLE geo0 AS SELECT grp, CASE WHEN COUNT(*) > 1 THEN rx_geomean(x) ELSE 0 END AS g FROM nums GROUP BY grp", "geo0", "g");
+        Assert.AreEqual(ColumnType.Float64, column.Type);
+
+        CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(() => ExecQuery(executor, db, "SELECT COALESCE(rx_geomean(x), 'none') AS g FROM nums"))!;
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, ex.Code, ex.Message);
+        StringAssert.StartsWith("No common type for the results of COALESCE: Float64 and String", ex.Message);
+    }
+
+    [Test]
     public async Task OrderBy_Join_AndSubquery()
     {
         (string db, _, CommandExecutor executor) = await CreateDatabaseWithRichFixture();
