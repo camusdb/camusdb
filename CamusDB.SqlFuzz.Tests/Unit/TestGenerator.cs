@@ -555,9 +555,9 @@ internal sealed class TestGenerator
     };
 
     [Test]
-    public void JoinedWritesAppearAndQualifyEveryColumn()
+    public void QualifiedWritesAppearAndQualifyEveryColumn()
     {
-        int updateFrom = 0, deleteUsing = 0, aliasOnly = 0;
+        int updateFrom = 0, deleteUsing = 0, aliasOnly = 0, byTable = 0;
 
         for (ulong seed = 1; seed <= 40; seed++)
         {
@@ -567,16 +567,18 @@ internal sealed class TestGenerator
 
             for (int i = 0; i < 100; i++)
             {
-                (string? qualifier, FromItem? list, IEnumerable<Expr> parts) = generator.GenerateWrite() switch
+                (string? qualifier, bool tableQualified, FromItem? list, IEnumerable<Expr> parts) = generator.GenerateWrite() switch
                 {
-                    UpdateStmt u => (u.Qualifier, u.From, u.Set.Select(a => a.Value).Append(u.Where)),
-                    DeleteStmt d => (d.Qualifier, d.Using, new[] { d.Where }),
-                    _ => (null, null, []),
+                    UpdateStmt u => (u.Qualifier, u.TableQualified, u.From, u.Set.Select(a => a.Value).Append(u.Where)),
+                    DeleteStmt d => (d.Qualifier, d.TableQualified, d.Using, new[] { d.Where }),
+                    _ => (null, false, null, []),
                 };
                 if (qualifier is null)
                     continue;
 
-                if (list is null)
+                if (tableQualified)
+                    byTable++;
+                else if (list is null)
                     aliasOnly++;
                 else if (parts.Count() > 1)
                     updateFrom++;
@@ -587,13 +589,14 @@ internal sealed class TestGenerator
                 foreach (Expr part in parts)
                     foreach (ColumnExpr column in OuterColumns(part))
                         Assert.That(column.Source is not null && names.Contains(column.Source), Is.True,
-                            $"column {column.Source}.{column.Column} in a joined write");
+                            $"column {column.Source}.{column.Column} in a write with the qualifier {qualifier}");
             }
         }
 
         Assert.That(updateFrom, Is.GreaterThan(20), "UPDATE … FROM");
         Assert.That(deleteUsing, Is.GreaterThan(20), "DELETE … USING");
         Assert.That(aliasOnly, Is.GreaterThan(5), "a target alias without a list");
+        Assert.That(byTable, Is.GreaterThan(20), "a plain write with columns qualified by the table name");
 
         UpdateStmt sample = new("t0", [new Assignment("c1", new ColumnExpr("a0", "c2", FuzzType.Int64))],
             new BinaryExpr(BinaryOp.Eq, new ColumnExpr("u", "c0", FuzzType.Int64), new ColumnExpr("a0", "c0", FuzzType.Int64), FuzzType.Bool),
@@ -602,6 +605,10 @@ internal sealed class TestGenerator
         Expr byTableName = new BinaryExpr(BinaryOp.Eq, new ColumnExpr("t0", "c0", FuzzType.Int64), new ColumnExpr("a0", "c0", FuzzType.Int64), FuzzType.Bool);
         Assert.That(CamusSqlPrinter.Instance.Print(new DeleteStmt("t0", byTableName, null, new TableRef("t1", "a0"))),
             Is.EqualTo("DELETE FROM t0 USING t1 AS a0 WHERE (t0.c0 = a0.c0)"));
+
+        DeleteStmt plain = new("t0", new BinaryExpr(BinaryOp.Eq, new ColumnExpr("t0", "c0", FuzzType.Int64), new LiteralExpr(FuzzValue.Of(1L)), FuzzType.Bool), TableQualified: true);
+        Assert.That(plain.Qualifier, Is.EqualTo("t0"));
+        Assert.That(CamusSqlPrinter.Instance.Print(plain), Is.EqualTo("DELETE FROM t0 WHERE (t0.c0 = 1)"));
     }
 
     private static IEnumerable<string> Aliases(FromItem from)

@@ -77,6 +77,13 @@ internal abstract partial class SchemaEditionScenarios
         Assert.That(regions, Is.EqualTo(new Dictionary<long, string?> { [1] = "eu", [2] = "eu", [3] = "eu", [4] = "eu", [5] = "us" }));
         Assert.AreEqual(51, (await QueryAs(executor, database, db + "@v1", "SELECT total FROM orders WHERE id = 5")).Single()["total"].LongValue);
 
+        // A name qualified with the table name follows the same rule: each edition reads its own columns.
+        await WriteAs(executor, database, db + "@v1", "UPDATE orders SET total = orders.total + 1 WHERE orders.region = 'us'");
+        await WriteAs(executor, database, db + "@base", "UPDATE orders SET total = orders.total + 1 WHERE orders.id = 5");
+        Assert.AreEqual(53, (await QueryAs(executor, database, db + "@base", "SELECT total FROM orders WHERE id = 5")).Single()["total"].LongValue);
+        await Refused(() => WriteAs(executor, database, db + "@base", "UPDATE orders SET total = 0 WHERE orders.region = 'us'"));
+        await Refused(() => WriteAs(executor, database, db + "@base", "DELETE FROM orders WHERE orders.region = 'us'"));
+
         // After the completion a request with no edition reads the column.
         await Lifecycle(executor, database, $"ALTER DATABASE {db} COMPLETE EDITION 'v1'");
         Assert.That(ColumnsOf(await QueryAs(executor, database, db, "SELECT * FROM orders WHERE id = 5")), Is.EqualTo(new[] { "id", "region", "total" }));

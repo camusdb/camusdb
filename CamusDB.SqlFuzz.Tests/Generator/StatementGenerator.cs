@@ -806,7 +806,8 @@ internal sealed class StatementGenerator
             return null;
 
         JoinedWrite? joined = JoinedForm(table);
-        ExprScope scope = joined?.Scope ?? DmlScope(table);
+        bool tableQualified = joined is null && QualifiesByTable();
+        ExprScope scope = joined?.Scope ?? DmlScope(table, tableQualified ? table.Name : null);
         List<Assignment> set = new();
         foreach (ColumnDef column in random.Shuffled(targets).Take(random.Between(1, Math.Min(2, targets.Count))))
             set.Add(new Assignment(column.Name, State.IsUniqueColumn(table.Name, column.Name) && random.Chance(0.85)
@@ -816,7 +817,7 @@ internal sealed class StatementGenerator
                     : AssignedValue(column, scope)));
 
         return joined is null
-            ? new UpdateStmt(table.Name, set, DmlWhere(scope))
+            ? new UpdateStmt(table.Name, set, DmlWhere(scope), TableQualified: tableQualified)
             : new UpdateStmt(table.Name, set, joined.Where(this), joined.Alias, joined.From);
     }
 
@@ -826,10 +827,18 @@ internal sealed class StatementGenerator
             return null;
         TableDef table = random.Pick(State.Tables);
         JoinedWrite? joined = JoinedForm(table);
-        return joined is null
-            ? new DeleteStmt(table.Name, DmlWhere(DmlScope(table)))
-            : new DeleteStmt(table.Name, joined.Where(this), joined.Alias, joined.From);
+        if (joined is not null)
+            return new DeleteStmt(table.Name, joined.Where(this), joined.Alias, joined.From);
+
+        bool tableQualified = QualifiesByTable();
+        return new DeleteStmt(table.Name, DmlWhere(DmlScope(table, tableQualified ? table.Name : null)), TableQualified: tableQualified);
     }
+
+    /// <summary>
+    /// True for about three plain writes in ten: their columns are qualified with the table name, as in
+    /// <c>DELETE FROM t0 WHERE t0.c0 = 1</c>. The target has no alias and no list.
+    /// </summary>
+    private bool QualifiesByTable() => random.Chance(0.3);
 
     /// <summary>
     /// The target qualifier, the relation list and the scope of an <c>UPDATE … FROM</c> or a
@@ -1029,9 +1038,9 @@ internal sealed class StatementGenerator
         return new InsertSelectStmt(table.Name, table.Columns.Select(c => c.Name).ToList(), source);
     }
 
-    /// <summary>The scope of a DML statement on one table: unqualified columns.</summary>
-    public ExprScope DmlScope(TableDef table) =>
-        new(table.Columns.Select(c => new ScopeColumn(null, c.Name, c.Type)).ToList(), State.Tables);
+    /// <summary>The scope of a DML statement on one table: bare columns, or columns qualified with <paramref name="qualifier"/>.</summary>
+    public ExprScope DmlScope(TableDef table, string? qualifier = null) =>
+        new(table.Columns.Select(c => new ScopeColumn(qualifier, c.Name, c.Type)).ToList(), State.Tables);
 
     /// <summary>
     /// A WHERE for UPDATE or DELETE. About one in twenty is <c>WHERE TRUE</c>, the full-table form. Its

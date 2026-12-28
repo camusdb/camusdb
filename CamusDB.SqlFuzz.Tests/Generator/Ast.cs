@@ -335,21 +335,28 @@ internal sealed record InsertSelectStmt(string Table, IReadOnlyList<string> Colu
 /// list, every column of the statement is qualified: a target column by <see cref="Qualifier"/>, a column
 /// of the list by its own alias. A bare name that the target and a source both have is ambiguous, so the
 /// generator never writes a bare name there.</para>
+///
+/// <para>The columns of a plain UPDATE are bare, or, with <see cref="TableQualified"/>, qualified with the
+/// table name (<c>UPDATE t SET … WHERE t.c0 = 1</c>).</para>
 /// </summary>
-internal sealed record UpdateStmt(string Table, IReadOnlyList<Assignment> Set, Expr Where, string? Alias = null, FromItem? From = null) : Statement
+internal sealed record UpdateStmt(
+    string Table, IReadOnlyList<Assignment> Set, Expr Where, string? Alias = null, FromItem? From = null, bool TableQualified = false) : Statement
 {
-    /// <summary>The name that qualifies a target column: the alias, else the table name in a joined form, else null (bare columns).</summary>
-    public string? Qualifier => Alias ?? (From is null ? null : Table);
+    /// <summary>
+    /// The name that qualifies a target column: the alias, else the table name in a joined form or with
+    /// <see cref="TableQualified"/>, else null (bare columns).
+    /// </summary>
+    public string? Qualifier => Alias ?? (From is null && !TableQualified ? null : Table);
 }
 
 /// <summary>
 /// A DELETE. <see cref="Where"/> is never null, for the reason of <see cref="UpdateStmt"/>. The joined form
 /// is <c>DELETE FROM t [AS alias] USING list WHERE …</c>, with the column rule of <see cref="UpdateStmt"/>.
 /// </summary>
-internal sealed record DeleteStmt(string Table, Expr Where, string? Alias = null, FromItem? Using = null) : Statement
+internal sealed record DeleteStmt(string Table, Expr Where, string? Alias = null, FromItem? Using = null, bool TableQualified = false) : Statement
 {
     /// <summary>The name that qualifies a target column; see <see cref="UpdateStmt.Qualifier"/>.</summary>
-    public string? Qualifier => Alias ?? (Using is null ? null : Table);
+    public string? Qualifier => Alias ?? (Using is null && !TableQualified ? null : Table);
 }
 
 internal sealed record AnalyzeStmt(string Table) : Statement;

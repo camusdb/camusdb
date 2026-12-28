@@ -450,6 +450,10 @@ internal sealed class NonQueryStatementDispatcher
         // for the column; see UpdateDefaults.
         (ast, ticket) = UpdateDefaults.Resolve(database.Schema, ast, ticket);
 
+        // The name of the target table qualifies the columns of a plain UPDATE or DELETE. Its rows hold bare
+        // names, so the names are written bare before a ticket reads them; see DmlTargetNames.
+        (ast, IReadOnlyList<string>? qualifiedNames) = DmlTargetNames.Resolve(ast);
+
         switch (ast.nodeType)
         {
             case NodeType.Insert:
@@ -627,6 +631,7 @@ internal sealed class NonQueryStatementDispatcher
 
                             TableDescriptor table = await context.TableOpener.Open(database, updateTicket.TableName).ConfigureAwait(false);
                             SelectStatementExecutor.PinForWrite(database, table, ticket.TxnState, writeShapeEpoch);
+                            DmlTargetNames.RequireKnown(table, updateTicket.TableName, qualifiedNames);
 
                             // Bound inside the attempt and before the first write, as in the INSERT arm.
                             // The collector is new on each attempt, so a retried attempt never returns a
@@ -716,6 +721,7 @@ internal sealed class NonQueryStatementDispatcher
 
                             TableDescriptor table = await context.TableOpener.Open(database, deleteTicket.TableName).ConfigureAwait(false);
                             SelectStatementExecutor.PinForWrite(database, table, ticket.TxnState, writeShapeEpoch);
+                            DmlTargetNames.RequireKnown(table, deleteTicket.TableName, qualifiedNames);
 
                             // Bound and collected per attempt, as in the UPDATE arm. The plan and the
                             // collector go to the deleter as arguments, not on the ticket: the ticket is
