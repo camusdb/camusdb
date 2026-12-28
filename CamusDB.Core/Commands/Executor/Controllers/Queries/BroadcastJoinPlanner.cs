@@ -200,8 +200,8 @@ internal sealed class BroadcastJoinPlanner
                 BuildAlias = joinNode.BuildSource.Alias,
                 BuildKeyColumns = joinNode.BuildKeyColumns.ToArray(),
                 BuildRows = encoded,
-                OnPredicateJson = NodeAstWireCodec.Serialize(joinNode.OnPredicate),
-                ProbeFilterJson = probeFilter is not null ? NodeAstWireCodec.Serialize(probeFilter) : null,
+                OnPredicateJson = NodeAstWireCodec.Serialize(joinNode.OnPredicate, plan.Ticket.RowNameResolver),
+                ProbeFilterJson = probeFilter is not null ? NodeAstWireCodec.Serialize(probeFilter, plan.Ticket.RowNameResolver) : null,
             },
         };
     }

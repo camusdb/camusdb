@@ -300,6 +300,21 @@ soon as it survives the filter, whatever the format. Base64 costs a third more b
 binary path and a decode pass on the coordinator. The binary path removes that cost on row-heavy
 scans; a fragment carries the same content in both encodings.
 
+A fragment also carries the expressions that the peer evaluates: a filter, an aggregate, a group key or
+a join predicate. The peer does not have the statement, so each expression carries two results of its
+analysis on the coordinator.
+
+- **Column names.** A name is sent as the key that a row uses. `r.num`, `readings.num` and `` `num` ``
+  are all sent as `num`.
+- **Result types.** The type of a `CASE`, a `COALESCE` or an `ARRAY[…]` comes from the types of all its
+  inputs, and the value of one row does not show it. The type is sent with the expression, so
+  `COALESCE(int_col, float_col) / 4` is a float division on each node, also in a row where `float_col`
+  is `NULL`.
+
+The fragments of a statement with a result type have format version 2. A peer on an older build does not
+read these types, and it refuses that version. The coordinator then reads that span itself. The fragments
+of all other statements keep version 1, and an older peer executes them.
+
 ---
 
 ## Seeing where the data actually went

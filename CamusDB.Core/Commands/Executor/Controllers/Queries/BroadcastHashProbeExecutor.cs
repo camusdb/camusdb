@@ -315,6 +315,7 @@ internal sealed class BroadcastHashProbeExecutor
             {
                 QueryFragmentRequest request = new()
                 {
+                    FormatVersion = QueryFragmentRequest.FormatVersionFor(ticket.RowNameResolver),
                     FragmentId = Guid.NewGuid().ToString("n"),
                     DatabaseName = database.Name,
                     DatabaseId = database.Id,

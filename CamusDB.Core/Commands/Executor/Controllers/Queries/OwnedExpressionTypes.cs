@@ -20,7 +20,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// CHECK condition (<see cref="CheckConstraintSchema.ParsedCondition"/>), an expression-index key part
 /// (<see cref="BoundIndexExpression.Expression"/>), and the copy of a view's <c>WITH CHECK OPTION</c>
 /// condition that one write through the view checks (<see cref="TypedCopy"/>). Each tree is typed once
-/// from its table's columns (<see cref="Type"/>), and the evaluator reads the types per node.
+/// from its table's columns (<see cref="Type"/>), and the evaluator reads the types per node. An
+/// expression of a query fragment is such a tree too: the peer that executes the fragment builds it from
+/// the request, and the request carries its types (<see cref="Store"/>).
 ///
 /// <para><b>Effect.</b> These trees are evaluated with no binding and no statement record, so without
 /// these types a NULL hides the type of its column and the type comes from the values of each row. In
@@ -121,6 +123,14 @@ internal static class OwnedExpressionTypes
         Type(copy, lookup);
         return copy;
     }
+
+    /// <summary>
+    /// Stores a type that another node recorded for <paramref name="node"/>: the element type of an
+    /// <c>ARRAY[…]</c> node, or the result type of any other node. Only for a tree that the caller built,
+    /// before any path evaluates it (<see cref="NodeAstWireCodec.Deserialize"/>).
+    /// </summary>
+    internal static void Store(NodeAst node, ExpressionType type) =>
+        (node.nodeType == NodeType.ArrayLiteral ? ElementTypes : ConditionalTypes).AddOrUpdate(node, new StrongBox<ExpressionType>(type));
 
     /// <summary>The result type stored for the conditional node <paramref name="node"/>, if it belongs to a typed tree.</summary>
     internal static bool TryGetConditionalResultType(NodeAst node, out ExpressionType resultType)

@@ -1083,7 +1083,10 @@ When a primary-row scan qualifies, the planner wraps it in a `GatherNode`. The g
 to its leader through `IQueryFragmentTransport` when a shippable filter or another supported
 fragment shape can be executed there. Unfiltered spans can also be read concurrently through Kahuna's
 locator routing. The peer evaluates the filter and streams survivors; a qualifying aggregate computes
-per-span partials that the coordinator merges. Consider `GROUP BY ... ORDER BY MAX(x) DESC LIMIT n`, or `MIN(x) ASC` on a NOT NULL column, when the
+per-span partials that the coordinator merges. The peer gives the values that the coordinator gives,
+because each expression carries its row keys and its result types (see
+[how a fragment crosses the wire](key-range-sharding.md#how-a-fragment-crosses-the-wire)).
+Consider `GROUP BY ... ORDER BY MAX(x) DESC LIMIT n`, or `MIN(x) ASC` on a NOT NULL column, when the
 select list contains no other aggregate. For these queries, each span sends its local top
 `OFFSET + LIMIT` groups, ties at the last value included (the `top_k` detail of the aggregate row). The
 union of those groups contains each group of the result with its exact value. This means that the merge

@@ -798,7 +798,7 @@ internal sealed class QueryScanner
             && plan.ExecutionFilter is { } filterAst
             && FragmentFilterShippability.IsShippable(filterAst))
         {
-            shippableFilterJson = NodeAstWireCodec.Serialize(filterAst);
+            shippableFilterJson = NodeAstWireCodec.Serialize(filterAst, plan.Ticket.RowNameResolver);
             shippedZoneDataVersion = Functions.TimeZoneRules.DataVersionIfUsedBy([filterAst]);
         }
 
@@ -928,6 +928,7 @@ internal sealed class QueryScanner
             {
                 QueryFragmentRequest request = new()
                 {
+                    FormatVersion = QueryFragmentRequest.FormatVersionFor(plan.Ticket.RowNameResolver),
                     FragmentId = Guid.NewGuid().ToString("n"),
                     DatabaseName = plan.Database.Name,
                     DatabaseId = plan.Database.Id,

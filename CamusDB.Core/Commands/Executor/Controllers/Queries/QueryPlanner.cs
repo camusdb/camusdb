@@ -278,6 +278,11 @@ public sealed class QueryPlanner
             groupCols = TryExtractGroupByColumns(ticket.GroupBy!);
             if (groupCols is null)
                 return null;
+
+            // The rows of one table and the partial rows use bare names, so GROUP BY r.bucket splits as
+            // GROUP BY bucket does.
+            for (int i = 0; i < groupCols.Count; i++)
+                groupCols[i] = BareColumnName(groupCols[i]);
         }
         else if (ticket.Projection.Count != 1)
         {
@@ -295,7 +300,7 @@ public sealed class QueryPlanner
             // Bare group-key column: passes through both halves under its bare name.
             if (grouped && projection.nodeType == NodeType.Identifier && projection.yytext is { } columnName)
             {
-                string bare = columnName.LastIndexOf('.') >= 0 ? columnName[(columnName.LastIndexOf('.') + 1)..] : columnName;
+                string bare = BareColumnName(columnName);
 
                 if (!groupCols!.Contains(bare, StringComparer.OrdinalIgnoreCase))
                     return null;
@@ -2038,6 +2043,9 @@ public sealed class QueryPlanner
 
         return true;
     }
+
+    /// <summary>The column of <c>alias.column</c>, or the name itself when it has no qualifier.</summary>
+    private static string BareColumnName(string columnName) => columnName[(columnName.LastIndexOf('.') + 1)..];
 
     /// <summary>
     /// Extracts simple bare column names from GROUP BY expressions. Returns null if any expression

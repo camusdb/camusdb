@@ -240,6 +240,12 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
         (conditionalResultTypes ??= new(ReferenceEqualityComparer.Instance))[node] = resultType;
     }
 
+    /// <summary>
+    /// True when the binding recorded a type for any node of the statement. A query fragment of such a
+    /// statement needs a peer that reads types (<see cref="QueryFragmentRequest.FormatVersionFor"/>).
+    /// </summary>
+    internal bool HasExpressionTypes => conditionalResultTypes is not null || arrayElementTypes is not null;
+
     /// <summary>The result type the binding recorded for <paramref name="node"/>, if any.</summary>
     internal bool TryGetConditionalResultType(SQLParser.NodeAst node, out ExpressionType resultType)
     {

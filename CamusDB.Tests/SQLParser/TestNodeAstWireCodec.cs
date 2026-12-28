@@ -5,8 +5,14 @@
  * file that was distributed with this source code.
  */
 
+using System.Collections.Generic;
+
 using NUnit.Framework;
 
+using CamusDB.Core.Catalogs.Models;
+using CamusDB.Core.CommandsExecutor.Controllers;
+using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Tests.SQLParser;
@@ -92,4 +98,58 @@ public sealed class TestNodeAstWireCodec
             NodeType.String, null, null, null, null, null, null, null, "café — 数据库 'quoted'");
         AssertStructurallyEqual(unicode, NodeAstWireCodec.Deserialize(NodeAstWireCodec.Serialize(unicode)), "unicode");
     }
+
+    /// <summary>
+    /// The evaluator of the peer has no binding, so it reads the result type from the tree it received.
+    /// <c>COALESCE(2, NULL) / 4</c> stands for two columns, of which the Float64 one is NULL in this row:
+    /// the recorded type makes it a float division, and the value alone makes it an integer division.
+    /// </summary>
+    [Test]
+    public void ResultTypesOfTheBinding_ReachTheEvaluatorOfThePeer()
+    {
+        NodeAst division = SQLParserProcessor.Parse("SELECT id FROM readings WHERE COALESCE(2, NULL) / 4 = 0.5").extendedOne!.leftAst!;
+        QueryRowNameResolver binding = new([]);
+        binding.RecordConditionalResultType(division.leftAst!, new ExpressionType(ColumnType.Float64));
+
+        ColumnValue typed = Evaluate(NodeAstWireCodec.Deserialize(NodeAstWireCodec.Serialize(division, binding)));
+        Assert.AreEqual(ColumnType.Float64, typed.Type);
+        Assert.AreEqual(0.5, typed.FloatValue);
+
+        ColumnValue untyped = Evaluate(NodeAstWireCodec.Deserialize(NodeAstWireCodec.Serialize(division)));
+        Assert.AreEqual(ColumnType.Integer64, untyped.Type, "A tree written without the binding has no type to read");
+    }
+
+    /// <summary>The recorded type of an <c>ARRAY[…]</c> node is the type of its elements.</summary>
+    [Test]
+    public void ElementTypeOfTheBinding_ReachesTheEvaluatorOfThePeer()
+    {
+        NodeAst array = SQLParserProcessor.Parse("SELECT id FROM readings WHERE ARRAY[2, NULL] = ARRAY[1]").extendedOne!.leftAst!;
+        Assert.AreEqual(NodeType.ArrayLiteral, array.nodeType);
+
+        QueryRowNameResolver binding = new([]);
+        binding.RecordArrayElementType(array, new ExpressionType(ColumnType.Float64));
+
+        Assert.AreEqual(ColumnType.Float64, Evaluate(NodeAstWireCodec.Deserialize(NodeAstWireCodec.Serialize(array, binding))).ArrayElementType);
+        Assert.AreEqual(ColumnType.Integer64, Evaluate(NodeAstWireCodec.Deserialize(NodeAstWireCodec.Serialize(array))).ArrayElementType);
+    }
+
+    /// <summary>
+    /// Only a statement with a recorded type needs a peer that reads types. Every other statement keeps
+    /// the format that a peer on an older build serves.
+    /// </summary>
+    [Test]
+    public void FormatVersion_IsNewOnlyForAStatementWithRecordedTypes()
+    {
+        QueryRowNameResolver binding = new([]);
+
+        Assert.AreEqual(1, QueryFragmentRequest.FormatVersionFor(null));
+        Assert.AreEqual(1, QueryFragmentRequest.FormatVersionFor(binding));
+
+        binding.RecordArrayElementType(new NodeAst(NodeType.ArrayLiteral, null, null, null, null, null, null, null, null), new ExpressionType(ColumnType.Integer64));
+
+        Assert.AreEqual(QueryFragmentRequest.CurrentFormatVersion, QueryFragmentRequest.FormatVersionFor(binding));
+    }
+
+    private static ColumnValue Evaluate(NodeAst expression) =>
+        SqlExecutor.EvalExpr(expression, new Dictionary<string, ColumnValue>(), null);
 }

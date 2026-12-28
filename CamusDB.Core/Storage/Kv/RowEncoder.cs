@@ -140,9 +140,11 @@ public static class RowEncoder
     /// Value key of one decode plan: everything the plan build reads besides the (immutable)
     /// schema history. <see cref="RequiredColumns"/> is the canonical form of the caller's set —
     /// ordinal-sorted and newline-joined — so value-equal sets share a plan regardless of iteration
-    /// order or set instance. Canonicalisation is deliberately case-<b>sensitive</b>: two sets that
-    /// differ only in casing get separate entries (at worst a duplicate plan), which is always safe
-    /// regardless of the comparer the caller's set was built with. <see cref="DecodeAll"/>
+    /// order or set instance. Canonicalisation is case-<b>sensitive</b>: two sets that differ only in
+    /// casing get separate entries (at worst a duplicate plan). The key does not hold the comparer of
+    /// the set, so every caller must pass a set that compares names without case. A set that compares
+    /// case omits the column <c>num</c> for the name <c>NUM</c>, and the plan it builds is then the plan
+    /// that every later scan for <c>NUM</c> on this node reads. <see cref="DecodeAll"/>
     /// distinguishes "no required-column filter" from any real set.
     /// </summary>
     private readonly record struct DecodePlanKey(

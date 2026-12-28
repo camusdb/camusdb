@@ -2300,10 +2300,10 @@ internal sealed class SelectStatementExecutor
         QueryFragmentRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        if (request.FormatVersion != QueryFragmentRequest.CurrentFormatVersion)
+        if (request.FormatVersion is < 1 or > QueryFragmentRequest.CurrentFormatVersion)
             throw new CamusDBException(
                 CamusDBErrorCodes.InvalidInternalOperation,
-                $"Unsupported query-fragment format version {request.FormatVersion} (this node speaks {QueryFragmentRequest.CurrentFormatVersion})");
+                $"Unsupported query-fragment format version {request.FormatVersion} (this node reads versions 1 to {QueryFragmentRequest.CurrentFormatVersion})");
 
         if (string.IsNullOrEmpty(request.FilterJson) && request.AggregatesJson is null && request.Join is null)
             throw new CamusDBException(
@@ -2351,8 +2351,10 @@ internal sealed class SelectStatementExecutor
         KvTransaction snapshotTx = KvTransaction.CreateSnapshotReadOnly(
             new HLCTimestamp(request.ReadTsNode, request.ReadTsPhysical, request.ReadTsCounter));
 
+        // The names have the letter case of the statement, so they match the schema without case, as the
+        // set of the coordinator does.
         IReadOnlySet<string>? requiredColumns = request.RequiredColumns is { Length: > 0 }
-            ? new HashSet<string>(request.RequiredColumns, StringComparer.Ordinal)
+            ? new HashSet<string>(request.RequiredColumns, StringComparer.OrdinalIgnoreCase)
             : null;
 
         Interlocked.Increment(ref queryExecutor.DistributedMetrics.FragmentsServed);
@@ -2383,7 +2385,7 @@ internal sealed class SelectStatementExecutor
 
                 await foreach (QueryFragmentRow partial in queryExecutor.ExecuteFragmentAggregate(
                     database, table, projections, groupBy, filter, fromRowId, untilRowId,
-                    request.SchemaVersion, requiredColumns, snapshotTx, request.TopK, cancellationToken).ConfigureAwait(false))
+                    request.SchemaVersion, requiredColumns, snapshotTx, rowNames: null, request.TopK, cancellationToken).ConfigureAwait(false))
                 {
                     shippedOut++;
                     yield return partial;

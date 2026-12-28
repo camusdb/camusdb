@@ -829,6 +829,10 @@ internal sealed class QueryExecutor
     /// handling, COUNT-skips-NULLs, and empty-input semantics identical to sequential
     /// execution.
     /// </summary>
+    /// <param name="rowNames">The binding of the statement when the coordinator computes one of its own
+    /// spans: the expressions then have the names of the statement, and the binding holds their types.
+    /// Null on a peer, where the request carried the row keys and the types
+    /// (<see cref="NodeAstWireCodec"/>).</param>
     internal async IAsyncEnumerable<QueryFragmentRow> ExecuteFragmentAggregate(
         DatabaseDescriptor database,
         TableDescriptor table,
@@ -840,6 +844,7 @@ internal sealed class QueryExecutor
         int schemaVersion,
         IReadOnlySet<string>? requiredColumns,
         KvTransaction snapshotTx,
+        QueryRowNameResolver? rowNames,
         QueryFragmentTopK? topK,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
@@ -856,6 +861,7 @@ internal sealed class QueryExecutor
             offset: null,
             parameters: null,
             groupBy: groupBy?.ToList(),
+            rowNameResolver: rowNames,
             cancellationToken: cancellationToken);
 
         IAsyncEnumerable<QueryResultRow> partialRows = queryAggregator.AggregateResultset(
@@ -978,8 +984,9 @@ internal sealed class QueryExecutor
 
         Interlocked.Increment(ref DistributedMetrics.PartialAggregateGathers);
 
-        string? filterJson = filter is not null ? NodeAstWireCodec.Serialize(filter) : null;
-        string[] aggregatesJson = partialPlan.ShipProjections.Select(NodeAstWireCodec.Serialize).ToArray();
+        QueryRowNameResolver? rowNames = plan.Ticket.RowNameResolver;
+        string? filterJson = filter is not null ? NodeAstWireCodec.Serialize(filter, rowNames) : null;
+        string[] aggregatesJson = partialPlan.ShipProjections.Select(projection => NodeAstWireCodec.Serialize(projection, rowNames)).ToArray();
 
         // For MAX DESC, or MIN ASC on a NOT NULL column, with no other aggregate, each span may send
         // only its local top k: the union still holds every group of the global top k with its exact
@@ -988,7 +995,7 @@ internal sealed class QueryExecutor
         QueryFragmentTopK? spanTopK = aggregateNode.TopK is { SpanLocalTopKIsExact: true } topK
             ? new QueryFragmentTopK { OutputName = topK.OutputName, Descending = topK.Descending, K = topK.K }
             : null;
-        string[]? groupByJson = partialPlan.ShipGroupBy?.Select(NodeAstWireCodec.Serialize).ToArray();
+        string[]? groupByJson = partialPlan.ShipGroupBy?.Select(key => NodeAstWireCodec.Serialize(key, rowNames)).ToArray();
         string? zoneDataVersion = Functions.TimeZoneRules.DataVersionIfUsedBy(
             [filter, .. partialPlan.ShipProjections, .. partialPlan.ShipGroupBy ?? []]);
 
@@ -1089,6 +1096,7 @@ internal sealed class QueryExecutor
             {
                 QueryFragmentRequest request = new()
                 {
+                    FormatVersion = QueryFragmentRequest.FormatVersionFor(rowNames),
                     FragmentId = Guid.NewGuid().ToString("n"),
                     DatabaseName = database.Name,
                     DatabaseId = database.Id,
@@ -1148,7 +1156,7 @@ internal sealed class QueryExecutor
             await foreach (QueryFragmentRow partial in ExecuteFragmentAggregate(
                 database, table, partialPlan.ShipProjections, partialPlan.ShipGroupBy, filter,
                 fromRowId, untilRowId, plan.TableSchemaVersion, plan.ScanRequiredColumns,
-                plan.Ticket.TxnState, spanTopK, cts.Token).ConfigureAwait(false))
+                plan.Ticket.TxnState, rowNames, spanTopK, cts.Token).ConfigureAwait(false))
             {
                 partials.Add(ParseCells(partial.CellsJson!));
             }

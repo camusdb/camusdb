@@ -24,10 +24,27 @@ namespace CamusDB.Core.CommandsExecutor.Models.Queries;
 /// </summary>
 public sealed class QueryFragmentRequest
 {
-    /// <summary>Bumped when the fragment contract changes; receivers reject unknown versions.</summary>
-    public const int CurrentFormatVersion = 1;
+    /// <summary>
+    /// The newest format this build reads. It is bumped when the fragment contract changes, and a
+    /// receiver refuses a version it does not know. Version 2 adds the result types of an expression
+    /// (<c>NodeAstWireCodec</c>).
+    /// </summary>
+    public const int CurrentFormatVersion = 2;
 
-    public int FormatVersion { get; set; } = CurrentFormatVersion;
+    /// <summary>
+    /// The format of this request, from <see cref="FormatVersionFor"/>. A coordinator on an older build
+    /// always sends 1.
+    /// </summary>
+    public int FormatVersion { get; set; } = 1;
+
+    /// <summary>
+    /// The oldest format that gives the right values for the expressions of the statement
+    /// <paramref name="binding"/> belongs to. A peer on an older build ignores a result type and would
+    /// compute other values without an error, so a statement that has one sends version 2. That peer
+    /// refuses the fragment, and the coordinator reads the span itself. Every other statement sends
+    /// version 1, which such a peer serves, so its fragments run there during a rolling upgrade.
+    /// </summary>
+    internal static int FormatVersionFor(QueryRowNameResolver? binding) => binding is { HasExpressionTypes: true } ? 2 : 1;
 
     /// <summary>Coordinator-minted id for logging/cancellation correlation.</summary>
     public string FragmentId { get; set; } = "";
