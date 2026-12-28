@@ -397,23 +397,43 @@ internal static class ConditionalResultTypes
         };
     }
 
-    /// <summary>A lookup over the columns of one table, for UPDATE and DELETE.</summary>
-    internal static ColumnTypeLookup LookupFor(TableSchema schema)
+    /// <summary>A lookup over the columns of one table. A name that is not a readable column has no known type.</summary>
+    internal static ColumnTypeLookup LookupFor(TableSchema schema) => identifier => TypeIn(schema, identifier);
+
+    /// <summary>
+    /// <see cref="LookupFor(TableSchema)"/> for the SET values and the WHERE of a write to one table. Such a
+    /// statement has no binding, so this lookup is where an unknown column is found before any row is read:
+    /// a bare name that is not a readable column is <see cref="CamusDBErrorCodes.UnknownColumn"/>, as in a
+    /// SELECT. A name with a qualifier has no known type here when it is not a column, because the caller
+    /// decides which qualifiers its statement has (<see cref="DmlTargetNames.RequireKnown"/>, and
+    /// <c>excluded</c> in <see cref="RowUpserter"/>).
+    /// </summary>
+    internal static ColumnTypeLookup RequiredLookupFor(TableSchema schema)
     {
         return identifier =>
         {
-            int dot = identifier.IndexOf('.');
-            string bareName = dot > 0 ? identifier[(dot + 1)..] : identifier;
+            ExpressionType? type = TypeIn(schema, identifier);
 
-            foreach (TableColumnSchema column in schema.Columns ?? [])
-            {
-                if (SchemaElementStateRules.IsReadable(column)
-                    && string.Equals(column.Name, bareName, StringComparison.OrdinalIgnoreCase))
-                    return TypeOf(column);
-            }
+            if (type is null && !identifier.Contains('.'))
+                throw new CamusDBException(CamusDBErrorCodes.UnknownColumn, $"Unknown column: {identifier}");
 
-            return null;
+            return type;
         };
+    }
+
+    private static ExpressionType? TypeIn(TableSchema schema, string identifier)
+    {
+        int dot = identifier.IndexOf('.');
+        ReadOnlySpan<char> bareName = dot > 0 ? identifier.AsSpan(dot + 1) : identifier;
+
+        foreach (TableColumnSchema column in schema.Columns ?? [])
+        {
+            if (SchemaElementStateRules.IsReadable(column)
+                && bareName.Equals(column.Name, StringComparison.OrdinalIgnoreCase))
+                return TypeOf(column);
+        }
+
+        return null;
     }
 
     /// <summary>A lookup over the columns a CREATE TABLE declares, for its CHECK constraints.</summary>

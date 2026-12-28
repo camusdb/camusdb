@@ -21,7 +21,7 @@ It is a separate CI job, `.github/workflows/sql-fuzz-nightly.yml`.
 | TLP (ternary logic partitioning) | For a predicate `p`, the queries with `WHERE p`, `WHERE NOT p` and `WHERE p IS NULL` together return exactly the rows of the query that has no WHERE. Variants cover aggregates (MIN of the MINs, MAX of the MAXs, SUM of the SUMs, SUM of the COUNTs) and DISTINCT. Other variants cover GROUP BY, HAVING, and the ON predicate of an INNER join. | NULL handling, three-valued logic, NaN and -0.0, a comparison that is neither TRUE, FALSE nor NULL in a consistent way. |
 | NoREC | `SELECT COUNT(*) FROM … WHERE p` equals `SELECT SUM(CASE WHEN p THEN 1 ELSE 0 END) FROM …`. The first form lets the planner use indexes and pushdown. The second form evaluates `p` on each row of a full scan. A variant compares the rows too. | A seek with wrong bounds, a probe that loses a key, a predicate pushed to the wrong side of a join. |
 | Plan equivalence | One query returns the same rows, with the same output shape, under each plan. The plans are each `@{FORCE_INDEX=…}` choice of each source, each engine configuration and forced join operator (see below), for a one-table query a full scan of the primary rows, and for a join the form with bare column names (see below). | An index or a join operator that returns other rows than a scan. A bare column name that the join planner does not use as a key. |
-| DML integrity | After each write, the table is exactly the table the rule expects. The affected-row count and each proposed and assigned value are checked cell by cell. No other row is added, changed or lost, and a failure changes nothing at all. The full scan, each index (its keys and its INCLUDE payload) and the large-value cells agree. In an explicit transaction, each write has its effect in the transaction. A failed statement aborts the transaction: later statements and COMMIT fail with `CADB0824`, and the committed rows are as they were before. A transaction that has no failure commits exactly the state it saw at its end. | Twin rows, orphan index entries, rows missing from an index, stale covering payloads, orphan or lost large-value cells, a wrong value or affected-row count, an UPSERT that skipped its insert or its update, an `UPDATE … FROM` that changed a row its list matched twice, a failed statement that changed data. |
+| DML integrity | After each write, the table is exactly the table the rule expects. The affected-row count and each proposed and assigned value are checked cell by cell. No other row is added, changed or lost, and a failure changes nothing at all. An UPDATE, a DELETE or a DO UPDATE does not refuse a column name that a SELECT with the same WHERE and values reads. The full scan, each index (its keys and its INCLUDE payload) and the large-value cells agree. In an explicit transaction, each write has its effect in the transaction. A failed statement aborts the transaction: later statements and COMMIT fail with `CADB0824`, and the committed rows are as they were before. A transaction that has no failure commits exactly the state it saw at its end. | Twin rows, orphan index entries, rows missing from an index, stale covering payloads, orphan or lost large-value cells, a wrong value or affected-row count, an UPSERT that skipped its insert or its update, an `UPDATE … FROM` that changed a row its list matched twice, a failed statement that changed data, a column name that a SELECT reads and a write refuses. |
 
 ### FLOAT64 sums
 
@@ -229,7 +229,8 @@ DML-integrity oracle checks that a failed write changed no data.
 An error with a specific code that is not on the list is counted in the report as `unlisted-code`. It
 is not reported as a finding. A code is specific, and this means that the engine meant the refusal.
 The report shows the most frequent ones. When a valid statement gets such a code, the cause is either
-a generator rule or a CamusDB gap.
+a generator rule or a CamusDB gap. There is one exception: the DML-integrity oracle reports `CADB0404`
+from an UPDATE, a DELETE or a DO UPDATE when a SELECT with the same WHERE and values runs.
 
 `ErrorClassifier.Gaps` lists the forms CamusDB does not support, with the outcome of each. The generator
 does not write them. To add an entry, name the form and the outcome; then change the generator so that
@@ -276,6 +277,9 @@ row that the prediction names twice matched two rows of the list. An UPDATE must
 no data, and a DELETE deletes the row once. The generator does not write a comma list, a derived table
 other than a `VALUES` list (below) or a set-returning function in the list. It does not write
 `RETURNING` either.
+
+About three in ten of the other UPDATE and DELETE statements qualify their columns with the table name,
+as in `DELETE FROM t0 WHERE t0.c0 = 1`. These statements have no alias and no list.
 
 About one SELECT in five reads some of its tables through a WITH (see
 [WITH queries](common-table-expressions.md)): `WITH cte_t0 AS (SELECT * FROM t0) SELECT … FROM cte_t0 AS

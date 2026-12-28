@@ -88,6 +88,41 @@ internal sealed class TestSchemaElementStatesDml : SharedNodeBaseTest
         Assert.AreEqual(CamusDBErrorCodes.UnknownColumn, selectError!.Code);
     }
 
+    /// <summary>
+    /// A column that a read cannot see yet, or not any more, is unknown to the condition of a write and to its
+    /// SET values, with a row that matches the key and without one.
+    /// </summary>
+    [TestCase(SchemaElementState.WriteOnly)]
+    [TestCase(SchemaElementState.DeleteOnly)]
+    public async Task ColumnThatIsNotPublic_IsUnknownToUpdateAndDeleteConditions(SchemaElementState state)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor, TableDescriptor table) =
+            await SetupRobotsTable();
+
+        KvTransaction insertTx = await database.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+            insertTx, dbname, "INSERT INTO robots (id, name, enabled) VALUES ('000000000000000000000005', 'r5', true)", null));
+        await database.Transactions.CommitAsync(insertTx);
+
+        SetColumnState(table, "enabled", state);
+
+        foreach (string id in new[] { "000000000000000000000005", "000000000000000000000006" })
+        foreach (string sql in new[]
+        {
+            $"UPDATE robots SET name = 'new' WHERE id = '{id}' AND enabled",
+            $"UPDATE robots SET name = CAST(enabled AS STRING) WHERE id = '{id}'",
+            $"DELETE FROM robots WHERE id = '{id}' AND enabled",
+        })
+        {
+            KvTransaction tx = await database.Transactions.BeginAsync();
+            CamusDBException? error = Assert.ThrowsAsync<CamusDBException>(async () =>
+                await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null)), sql);
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+
+            Assert.AreEqual((CamusDBErrorCodes.UnknownColumn, "Unknown column: enabled"), (error!.Code, error.Message), sql);
+        }
+    }
+
     [Test]
     public async Task Update_PreservesWriteOnlyColumn()
     {

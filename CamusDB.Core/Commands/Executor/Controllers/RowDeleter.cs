@@ -78,10 +78,11 @@ internal sealed class RowDeleter
         Extensions.StatementTriggers? rowTriggers = triggers?.ForStatement(database, table, ticket.TxnState, TriggerEventSet.Delete);
 
         // The statement checks of a SELECT run on the WHERE too, before any row is read, so an error
-        // does not depend on which rows match. The types they decide from the column types stay current
-        // until the statement returns, for the locate scan and the re-check of each locked row.
+        // does not depend on which rows match. An unknown column is one of them. The types they decide from
+        // the column types stay current until the statement returns, for the locate scan and the re-check of
+        // each locked row.
         StatementExpressionTypes expressionTypes = new();
-        ConditionalResultTypes.CheckCondition(ticket.Where, ConditionalResultTypes.LookupFor(table.Schema), expressionTypes, "WHERE", allowAggregates: false);
+        ConditionalResultTypes.CheckCondition(ticket.Where, ConditionalResultTypes.RequiredLookupFor(table.Schema), expressionTypes, "WHERE", allowAggregates: false);
         using StatementExpressionTypes.Scope expressionTypesScope = StatementExpressionTypes.Enter(expressionTypes);
 
         DeleteFluxState state = new(

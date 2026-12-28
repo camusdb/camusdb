@@ -30,6 +30,17 @@ example, it can hold a derived table or a chain of `JOIN`s. Set-returning functi
 The target can also have an alias when the statement omits the relation list. For example,
 `UPDATE accounts AS a SET … WHERE a.id = 4` and `DELETE FROM accounts AS a WHERE a.closed` work.
 
+A statement that has no relation list and no alias can qualify its columns with the table name, as a
+`SELECT` can:
+
+```sql
+UPDATE accounts SET balance = accounts.balance + 10 WHERE accounts.id = 4;
+DELETE FROM accounts WHERE accounts.closed LIMIT 100;
+```
+
+The qualified name and the bare name are the same name to the planner, so `accounts.id = 4` is a primary
+key lookup. The column on the left of `=` in the `SET` list is always a bare name.
+
 A `VALUES` list is a relation here too. This means that one statement can apply a batch of changes,
 as in the example below. For more information, see [VALUES lists in FROM](values-lists.md).
 
@@ -43,8 +54,11 @@ UPDATE input_state s
 ## Which relation a name reads
 
 - A name qualified with the alias of the target reads the target. When the target is unaliased, the
-  table name qualifies it. When the target has an alias, the table name does not qualify it, as in
-  PostgreSQL.
+  table name qualifies it, with or without a relation list. When the target has an alias, the table name
+  does not qualify it, as in PostgreSQL.
+- A qualifier that no relation of the statement has returns error `CADB0400` (`Unknown alias 'x'`). A
+  column name that no relation of the statement has returns `CADB0404`, with a qualifier or without one.
+  Both errors occur also when no row matches.
 - A bare name reads the relation that has a column of that name. A bare name that the target and
   another relation both have is ambiguous, and the statement returns error `CADB0400`.
 - The target can appear in the relation list again only with an alias on one side. That is a self

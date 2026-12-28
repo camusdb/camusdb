@@ -172,9 +172,9 @@ public sealed class RowUpdater
             ValidateExprValues(columns, indexes, ticket.ExprValues, checkNotNull);
 
         // The statement checks run here, so an error in the SET values or the WHERE does not depend on
-        // which rows match: an unknown function, a known type mismatch, a value the column cannot take,
-        // a non-boolean WHERE, and a CASE, COALESCE, IFNULL or IF whose inputs have no common type.
-        ConditionalResultTypes.ColumnTypeLookup lookup = ConditionalResultTypes.LookupFor(table.Schema);
+        // which rows match: an unknown column or function, a known type mismatch, a value the column cannot
+        // take, a non-boolean WHERE, and a CASE, COALESCE, IFNULL or IF whose inputs have no common type.
+        ConditionalResultTypes.ColumnTypeLookup lookup = ConditionalResultTypes.RequiredLookupFor(table.Schema);
         StatementExpressionTypes types = new();
 
         if (ticket.ExprValues is not null)

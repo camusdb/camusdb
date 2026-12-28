@@ -164,6 +164,10 @@ internal sealed class RowInsertSelector
 
         RequireAssignableSource(table, targetColumns, ignoredColumns, sourceTypes, sourceProjections);
 
+        if (upsert is { } checkedUpsert)
+            checkedUpsert.Upserter.RequireValidClause(
+                database, table, ticket.TxnState, ticket.TableName, checkedUpsert.Clause, statementTicket.Parameters);
+
         InsertRowShaper shaper = InsertRowShaper.Create(table.Schema, targetColumns, ignoredColumns);
 
         int mutationLimit = database.Options.MaxMutationsPerTransaction;
