@@ -929,6 +929,9 @@ The following examples apply the rule.
   `datetime`, as in GoogleSQL. The result is a `date` in all rows, also in a row where `date_col` is
   `NULL` and the literal is the result. The literal is parsed when the statement is bound. This means that
   `COALESCE(date_col, 'soon')` returns `CADB0400` before any row is read.
+- `COALESCE(MAX(date_col), '2026-01-01')` is a `date` too, in a group with a date, in a group where every
+  `date_col` is `NULL`, and over no rows. `CASE WHEN COUNT(*) > 0 THEN COUNT(*) ELSE 'none' END` fails, because
+  `COUNT` is an `int64`.
 
 **Only a literal becomes a date.** A `string` column with a `date` column fails:
 `CASE WHEN c THEN date_col ELSE text_col END` is an error. A `CASE`, `COALESCE`, `IFNULL` or `IF`
@@ -939,17 +942,20 @@ A `string` parameter with the value `'2026-01-01'` becomes that date, and one wi
 
 **When the check runs.** The check is made when the statement is bound, before any row is read. It
 covers each input whose type the statement shows: a literal, a `CAST`, a column, arithmetic over
-those, and a nested `CASE`, `COALESCE`, `IFNULL` or `IF`. This means that a branch that is not
-evaluated fails, and a statement over an empty table fails too. In a `SELECT`, the check covers the
-select list and the `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and `JOIN … ON` clauses. In an `UPDATE`
-or a `DELETE`, it covers the `SET` values and the `WHERE` clause.
+those, and a nested `CASE`, `COALESCE`, `IFNULL` or `IF`. A call of a function or an aggregate has its
+declared type when the types of its arguments are known. A subquery whose column is such a call has that
+type too, unless it is `string`. This means that a branch that is not evaluated fails, and a statement
+over an empty table fails too. For example, `COALESCE(1, upper(s))` fails, and `COALESCE(1, sqrt(f))` is
+a `float64`. In a `SELECT`, the check covers the select list and the `WHERE`, `GROUP BY`, `HAVING`,
+`ORDER BY` and `JOIN … ON` clauses. In an `UPDATE` or a `DELETE`, it covers the `SET` values and the
+`WHERE` clause.
 
-An input whose type only its value shows, such as a parameter or a function call, is checked when
-the value is returned. A branch that does not run is not checked then:
+An input whose type only its value shows, such as a parameter or a function call with a parameter
+argument, is checked when the value is returned. A branch that does not run is not checked then:
 `CASE WHEN false THEN @p ELSE 1 END` with a `string` `@p` returns `1`. A function call in a `COALESCE`
-argument that is not evaluated is not checked either. For example, `COALESCE(1, upper(s))` returns `1`.
-Also, `COALESCE(1, sqrt(f))` is an `int64`. A parameter in a `COALESCE` argument is read also when the
-argument does not win. This means that `COALESCE(id, @p)` with a `string` `@p` fails.
+argument that is not evaluated is not checked either. For example, `COALESCE(1, upper(@p))` returns `1`.
+A parameter in a `COALESCE` argument is read also when the argument does not win. This means that
+`COALESCE(id, @p)` with a `string` `@p` fails.
 
 **Evaluation order.** A `CASE` stops at the first `WHEN` that matches, and an `IF` evaluates only the
 result that its condition selects. `COALESCE`, `IFNULL` and `NVL` evaluate their arguments in order and stop

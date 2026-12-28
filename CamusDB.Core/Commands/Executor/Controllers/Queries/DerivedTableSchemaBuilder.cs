@@ -1285,11 +1285,6 @@ internal static class DerivedTableSchemaBuilder
     {
         NodeAst target = QueryExpressionClassifier.UnwrapAlias(expression);
 
-        // Compound aggregate check is hoisted before nodeType dispatch so arithmetic-topped
-        // compounds (ExprAdd, ExprDiv, …) are also handled — not just ExprFuncCall-wrapped ones.
-        if (QueryExpressionClassifier.IsCompoundAggregateProjection(target))
-            return InferCompoundAggregateType(target, innerBound, innerResolver, parameters);
-
         if (target.nodeType == NodeType.BytesLiteral)
             return ColumnType.Bytes;
 
@@ -1352,9 +1347,11 @@ internal static class DerivedTableSchemaBuilder
             return ColumnType.String;
         }
 
-        // Plain arithmetic: the rule the evaluator applies (TemporalArithmetic.ArithmeticResultType),
-        // so a CTAS column or client metadata has the type the value will have. An operand whose type
-        // is not statically known keeps the String fallback.
+        // Arithmetic: the rule the evaluator applies (TemporalArithmetic.ArithmeticResultType), so a
+        // CTAS column or client metadata has the type the value will have. An operand whose type is not
+        // statically known keeps the String fallback. Over an aggregate the hint is the wider numeric
+        // type instead: a SUM or AVG beside the operator returns a number, also when the type of its
+        // argument is not known.
         if (target.nodeType is NodeType.ExprAdd or NodeType.ExprSub or NodeType.ExprMult or NodeType.ExprDiv
             && target.leftAst is not null && target.rightAst is not null)
         {
@@ -1362,11 +1359,11 @@ internal static class DerivedTableSchemaBuilder
             if (target.nodeType == NodeType.ExprSub && InferArgType(target.leftAst, innerBound, innerResolver, parameters) == ColumnType.Jsonb)
                 return ColumnType.Jsonb;
 
-            return TemporalArithmetic.ArithmeticResultType(
-                       target.nodeType,
-                       InferArgType(target.leftAst, innerBound, innerResolver, parameters),
-                       InferArgType(target.rightAst, innerBound, innerResolver, parameters))
-                   ?? ColumnType.String;
+            ColumnType left = InferArgType(target.leftAst, innerBound, innerResolver, parameters);
+            ColumnType right = InferArgType(target.rightAst, innerBound, innerResolver, parameters);
+
+            return TemporalArithmetic.ArithmeticResultType(target.nodeType, left, right)
+                   ?? (QueryExpressionClassifier.ContainsAggregate(target) ? WiderNumericType(left, right) : ColumnType.String);
         }
 
         // Concatenation and the bitwise operators: the evaluator's own type table. As for arithmetic,
@@ -1584,42 +1581,6 @@ internal static class DerivedTableSchemaBuilder
             : InferType(representative, innerBound, innerResolver, parameters);
     }
 
-    /// <summary>
-    /// Infers the return type of a compound aggregate expression (aggregate nested inside a
-    /// non-aggregate node). Two shapes are handled:
-    /// <list type="bullet">
-    ///   <item>Scalar function wrapper such as <c>COALESCE(SUM(x), 0)</c>: collects the inferred
-    ///     type of each argument and forwards them to
-    ///     <see cref="ScalarFunctionEvaluator.InferReturnType"/> so the outer function returns
-    ///     the real type instead of <see cref="ColumnType.Null"/>.</item>
-    ///   <item>Arithmetic binary op such as <c>SUM(a)+1</c> or <c>SUM(a)/SUM(b)</c>: infers
-    ///     both operand types and returns the wider numeric type.</item>
-    /// </list>
-    /// </summary>
-    private static ColumnType InferCompoundAggregateType(
-        NodeAst target,
-        BoundSelectQuery innerBound,
-        QueryRowNameResolver innerResolver,
-        IReadOnlyDictionary<string, ColumnValue>? parameters)
-    {
-        if (target.nodeType == NodeType.ExprFuncCall)
-        {
-            string funcName = target.leftAst!.yytext!.ToLowerInvariant();
-            if (ScalarFunctionEvaluator.IsRegisteredScalarFunction(funcName))
-            {
-                ColumnType[] argTypes = InferArgListTypes(target.rightAst, innerBound, innerResolver, parameters);
-                return ScalarFunctionEvaluator.InferReturnType(funcName, argTypes);
-            }
-
-            return ColumnType.String;
-        }
-
-        // Arithmetic binary op: return the wider numeric type of both operands.
-        ColumnType left  = target.leftAst  is not null ? InferArgType(target.leftAst,  innerBound, innerResolver, parameters) : ColumnType.Null;
-        ColumnType right = target.rightAst is not null ? InferArgType(target.rightAst, innerBound, innerResolver, parameters) : ColumnType.Null;
-        return WiderNumericType(left, right);
-    }
-
     private static ColumnType InferAggregateType(
         NodeAst funcCall,
         BoundSelectQuery innerBound,
@@ -1666,9 +1627,8 @@ internal static class DerivedTableSchemaBuilder
 
     /// <summary>
     /// Collects the inferred <see cref="ColumnType"/> for each argument in a function's argument
-    /// list. Used to pass real argument types to <see cref="ScalarFunctionEvaluator.InferReturnType"/>
-    /// for compound-aggregate expressions so the outer function (e.g. COALESCE) does not receive an
-    /// empty list and fall back to <see cref="ColumnType.Null"/>.
+    /// list, for <see cref="ScalarFunctionEvaluator.InferReturnType"/>. An argument can be an aggregate or
+    /// an expression over one.
     /// </summary>
     private static ColumnType[] InferArgListTypes(
         NodeAst? argList,
@@ -1707,10 +1667,9 @@ internal static class DerivedTableSchemaBuilder
 
     /// <summary>
     /// Infers the <see cref="ColumnType"/> of a single expression node when it appears as a
-    /// function argument or arithmetic operand. Fast-paths for literals and identifiers avoid
-    /// re-entering the compound-aggregate logic; the default case delegates to
-    /// <see cref="InferType"/> so nested compounds (e.g. COALESCE inside another COALESCE)
-    /// and bare aggregate calls are resolved correctly.
+    /// function argument or arithmetic operand. A NULL literal is Null here and String in
+    /// <see cref="InferType"/>, so it does not decide the type of the call or the operator. Every node
+    /// that is not a literal or a column goes through <see cref="InferType"/>.
     /// </summary>
     private static ColumnType InferArgType(
         NodeAst arg,

@@ -103,7 +103,7 @@ lists the differences that remain. `em` is an empty table.
 
 ## COALESCE and CASE
 
-`COALESCE`, `IFNULL` and `NVL` stop at the first argument that is not NULL, as in PostgreSQL. A `CASE` stops at the first `WHEN` that matches. However, a type that the statement shows is checked before any row is read, for each argument and branch, as in PostgreSQL. A function call shows its declared type when the types of its arguments are known. For example, `COALESCE(1, upper('a'))` returns an error, and `COALESCE(n, sqrt(4.0))` is a `float64` in all rows. A call with a parameter argument, and `json_value`, whose type comes from the document, are checked when the call returns a value. `z` has one row with `v = 0` and `n` NULL, and `d` has two rows.
+`COALESCE`, `IFNULL` and `NVL` stop at the first argument that is not NULL, as in PostgreSQL. A `CASE` stops at the first `WHEN` that matches. However, a type that the statement shows is checked before any row is read, for each argument and branch, as in PostgreSQL. A function call shows its declared type when the types of its arguments are known. For example, `COALESCE(1, upper('a'))` returns an error, and `COALESCE(n, sqrt(4.0))` is a `float64` in all rows. An aggregate shows its type in the same way: `COALESCE(MAX(date_col), '2026-01-01')` is a `date` in all groups. A call with a parameter argument, and `json_value`, whose type comes from the document, are checked when the call returns a value. `z` has one row with `v = 0` and `n` NULL, and `d` has two rows.
 
 | Statement | CamusDB | PostgreSQL | Why |
 |---|---|---|---|

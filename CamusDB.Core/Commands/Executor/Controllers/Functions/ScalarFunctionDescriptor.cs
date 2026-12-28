@@ -52,8 +52,9 @@ internal delegate ColumnValue ScalarLazyEvaluatorDelegate(
 
 /// <summary>
 /// Evaluator for a function that compares its arguments with each other and returns one of them.
-/// <paramref name="declaredType"/> is the common type the statement check recorded for the call, or null
-/// when no check recorded one. The values alone do not show it: in a row where a DATETIME column is NULL,
+/// <paramref name="declaredType"/> is the common type the statement shows for the call
+/// (<see cref="Queries.ConditionalResultTypes.KnownResultType"/>), or null when it shows none. The values
+/// alone do not show it: in a row where a DATETIME column is NULL,
 /// only the string literals beside it remain, and they must compare as datetimes and not as text.
 /// </summary>
 internal delegate ColumnValue ScalarCommonTypeEvaluatorDelegate(

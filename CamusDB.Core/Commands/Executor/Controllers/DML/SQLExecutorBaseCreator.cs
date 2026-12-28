@@ -657,17 +657,8 @@ internal abstract class SQLExecutorBaseCreator
                 // list and the delegate each add a frame), so it checks its stack headroom: a call is
                 // already expensive, and the check turns an overflow into a statement error.
                 StatementDepthGuard.EnsureStackHeadroom();
-                ColumnValue called = ScalarFunctionEvaluator.Evaluate(expr, row, parameters, rowNameResolver,
+                return ScalarFunctionEvaluator.Evaluate(expr, row, parameters, rowNameResolver,
                     static (e, r, p, rnr) => EvalExpr(e, r, p, rnr));
-
-                // COALESCE, IFNULL and NVL check the types of their argument values themselves. A NULL
-                // argument hides the declared type of its column, so a type the statement check recorded
-                // (from the column types) widens the result too: COALESCE(int_col, float_col) is FLOAT64
-                // also in a row where float_col is NULL.
-                return called.Type != ColumnType.Null
-                    && ConditionalResultTypes.TryGetRecordedResultType(expr, rowNameResolver, out ExpressionType recorded)
-                    ? ConditionalResultTypes.ToResultType(expr, called, recorded)
-                    : called;
 
             case NodeType.ExprCast:
                 return EvalCastNode(expr, row, parameters, rowNameResolver, queryRow);

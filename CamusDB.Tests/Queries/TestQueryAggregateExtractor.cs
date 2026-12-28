@@ -13,6 +13,7 @@ using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Controllers;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Tests.Queries;
@@ -382,5 +383,48 @@ public class TestQueryAggregateExtractor
         };
         ColumnValue result = Eval(rewritten, syntheticRow);
         Assert.AreEqual(1L, result.LongValue, "5/5 must equal 1 when dedup correctly shares one accumulator");
+    }
+
+    // ── Types that the binding recorded ──────────────────────────────────────
+
+    [Test]
+    public void Extract_CopiesTheRecordedTypes_ToTheNodesThatReplaceTheOriginals()
+    {
+        // COALESCE(MAX(d), '2026-02-01') inside an array: a type on the call and an element type on the array.
+        NodeAst array = SQLParserProcessor.Parse("SELECT ARRAY[COALESCE(MAX(d), '2026-02-01')] FROM t").leftAst!;
+        NodeAst coalesce = array.leftAst!;
+        Assert.AreEqual((NodeType.ArrayLiteral, NodeType.ExprFuncCall), (array.nodeType, coalesce.nodeType));
+
+        QueryRowNameResolver types = new([]);
+        types.RecordConditionalResultType(coalesce, new ExpressionType(ColumnType.Date));
+        types.RecordArrayElementType(array, new ExpressionType(ColumnType.Date));
+
+        var (aggregates, rewritten) = QueryAggregateExtractor.Extract(array, types, out QueryRowNameResolver? rewrittenTypes);
+
+        Assert.AreNotSame(coalesce, rewritten.leftAst);
+        Assert.IsTrue(rewrittenTypes!.TryGetConditionalResultType(rewritten.leftAst!, out ExpressionType result));
+        Assert.AreEqual(ColumnType.Date, result.Type);
+        Assert.IsTrue(rewrittenTypes.TryGetArrayElementType(rewritten, out ExpressionType element));
+        Assert.AreEqual(ColumnType.Date, element.Type);
+
+        // The resolver reads a row by the names in the tree, and a placeholder is one of them.
+        Assert.AreEqual(aggregates[0].Placeholder, rewrittenTypes.ResolveRowLookupKey(aggregates[0].Placeholder));
+        Assert.AreEqual("t.d", rewrittenTypes.ResolveRowLookupKey("t.d"));
+
+        ColumnValue value = CamusDB.Core.CommandsExecutor.Controllers.SqlExecutor.EvalExpr(
+            rewritten, new Dictionary<string, ColumnValue> { { aggregates[0].Placeholder, ColumnValue.Null } }, null, rewrittenTypes);
+        Assert.AreEqual((ColumnType.Date, "2026-02-01"), (value.ArrayValues![0].Type, value.ArrayValues[0].IsoValue));
+    }
+
+    [Test]
+    public void Extract_WithNoRecordedType_GivesNoResolver()
+    {
+        NodeAst sum = Add(FuncCall("sum", Ident("x")), IntLit(1));
+
+        _ = QueryAggregateExtractor.Extract(sum, new QueryRowNameResolver([]), out QueryRowNameResolver? unrecorded);
+        Assert.IsNull(unrecorded);
+
+        _ = QueryAggregateExtractor.Extract(sum, types: null, out QueryRowNameResolver? unbound);
+        Assert.IsNull(unbound);
     }
 }

@@ -210,18 +210,7 @@ internal static class QueryHavingWorkspace
             if (outputNames.Contains(outputName))
                 return;
 
-            NodeAst inner = QueryExpressionClassifier.UnwrapAlias(expression);
-            var (aggregates, rewritten) = QueryAggregateExtractor.Extract(inner);
-
-            projections.Add(new QueryAggregator.AnalyzedProjection(
-                expression,
-                outputName,
-                IsAggregate: false,
-                FuncCall: null,
-                IsCompound: true,
-                CompoundAggregates: aggregates,
-                RewrittenExpression: rewritten));
-
+            projections.Add(QueryAggregator.AnalyzedProjection.Compound(expression, outputName, ticket));
             outputNames.Add(outputName);
             return;
         }
@@ -406,7 +395,7 @@ internal static class QueryHavingWorkspace
         // The resolved column may already have a cell under another key (the item's alias, or the bare
         // name of a qualified reference); the hidden column then repeats its value under this text.
         NodeAst resolvedExpression = ResolveHiddenExpressionAst(expression, ticket, columnName);
-        hiddenProjection = AnalyzeHidden(resolvedExpression, expression.yytext!);
+        hiddenProjection = AnalyzeHidden(resolvedExpression, expression.yytext!, ticket);
         return true;
     }
 
@@ -415,7 +404,7 @@ internal static class QueryHavingWorkspace
     /// feeds its accumulator, a compound aggregate is evaluated as a unit over its finalized parts,
     /// and anything else is read from the first row of the group.
     /// </summary>
-    private static QueryAggregator.AnalyzedProjection AnalyzeHidden(NodeAst expression, string key)
+    private static QueryAggregator.AnalyzedProjection AnalyzeHidden(NodeAst expression, string key, QueryTicket ticket)
     {
         expression = QueryExpressionClassifier.UnwrapAlias(expression);
 
@@ -423,18 +412,7 @@ internal static class QueryHavingWorkspace
             return new QueryAggregator.AnalyzedProjection(expression, key, isAggregate: true, funcCall: QueryAggregator.GetAggregateFuncCall(expression));
 
         if (QueryExpressionClassifier.IsCompoundAggregateProjection(expression))
-        {
-            var (aggregates, rewritten) = QueryAggregateExtractor.Extract(expression);
-
-            return new QueryAggregator.AnalyzedProjection(
-                expression,
-                key,
-                IsAggregate: false,
-                FuncCall: null,
-                IsCompound: true,
-                CompoundAggregates: aggregates,
-                RewrittenExpression: rewritten);
-        }
+            return QueryAggregator.AnalyzedProjection.Compound(expression, key, ticket);
 
         return new QueryAggregator.AnalyzedProjection(expression, key, isAggregate: false, funcCall: null);
     }
