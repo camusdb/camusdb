@@ -31,12 +31,17 @@ namespace CamusDB.App.Services;
 /// <see cref="StatementScope.IsServerLevelQuery(NodeAst)"/> of the statement, which the root node alone does not
 /// answer for <c>SHOW GRANTS FOR PUBLIC</c>.
 /// </param>
+/// <param name="RefusedCommand">
+/// <see cref="QueryEndpointRule.RefusedCommand"/> of the statement: null when the query endpoints run it. The root
+/// node alone does not show whether a write has a RETURNING list.
+/// </param>
 public sealed record PreparedStatement(
     string Database,
     string Sql,
     NodeType RootNodeType,
     string[] ParameterNames,
-    bool ServerLevel = false)
+    bool ServerLevel = false,
+    string? RefusedCommand = null)
 {
     /// <summary>Number of values a valid execution of this statement must supply.</summary>
     public int ParameterCount => ParameterNames.Length;

@@ -201,6 +201,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             string sql = request.Sql ?? "";
             NodeAst ast = await ParseUnaryAsync(request, "ExecuteQuery").ConfigureAwait(false);
+            await RequireQueryAsync(request, QueryEndpointRule.RefusedCommand(ast), ast.nodeType, QueryEndpoint.GrpcCall).ConfigureAwait(false);
             QueryStreamSink sink = new(responseStream);
 
             // A write with a RETURNING list (INSERT, UPDATE or DELETE), and a SELECT … FOR UPDATE, whose
@@ -1630,11 +1631,12 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         ResolvedStatement resolved;
         using (QueryStageProfile.Measure(QueryStage.Resolve))
             resolved = await ResolveBatchStatementAsync(request, prepared).ConfigureAwait(false);
+        await RequireQueryAsync(request, resolved.RefusedCommand, resolved.RootType, QueryEndpoint.GrpcBatch).ConfigureAwait(false);
         string sql = resolved.Sql;
         BatchQuerySink sink = new(writer, requestId);
 
         // An INSERT, UPDATE or DELETE reaches the query kind only with a RETURNING list (without one
-        // the executor refuses it). It writes, so its autocommit form takes a writable transaction and
+        // it is refused above). It writes, so its autocommit form takes a writable transaction and
         // sends its rows only after the commit. A SELECT … FOR UPDATE takes the same path: its row
         // locks need a transaction to own them.
         bool writesRows = StatementScope.BeginsWritableTransaction(resolved.RootType);
@@ -2498,7 +2500,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         string Sql,
         Dictionary<string, ColumnValue>? Parameters,
         NodeType RootType,
-        bool ServerLevel);
+        bool ServerLevel,
+        string? RefusedCommand);
 
     /// <summary>Cached delegate so binding a prepared execution allocates no closure per op.</summary>
     private static readonly Func<Value, ColumnValue> FromProtoValue = GrpcValueCodec.FromProto;
@@ -2524,7 +2527,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             string sql = request.Sql ?? "";
             NodeAst ast = executor.ParseSql(sql);
             return new ResolvedStatement(
-                request.Database, sql, ToColumnValueMap(request.Parameters), ast.nodeType, StatementScope.IsServerLevelQuery(ast));
+                request.Database, sql, ToColumnValueMap(request.Parameters), ast.nodeType, StatementScope.IsServerLevelQuery(ast),
+                QueryEndpointRule.RefusedCommand(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -2539,7 +2543,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             statement.Sql,
             PreparedStatementBinder.Bind(statement, request.PositionalParameters, FromProtoValue),
             statement.RootNodeType,
-            statement.ServerLevel);
+            statement.ServerLevel,
+            statement.RefusedCommand);
     }
 
     /// <summary>
@@ -2558,6 +2563,14 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             throw;
         }
     }
+
+    /// <summary>
+    /// Refuses a statement that returns no rows on a query entry point; see
+    /// <see cref="QueryEndpointRule.EnforceAsync"/>. Call it before a database is opened or a transaction begins.
+    /// </summary>
+    private ValueTask RequireQueryAsync(SqlRequest request, string? refusedCommand, NodeType rootType, QueryEndpoint endpoint) =>
+        QueryEndpointRule.EnforceAsync(
+            refusedCommand, rootType, endpoint, transactions, request.TxnHandle?.TxnIdPt ?? 0, request.TxnHandle?.TxnIdCounter ?? 0);
 
     /// <summary>
     /// Parses the SQL of a unary request, and refuses the prepared-statement fields that only the batch
