@@ -755,6 +755,35 @@ the result. If the result has none, the field is omitted.
 
 gRPC does not need such a field, because each array value carries its element type.
 
+### Values of a typed row insert
+
+REST `/insert` and gRPC `InsertRow` convert each value to the type of its column. They use the same
+implicit conversions as a parameter of a SQL `INSERT`. For example:
+
+- An `int64` value is accepted for a `float64`, `float32` or `numeric` column.
+- A string is accepted for a `date`, `datetime`, `uuid`, `bytes`, `jsonb`, `oid`, `float64` or `numeric`
+  column when its text is valid for that type. A string for a `bytes` column is a hex literal such as
+  `0x0102`.
+- An array is converted element by element. An `int64` array is accepted for an `array(float64)` column.
+
+A pair of types with no implicit conversion returns `CADB0401`, for example a string for an `int64` column.
+Text that is not valid for the type returns `CADB0400`. An array with an element that does not convert is
+refused too, and no row is stored.
+
+### Array values in a request
+
+An array value declares the type of its elements in `arrayElementType`:
+
+```json
+{"type": 10, "arrayElementType": 2, "arrayValues": [{"type": 2, "longValue": 42}, {"type": 0}]}
+```
+
+- Each element must have the declared type or be NULL. NULL is `{"type": 0}` or a JSON `null`. An element
+  of another type is refused with `CADB0400`, in a typed row, in a SQL parameter and in a column default.
+  gRPC applies the same rule.
+- Over REST, an array can omit `arrayElementType`. A write then converts each element to the element type
+  of the column.
+
 ### Parameters of type `id`
 
 A parameter of type `id` must hold an object id: 24 hex characters. The server converts upper-case hex
@@ -820,7 +849,7 @@ A mistake that the statement alone shows fails before any row is read. The error
 table, under `LIMIT 0` or under `WHERE FALSE` as over a table with rows. It is also the same in a branch that is not evaluated, such
 as the right side of `a = 'x' AND FALSE`. The following mistakes work this way.
 
-- A name in an expression that is not a column (`CADB0404`).
+- A name in an expression, or in the column list of an `INSERT … SELECT`, that is not a column (`CADB0404`).
 - A function name that does not exist (`CADB0407`), or a wrong argument count (`CADB0400`).
 - A comparison of two types that cannot be compared: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `NOT IN`, a simple `CASE`,
   `NULLIF`, `ANY`, `SOME`, `ALL`.

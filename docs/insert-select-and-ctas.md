@@ -35,6 +35,9 @@ The two lists must have the same number of columns. A mismatch returns an error 
 executed. If the statement doesn't name the target columns, the target is all columns of the table in
 schema order — the same rule that `INSERT … VALUES` uses.
 
+A target column that the table does not have returns error `CADB0404`. The check runs before the
+source is read, so the error is the same when the source returns no row.
+
 An `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE` clause goes between the column list and the
 `SELECT`, as in `INSERT INTO t (id, n) OVERRIDING SYSTEM VALUE SELECT id, n FROM old_t`. It decides
 what happens to the values supplied for identity columns; see

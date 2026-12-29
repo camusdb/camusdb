@@ -38,8 +38,7 @@ internal sealed class InsertValidator : ValidatorBase
             );
 
         // A typed row (HTTP /insert, gRPC) can hold "a" and "A" as two keys, and the insert resolves
-        // both to column a. Refuse that here, for every table: the defaults pass also refuses it, but
-        // it runs only for a table that has a column with a default.
+        // both to column a. Refuse that here, before the database and the table are opened.
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (Dictionary<string, ColumnValue> values in ticket.Values)

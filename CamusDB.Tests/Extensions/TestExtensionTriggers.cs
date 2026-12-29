@@ -216,6 +216,22 @@ public sealed class TestExtensionTriggers : ExtensionTestBase
         }
     }
 
+    /// <summary>A BEFORE trigger can change the values of a row and not the columns that a statement names.</summary>
+    [Test]
+    public async Task BeforeTrigger_TheColumnListOfInsertSelectIsCheckedWithNoSourceRow()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+        await ExecDdl(executor, db, "CREATE TABLE guarded (id INT64 PRIMARY KEY, a INT64)");
+        await ExecDdl(executor, db, $"CREATE TRIGGER g ON guarded BEFORE INSERT, UPDATE EXTERNAL NAME '{Fixture}GuardTrigger'");
+
+        foreach (string source in new[] { "", " WHERE FALSE" })
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(
+                () => ExecNonQuery(executor, db, "INSERT INTO guarded (id, nope) SELECT 1, 2" + source))!;
+            Assert.AreEqual((CamusDBErrorCodes.UnknownColumn, "Unknown column 'nope' in column list"), (ex.Code, ex.Message), source);
+        }
+    }
+
     [Test]
     public async Task BeforeTrigger_OutputMustFitADeclaredIntegerWidth()
     {
@@ -266,6 +282,57 @@ public sealed class TestExtensionTriggers : ExtensionTestBase
 
         Assert.AreEqual("typed", row["name"].StrValue, "the caller's row must not change; a retry replays it");
         Assert.AreEqual("TYPED", (await Scalar(executor, db, "SELECT name FROM t")).StrValue);
+        Assert.AreEqual("TYPED", (await Audit(executor, db)).Single()["detail"].StrValue);
+    }
+
+    /// <summary>
+    /// A trigger can set an array with another element type than the column. The elements are converted for
+    /// an array(float64) column, and the row is refused for an array(string) column.
+    /// </summary>
+    [Test]
+    public async Task Before_AnArrayOfAnotherElementType_IsConvertedOrRefused()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+
+        foreach ((string table, string elementType) in new[] { ("floats", "float64"), ("texts", "string") })
+        {
+            await ExecDdl(executor, db, $"CREATE TABLE {table} (id INT64 PRIMARY KEY, af array({elementType}))");
+            await ExecDdl(executor, db, $"CREATE TRIGGER fill ON {table} BEFORE INSERT EXTERNAL NAME '{Fixture}IntegerArrayTrigger'");
+        }
+
+        await ExecNonQuery(executor, db, "INSERT INTO floats (id) VALUES (1)");
+        ColumnValue stored = await Scalar(executor, db, "SELECT af FROM floats");
+        CollectionAssert.AreEqual(new[] { 1.0, 2.0 }, stored.ArrayValues!.Select(v => v.FloatValue));
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(() => ExecNonQuery(executor, db, "INSERT INTO texts (id) VALUES (1)"))!;
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, refused.Code, refused.Message);
+    }
+
+    /// <summary>
+    /// A typed row can name a column in another letter case. The table has no default, so nothing else
+    /// gives the row the names of the schema.
+    /// </summary>
+    [TestCase("id", "name")]
+    [TestCase("ID", "Name")]
+    public async Task TypedInsert_TriggersReadAndChangeAColumnInAnotherLetterCase(string idKey, string nameKey)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+        await CreateTables(executor, db);
+        await ExecDdl(executor, db, "CREATE TABLE plain (id INT64 PRIMARY KEY, name STRING NOT NULL)");
+        await ExecDdl(executor, db, $"CREATE TRIGGER audit ON plain AFTER INSERT EXTERNAL NAME '{Fixture}AuditTrigger'");
+        await ExecDdl(executor, db, $"CREATE TRIGGER upper ON plain BEFORE INSERT EXTERNAL NAME '{Fixture}UppercaseTrigger'");
+
+        Dictionary<string, ColumnValue> row = new()
+        {
+            [idKey] = new ColumnValue(ColumnType.Integer64, 1L),
+            [nameKey] = new ColumnValue(ColumnType.String, "typed"),
+        };
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        await executor.Insert(new InsertTicket(tx, db, "plain", [row]));
+        await database.Transactions.CommitAsync(tx);
+
+        Assert.AreEqual("TYPED", (await Scalar(executor, db, "SELECT name FROM plain WHERE id = 1")).StrValue);
         Assert.AreEqual("TYPED", (await Audit(executor, db)).Single()["detail"].StrValue);
     }
 

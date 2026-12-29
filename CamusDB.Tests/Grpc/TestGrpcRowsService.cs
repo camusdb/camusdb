@@ -186,6 +186,51 @@ public class TestGrpcRowsService : BaseTest
         Assert.That(row.Values[names.IndexOf("n")].Int64Value, Is.EqualTo(1));
     }
 
+    /// <summary>
+    /// A name of the request matches its column without letter case, in a table that has no default. The
+    /// value was lost before, and the reply reported one row.
+    /// </summary>
+    [Test]
+    public async Task InsertRow_AColumnInAnotherLetterCase_KeepsItsValue()
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+        string id = NewId();
+
+        NonQueryReply reply = await rowsService.InsertRow(
+            InsertReq(db, "users", new() { ["ID"] = Id(id), ["Name"] = Str("Alice"), ["AGE"] = Int64(30) }), Ctx());
+        Assert.That(reply.AffectedRows, Is.EqualTo(1));
+
+        (List<QueryStreamMessage> msgs, _) = await QueryByIdAsync(db, "users", id);
+        List<string> names = GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 1).Columns.Select(c => c.Name).ToList();
+        ResultRow row = msgs[1].Row;
+
+        Assert.That(row.Values[names.IndexOf("name")].StringValue, Is.EqualTo("Alice"));
+        Assert.That(row.Values[names.IndexOf("age")].Int64Value, Is.EqualTo(30));
+    }
+
+    /// <summary>
+    /// A value of another type is converted to the type of its column, as SQL INSERT converts a parameter. The
+    /// integer array was stored as 5E-324 and 1E-323 before, with a reply of one row.
+    /// </summary>
+    [Test]
+    public async Task InsertRow_AValueOfAnotherType_IsConvertedToTheColumn()
+    {
+        string db = await CreateTestDatabaseAsync();
+        await sqlService.ExecuteDdl(new SqlRequest { Database = db, Sql = "CREATE TABLE typed (id oid PRIMARY KEY, f float64, af array(float64))" }, Ctx());
+        string id = NewId();
+        Value integers = new() { ArrayValue = new ArrayValue { ElementType = CamusDB.Grpc.ColumnType.Integer64, Items = { Int64(1), Int64(2) } } };
+
+        await rowsService.InsertRow(InsertReq(db, "typed", new() { ["id"] = Str(id), ["f"] = Int64(3), ["af"] = integers }), Ctx());
+
+        (List<QueryStreamMessage> msgs, _) = await QueryByIdAsync(db, "typed", id);
+        List<string> names = GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 1).Columns.Select(c => c.Name).ToList();
+        ResultRow row = msgs[1].Row;
+
+        Assert.That(row.Values[names.IndexOf("f")].Float64Value, Is.EqualTo(3.0));
+        Assert.That(row.Values[names.IndexOf("af")].ArrayValue.Items.Select(i => i.Float64Value), Is.EqualTo(new[] { 1.0, 2.0 }));
+    }
+
     [Test]
     public async Task InsertRow_UnknownTable_Throws()
     {

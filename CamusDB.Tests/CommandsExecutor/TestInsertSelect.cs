@@ -25,7 +25,7 @@ namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
 /// End-to-end tests for <c>INSERT INTO … SELECT</c> driven through real SQL, covering the
-/// positional column mapping, defaults and coercion, the all-or-nothing failure behavior, the
+/// positional column mapping, the check of the target columns, defaults and coercion, the all-or-nothing failure behavior, the
 /// self-insert case that would not terminate if the source were streamed, and the per-transaction
 /// mutation ceiling.
 /// </summary>
@@ -285,6 +285,98 @@ public sealed class TestInsertSelect : SharedNodeBaseTest
         StringAssert.Contains("more than once", ex.Message);
 
         await database.Transactions.RollbackAsync(txn);
+    }
+
+    /// <summary>
+    /// A target column that the table does not have is refused with the same error when the source returns rows
+    /// and when it returns none.
+    /// </summary>
+    [TestCase("INSERT INTO dest (id, nope) SELECT id, name FROM {0}", "nope")]
+    [TestCase("INSERT INTO dest (id, name, nope) SELECT id, year, name FROM {0}", "nope", TestName = "UnknownTargetColumn_ComesBeforeAWrongType")]
+    [TestCase("INSERT INTO dest (id, dest.name) SELECT id, name FROM {0}", "dest.name")]
+    [TestCase("INSERT INTO dest (id, nope) SELECT id, name FROM {0} RETURNING id", "nope")]
+    [TestCase("INSERT INTO dest (id, nope) SELECT id, name FROM {0} ON CONFLICT (id) DO NOTHING", "nope")]
+    [TestCase("INSERT INTO dest (id, nope) SELECT id, name FROM {0} ON CONFLICT (id) DO UPDATE SET name = excluded.name", "nope")]
+    [TestCase("UPSERT INTO dest (id, nope) SELECT id, name FROM {0}", "nope")]
+    public async Task AnUnknownTargetColumnIsRefusedWithAndWithoutSourceRows(string statement, string column)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 2);
+
+        foreach (string source in new[] { "src", "src WHERE FALSE", "src WHERE year > 9999", "dest" })
+        {
+            string sql = string.Format(statement, source);
+            KvTransaction txn = await database.Transactions.BeginAsync();
+            CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(async () => await ExecuteNonQuery(executor, dbname, txn, sql), sql);
+            await database.Transactions.RollbackAsync(txn);
+
+            Assert.AreEqual((CamusDBErrorCodes.UnknownColumn, $"Unknown column '{column}' in column list"), (ex!.Code, ex.Message), sql);
+        }
+
+        KvTransaction verify = await database.Transactions.BeginAsync();
+        Assert.IsEmpty(await Query(executor, dbname, verify, "SELECT * FROM dest"));
+        await database.Transactions.RollbackAsync(verify);
+    }
+
+    /// <summary>
+    /// The check of the column list runs before the source is read: a source that fails on its first row does not
+    /// get to that row, and the refused statement draws no value of the target's sequence.
+    /// </summary>
+    [Test]
+    public async Task AnUnknownTargetColumnIsRefusedBeforeTheSourceIsRead()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 3);
+
+        KvTransaction setup = await database.Transactions.BeginAsync();
+        await executor.ExecuteDDLSQL(new(txnState: setup, database: dbname, sql: "CREATE TABLE counted (id SERIAL PRIMARY KEY, v INT64)", parameters: null));
+        await database.Transactions.CommitAsync(setup);
+
+        foreach ((string sql, string code) in new[]
+        {
+            ("INSERT INTO counted (v) SELECT 1 / (year - year) FROM src", CamusDBErrorCodes.InvalidInput),
+            ("INSERT INTO counted (nope) SELECT 1 / (year - year) FROM src", CamusDBErrorCodes.UnknownColumn),
+            ("INSERT INTO counted (nope) SELECT year FROM src", CamusDBErrorCodes.UnknownColumn),
+        })
+        {
+            KvTransaction refused = await database.Transactions.BeginAsync();
+            CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(async () => await ExecuteNonQuery(executor, dbname, refused, sql), sql);
+            await database.Transactions.RollbackAsync(refused);
+            Assert.AreEqual(code, ex!.Code, sql);
+        }
+
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        Assert.AreEqual(3, await ExecuteNonQuery(executor, dbname, txn, "INSERT INTO counted (v) SELECT year FROM src"));
+        CollectionAssert.AreEqual(
+            new[] { 1L, 2L, 3L },
+            (await Query(executor, dbname, txn, "SELECT id FROM counted ORDER BY id")).Select(r => r.Row["id"].LongValue));
+        await database.Transactions.CommitAsync(txn);
+    }
+
+    /// <summary>
+    /// A list that names each column in another letter case is a correct list, and the errors of a missing table
+    /// and of a wrong column count come before the error of an unknown column.
+    /// </summary>
+    [Test]
+    public async Task TheCheckOfTheTargetColumnsKeepsLetterCaseAndEarlierErrors()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTables(rows: 2);
+
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        Assert.AreEqual(0, await ExecuteNonQuery(executor, dbname, txn, "INSERT INTO dest (ID, Name, YEAR) SELECT id, name, year FROM src WHERE FALSE"));
+        Assert.AreEqual(2, await ExecuteNonQuery(executor, dbname, txn, "INSERT INTO dest (ID, Name, YEAR) SELECT id, name, year FROM src"));
+        await database.Transactions.CommitAsync(txn);
+
+        foreach (string source in new[] { "src", "src WHERE FALSE" })
+        foreach ((string sql, string code) in new[]
+        {
+            ("INSERT INTO missing (id, nope) SELECT id, name FROM " + source, CamusDBErrorCodes.TableDoesntExist),
+            ("INSERT INTO dest (id, nope) SELECT id FROM " + source, CamusDBErrorCodes.InvalidInput),
+        })
+        {
+            KvTransaction refused = await database.Transactions.BeginAsync();
+            CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(async () => await ExecuteNonQuery(executor, dbname, refused, sql), sql);
+            await database.Transactions.RollbackAsync(refused);
+            Assert.AreEqual(code, ex!.Code, sql);
+        }
     }
 
     /// <summary>

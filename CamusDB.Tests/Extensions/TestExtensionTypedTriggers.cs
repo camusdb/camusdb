@@ -14,8 +14,8 @@ using NUnit.Framework;
 using CamusDB.Core;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
-using CamusDB.Core.CommandsExecutor.Models;
-using CamusDB.Core.Extensions;
+using CamusDB.Core.CommandsExecutor.Models; using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Extensions; using CamusDB.Core.Transactions;
 using CamusDB.Extensions;
 
 namespace CamusDB.Tests.Extensions;
@@ -136,6 +136,39 @@ public sealed class TestExtensionTypedTriggers : ExtensionTestBase
         await ExecNonQuery(executor, db, "DELETE FROM typed_all WHERE i64 = 7");
         await ExecNonQuery(executor, db, "INSERT INTO typed_all (txt) VALUES (NULL)");
         Assert.AreEqual("<null>|<null>|<null>|<null>|<null>|<null>|<null>|<null>|<null>|<null>",
+            (await Scalar(executor, db, "SELECT summary FROM typed_all")).StrValue);
+    }
+
+    /// <summary>
+    /// A trigger reads a typed row after its values have the types of the columns, so a string for a DATE
+    /// column reaches the trigger as a date, as it does for a SQL INSERT.
+    /// </summary>
+    [Test]
+    public async Task TypedInsert_TheTriggerReadsTheValuesOfTheColumnTypes()
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabaseWithRichFixture();
+
+        await ExecDdl(executor, db,
+            "CREATE TABLE typed_all (id OID PRIMARY KEY DEFAULT (gen_id()), i64 INT64, f64 FLOAT64, f32 FLOAT32, flag BOOL, txt STRING, " +
+            "uid UUID, data BYTES, stamp DATE, amount NUMERIC, ids array(int64), summary STRING)");
+        await ExecDdl(executor, db, $"CREATE TRIGGER sum ON typed_all BEFORE INSERT EXTERNAL NAME '{Fixture}SummarizeAllTypes'");
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        await executor.Insert(new InsertTicket(tx, db, "typed_all",
+        [
+            new()
+            {
+                ["f64"] = new ColumnValue(ColumnType.Integer64, 3L),
+                ["f32"] = new ColumnValue(ColumnType.Float64, 2.5),
+                ["uid"] = new ColumnValue(ColumnType.String, "00000000-0000-0000-0000-00000000000a"),
+                ["data"] = new ColumnValue(ColumnType.String, "0x0102"),
+                ["stamp"] = new ColumnValue(ColumnType.String, "2026-03-04"),
+                ["amount"] = new ColumnValue(ColumnType.Integer64, 12L),
+            },
+        ]));
+        await database.Transactions.CommitAsync(tx);
+
+        Assert.AreEqual("<null>|3|2.5|<null>|<null>|00000000-0000-0000-0000-00000000000a|01-02|Utc:2026-03-04|12.000000000|<null>",
             (await Scalar(executor, db, "SELECT summary FROM typed_all")).StrValue);
     }
 

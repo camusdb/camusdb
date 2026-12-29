@@ -66,6 +66,24 @@ internal sealed class RowInserter
         ForeignKeyStatementChecker.ForChildWritesAsync(database, table, tableOpener, tx);
 
     /// <summary>
+    /// Refuses a column list that names a column the table cannot take, with the error that
+    /// <see cref="Validate"/> gives for a row. <c>INSERT … SELECT</c> calls it before it reads its source, so the
+    /// error does not depend on how many rows the source returns, and a refused statement draws no sequence
+    /// value. <see cref="Validate"/> still checks each row, because a BEFORE INSERT trigger can add a column.
+    /// </summary>
+    internal static void RequireWritableColumns(TableSchema schema, List<string> columnNames)
+    {
+        foreach (string name in columnNames)
+        {
+            if (!SchemaElementStateRules.HasWritableColumn(schema.Columns!, name))
+                throw UnknownColumn(name);
+        }
+    }
+
+    private static CamusDBException UnknownColumn(string name) =>
+        new(CamusDBErrorCodes.UnknownColumn, $"Unknown column '{name}' in column list");
+
+    /// <summary>
     /// Refuses a row that names a column the table cannot take, leaves a NOT NULL column empty, passes
     /// a length bound or a declared integer width, or fails a CHECK constraint. Runs after the BEFORE INSERT triggers, so what a
     /// trigger writes is judged too.
@@ -97,10 +115,7 @@ internal sealed class RowInserter
             foreach (string key in values.Keys)
             {
                 if (!writableNames.Contains(key))
-                    throw new CamusDBException(
-                        CamusDBErrorCodes.UnknownColumn,
-                        $"Unknown column '{key}' in column list"
-                    );
+                    throw UnknownColumn(key);
             }
 
             // Steps 2+3 merged: not-null and length-bound checks in one pass.

@@ -83,6 +83,12 @@ public static class SchemaElementStateRules
     }
 
     /// <summary>
+    /// True when <paramref name="columns"/> holds a column named <paramref name="name"/> that DML may write.
+    /// The comparison ignores letter case, as each name in a statement does.
+    /// </summary>
+    internal static bool HasWritableColumn(List<TableColumnSchema> columns, string name) => HasColumn(columns, name, writable: true);
+
+    /// <summary>
     /// True when <paramref name="columns"/> holds a column named <paramref name="name"/> that is
     /// readable (or, with <paramref name="writable"/>, writable).
     /// </summary>

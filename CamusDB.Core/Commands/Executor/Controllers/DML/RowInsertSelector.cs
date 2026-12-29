@@ -156,6 +156,10 @@ internal sealed class RowInsertSelector
                 $"Columns={targetColumns.Count} != Source={sourceColumns.Count}"
             );
 
+        // The implicit list comes from the schema, so only a list that the statement wrote can be wrong.
+        if (ticket.TargetColumns is not null)
+            RowInserter.RequireWritableColumns(table.Schema, targetColumns);
+
         // GENERATED ALWAYS means the column's values can only come from its sequence, so a
         // statement that names it — including the implicit all-columns form — is refused unless it
         // says OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE discards the identity columns' values.

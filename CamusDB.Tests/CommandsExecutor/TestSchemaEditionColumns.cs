@@ -91,6 +91,8 @@ internal abstract partial class SchemaEditionScenarios
             "UPDATE orders SET total = length(region) WHERE id = 99",
             "DELETE FROM orders WHERE id = 99 AND region = 'us'",
             "INSERT INTO orders (id, total) SELECT id, total FROM orders WHERE id = 99 ON CONFLICT (id) DO UPDATE SET total = 0 WHERE region = 'us'",
+            "INSERT INTO orders (id, region) SELECT id, 'us' FROM orders WHERE id = 99",
+            "UPSERT INTO orders (id, region) SELECT id, 'us' FROM orders WHERE id = 99",
         })
         {
             await WriteAs(executor, database, db + "@v1", sql);

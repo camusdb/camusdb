@@ -90,7 +90,9 @@ internal sealed class InsertRowShaper
     public IReadOnlyList<string> Fields => fields;
 
     /// <summary>
-    /// Resolves the per-statement metadata for <paramref name="fields"/>.
+    /// Resolves the per-statement metadata for <paramref name="fields"/>. A field finds its column without
+    /// letter case, as every name in a statement does. A field with no column gets no conversion and no
+    /// default, so a caller must refuse an unknown name before the row is written.
     /// </summary>
     /// <param name="ignoredColumns">
     /// Target columns whose supplied values are discarded, so the column is defaulted as if the
@@ -112,26 +114,32 @@ internal sealed class InsertRowShaper
     {
         List<TableColumnSchema> schemaColumns = schema.Columns!;
 
-        Dictionary<string, TableColumnSchema> colSchemaByName = new(schemaColumns.Count, StringComparer.Ordinal);
-        foreach (TableColumnSchema col in schemaColumns)
-            colSchemaByName[col.Name] = col;
+        // A name in a statement resolves without letter case, and two columns of one table never differ
+        // only in letter case.
+        Dictionary<string, int> ordinalByName = new(schemaColumns.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < schemaColumns.Count; i++)
+            ordinalByName[schemaColumns[i].Name] = i;
 
         TableColumnSchema?[] fieldSchemas = new TableColumnSchema?[fields.Count];
-        for (int i = 0; i < fields.Count; i++)
-        {
-            colSchemaByName.TryGetValue(fields[i], out TableColumnSchema? colDef);
-            fieldSchemas[i] = colDef;
-        }
-
         bool[]? ignoredFields = null;
 
-        if (ignoredColumns is { Count: > 0 })
+        // Per schema column: the statement gives its value, so its default is not an omitted one.
+        bool[] supplied = new bool[schemaColumns.Count];
+
+        for (int i = 0; i < fields.Count; i++)
         {
-            for (int i = 0; i < fields.Count; i++)
-            {
-                if (ignoredColumns.Contains(fields[i]))
-                    (ignoredFields ??= new bool[fields.Count])[i] = true;
-            }
+            bool ignored = ignoredColumns?.Contains(fields[i]) ?? false;
+
+            if (ignored)
+                (ignoredFields ??= new bool[fields.Count])[i] = true;
+
+            if (!ordinalByName.TryGetValue(fields[i], out int ordinal))
+                continue;
+
+            fieldSchemas[i] = schemaColumns[ordinal];
+
+            if (!ignored)
+                supplied[ordinal] = true;
         }
 
         List<TableColumnSchema> extraDefaults = new();
@@ -139,13 +147,15 @@ internal sealed class InsertRowShaper
         bool defaultsReadStatementClock = false;
         ComputedColumns? computed = ComputedColumns.For(schema);
 
-        foreach (TableColumnSchema col in schemaColumns)
+        for (int i = 0; i < schemaColumns.Count; i++)
         {
+            TableColumnSchema col = schemaColumns[i];
+
             bool hasDefault = col.DefaultValue is not null
                 || col.DefaultFunction is not null
                 || col.DefaultSequenceId is not null;
 
-            if (!hasDefault || (fields.Contains(col.Name) && !(ignoredColumns?.Contains(col.Name) ?? false)))
+            if (!hasDefault || supplied[i])
                 continue;
 
             // A column still DeleteOnly, part-way through ADD COLUMN, may not be written yet: the insert

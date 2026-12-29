@@ -72,6 +72,19 @@ public sealed class UppercaseTrigger : ICamusTrigger
     }
 }
 
+/// <summary>
+/// Test-only BEFORE trigger: sets the <c>af</c> column of NEW to an array of the integers 1 and 2, for a
+/// column with another element type.
+/// </summary>
+public sealed class IntegerArrayTrigger : ICamusTrigger
+{
+    public Task FireAsync(ITriggerContext context)
+    {
+        context.New?.SetArray("af", new long[] { 1, 2 });
+        return Task.CompletedTask;
+    }
+}
+
 /// <summary>Test-only BEFORE trigger: sets the <c>build</c> column of NEW to the fixture build's
 /// version, so a test sees which build fired after an extension update.</summary>
 public sealed class BuildStampTrigger : ICamusTrigger

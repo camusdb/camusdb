@@ -123,6 +123,36 @@ internal sealed class TestSchemaElementStatesDml : SharedNodeBaseTest
         }
     }
 
+    /// <summary>
+    /// The column list of an INSERT … SELECT follows the rule of an inserted row: it can name a column that a write
+    /// can give a value, also when a read cannot see it, and no other column. The rows of the source do not matter.
+    /// </summary>
+    [TestCase(SchemaElementState.WriteOnly, true)]
+    [TestCase(SchemaElementState.DeleteOnly, false)]
+    public async Task ColumnThatIsNotPublic_InTheColumnListOfInsertSelect(SchemaElementState state, bool accepted)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor, TableDescriptor table) =
+            await SetupRobotsTable();
+        SetColumnState(table, "enabled", state);
+
+        foreach (string source in new[] { "WHERE FALSE", "" })
+        {
+            string sql = "INSERT INTO robots (id, name, enabled) SELECT '000000000000000000000007', 'r7', true " + source;
+            KvTransaction tx = await database.Transactions.BeginAsync();
+
+            if (accepted)
+                Assert.AreEqual(source == "" ? 1 : 0, (await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null))).ModifiedRows, sql);
+            else
+            {
+                CamusDBException? error = Assert.ThrowsAsync<CamusDBException>(async () =>
+                    await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null)), sql);
+                Assert.AreEqual((CamusDBErrorCodes.UnknownColumn, "Unknown column 'enabled' in column list"), (error!.Code, error.Message), sql);
+            }
+
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+    }
+
     [Test]
     public async Task Update_PreservesWriteOnlyColumn()
     {

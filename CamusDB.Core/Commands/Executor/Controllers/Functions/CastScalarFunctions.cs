@@ -191,6 +191,11 @@ internal static class CastScalarFunctions
     /// and has to widen — the same implicit conversion a scalar column would apply. An empty
     /// <c>ARRAY[]</c> arrives with element type <see cref="ColumnType.Null"/> ("unknown") and simply
     /// adopts the declared type here.</para>
+    ///
+    /// <para>An array is returned unchanged only when its elements have the type, because the type it
+    /// declares can be wrong. The JSON constructor of <see cref="ColumnValue"/> does not compare the two, so
+    /// a column default of a stored schema can declare Float64 and hold integers. No statement changes the
+    /// default of a column, so such an array is converted here like any other.</para>
     /// </summary>
     private static ColumnValue CoerceArrayToElementType(ColumnValue value, ColumnType elementType)
     {
@@ -202,7 +207,7 @@ internal static class CastScalarFunctions
         if (elements.Count == 0)
             return ColumnValue.FromArray(elementType, []);
 
-        if (value.ArrayElementType == elementType)
+        if (value.ArrayElementType == elementType && HasOnlyElementsOf(elementType, elements))
             return value;
 
         List<ColumnValue> coerced = new(elements.Count);
@@ -211,6 +216,17 @@ internal static class CastScalarFunctions
             coerced.Add(CoerceToColumnType(element, elementType));
 
         return ColumnValue.FromArray(elementType, coerced);
+    }
+
+    private static bool HasOnlyElementsOf(ColumnType elementType, IReadOnlyList<ColumnValue> elements)
+    {
+        for (int i = 0; i < elements.Count; i++)
+        {
+            if (elements[i].Type != elementType && elements[i].Type != ColumnType.Null)
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>

@@ -62,9 +62,39 @@ internal static class RowSlotAdapter
                     CamusDBErrorCodes.UnknownType,
                     $"Type {value.Type} cannot be assigned to {column.Name} ({column.Type})");
 
+            if (value.Type == ColumnType.Array)
+                RequireElementsOfColumn(column, value);
+
             slots[i] = ValueSlot.FromColumnValue(value);
         }
 
         return slots;
+    }
+
+    /// <summary>
+    /// Refuses an array that holds an element of another type than the elements of its column. Every array
+    /// has the type <see cref="ColumnType.Array"/>, so the type comparison of the cell does not find it, and
+    /// the codec writes each element with the element type of the column: the integer 1 in an
+    /// <c>array(float64)</c> column becomes 5E-324.
+    ///
+    /// <para>The type of each element is compared, and not the type that the array declares, because the
+    /// elements are what the codec writes. An empty array and an array of NULL elements fit every array
+    /// column, whatever type they declare.</para>
+    /// </summary>
+    private static void RequireElementsOfColumn(TableColumnSchema column, ColumnValue value)
+    {
+        // The codec refuses an array column with no element type when it compiles the layout.
+        if (column.ArrayElementType is not { } elementType || value.ArrayValues is not { } elements)
+            return;
+
+        for (int i = 0; i < elements.Count; i++)
+        {
+            ColumnType type = elements[i].Type;
+
+            if (type != ColumnType.Null && type != elementType)
+                throw new CamusDBException(
+                    CamusDBErrorCodes.UnknownType,
+                    $"Type ARRAY<{type}> cannot be assigned to {column.Name} (ARRAY<{elementType}>)");
+        }
     }
 }

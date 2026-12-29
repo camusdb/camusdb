@@ -434,6 +434,19 @@ public sealed class ColumnValue : IComparable<ColumnValue>
         if (elementType == ColumnType.Interval)
             throw new CamusDBException(CamusDBErrorCodes.FeatureNotSupported, "arrays of interval are not supported");
 
+        RequireElementType(elementType, elements);
+
+        return new ColumnValue(ColumnType.Array, null, 0, 0, false, null, elements, elementType);
+    }
+
+    /// <summary>
+    /// Refuses an array with an element that is not NULL and does not have the type
+    /// <paramref name="elementType"/>. The JSON constructor does not make this check, because it also reads
+    /// the column defaults of the stored schema, where an exception would keep the table from opening. A
+    /// caller that reads the JSON of a client must call this method.
+    /// </summary>
+    internal static void RequireElementType(ColumnType elementType, IReadOnlyList<ColumnValue> elements)
+    {
         for (int i = 0; i < elements.Count; i++)
         {
             ColumnValue el = elements[i];
@@ -442,7 +455,6 @@ public sealed class ColumnValue : IComparable<ColumnValue>
                     CamusDBErrorCodes.InvalidInput,
                     $"Array element at index {i} has type {el.Type} but array element type is {elementType}");
         }
-        return new ColumnValue(ColumnType.Array, null, 0, 0, false, null, elements, elementType);
     }
 
     // -------------------------------------------------------------------------
