@@ -276,7 +276,7 @@ locking fields on the request are **ignored** — the transaction's properties w
 
 | RPC | Shape | Notes |
 |-----|-------|-------|
-| `ExecuteQuery(SqlRequest) → stream QueryStreamMessage` | server-stream | Schema-first (§3). Use for `SELECT`. |
+| `ExecuteQuery(SqlRequest) → stream QueryStreamMessage` | server-stream | Schema-first (§3). Use for `SELECT`, `SHOW`, `EXPLAIN` and `ANALYZE`, and for a write with a `RETURNING` list. A statement that returns no rows is refused (see below). |
 | `ExecuteNonQuery(SqlRequest) → NonQueryReply` | unary | `INSERT`/`UPDATE`/`DELETE`. Reply carries `affected_rows` + causal token, plus `returning_schema` / `returning_rows` for a statement with a `RETURNING` list (see below). |
 | `ExecuteDdl(SqlRequest) → DdlReply` | unary | `CREATE`/`ALTER`/`DROP`, `CREATE DATABASE`, etc. Reply carries only a causal token. |
 | `BatchExecute(stream … → stream …)` | duplex | Pipelined batching (§7). |
@@ -288,6 +288,14 @@ locking fields on the request are **ignored** — the transaction's properties w
 
 `SqlRequest.parameters` is a `map<string, Value>` for bound parameters — prefer it over string
 interpolation to avoid injection and to carry typed values (dates, uuids, bytes) losslessly.
+
+**Statements that return no rows.** `ExecuteQuery` and a `QUERY` batch op refuse a statement that
+returns no rows, such as an `INSERT` without `RETURNING`, `CREATE TABLE` or `CANCEL QUERY`, with
+`INVALID_ARGUMENT` (`CADB0400`). The message names the RPC or the batch op to use. `SET TRANSACTION`
+is the exception: `ExecuteQuery` and `ExecuteNonQuery` both run it. In an explicit transaction, the
+refusal ends the transaction, as the failure of any statement does. A refused `FLUSH`, `CANCEL QUERY`
+or `KILL TRANSACTION` leaves it open. The REST endpoints `/execute-sql-query` and
+`/execute-sql-query-stream` follow the same rules.
 
 **`RETURNING`.** Both `ExecuteQuery` and `ExecuteNonQuery` accept an `INSERT`, `UPDATE` or `DELETE`
 with a `RETURNING` list (see [returning.md](returning.md)). An `UPDATE` returns the new row. The two

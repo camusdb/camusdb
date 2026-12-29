@@ -107,8 +107,8 @@ one decoder can read both.
 - An autocommit statement with a `RETURNING` list on a query endpoint executes in a writable
   transaction, as it does on the no-rows endpoints. This is also true for a prepared statement. It
   honors `isolationLevel`, `transactionMode`, `locking` and `priority`.
-- On a query endpoint, an `INSERT`, `UPDATE` or `DELETE` that omits the `RETURNING` list is refused.
-  Send it to a no-rows endpoint.
+- On a query endpoint, an `INSERT`, `UPDATE` or `DELETE` that omits the `RETURNING` list is refused
+  with `CADB0400`. Send it to a no-rows endpoint, which the message names.
 - The server sends no row before the commit. The streaming endpoints also wait for the commit before
   they send the schema. This means that a client never receives rows from an attempt that did not
   commit, and a Serializable conflict can retry from a new transaction.

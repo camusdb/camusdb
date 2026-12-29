@@ -99,6 +99,12 @@ statement receives `CADB0554` (gRPC status `CANCELLED`). Rows it read before the
 The id names its node, which means that you can send the cancel to any node. A node that does not own the id
 forwards it to the node that does.
 
+`SHOW QUERIES` returns rows, and `CANCEL QUERY` and `KILL TRANSACTION` return none. This means that a
+client reads the list from a query endpoint and sends the cancel or the kill to a no-rows endpoint:
+`/execute-sql-non-query`, gRPC `ExecuteNonQuery`, or a `NON_QUERY` batch op. None of the three needs a
+database name. A query endpoint refuses the cancel with `CADB0400`, and the message names the endpoint
+to use.
+
 | Code | Meaning |
 |---|---|
 | `CADB0551` | No running query has this id. The query may have ended or may belong to another user. The id may also be wrong. |

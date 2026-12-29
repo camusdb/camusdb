@@ -159,6 +159,36 @@ public sealed class TestStatementScopeCompleteness
         Assert.IsEmpty(unnamed, "These server-level statements have no command name for their refusal: " + string.Join(", ", unnamed));
     }
 
+    /// <summary>
+    /// The transports refuse a statement on a query endpoint unless <see cref="StatementScope.RunsOnQueryPath"/>
+    /// lists it. A new SHOW, EXPLAIN, ANALYZE or SELECT form that the query executor runs and that list omits
+    /// would be refused on every query endpoint, so each node type with such a name must be in it.
+    /// </summary>
+    [Test]
+    public void EveryQueryShapedStatement_RunsOnTheQueryPath()
+    {
+        string[] verbs = ["Select", "Show", "Explain", "Analyze"];
+
+        List<string> refused = [.. Enum.GetValues<NodeType>()
+            .Where(n => verbs.Any(v => n.ToString().StartsWith(v, StringComparison.Ordinal)))
+            .Where(n => !StatementScope.RunsOnQueryPath(new NodeAst(n, null, null, null, null, null, null, null, null)))
+            .Select(n => n.ToString())];
+
+        Assert.IsEmpty(refused, "The query endpoints refuse these statements: " + string.Join(", ", refused) +
+            ". Add them to StatementScope.ReturnsRows.");
+    }
+
+    /// <summary>Every server-level statement has a command name for the errors that name it.</summary>
+    [Test]
+    public void EveryServerLevelStatement_HasACommandName()
+    {
+        List<string> unnamed = [.. Enum.GetValues<NodeType>()
+            .Where(n => StatementScope.IsDatabaseScopedMutation(n) && StatementScope.ServerLevelCommandName(n) == n.ToString())
+            .Select(n => n.ToString())];
+
+        Assert.IsEmpty(unnamed, "These server-level statements have no command name: " + string.Join(", ", unnamed));
+    }
+
     /// <summary>The statements that run beside an open transaction are a part of the server-level ones.</summary>
     [Test]
     public void TheStatementsThatRunBesideATransaction_AreServerLevel()
