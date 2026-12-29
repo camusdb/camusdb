@@ -286,6 +286,29 @@ public sealed class TestExtensionTriggers : ExtensionTestBase
     }
 
     /// <summary>
+    /// A trigger can set an array with another element type than the column. The elements are converted for
+    /// an array(float64) column, and the row is refused for an array(string) column.
+    /// </summary>
+    [Test]
+    public async Task Before_AnArrayOfAnotherElementType_IsConvertedOrRefused()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+
+        foreach ((string table, string elementType) in new[] { ("floats", "float64"), ("texts", "string") })
+        {
+            await ExecDdl(executor, db, $"CREATE TABLE {table} (id INT64 PRIMARY KEY, af array({elementType}))");
+            await ExecDdl(executor, db, $"CREATE TRIGGER fill ON {table} BEFORE INSERT EXTERNAL NAME '{Fixture}IntegerArrayTrigger'");
+        }
+
+        await ExecNonQuery(executor, db, "INSERT INTO floats (id) VALUES (1)");
+        ColumnValue stored = await Scalar(executor, db, "SELECT af FROM floats");
+        CollectionAssert.AreEqual(new[] { 1.0, 2.0 }, stored.ArrayValues!.Select(v => v.FloatValue));
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(() => ExecNonQuery(executor, db, "INSERT INTO texts (id) VALUES (1)"))!;
+        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, refused.Code, refused.Message);
+    }
+
+    /// <summary>
     /// A typed row can name a column in another letter case. The table has no default, so nothing else
     /// gives the row the names of the schema.
     /// </summary>

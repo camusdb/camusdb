@@ -131,7 +131,8 @@ internal sealed class RowCommandService
 
     /// <summary>
     /// Gives the rows of a typed insert the form that every later step reads: the names of the schema, in
-    /// a dictionary that ignores letter case, with the defaults of the omitted columns.
+    /// a dictionary that ignores letter case, with values of the column types and with the defaults of the
+    /// omitted columns.
     ///
     /// <para><b>The caller's rows are never modified.</b> Each prepared row is a new dictionary. The
     /// transports keep the request's row and hand it to every serializable retry; a row that had
@@ -155,6 +156,11 @@ internal sealed class RowCommandService
     /// insert validation refuses it by name. Two keys that name one column in different case are
     /// refused rather than resolved by whichever came last.
     ///
+    /// <para>Each value is converted to the type of its column with the implicit conversions of SQL INSERT,
+    /// so an integer is accepted for a <c>float64</c> column and a string for a <c>date</c> column. This
+    /// runs before the defaults are drawn, so a row with a value that does not convert uses no value of a
+    /// sequence. A pair of types with no conversion passes unchanged, and the row encoder refuses it.</para>
+    ///
     /// <para>A row is copied also when its keys already have the schema's spelling. The transports send
     /// a case-sensitive dictionary, and some readers of the row use another spelling: a CHECK condition
     /// names its columns as the DDL wrote them. <c>CHECK (V &gt; 0)</c> on column <c>v</c> does not find
@@ -162,9 +168,9 @@ internal sealed class RowCommandService
     /// </summary>
     private static List<Dictionary<string, ColumnValue>> ToSchemaRows(List<TableColumnSchema> columns, List<Dictionary<string, ColumnValue>> supplied)
     {
-        Dictionary<string, string> schemaNames = new(columns.Count, StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, TableColumnSchema> columnsByName = new(columns.Count, StringComparer.OrdinalIgnoreCase);
         foreach (TableColumnSchema column in columns)
-            schemaNames.TryAdd(column.Name, column.Name);
+            columnsByName.TryAdd(column.Name, column);
 
         List<Dictionary<string, ColumnValue>> rows = new(supplied.Count);
 
@@ -174,9 +180,11 @@ internal sealed class RowCommandService
 
             foreach (KeyValuePair<string, ColumnValue> cell in values)
             {
-                string name = schemaNames.TryGetValue(cell.Key, out string? schemaName) ? schemaName : cell.Key;
+                (string name, ColumnValue value) = columnsByName.TryGetValue(cell.Key, out TableColumnSchema? column)
+                    ? (column.Name, Functions.CastScalarFunctions.CoerceToColumnType(cell.Value, column))
+                    : (cell.Key, cell.Value);
 
-                if (!row.TryAdd(name, cell.Value))
+                if (!row.TryAdd(name, value))
                     throw AssignmentTargets.RepeatedInsertColumn(name, "the inserted row");
             }
 
