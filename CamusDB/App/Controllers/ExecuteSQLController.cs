@@ -90,13 +90,16 @@ public sealed class ExecuteSQLController : CommandsController
     /// a prepared statement. <see cref="RootType"/> is what makes the indirection worth having: the
     /// handlers below need the statement's root node to route it, and an inline request can only
     /// answer that by parsing the SQL again — uncached — on every single request.
+    /// <see cref="RefusedCommand"/> is the answer of <see cref="QueryEndpointRule.RefusedCommand"/>, which only
+    /// the query endpoints read.
     /// </summary>
     private readonly record struct ResolvedSql(
         string Database,
         string Sql,
         Dictionary<string, ColumnValue>? Parameters,
         NodeType RootType,
-        bool ServerLevel);
+        bool ServerLevel,
+        string? RefusedCommand);
 
     /// <summary>
     /// Resolves one request to the (database, sql, parameters, root node) it executes.
@@ -117,7 +120,8 @@ public sealed class ExecuteSQLController : CommandsController
             string sql = request.Sql ?? "";
             NodeAst ast = executor.ParseSql(sql);
             return new ResolvedSql(
-                request.DatabaseName ?? "", sql, request.Parameters, ast.nodeType, StatementScope.IsServerLevelQuery(ast));
+                request.DatabaseName ?? "", sql, request.Parameters, ast.nodeType, StatementScope.IsServerLevelQuery(ast),
+                QueryEndpointRule.RefusedCommand(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -132,7 +136,8 @@ public sealed class ExecuteSQLController : CommandsController
             statement.Sql,
             PreparedStatementBinder.Bind(statement, request.PositionalParameters, static value => value),
             statement.RootNodeType,
-            statement.ServerLevel);
+            statement.ServerLevel,
+            statement.RefusedCommand);
     }
 
     /// <summary>
@@ -269,6 +274,10 @@ public sealed class ExecuteSQLController : CommandsController
                 await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
                 throw;
             }
+
+            await QueryEndpointRule.EnforceAsync(
+                resolved.RefusedCommand, resolved.RootType, QueryEndpoint.Rest,
+                transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle. Advice is
             // still emitted when negotiated: it names the statement's table leader so the client can
@@ -473,6 +482,10 @@ public sealed class ExecuteSQLController : CommandsController
                 await transactions.RollbackAfterFailedRequestAsync(request.TxnIdPT, request.TxnIdCounter, e).ConfigureAwait(false);
                 throw;
             }
+
+            await QueryEndpointRule.EnforceAsync(
+                resolved.RefusedCommand, resolved.RootType, QueryEndpoint.Rest,
+                transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
 
             sql = resolved.Sql;
             LogExecutingSqlRedacted(sql);

@@ -115,10 +115,11 @@ public static class StatementScope
     }
 
     /// <summary>
-    /// The command that the refusal of <see cref="RefuseInOpenTransaction"/> names, as the client wrote it. The
-    /// forms of one command share one name: <c>CREATE DATABASE … BRANCH FROM</c> is <c>CREATE DATABASE</c>.
+    /// The command name of a statement of <see cref="IsDatabaseScopedMutation"/>, as the client wrote it, for an
+    /// error message. The forms of one command share one name: <c>CREATE DATABASE … BRANCH FROM</c> is
+    /// <c>CREATE DATABASE</c>.
     /// </summary>
-    private static string ServerLevelCommandName(NodeType nodeType) => nodeType switch
+    internal static string ServerLevelCommandName(NodeType nodeType) => nodeType switch
     {
         NodeType.CreateDatabase or NodeType.CreateDatabaseIfNotExists or NodeType.CreateDatabaseBranch or
         NodeType.CreateDatabaseBranchIfNotExists or NodeType.CreateDatabaseRelink => "CREATE DATABASE",
@@ -136,6 +137,10 @@ public static class StatementScope
         NodeType.Revoke => "REVOKE",
         NodeType.SetClusterSetting => "SET CLUSTER SETTING",
         NodeType.ResetClusterSetting => "RESET CLUSTER SETTING",
+        NodeType.FlushPrivileges => "FLUSH PRIVILEGES",
+        NodeType.FlushSessions => "FLUSH SESSIONS",
+        NodeType.CancelQuery => "CANCEL QUERY",
+        NodeType.KillTransaction => "KILL TRANSACTION",
         _ => nodeType.ToString(),
     };
 
@@ -253,9 +258,10 @@ public static class StatementScope
     /// (<see cref="IsSchemaDdl"/>).
     ///
     /// <para>For a host that takes free-form SQL and must choose the entry point itself, such as the
-    /// browser playground. The REST and gRPC transports do not need it: their clients choose the
-    /// endpoint. The list must match the query executor's dispatch; a statement added there and not
-    /// here goes to the non-query path and is refused as unknown.</para>
+    /// browser playground. The clients of the REST and gRPC transports choose the endpoint, and those
+    /// transports refuse a statement on a query endpoint by the same list
+    /// (<see cref="RunsOnQueryPath"/>). The list must match the query executor's dispatch: a statement
+    /// added there and not here is refused on every query endpoint.</para>
     /// </summary>
     public static bool ReturnsRows(NodeType nodeType) => nodeType is
         NodeType.Select or NodeType.SelectForUpdate or
@@ -284,6 +290,16 @@ public static class StatementScope
     public static bool ReturnsRows(NodeAst ast) => ReturnsRows(ast.nodeType) || IsWriteReturningRows(ast);
 
     /// <summary>
+    /// True for a statement that <c>CommandExecutor.ExecuteSQLQuery</c> runs: one that returns rows, or
+    /// <c>SET TRANSACTION</c>, which returns none and which both entry points accept, so a client can send
+    /// it to either. A transport refuses every other statement on its query endpoints before it opens a
+    /// database, with an error that names the right endpoint.
+    /// </summary>
+    public static bool RunsOnQueryPath(NodeAst ast) =>
+        ReturnsRows(ast) ||
+        ast.nodeType is NodeType.SetTransaction or NodeType.SetTransactionLocking or NodeType.SetTransactionPriority;
+
+    /// <summary>
     /// True for an INSERT, UPDATE or DELETE with a RETURNING list. Both entry points accept it: the
     /// row-returning one answers with the rows, and the no-rows one answers with the count plus the
     /// rows. A transport that answers it on the row-returning path must begin a writable transaction
@@ -295,7 +311,7 @@ public static class StatementScope
     /// True for a root node type that can carry a RETURNING list. A transport that knows only the root
     /// type of a statement (a prepared statement, a batch frame) uses this to decide that a statement
     /// sent to a row-returning endpoint writes: a statement of these types reaches that endpoint only
-    /// with a RETURNING list, because the query executor refuses it without one.
+    /// with a RETURNING list, because the endpoint refuses it without one (<see cref="RunsOnQueryPath"/>).
     /// </summary>
     public static bool CanReturnWrittenRows(NodeType nodeType) =>
         nodeType is NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete;
