@@ -300,6 +300,38 @@ public static class StatementScope
         ast.nodeType is NodeType.SetTransaction or NodeType.SetTransactionLocking or NodeType.SetTransactionPriority;
 
     /// <summary>
+    /// True for <c>BEGIN</c>, <c>COMMIT</c> and <c>ROLLBACK</c>. No SQL entry point runs them: each transport has
+    /// calls of its own that begin and end a transaction.
+    /// </summary>
+    public static bool IsTransactionCommand(NodeType nodeType) =>
+        nodeType is NodeType.Begin or NodeType.Commit or NodeType.Rollback;
+
+    /// <summary>
+    /// False for a statement that <c>CommandExecutor.ExecuteNonSQLQuery</c> does not run: a query or a
+    /// transaction command. A transport refuses it on its non-query endpoints before it opens a database, with an
+    /// error that names the right endpoint. A write with a RETURNING list passes, because its root node is the
+    /// write.
+    ///
+    /// <para>The list holds the refused statements, so a new statement that is missing from it still reaches the
+    /// dispatcher, which runs it or reports it as unknown.</para>
+    /// </summary>
+    public static bool RunsOnNonQueryPath(NodeType nodeType) => !ReturnsRows(nodeType) && !IsTransactionCommand(nodeType);
+
+    /// <summary>
+    /// False for a statement that <c>CommandExecutor.ExecuteDDLSQL</c> does not run. These are the ones that the
+    /// non-query path does not run either (<see cref="RunsOnNonQueryPath"/>), and the statements of that path that
+    /// change rows, call a procedure, evict a cache or set up a transaction. The rest of that path runs here too,
+    /// also <c>CREATE TABLE … AS SELECT</c>, <c>REFRESH MATERIALIZED VIEW</c> and the server-level statements.
+    /// </summary>
+    public static bool RunsOnDdlPath(NodeType nodeType) =>
+        RunsOnNonQueryPath(nodeType) &&
+        nodeType is not (
+            NodeType.Insert or NodeType.InsertSelect or NodeType.Update or NodeType.Delete or
+            NodeType.Call or
+            NodeType.EvictCache or NodeType.EvictCacheAll or
+            NodeType.SetTransaction or NodeType.SetTransactionLocking or NodeType.SetTransactionPriority);
+
+    /// <summary>
     /// True for an INSERT, UPDATE or DELETE with a RETURNING list. Both entry points accept it: the
     /// row-returning one answers with the rows, and the no-rows one answers with the count plus the
     /// rows. A transport that answers it on the row-returning path must begin a writable transaction
