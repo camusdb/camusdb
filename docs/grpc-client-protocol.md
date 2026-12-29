@@ -367,6 +367,8 @@ also the same token the REST `/login` route issues, and the two surfaces are int
 - `QueryFilter { column_name, op, value }`. **`op` is a string** — `"="`, `">"`, `">="`, `"<"`,
   `"<="`, `"LIKE"`, etc. — and it mirrors the engine's filter operators exactly. This means that the
   operators match what the executor supports. Multiple filters combine as the engine defines (AND).
+  A filter with no `value` returns `INVALID_ARGUMENT` (`camus-error-code` = `CADB0400`, InvalidInput). A
+  `Value` with no kind is NULL, and a comparison with NULL matches no row.
 - `OrderBy { column_name, direction }` where `direction` is `ORDER_ASCENDING` (0) or
   `ORDER_DESCENDING` (1). A key with an empty `column_name` returns `INVALID_ARGUMENT`
   (`camus-error-code` = `CADB0400`, InvalidInput). A key on a column that the table does not have

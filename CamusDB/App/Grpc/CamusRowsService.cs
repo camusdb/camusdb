@@ -882,7 +882,7 @@ public sealed class CamusRowsService : CamusRows.CamusRowsBase
 
         List<EngineQueryFilter> result = new(protoFilters.Count);
         foreach (ProtoQueryFilter f in protoFilters)
-            result.Add(new EngineQueryFilter(f.ColumnName, f.Op, GrpcValueCodec.FromProto(f.Value)));
+            result.Add(new EngineQueryFilter(f.ColumnName, f.Op, f.Value is null ? null : GrpcValueCodec.FromProto(f.Value)));
         return result;
     }
 

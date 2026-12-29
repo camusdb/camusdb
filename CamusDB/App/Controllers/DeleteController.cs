@@ -49,7 +49,7 @@ public sealed class DeleteController : CommandsController
                         databaseName: request.DatabaseName ?? "",
                         tableName: request.TableName ?? "",
                         where: null,
-                        filters: request.Filters ?? new()
+                        filters: QueryRequestFilter.ToFilters(request.Filters) ?? new()
                     );
                     DeleteResult result = await executor.Delete(ticket).ConfigureAwait(false);
                     return new JsonResult(new DeleteResponse("ok", result.DeletedRows));
@@ -78,7 +78,7 @@ public sealed class DeleteController : CommandsController
                         databaseName: request.DatabaseName ?? "",
                         tableName: request.TableName ?? "",
                         where: null,
-                        filters: request.Filters ?? new()
+                        filters: QueryRequestFilter.ToFilters(request.Filters) ?? new()
                     );
                     DeleteResult r = await executor.Delete(ticket).ConfigureAwait(false);
                     causalToken = await transactions.CommitAsync(r.Database, tx, CancellationToken.None).ConfigureAwait(false);

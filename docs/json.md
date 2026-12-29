@@ -399,6 +399,9 @@ A client must decode a cell as text only when its column has this mark. A server
 field ignores it and sends the default form. A string document such as `"abc"` is valid in both
 forms. This means that the mark is the only safe test.
 
+In a request, the token `null` is SQL `NULL`, for a SQL parameter and for a value of a typed row. To write a
+document that is JSON `null`, send `{"type": 13, "strValue": "null"}`.
+
 ---
 
 ## Limits

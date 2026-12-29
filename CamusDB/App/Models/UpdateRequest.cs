@@ -24,7 +24,7 @@ public sealed class UpdateRequest
     [System.Text.Json.Serialization.JsonConverter(typeof(ColumnValueMapConverter))]
     public Dictionary<string, ColumnValue>? Values { get; set; }
 
-    public List<QueryFilter>? Filters { get; set; }
+    public List<QueryRequestFilter?>? Filters { get; set; }
 
     public HLCTimestamp? CausalToken { get; set; }
 }

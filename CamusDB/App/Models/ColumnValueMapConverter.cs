@@ -48,9 +48,10 @@ public sealed class ColumnValueMapConverter : JsonConverter<Dictionary<string, C
             if (!reader.Read())
                 break;
 
-            ColumnValue? value = JsonSerializer.Deserialize<ColumnValue>(ref reader, options);
+            // The serializer returns a null reference for a JSON null, which is the NULL value here.
+            ColumnValue value = JsonSerializer.Deserialize<ColumnValue>(ref reader, options) ?? ColumnValue.Null;
 
-            if (!values.TryAdd(column, value!))
+            if (!values.TryAdd(column, value))
                 throw new CamusDBException(
                     CamusDBErrorCodes.DuplicateColumn,
                     $"Column '{column}' specified more than once in the request values");

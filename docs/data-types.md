@@ -770,6 +770,27 @@ A pair of types with no implicit conversion returns `CADB0401`, for example a st
 Text that is not valid for the type returns `CADB0400`. An array with an element that does not convert is
 refused too, and no row is stored.
 
+### NULL in a request
+
+A REST request writes NULL as the JSON token `null` or as `{"type": 0}`. The two forms are the same value
+in:
+
+- a value of a typed row (`/insert` and `/update`)
+- a named or a positional parameter of a SQL statement
+- the value of a filter (`/query`, `/update` and `/delete`)
+- an element of an array
+
+```json
+{"databaseName": "shop", "tableName": "items", "values": {"id": {"type": 2, "longValue": 1}, "note": null}}
+```
+
+- NULL in a typed row is a supplied value, so the default of the column does not apply. Leave the column out
+  of the row to get its default.
+- A comparison with NULL matches no row. A filter that has no `value` field is refused with `CADB0400`.
+- In a create-table request, `"defaultValue": null` means that the column has no default. The form
+  `{"type": 0}` sets a default of NULL.
+- For a `jsonb` column, the token `null` is SQL NULL. See [json.md](json.md#json-null-over-rest).
+
 ### Array values in a request
 
 An array value declares the type of its elements in `arrayElementType`:
@@ -778,9 +799,8 @@ An array value declares the type of its elements in `arrayElementType`:
 {"type": 10, "arrayElementType": 2, "arrayValues": [{"type": 2, "longValue": 42}, {"type": 0}]}
 ```
 
-- Each element must have the declared type or be NULL. NULL is `{"type": 0}` or a JSON `null`. An element
-  of another type is refused with `CADB0400`, in a typed row, in a SQL parameter and in a column default.
-  gRPC applies the same rule.
+- Each element must have the declared type or be NULL. An element of another type is refused with
+  `CADB0400`, in a typed row, in a SQL parameter and in a column default. gRPC applies the same rule.
 - Over REST, an array can omit `arrayElementType`. A write then converts each element to the element type
   of the column.
 

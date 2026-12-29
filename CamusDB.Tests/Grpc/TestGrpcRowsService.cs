@@ -496,6 +496,36 @@ public class TestGrpcRowsService : BaseTest
         Assert.That(reply.AffectedRows, Is.EqualTo(0));
     }
 
+    /// <summary>
+    /// A filter message with no value is refused by name. An empty <see cref="Value"/> is a NULL, which
+    /// matches no row.
+    /// </summary>
+    [Test]
+    public async Task AFilterWithNoValue_IsRefused_AndAnEmptyValueMatchesNoRow()
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+        string id = NewId();
+        await rowsService.InsertRow(InsertReq(db, "users", new() { ["id"] = Id(id), ["name"] = Str("Ana") }), Ctx());
+
+        DeleteRowsRequest Delete(Value? value)
+        {
+            QueryFilter filter = new() { ColumnName = "name", Op = "=" };
+            if (value is not null)
+                filter.Value = value;
+            return new() { Database = db, Table = "users", Filters = { filter } };
+        }
+
+        RpcException refused = Assert.ThrowsAsync<RpcException>(() => rowsService.DeleteRows(Delete(null), Ctx()))!;
+        Assert.That(refused.StatusCode, Is.EqualTo(StatusCode.InvalidArgument));
+        Assert.That(refused.Status.Detail, Is.EqualTo("The filter on column 'name' has no value"));
+
+        Assert.That((await rowsService.DeleteRows(Delete(new Value()), Ctx())).AffectedRows, Is.EqualTo(0));
+
+        (List<QueryStreamMessage> msgs, _) = await QueryByIdAsync(db, "users", id);
+        GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 1);
+    }
+
     // ─── UpdateById ───────────────────────────────────────────────────────────
 
     [Test]

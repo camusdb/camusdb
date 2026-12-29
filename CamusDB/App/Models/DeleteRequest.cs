@@ -21,7 +21,7 @@ public sealed class DeleteRequest
 
     public string? TableName { get; set; }
 
-    public List<QueryFilter>? Filters { get; set; }
+    public List<QueryRequestFilter?>? Filters { get; set; }
 
     public HLCTimestamp? CausalToken { get; set; }
 }

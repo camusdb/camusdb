@@ -51,7 +51,7 @@ public sealed class UpdateController : CommandsController
                         plainValues: request.Values ?? new(),
                         exprValues: null,
                         where: null,
-                        filters: request.Filters ?? new(),
+                        filters: QueryRequestFilter.ToFilters(request.Filters) ?? new(),
                         parameters: null
                     );
                     UpdateResult result = await executor.Update(ticket).ConfigureAwait(false);
@@ -83,7 +83,7 @@ public sealed class UpdateController : CommandsController
                         plainValues: request.Values ?? new(),
                         exprValues: null,
                         where: null,
-                        filters: request.Filters ?? new(),
+                        filters: QueryRequestFilter.ToFilters(request.Filters) ?? new(),
                         parameters: null
                     );
                     UpdateResult r = await executor.Update(ticket).ConfigureAwait(false);

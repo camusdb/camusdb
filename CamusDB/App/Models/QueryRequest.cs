@@ -23,7 +23,7 @@ public sealed class QueryRequest
 
     public string? IndexName { get; set; }
 
-    public List<QueryFilter>? Filters { get; set; }
+    public List<QueryRequestFilter?>? Filters { get; set; }
 
     public List<QueryRequestOrderBy?>? OrderBy { get; set; }
 
