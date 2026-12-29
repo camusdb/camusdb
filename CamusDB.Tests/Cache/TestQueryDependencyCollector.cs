@@ -188,6 +188,27 @@ public sealed class TestQueryDependencyCollector
         }
     }
 
+    /// <summary>
+    /// A nested loop records the same inner rows once for each outer row. A repeated key at the cap drops
+    /// nothing, so a strict entry stays complete; the first new key is what makes it incomplete.
+    /// </summary>
+    [Test]
+    public void PointDepCap_ARepeatedKeyIsNotATruncation()
+    {
+        QueryDependencyCollector collector = new(CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 2 });
+
+        collector.RecordPoint("db:tbl|r/aaaa");
+        collector.RecordPoint("db:tbl|r/bbbb");
+        collector.RecordPoint("db:tbl|r/aaaa");
+        Assert.That(collector.PointDepsTruncated, Is.False);
+
+        collector.RecordPoint("db:tbl|r/cccc");
+        Assert.That(collector.PointDepsTruncated, Is.True);
+
+        collector.RecordPoint("db:tbl|r/aaaa");
+        Assert.That(collector.PointDepsTruncated, Is.True, "a later known key does not make the set complete again");
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Range dep cap — overflow fails closed (CapExceeded), not truncated
     // ─────────────────────────────────────────────────────────────────────────

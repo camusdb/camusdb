@@ -571,7 +571,7 @@ public sealed class TestQueryResultCacheCommitGate
         CacheGenerationToken token = cache.PublishGate.SnapshotGenerations([keyspace]);
 
         // A write commits during query execution: bump the generation
-        cache.PublishGate.CommitWrite([keyspace]);
+        cache.PublishGate.CommitWrite([keyspace], HLCTimestamp.Zero);
 
         // Publish attempt must be rejected because the generation moved
         string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);

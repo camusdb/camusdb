@@ -67,7 +67,10 @@ public enum QueryCacheBypassReason
     /// <summary>The request is inside an explicit open transaction, which must read live storage.</summary>
     InTransaction,
 
-    /// <summary>The query contains a non-deterministic function (wall-clock, random, volatile session state).</summary>
+    /// <summary>
+    /// The query contains a non-deterministic function (wall-clock, random, volatile session state), at any
+    /// depth: in a subquery and in the body of a view too.
+    /// </summary>
     NonDeterministic,
 
     /// <summary>More than one cache hint appeared in the SELECT; v1 does not support multi-hint queries.</summary>
@@ -131,4 +134,10 @@ public enum QueryCacheBypassReason
     /// table as a dependency of the entry and does not bypass.
     /// </summary>
     CorrelatedSubquery,
+
+    /// <summary>
+    /// The statement reads the past with <c>AS OF SYSTEM TIME</c>. An entry holds the current rows and is
+    /// evicted when they change, so a read of the past can neither use one nor store one.
+    /// </summary>
+    AsOfSystemTime,
 }

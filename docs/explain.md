@@ -441,6 +441,8 @@ the authoritative run-time outcome is in the query response's `cacheStatus`). `e
 the query is a cacheable shape and the feature is on. With `eligible=false`, the `reason` says why
 the hint will be ignored.
 
+- `reason=non-deterministic` — the statement calls a volatile function, at any depth.
+- `reason=as-of-system-time` — the statement reads the past.
 - `reason=join` — the query is a join. Only single-table results are cached, and the hint is inert.
 - `reason=cache-disabled` — the result cache is off (`query_result_cache_enabled: false`).
 

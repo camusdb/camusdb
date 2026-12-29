@@ -98,7 +98,7 @@ public sealed class TestQueryResultCacheInvalidation
             "Token taken before MarkWriteInFlight is still valid until CommitWrite bumps the generation");
 
         bool wasInvalidated = false;
-        gate.CommitWrite(keyspaces, ks => wasInvalidated = true);
+        gate.CommitWrite(keyspaces, HLCTimestamp.Zero, ks => wasInvalidated = true);
 
         Assert.That(wasInvalidated, Is.True, "CommitWrite must call the invalidation action");
         Assert.That(gate.HasInFlightWrite(keyspaces), Is.False,
@@ -275,7 +275,7 @@ public sealed class TestQueryResultCacheInvalidation
         gate.MarkWriteInFlight(keyspaces);
 
         IReadOnlyCollection<string>? received = null;
-        gate.CommitWrite(keyspaces, ks => received = ks);
+        gate.CommitWrite(keyspaces, HLCTimestamp.Zero, ks => received = ks);
 
         Assert.That(received, Is.Not.Null, "CommitWrite must call the invalidation action");
         Assert.That(received, Is.EquivalentTo(keyspaces), "Invalidation callback must receive the written keyspaces");
@@ -301,7 +301,7 @@ public sealed class TestQueryResultCacheInvalidation
         var keyspaces = new List<string> { bucket };
 
         cache.PublishGate.MarkWriteInFlight(keyspaces);
-        cache.PublishGate.CommitWrite(keyspaces, _ => cache.InvalidateByModifiedKeys(modKeys));
+        cache.PublishGate.CommitWrite(keyspaces, HLCTimestamp.Zero, _ => cache.InvalidateByModifiedKeys(modKeys));
 
         CachedQueryResult? hit = await cache.TryGetAsync("db1", "test", fp);
         Assert.That(hit, Is.Null, "A committed row write must evict the cached range-dep entry");

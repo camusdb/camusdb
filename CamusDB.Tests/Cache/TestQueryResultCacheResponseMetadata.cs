@@ -316,7 +316,7 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
         using var gate_cache = new QueryResultCache(Options, sweepIntervalMs: -1);
         string ks = "db1:tbl1|r";
         CacheGenerationToken staleToken = gate_cache.PublishGate.SnapshotGenerations([ks]);  // gen=0
-        gate_cache.PublishGate.CommitWrite([ks]);  // gen→1 — stales the snapshot token
+        gate_cache.PublishGate.CommitWrite([ks], HLCTimestamp.Zero);  // gen→1 — stales the snapshot token
 
         var result = new CachedQueryResult(
             CacheName: "gen-test", DatabaseId: "db-gen",
@@ -350,7 +350,9 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
         TableSchema ordersSchema = database.Schema.Tables["orders"];
         List<(string, int)> schemaDeps = [(ordersSchema.Id!, ordersSchema.Version)];
         CacheHintOptions strictHint = new(cacheName, null, IsStrict: true);
-        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, strictHint);
+        UInt128 values = StatementValueHash.Compute(QueryTicketAdapter.ToQueryTicket(
+            selectQuery, new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), database.Name, "", null)));
+        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, strictHint, statementValues: values);
     }
 
     [Test]

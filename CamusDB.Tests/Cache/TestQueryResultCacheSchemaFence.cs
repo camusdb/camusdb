@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -120,7 +121,9 @@ public sealed class TestQueryResultCacheSchemaFence : CommandsExecutor.BaseTest
         string? shapeId = QueryShapeComputer.Compute(selectQuery);
         List<(string, int)> schemaDeps = [(itemsSchema.Id!, itemsSchema.Version)];
         CacheHintOptions hint = new(cacheName, null, IsStrict: false);
-        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, hint);
+        UInt128 values = StatementValueHash.Compute(QueryTicketAdapter.ToQueryTicket(
+            selectQuery, new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), database.Name, "", null)));
+        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, hint, statementValues: values);
     }
 
     // ── 1. Drop+recreate same name at same version → miss (different table id) ──

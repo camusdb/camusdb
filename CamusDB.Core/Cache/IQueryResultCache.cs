@@ -126,7 +126,7 @@ public interface IQueryResultCache
     /// <c>(Miss, None)</c> if the entry was stored;
     /// <c>(EvictedBeforePublish, OversizedResult)</c> if a per-entry or global byte/row cap
     /// rejected it; <c>(EvictedBeforePublish, InFlightWrite)</c> if the generation fence
-    /// rejected it (a write committed into the same keyspace during query execution).</para>
+    /// rejected it (a write that the query did not see committed into one of its keyspaces).</para>
     /// </summary>
     Task<(QueryCacheStatus Status, QueryCacheBypassReason Reason)> TryPublishAsync(
         CachedQueryResult result,

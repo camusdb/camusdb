@@ -16,7 +16,6 @@ using CamusDB.Core.CommandsExecutor.Models.Jsonb;
 using CamusDB.Core.CommandsExecutor.Models.Plans;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
-using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.SQLParser;
 using CamusDB.Core.Statistics;
@@ -168,22 +167,14 @@ internal sealed class QueryExecutor
         //    ReadTimestamp != Zero), opened via BeginAsync(Serializable, ReadOnly). These
         //    pin a specific read snapshot; serving a cached result from a different snapshot
         //    would violate their isolation guarantee.
+        //
+        // A statement that calls a volatile function or reads the past has no hint here: the bind
+        // hides both, so they are found before it (ResultCacheEligibility).
         if (ticket.CacheHint is { } hint
                 && ticket.TxnState.IsReadOnly
                 && (ticket.TxnState.TransactionId == HLCTimestamp.Zero
                     || ticket.TxnState.ReadTimestamp == HLCTimestamp.Zero))
         {
-            if (HasVolatileFunction(ticket))
-            {
-                if (metaOut is not null)
-                {
-                    metaOut.Status = QueryCacheStatus.Bypass;
-                    metaOut.BypassReason = QueryCacheBypassReason.NonDeterministic;
-                    metaOut.CacheName = hint.CacheName;
-                }
-                return ExecuteQueryPlanInternal(plan);
-            }
-
             // A correlated subquery that runs for each row reads a table the entry does not fence:
             // a write to it would leave the stored rows in place.
             if (ticket.ExistsSubqueries is not null)
@@ -235,8 +226,9 @@ internal sealed class QueryExecutor
     /// snapshot (<see cref="KvTransaction.ReadTimestamp"/> != Zero); serving them a cached result
     /// from a different snapshot would violate their isolation guarantee.
     ///
-    /// <para><b>Single-table only.</b> The generation fence snapshots only the primary table's row
-    /// keyspace. Multi-source (join) plans must never be routed here — they require all involved
+    /// <para><b>Single-table only.</b> The generation fence snapshots the row keyspace of the primary
+    /// table and of the inner table of each semi or anti join (<see cref="FencedKeyspacesOf"/>).
+    /// Multi-source (join) plans must never be routed here — they require all involved
     /// tables' row keyspaces to be fenced, or a write to a non-primary table would go undetected.
     /// This invariant is enforced by routing <c>IsMultiSource</c> queries to
     /// <c>QueryJoinExecutor.ExecuteJoinQuery</c> before this path is reachable (see
@@ -272,7 +264,8 @@ internal sealed class QueryExecutor
         string fingerprint = ResultFingerprintBuilder.Build(
             database.Id, hint.CacheName, plan.QueryShapeId,
             plan.Ticket.Parameters, plan.SchemaDeps, hint,
-            database.Schema.CallableStamp);
+            database.Schema.CallableStamp,
+            StatementValueHash.Compute(plan.Ticket));
 
         // Tracks that a strict entry was found but evicted as stale; live re-execution follows.
         // Used to override the final status to StaleRevalidated rather than Miss.
@@ -395,13 +388,16 @@ internal sealed class QueryExecutor
         {
 
         // ── Generation snapshot ───────────────────────────────────────────────
-        // Snapshots the row keyspace for the single table in the plan. Every INSERT/UPDATE/DELETE
-        // on this table bumps this bucket's generation, so the fence catches any concurrent write
+        // Snapshots the row keyspace of each table the plan reads. Every INSERT/UPDATE/DELETE
+        // on a table bumps its bucket's generation, so the fence catches any concurrent write
         // during the query's execution — including writes that go through a secondary index scan.
-        string rowBucket = plan.Table.Store.RowKeySpace;
-        string[] keyspaces = [rowBucket];
+        // The token also takes the snapshot of the statement. It was chosen before the bind, so a write
+        // can commit above it and be fenced before this line; the gate compares its commit time with
+        // the snapshot and refuses the publish. The snapshot is not moved up here to save that miss:
+        // the statement bound its schema, and read its uncorrelated subqueries, at the one it has.
+        string[] keyspaces = FencedKeyspacesOf(plan);
 
-        CacheGenerationToken token = cache.PublishGate.SnapshotGenerations(keyspaces);
+        CacheGenerationToken token = cache.PublishGate.SnapshotGenerations(keyspaces, plan.Ticket.TxnState.QueryReadView.Timestamp);
         if (cache.PublishGate.HasInFlightWrite(keyspaces))
         {
             // An in-flight write is detected: serve live rows without caching. If we are the
@@ -493,6 +489,28 @@ internal sealed class QueryExecutor
             metaOut.AgeMs = served.CreatedAtMs == 0
                 ? null : Environment.TickCount64 - served.CreatedAtMs;
         }
+    }
+
+    /// <summary>
+    /// The row keyspaces whose writes can change the rows of a cached plan: that of its table, and that of
+    /// the inner table of each semi or anti join. The bind took those inner tables out of the
+    /// <c>WHERE</c>, so the plan names them nowhere else. Every write to a table writes a row key, so an
+    /// index keyspace needs no fence of its own.
+    /// </summary>
+    private static string[] FencedKeyspacesOf(QueryPlan plan)
+    {
+        string own = plan.Table.Store.RowKeySpace;
+
+        if (plan.Ticket.SemiJoinSpecs is not { Count: > 0 } semiJoins)
+            return [own];
+
+        string[] keyspaces = new string[semiJoins.Count + 1];
+        keyspaces[0] = own;
+
+        for (int i = 0; i < semiJoins.Count; i++)
+            keyspaces[i + 1] = semiJoins[i].InnerTable.Store.RowKeySpace;
+
+        return keyspaces;
     }
 
     /// <summary>
@@ -1957,52 +1975,6 @@ internal sealed class QueryExecutor
             rowId.Value,
             data.Value,
             visibilitySchemaVersion: table.Schema.Version).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Returns <c>true</c> when any projection, WHERE, HAVING, GROUP BY or ORDER BY expression in
-    /// <paramref name="ticket"/> contains a call to a volatile scalar function. Such queries
-    /// must not be served from or stored in the result cache because repeated executions are
-    /// expected to return different rows.
-    /// </summary>
-    private static bool HasVolatileFunction(QueryTicket ticket)
-    {
-        if (ticket.Projection is { } projections)
-        {
-            foreach (NodeAst proj in projections)
-            {
-                if (ScalarFunctionEvaluator.ContainsVolatileFunction(proj))
-                    return true;
-            }
-        }
-
-        if (ScalarFunctionEvaluator.ContainsVolatileFunction(ticket.Where))
-            return true;
-
-        if (ScalarFunctionEvaluator.ContainsVolatileFunction(ticket.Having))
-            return true;
-
-        if (ticket.GroupBy is { } groupBy)
-        {
-            foreach (NodeAst expr in groupBy)
-            {
-                if (ScalarFunctionEvaluator.ContainsVolatileFunction(expr))
-                    return true;
-            }
-        }
-
-        // ORDER BY random() reorders the same rows on every execution, so serving it from the cache
-        // would return one frozen permutation forever.
-        if (ticket.OrderBy is { } orderBy)
-        {
-            foreach (QueryOrderBy clause in orderBy)
-            {
-                if (ScalarFunctionEvaluator.ContainsVolatileFunction(clause.Expression))
-                    return true;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>

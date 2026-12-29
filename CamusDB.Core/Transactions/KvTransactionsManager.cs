@@ -1474,7 +1474,11 @@ public sealed class KvTransactionsManager : IDisposable
                 // the gate's write lock so no concurrent publish can insert a stale entry.
                 if (markedInFlight)
                 {
-                    _cache!.PublishGate.CommitWrite(keyspaces!, _ => _cache.InvalidateByModifiedKeys(modKeys!));
+                    // A commit that names no time is fenced as one that could have landed until now.
+                    _cache!.PublishGate.CommitWrite(
+                        keyspaces!,
+                        commitTimestamp.IsNull() ? FenceTimeOfUnknownCommit() : commitTimestamp,
+                        _ => _cache.InvalidateByModifiedKeys(modKeys!));
                     markedInFlight = false;
                 }
 
@@ -1509,7 +1513,7 @@ public sealed class KvTransactionsManager : IDisposable
                 // frozen set again, which is a no-op.
                 if (markedInFlight)
                 {
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, _ => _cache.InvalidateByModifiedKeys(modKeys!));
+                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
                     markedInFlight = false;
                 }
 
@@ -1535,7 +1539,7 @@ public sealed class KvTransactionsManager : IDisposable
                 if (result == KeyValueResponseType.Aborted)
                     _cache!.PublishGate.AbortWrite(keyspaces!);
                 else
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, _ => _cache.InvalidateByModifiedKeys(modKeys!));
+                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
                 
                 markedInFlight = false;
             }
@@ -1593,7 +1597,7 @@ public sealed class KvTransactionsManager : IDisposable
             if (markedInFlight)
             {
                 if (commitRequestIssued)
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, _ => _cache.InvalidateByModifiedKeys(modKeys!));
+                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
                 else
                     _cache!.PublishGate.AbortWrite(keyspaces!);
             }
@@ -1611,6 +1615,15 @@ public sealed class KvTransactionsManager : IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// The commit time that the result cache assumes for a write whose commit time is not known: a new
+    /// reading of the local clock, which is above every snapshot this node chose before. A result read
+    /// at one of those snapshots can lack the write and is then not stored. Zero when no local clock is
+    /// attached; every read of such a manager is of the latest committed values.
+    /// </summary>
+    private Kommander.Time.HLCTimestamp FenceTimeOfUnknownCommit() =>
+        mintLocalT?.Invoke(null) ?? Kommander.Time.HLCTimestamp.Zero;
 
     /// <summary>
     /// The refusal the coordinator reported for a commit answer, as message text: the class and, when

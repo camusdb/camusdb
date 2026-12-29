@@ -6,11 +6,13 @@
  * file that was distributed with this source code.
  */
 
+using Kommander.Time;
+
 namespace CamusDB.Core.Cache;
 
 /// <summary>
 /// An immutable snapshot of per-keyspace generation counters taken at the moment a
-/// cacheable query begins executing.
+/// cacheable query begins executing, with the snapshot timestamp the query reads at.
 ///
 /// <para>The token is passed back to <see cref="CachePublishGate.CanPublish"/> once
 /// the query finishes materializing. If any keyspace in the snapshot has a higher
@@ -20,7 +22,8 @@ namespace CamusDB.Core.Cache;
 ///
 /// <para><b>Invariant:</b> a token that observed generation N for keyspace K may only
 /// publish if K's current generation is still N. Generation gaps are monotone and never
-/// reset, so <c>current == snapshot</c> is sufficient; no wraparound is possible.</para>
+/// reset, so <c>current == snapshot</c> is sufficient; no wraparound is possible. The highest
+/// commit time of K must also be at or below <see cref="ReadTimestamp"/>.</para>
 /// </summary>
 public sealed class CacheGenerationToken
 {
@@ -31,12 +34,19 @@ public sealed class CacheGenerationToken
     /// </summary>
     public IReadOnlyDictionary<string, long> Generations { get; }
 
+    /// <summary>
+    /// The snapshot the query reads at, or Zero when it reads the latest committed values. It is older
+    /// than the token, so a write can commit above it and still be counted in <see cref="Generations"/>.
+    /// </summary>
+    public HLCTimestamp ReadTimestamp { get; }
+
     /// <summary>Monotonic timestamp (Environment.TickCount64) when this token was minted.</summary>
     public long MintedAtMs { get; }
 
-    internal CacheGenerationToken(Dictionary<string, long> generations)
+    internal CacheGenerationToken(Dictionary<string, long> generations, HLCTimestamp readTimestamp)
     {
-        Generations = generations;
-        MintedAtMs  = Environment.TickCount64;
+        Generations   = generations;
+        ReadTimestamp = readTimestamp;
+        MintedAtMs    = Environment.TickCount64;
     }
 }

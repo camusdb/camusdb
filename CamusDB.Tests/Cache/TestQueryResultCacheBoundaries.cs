@@ -7,6 +7,7 @@
  */
 
 using System;
+using Kommander.Time;
 using CamusDB.Core;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -194,7 +195,7 @@ public class TestQueryResultCacheBoundaries
 
         // A concurrent write commits before the runner finalizes.
         cache.PublishGate.MarkWriteInFlight(ks);
-        cache.PublishGate.CommitWrite(ks); // gen→1, stale-fences the token
+        cache.PublishGate.CommitWrite(ks, HLCTimestamp.Zero); // gen→1, stale-fences the token
 
         (QueryCacheStatus status, QueryCacheBypassReason reason) = await runner.FinalizeAsync();
         Assert.That(status, Is.EqualTo(QueryCacheStatus.EvictedBeforePublish),
@@ -254,7 +255,7 @@ public class TestQueryResultCacheBoundaries
             "In-flight mark must be visible to concurrent probes");
 
         // Write commits — bumps generation, clears in-flight, inside the gate's lock.
-        gate.CommitWrite(keyspaces);
+        gate.CommitWrite(keyspaces, HLCTimestamp.Zero);
 
         Assert.That(gate.HasInFlightWrite(keyspaces), Is.False,
             "In-flight mark must be cleared after commit");
@@ -289,7 +290,7 @@ public class TestQueryResultCacheBoundaries
 
         CacheGenerationToken staleToken = gate.SnapshotGenerations(ks); // gen=0
         gate.MarkWriteInFlight(ks);
-        gate.CommitWrite(ks); // gen→1
+        gate.CommitWrite(ks, HLCTimestamp.Zero); // gen→1
 
         int storeCallCount = 0;
         bool result = gate.TryPublishUnderGeneration(staleToken, () => storeCallCount++);
@@ -325,7 +326,7 @@ public class TestQueryResultCacheBoundaries
 
         bool invalidateCalled = false;
         gate.MarkWriteInFlight(ks);
-        gate.CommitWrite(ks, _ => invalidateCalled = true);
+        gate.CommitWrite(ks, HLCTimestamp.Zero, _ => invalidateCalled = true);
 
         Assert.That(invalidateCalled, Is.True,
             "CommitWrite must invoke the invalidation callback");
@@ -362,11 +363,11 @@ public class TestQueryResultCacheBoundaries
 
         CacheGenerationToken t0 = gate.SnapshotGenerations(ks); // gen=0
         gate.MarkWriteInFlight(ks);
-        gate.CommitWrite(ks); // gen→1
+        gate.CommitWrite(ks, HLCTimestamp.Zero); // gen→1
 
         CacheGenerationToken t1 = gate.SnapshotGenerations(ks); // gen=1
         gate.MarkWriteInFlight(ks);
-        gate.CommitWrite(ks); // gen→2
+        gate.CommitWrite(ks, HLCTimestamp.Zero); // gen→2
 
         // t0 and t1 are stale; TryPublishUnderGeneration must reject both.
         Assert.That(gate.TryPublishUnderGeneration(t0, () => { }), Is.False,
@@ -390,7 +391,7 @@ public class TestQueryResultCacheBoundaries
         CacheGenerationToken tokenA = gate.SnapshotGenerations(ksA);
 
         gate.MarkWriteInFlight(ksB);
-        gate.CommitWrite(ksB);
+        gate.CommitWrite(ksB, HLCTimestamp.Zero);
 
         // Token for A is unaffected by a commit to B.
         bool stored = false;
@@ -425,10 +426,10 @@ public class TestQueryResultCacheBoundaries
 
         Assert.That(gate.HasInFlightWrite(ks), Is.True, "Two in-flight marks must keep keyspace in-flight");
 
-        gate.CommitWrite(ks);
+        gate.CommitWrite(ks, HLCTimestamp.Zero);
         Assert.That(gate.HasInFlightWrite(ks), Is.True, "One remaining in-flight mark must keep keyspace in-flight");
 
-        gate.CommitWrite(ks);
+        gate.CommitWrite(ks, HLCTimestamp.Zero);
         Assert.That(gate.HasInFlightWrite(ks), Is.False, "Both marks cleared — keyspace must no longer be in-flight");
     }
 }

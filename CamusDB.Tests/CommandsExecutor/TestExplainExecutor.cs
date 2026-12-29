@@ -704,6 +704,18 @@ public class TestExplainExecutor : SharedNodeBaseTest
         Assert.That(detail, Does.Contain("eligible=false").And.Contain("reason=cache-disabled"));
     }
 
+    [TestCase("SELECT id, gen_id() AS g FROM robots {cache=hot}", "non-deterministic")]
+    [TestCase("SELECT id FROM robots {cache=hot} WHERE id <> (SELECT MAX(gen_id()) FROM robots)", "non-deterministic")]
+    [TestCase("SELECT id FROM robots {cache=hot} AS OF SYSTEM TIME '-1s'", "as-of-system-time")]
+    public async Task ExplainHintedQuery_WhoseRowsChangeWithoutAWrite_ReportsBypass(string sql, string reason)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(CacheOn);
+
+        List<QueryResultRow> rows = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+
+        Assert.That(CacheDetail(rows), Does.Contain("family=hot").And.Contain("eligible=false").And.Contain($"reason={reason}"));
+    }
+
     [Test]
     public async Task ExplainJoinWithHint_ReportsBypassJoin()
     {

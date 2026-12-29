@@ -7,6 +7,7 @@
  */
 
 using System.Collections.Concurrent;
+using Kommander.Time;
 
 namespace CamusDB.Core.Cache;
 
@@ -17,7 +18,7 @@ namespace CamusDB.Core.Cache;
 /// <para><b>Keyspace granularity — table-bucket, not row-key.</b>
 /// Every keyspace string passed to this gate must be a coarse table-bucket identifier
 /// such as <c>"{dbId}:{tableId}|r"</c> or <c>"{dbId}:{tableId}|i:{indexId}"</c>.
-/// The gate's two dictionaries (<c>_generations</c> and <c>_inFlight</c>) grow
+/// The gate's two dictionaries (<c>_writes</c> and <c>_inFlight</c>) grow
 /// monotonically and are never reclaimed. Their size is bounded only when the set of
 /// distinct keyspace strings is bounded — which holds at table-bucket granularity (one
 /// entry per open table/index) but <em>not</em> at row-key or index-entry granularity
@@ -28,8 +29,10 @@ namespace CamusDB.Core.Cache;
 /// <list type="number">
 ///   <item><description>
 ///     <see cref="SnapshotGenerations"/> — records the current generation for each keyspace
-///     the query will scan. Must come <em>first</em> so the token captures the pre-execution
-///     state of every relevant keyspace.
+///     the query will scan, and the snapshot the query reads at. Must come <em>first</em> so the
+///     token captures the pre-execution state of every relevant keyspace. The snapshot of an
+///     autocommit read is older than this call: a write that committed between the two is fenced
+///     already, so only its commit time shows that the query does not see it.
 ///   </description></item>
 ///   <item><description>
 ///     <see cref="HasInFlightWrite"/> — if <c>true</c>, bypass the cache entirely; do not
@@ -46,8 +49,8 @@ namespace CamusDB.Core.Cache;
 ///     Execute the query against live storage.
 ///   </description></item>
 ///   <item><description>
-///     <see cref="TryPublishUnderGeneration"/> — atomically re-checks the generation and
-///     stores the entry. This is the only correct publish API.
+///     <see cref="TryPublishUnderGeneration"/> — atomically re-checks the generation and the
+///     highest commit time, and stores the entry. This is the only correct publish API.
 ///   </description></item>
 /// </list>
 ///
@@ -59,8 +62,9 @@ namespace CamusDB.Core.Cache;
 ///     will bypass rather than race to publish.
 ///   </description></item>
 ///   <item><description>
-///     On successful commit: <see cref="CommitWrite"/> — bumps generation, calls the
-///     invalidation callback, and clears in-flight marks, all inside <c>_writeLock</c>.
+///     On successful commit: <see cref="CommitWrite"/> — bumps generation, records the commit
+///     time, calls the invalidation callback, and clears in-flight marks, all inside
+///     <c>_writeLock</c>.
 ///   </description></item>
 ///   <item><description>
 ///     On an <b>unknown</b> outcome — an unresolved finalize retry, a lost/errored response, a
@@ -93,10 +97,28 @@ namespace CamusDB.Core.Cache;
 /// </summary>
 public sealed class CachePublishGate
 {
-    // Monotonically increasing generation counter per keyspace.
-    // Bumped inside _writeLock by CommitWrite; never decremented.
-    // Read lock-free by SnapshotGenerations (safe by monotonicity).
-    private readonly ConcurrentDictionary<string, long> _generations = new(StringComparer.Ordinal);
+    /// <summary>
+    /// What the gate knows about the writes of one keyspace: how many were fenced, and the highest
+    /// commit time among them. One value, so that a reader with no lock never pairs the generation of one
+    /// write with the commit time of another.
+    /// </summary>
+    private readonly record struct KeyspaceWrites(long Generation, HLCTimestamp HighestCommit)
+    {
+        /// <summary>The state after one more fenced write. Commits reach the gate in any order, so the time keeps the highest.</summary>
+        public KeyspaceWrites After(HLCTimestamp commitTimestamp) =>
+            new(Generation + 1, commitTimestamp > HighestCommit ? commitTimestamp : HighestCommit);
+
+        /// <summary>
+        /// True when a result read at <paramref name="readTimestamp"/> with <paramref name="generation"/>
+        /// observed before the read holds every fenced write of the keyspace.
+        /// </summary>
+        public bool AreAllVisibleTo(long generation, HLCTimestamp readTimestamp) =>
+            Generation == generation && (readTimestamp.IsNull() || HighestCommit <= readTimestamp);
+    }
+
+    // The fenced writes per keyspace. Both parts only grow. Changed inside _writeLock by
+    // FenceAndInvalidate; read lock-free by SnapshotGenerations (safe by monotonicity).
+    private readonly ConcurrentDictionary<string, KeyspaceWrites> _writes = new(StringComparer.Ordinal);
 
     // Count of active in-flight write marks per keyspace.
     // Lock-free reads by HasInFlightWrite (advisory only).
@@ -126,12 +148,19 @@ public sealed class CachePublishGate
     /// <para>Pass the returned token to <see cref="TryPublishUnderGeneration"/> when the query
     /// finishes. Do not use <see cref="CanPublish"/> as a publish gate — it is advisory only.</para>
     /// </summary>
-    public CacheGenerationToken SnapshotGenerations(IReadOnlyCollection<string> keyspaces)
+    /// <param name="readTimestamp">
+    /// The snapshot every read of the query uses, or Zero when the query reads the latest committed
+    /// values. The snapshot is chosen before this call, so a write can commit above it and be fenced
+    /// before the generations are read; the token then carries the new generation for rows from before
+    /// the write. The snapshot in the token is what finds that case. With Zero every read runs after
+    /// this call and shows each write that was fenced before it, so the generation alone decides.
+    /// </param>
+    public CacheGenerationToken SnapshotGenerations(IReadOnlyCollection<string> keyspaces, HLCTimestamp readTimestamp = default)
     {
         Dictionary<string, long> snapshot = new Dictionary<string, long>(keyspaces.Count, StringComparer.Ordinal);
         foreach (string ks in keyspaces)
-            snapshot[ks] = _generations.GetValueOrDefault(ks, 0L);
-        return new CacheGenerationToken(snapshot);
+            snapshot[ks] = _writes.GetValueOrDefault(ks).Generation;
+        return new CacheGenerationToken(snapshot, readTimestamp);
     }
 
     /// <summary>
@@ -177,9 +206,10 @@ public sealed class CachePublishGate
 
     /// <summary>
     /// Fences <paramref name="keyspaces"/> against every pre-existing cached result and clears their
-    /// in-flight marks. Inside <c>_writeLock</c>, bumps the generation counter for each keyspace,
-    /// invokes <paramref name="invalidate"/> (so the cache can evict stale entries while no
-    /// concurrent publish can insert a new one), then clears the in-flight marks.
+    /// in-flight marks. Inside <c>_writeLock</c>, bumps the generation counter for each keyspace and
+    /// raises its highest commit time to <paramref name="commitTimestamp"/>, invokes
+    /// <paramref name="invalidate"/> (so the cache can evict stale entries while no concurrent publish
+    /// can insert a new one), then clears the in-flight marks.
     ///
     /// <para>Call this whenever the write <b>may</b> have become visible — that is, both for a
     /// confirmed commit and for an <b>unknown</b> finalize outcome (an unresolved retry, a lost
@@ -204,14 +234,20 @@ public sealed class CachePublishGate
     /// read-path lock is held while <see cref="TryPublishUnderGeneration"/> waits for
     /// <c>_writeLock</c>. Keep the callback short.</para>
     /// </summary>
+    /// <param name="commitTimestamp">
+    /// The commit time of the write: a result read at an older snapshot does not hold the write and is
+    /// refused. For an unknown outcome pass a new reading of the local clock, which is above every
+    /// snapshot this node chose before the call.
+    /// </param>
     public void FenceAndInvalidate(
         IReadOnlyCollection<string> keyspaces,
+        HLCTimestamp commitTimestamp,
         Action<IReadOnlyCollection<string>>? invalidate = null)
     {
         lock (_writeLock)
         {
             foreach (string ks in keyspaces)
-                _generations.AddOrUpdate(ks, 1L, (_, g) => g + 1);
+                _writes[ks] = _writes.GetValueOrDefault(ks).After(commitTimestamp);
 
             invalidate?.Invoke(keyspaces);
 
@@ -226,8 +262,9 @@ public sealed class CachePublishGate
     /// </summary>
     public void CommitWrite(
         IReadOnlyCollection<string> keyspaces,
+        HLCTimestamp commitTimestamp,
         Action<IReadOnlyCollection<string>>? invalidate = null)
-        => FenceAndInvalidate(keyspaces, invalidate);
+        => FenceAndInvalidate(keyspaces, commitTimestamp, invalidate);
 
     /// <summary>
     /// Called after a <b>definite</b> non-commit: a coordinator abort, a confirmed rollback, or a
@@ -254,13 +291,19 @@ public sealed class CachePublishGate
     /// Atomically re-checks the generation token and, if still valid, invokes
     /// <paramref name="storeAction"/> to insert the entry into the cache dictionary.
     ///
+    /// <para>The token is valid when, for each of its keyspaces, no write was fenced since the token was
+    /// taken and no fenced write has a commit time above the snapshot of the query. The second half
+    /// refuses rows that were read at a snapshot from before a write whose fence ran before the token
+    /// was taken. It relies on the store: a read at a snapshot shows every commit at or below it, and a
+    /// write that follows the read commits above it.</para>
+    ///
     /// <para>Both the re-check and the store happen inside <c>_writeLock</c>, which
     /// <see cref="CommitWrite"/> also holds when bumping generations. This mutual exclusion
     /// closes the TOCTOU race: no write can bump a generation and invalidate entries between
     /// the check and the insert.</para>
     ///
-    /// <para>Returns <c>true</c> if the entry was stored; <c>false</c> if any keyspace
-    /// generation moved since the snapshot (a write committed during query execution).</para>
+    /// <para>Returns <c>true</c> if the entry was stored; <c>false</c> if a write that the query did not
+    /// see was fenced in one of the keyspaces.</para>
     ///
     /// <para><b>This is the only correct way to publish a cache entry.</b> Using
     /// <see cref="CanPublish"/> followed by a separate insert is a TOCTOU race and
@@ -270,13 +313,9 @@ public sealed class CachePublishGate
     {
         lock (_writeLock)
         {
-            // Re-check every generation inside the lock so CommitWrite cannot interleave.
-            foreach (KeyValuePair<string, long> kv in token.Generations)
-            {
-                long current = _generations.GetValueOrDefault(kv.Key, 0L);
-                if (current != kv.Value)
-                    return false;
-            }
+            // Re-check inside the lock so CommitWrite cannot interleave.
+            if (!CanPublish(token))
+                return false;
 
             storeAction();
             return true;
@@ -284,8 +323,9 @@ public sealed class CachePublishGate
     }
 
     /// <summary>
-    /// Advisory generation check. Returns <c>true</c> only if every keyspace in
-    /// <paramref name="token"/> still has the same generation it had when the token was minted.
+    /// Advisory check. Returns <c>true</c> only if every keyspace in <paramref name="token"/> still has
+    /// the generation it had when the token was minted, and none has a commit above the snapshot of the
+    /// token (see <see cref="TryPublishUnderGeneration"/>).
     ///
     /// <para><b>WARNING — not sufficient for a safe publish.</b> This method is lock-free,
     /// so a concurrent <see cref="CommitWrite"/> can bump a generation and run
@@ -303,8 +343,7 @@ public sealed class CachePublishGate
     {
         foreach (KeyValuePair<string, long> kv in token.Generations)
         {
-            long current = _generations.GetValueOrDefault(kv.Key, 0L);
-            if (current != kv.Value)
+            if (!_writes.GetValueOrDefault(kv.Key).AreAllVisibleTo(kv.Value, token.ReadTimestamp))
                 return false;
         }
         return true;

@@ -19,9 +19,10 @@ namespace CamusDB.Core.Cache;
 /// Builds a stable, collision-resistant cache-key fingerprint for a cacheable SELECT result.
 ///
 /// <para>The fingerprint encodes all inputs that distinguish one result from another:
-/// database identity, cache family name, query shape, typed parameter values, schema
-/// versions, the stamp of the database's installed C# extensions, and cache options. Two queries that differ in any of these produce different
-/// fingerprints; two that are identical in all of them map to the same cache slot.</para>
+/// database identity, cache family name, query shape, the values of the statement
+/// (<see cref="StatementValueHash"/>), typed parameter values, schema versions, the stamp of the
+/// database's installed C# extensions, and cache options. Two queries that differ in any of these produce
+/// different fingerprints; two that are identical in all of them map to the same cache slot.</para>
 ///
 /// <para><b>Important invariants:</b></para>
 /// <list type="bullet">
@@ -54,8 +55,9 @@ namespace CamusDB.Core.Cache;
 ///   </description></item>
 /// </list>
 ///
-/// <para>The plan cache uses shape IDs that intentionally ignore literal values; this builder
-/// is a separate path and must always include literal/parameter values.</para>
+/// <para>The shape id leaves the literals of the statement out, for the plan cache. A caller with a
+/// statement must therefore pass its value hash too, or two statements that differ in one literal share an
+/// entry.</para>
 /// </summary>
 public static class ResultFingerprintBuilder
 {
@@ -70,6 +72,9 @@ public static class ResultFingerprintBuilder
     /// (e.g. legacy non-SQL paths). The fingerprint still distinguishes by all other inputs;
     /// the shape slot is left empty rather than omitted so the canonical form is stable.</para>
     /// </summary>
+    /// <param name="statementValues">
+    /// The <see cref="StatementValueHash"/> of the bound statement. Zero is for a caller that has none.
+    /// </param>
     public static string Build(
         string databaseId,
         string cacheName,
@@ -77,7 +82,8 @@ public static class ResultFingerprintBuilder
         Dictionary<string, ColumnValue>? parameters,
         IReadOnlyList<(string TableId, int SchemaVersion)>? schemaDeps,
         CacheHintOptions hint,
-        long extensionStamp = 0)
+        long extensionStamp = 0,
+        UInt128 statementValues = default)
     {
         var sb = new StringBuilder(256);
 
@@ -93,6 +99,8 @@ public static class ResultFingerprintBuilder
         sb.Append("shape:");
         AppendLP(sb, queryShapeId ?? "");
         sb.Append('\n');
+
+        sb.Append("values:").Append(statementValues.ToString("x32", CultureInfo.InvariantCulture)).Append('\n');
 
         // Parameters — sorted by key for determinism; both key and value are injection-safe.
         if (parameters is { Count: > 0 })

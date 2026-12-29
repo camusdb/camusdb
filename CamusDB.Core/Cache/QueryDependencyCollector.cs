@@ -134,9 +134,10 @@ internal sealed class QueryDependencyCollector
         // Drop point deps beyond the cap. For non-strict entries the range dep provides coverage;
         // for strict entries this truncation is unsafe (deletes are invisible without the point dep)
         // and PointDepsTruncated is set so FinalizeAsync can bypass publish for strict entries.
+        // A key that is recorded already loses nothing: a nested loop reads the same rows many times.
         if (_pointDeps.Count >= options.QueryResultCacheMaxPointDeps)
         {
-            _pointDepsTruncated = true;
+            _pointDepsTruncated = _pointDepsTruncated || !_pointDeps.Contains(rowKey);
             return;
         }
 

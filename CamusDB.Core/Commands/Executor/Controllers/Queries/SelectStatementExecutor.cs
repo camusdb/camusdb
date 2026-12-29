@@ -1838,6 +1838,21 @@ internal sealed class SelectStatementExecutor
             }
         }
 
+        // Before the pipeline, which replaces a subquery with its value and so hides a volatile call in it.
+        if (!suppressCacheHint
+            && selectQuery.CacheHint is { } hint
+            && ResultCacheEligibility.BypassReasonOf(ast) is var bypass and not QueryCacheBypassReason.None)
+        {
+            suppressCacheHint = true;
+
+            if (metaOut is not null)
+            {
+                metaOut.CacheName = hint.CacheName;
+                metaOut.Status = QueryCacheStatus.Bypass;
+                metaOut.BypassReason = bypass;
+            }
+        }
+
         // Semi-join extraction, subquery materialization, binding and EXISTS preparation, in the
         // order the pipeline fixes. The same pipeline binds every nested subquery's SELECT.
         (BoundSelectQuery boundQuery, ExistsSubqueryRegistry? existsRegistry, List<SemiJoinSpec> semiJoinSpecs) =
@@ -1851,7 +1866,7 @@ internal sealed class SelectStatementExecutor
             : null;
 
         QueryTicket queryTicket = QueryTicketAdapter.ToQueryTicket(
-            boundQuery, ticket, existsRegistry, specs, exclusivePredicateLocks, suppressCacheHint,
+            boundQuery, ticket, existsRegistry, specs, exclusivePredicateLocks, useCacheHint: !suppressCacheHint,
             newSlot?.RequiredColumns);
         PinSchemaVersions(database, boundQuery.Sources, ticket.TxnState);
 
@@ -1893,7 +1908,7 @@ internal sealed class SelectStatementExecutor
 
         QueryTicket queryTicket = QueryTicketAdapter.ToQueryTicket(
             bound, ticket, existsSubqueries: null, semiJoinSpecs: null,
-            exclusivePredicateLocks, suppressCacheHint, slot.RequiredColumns);
+            exclusivePredicateLocks, useCacheHint: !suppressCacheHint, slot.RequiredColumns);
         PinSchemaVersions(database, bound.Sources, ticket.TxnState);
 
         return (bound, queryTicket);

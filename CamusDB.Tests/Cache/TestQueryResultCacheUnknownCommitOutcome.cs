@@ -219,6 +219,43 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
             "before the write cannot publish its now-stale rows afterwards");
     }
 
+    [TestCase(KeyValueResponseType.MustRetry)]
+    [TestCase(KeyValueResponseType.Errored)]
+    public async Task UnknownCommitOutcome_RefusesASnapshotFromBeforeTheWrite(KeyValueResponseType hideAs)
+    {
+        await using EmbeddedKahuna node = await StartNodeAsync("unknown-f");
+        using QueryResultCache cache = new(CamusDBOptions.Default, sweepIntervalMs: -1);
+
+        AppliedThenHiddenCommitKahuna hiddenCommit = new(node.Kahuna, hideAs, PersistentHiddenResponses);
+
+        HLCTimestamp MintLocalT(HLCTimestamp? floor) => floor is { } atLeast && !atLeast.IsNull()
+            ? node.Raft.HybridLogicalClock.ReceiveEvent(node.Raft.GetLocalNodeId(), atLeast)
+            : node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
+
+        KvTransactionsManager mgr = new(hiddenCommit, NoFinalizeRetries, MintLocalT, cache: cache);
+        KvTableStore store = new(node.Kahuna, CamusDBOptions.Default, DatabaseId, "unknown-f");
+
+        HLCTimestamp before = mgr.BeginReadOnly().ReadTimestamp;
+
+        ObjectIdValue rowId = new(304, 0, 0);
+        KvTransaction tx = await mgr.BeginAsync(
+            CamusIsolationLevel.ReadCommitted, CamusTransactionMode.ReadWrite,
+            locking: Kahuna.Shared.KeyValue.KeyValueTransactionLocking.Optimistic);
+        await store.InsertRow(tx, rowId, EncodeRow(rowId, 21L));
+
+        Assert.ThrowsAsync<CamusDBException>(() => mgr.CommitAsync(tx));
+        Assert.That(hiddenCommit.InnerOutcomes, Does.Contain(KeyValueResponseType.Committed));
+
+        // The token comes after the fence, so its generation is current: only the time of the write
+        // shows that the snapshot does not hold it.
+        Assert.That(cache.PublishGate.CanPublish(cache.PublishGate.SnapshotGenerations([store.RowKeySpace], before)), Is.False);
+
+        // After Errored nothing works on the transaction any more, so the keyspace is idle again.
+        if (hideAs == KeyValueResponseType.Errored)
+            Assert.That(cache.PublishGate.CanPublish(
+                cache.PublishGate.SnapshotGenerations([store.RowKeySpace], mgr.BeginReadOnly().ReadTimestamp)), Is.True);
+    }
+
     [Test]
     public async Task ErroredCommitOutcome_EvictsEntriesForTheWrittenKeyspace()
     {

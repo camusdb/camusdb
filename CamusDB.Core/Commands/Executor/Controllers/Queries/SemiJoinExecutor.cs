@@ -108,7 +108,8 @@ internal sealed class SemiJoinExecutor
     /// collector. The inner table decides which outer rows pass, so a committed write to it must
     /// evict a cached result of the outer query as a write to the outer table does. Every method can
     /// read the row key space (the hash build, the nested-loop fallback, the row fetch of an index
-    /// lookup), so it is recorded whatever the method, with the index this node may probe.
+    /// lookup), so it is recorded whatever the method, with the index this node may probe. The rows that
+    /// the answer rests on are recorded as they are read (<see cref="RecordInnerRow"/>).
     /// </summary>
     private static void RecordInnerDependencies(SemiJoinNode node, QueryPlan plan)
     {
@@ -124,6 +125,17 @@ internal sealed class SemiJoinExecutor
 
         deps.RecordSchema(inner.Id, node.Spec.InnerLayout.Version, inner.Schema.ContentsGeneration);
     }
+
+    /// <summary>
+    /// Records one inner row whose removal can change the answer: a row that passed the inner filter, or
+    /// the row that gave an index probe its match. A strict hit needs it, because a deleted row leaves no
+    /// key behind and the check of the key space cannot see that it is gone. A row that the filter removed
+    /// is left out: its removal changes nothing, and an insert or an update leaves a new version in the key
+    /// space. The key of the row serves for a probe that read the index alone, because a delete removes
+    /// both keys and an update writes a new version of the row.
+    /// </summary>
+    private static void RecordInnerRow(TableDescriptor inner, QueryPlan plan, ObjectIdValue rowId)
+        => plan.DepCollector?.RecordPoint(inner.Store.RowPointKey(rowId));
 
     // ── hash ─────────────────────────────────────────────────────────────
 
@@ -993,7 +1005,10 @@ internal sealed class SemiJoinExecutor
             usage?.AddEntriesRead(1);
 
             if (!needsRow)
+            {
+                RecordInnerRow(inner, plan, rowId.Value);
                 return true;
+            }
 
             ReadOnlyMemory<byte>? data = await inner.Store.GetRow(ticket.TxnState, rowId.Value, token, largeValues).ConfigureAwait(false);
             if (data is null || data.Value.Length == 0)
@@ -1004,7 +1019,11 @@ internal sealed class SemiJoinExecutor
             Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
                 inner.Schema, txId, rowId.Value, data.Value, required, node.Spec.InnerLayout.Version).ConfigureAwait(false);
 
-            return InnerRowMatches(node, innerRow, outerRow, ticket.Parameters);
+            if (!InnerRowMatches(node, innerRow, outerRow, ticket.Parameters))
+                return false;
+
+            RecordInnerRow(inner, plan, rowId.Value);
+            return true;
         }
 
         // A scan of the entries that start with the probe value, with the same direction-aware bounds as
@@ -1032,7 +1051,10 @@ internal sealed class SemiJoinExecutor
             if (!needsRow)
             {
                 if (ColumnValuesEqual(entryKey.Values[0], probeValue))
+                {
+                    RecordInnerRow(inner, plan, rowId);
                     return true;
+                }
 
                 continue;
             }
@@ -1052,7 +1074,10 @@ internal sealed class SemiJoinExecutor
                 continue;
 
             if (InnerRowMatches(node, innerRow, outerRow, ticket.Parameters))
+            {
+                RecordInnerRow(inner, plan, rowId);
                 return true;
+            }
         }
 
         return false;
@@ -1110,6 +1135,7 @@ internal sealed class SemiJoinExecutor
             if (spec.InnerFilter is not null && !FilterHolds(spec, innerRow, ticket.Parameters))
                 continue;
 
+            RecordInnerRow(inner, plan, rowId);
             yield return (rowId, innerRow);
         }
     }

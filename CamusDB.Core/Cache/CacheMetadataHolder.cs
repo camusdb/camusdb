@@ -90,6 +90,7 @@ public sealed class CacheMetadataHolder
         QueryCacheBypassReason.DerivedSource         => "derived-source",
         QueryCacheBypassReason.InnerHint             => "inner-hint",
         QueryCacheBypassReason.CorrelatedSubquery    => "correlated-subquery",
+        QueryCacheBypassReason.AsOfSystemTime        => "as-of-system-time",
         _                                            => null,
     };
 }
