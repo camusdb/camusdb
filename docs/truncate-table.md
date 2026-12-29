@@ -168,6 +168,11 @@ Reusing that id would create a second name for a live relation.
 The original table is untouched by the recovery. Its id and name are the same, and it contains
 whatever was written into it after the truncate.
 
+The original table also keeps its identity sequences. An identity column of the recovered table is an
+ordinary column: it holds the retained values, and an `INSERT` must supply a value for it. The SQL
+`RELINK` returns a warning that names each of these columns. A default on a free-standing sequence
+(`DEFAULT nextval('s')`) is kept, and both tables draw from that sequence.
+
 A `DROP TABLE` of the truncated table keeps both sets of rows. `SHOW ORPHAN TABLES` then lists the
 dropped table under its own id (`A0`, kind `dropped table`) and the retired contents under
 `A0~retired`. Each one is recovered with its own id. Retired contents that an earlier version of CamusDB
