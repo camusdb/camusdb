@@ -90,7 +90,7 @@ public sealed class ExecuteSQLController : CommandsController
     /// a prepared statement. <see cref="RootType"/> is what makes the indirection worth having: the
     /// handlers below need the statement's root node to route it, and an inline request can only
     /// answer that by parsing the SQL again — uncached — on every single request.
-    /// <see cref="RefusedCommand"/> is the answer of <see cref="QueryEndpointRule.RefusedCommand"/>, which only
+    /// <see cref="RefusedCommand"/> is the answer of <see cref="SqlEndpointRule.RefusedCommand"/>, which only
     /// the query endpoints read.
     /// </summary>
     private readonly record struct ResolvedSql(
@@ -121,7 +121,7 @@ public sealed class ExecuteSQLController : CommandsController
             NodeAst ast = executor.ParseSql(sql);
             return new ResolvedSql(
                 request.DatabaseName ?? "", sql, request.Parameters, ast.nodeType, StatementScope.IsServerLevelQuery(ast),
-                QueryEndpointRule.RefusedCommand(ast));
+                SqlEndpointRule.RefusedCommand(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -275,8 +275,8 @@ public sealed class ExecuteSQLController : CommandsController
                 throw;
             }
 
-            await QueryEndpointRule.EnforceAsync(
-                resolved.RefusedCommand, resolved.RootType, QueryEndpoint.Rest,
+            await SqlEndpointRule.EnforceAsync(
+                SqlEndpointRule.QueryRefusal(resolved.RefusedCommand, resolved.RootType, SqlTransport.Rest), resolved.RootType,
                 transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
 
             // Explicit (caller-supplied) transaction — client handles retry and lifecycle. Advice is
@@ -483,8 +483,8 @@ public sealed class ExecuteSQLController : CommandsController
                 throw;
             }
 
-            await QueryEndpointRule.EnforceAsync(
-                resolved.RefusedCommand, resolved.RootType, QueryEndpoint.Rest,
+            await SqlEndpointRule.EnforceAsync(
+                SqlEndpointRule.QueryRefusal(resolved.RefusedCommand, resolved.RootType, SqlTransport.Rest), resolved.RootType,
                 transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
 
             sql = resolved.Sql;
@@ -869,6 +869,10 @@ public sealed class ExecuteSQLController : CommandsController
                 throw;
             }
 
+            await SqlEndpointRule.EnforceAsync(
+                SqlEndpointRule.NonQueryRefusal(resolved.RootType, SqlTransport.Rest), resolved.RootType,
+                transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
+
             // Clients route no-rows statements to whichever endpoint they use for non-SELECT SQL,
             // so a database-scoped statement can arrive here as easily as at /execute-sql-ddl. It
             // returns no descriptor, so it must bypass both the transaction and the commit below. Sent in an
@@ -1040,6 +1044,10 @@ public sealed class ExecuteSQLController : CommandsController
                 string sql = request.Sql ?? "";
                 NodeAst ast = executor.ParseSql(sql);
                 runsBesideTransaction = StatementScope.RunsBesideOpenTransaction(ast.nodeType);
+
+                await SqlEndpointRule.EnforceAsync(
+                    SqlEndpointRule.DdlRefusal(ast, SqlTransport.Rest), ast.nodeType,
+                    transactions, request.TxnIdPT, request.TxnIdCounter).ConfigureAwait(false);
 
                 // Database-scoped statements need neither a context database nor a transaction:
                 // CommandExecutor handles them before databaseOpener.Open and returns no descriptor,

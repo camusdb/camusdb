@@ -178,6 +178,25 @@ public sealed class TestStatementScopeCompleteness
             ". Add them to StatementScope.ReturnsRows.");
     }
 
+    /// <summary>
+    /// The transports refuse a statement on a non-query or DDL endpoint when <see cref="StatementScope.RunsOnNonQueryPath"/>
+    /// or <see cref="StatementScope.RunsOnDdlPath"/> is false. Both dispatchers run every schema and server-level
+    /// statement, so neither list may refuse one.
+    /// </summary>
+    [Test]
+    public void EverySchemaAndServerLevelStatement_RunsOnBothNoRowsPaths()
+    {
+        List<string> refused = [.. Enum.GetValues<NodeType>()
+            .Where(n => StatementScope.IsSchemaDdl(n) || StatementScope.IsDatabaseScopedMutation(n) ||
+                        n.ToString().StartsWith("CommentOn", StringComparison.Ordinal) ||
+                        n is NodeType.CreateTableAsSelect or NodeType.CreateTableAsSelectIfNotExists or
+                             NodeType.RefreshMaterializedView or NodeType.BeginEdition)
+            .Where(n => !StatementScope.RunsOnNonQueryPath(n) || !StatementScope.RunsOnDdlPath(n))
+            .Select(n => n.ToString())];
+
+        Assert.IsEmpty(refused, "The non-query or DDL endpoints refuse these statements: " + string.Join(", ", refused));
+    }
+
     /// <summary>Every server-level statement has a command name for the errors that name it.</summary>
     [Test]
     public void EveryServerLevelStatement_HasACommandName()
