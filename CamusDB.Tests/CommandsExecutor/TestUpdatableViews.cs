@@ -186,6 +186,9 @@ public sealed class TestUpdatableViews : SharedNodeBaseTest
             CamusDBErrorCodes.UnknownColumn, "status");
         Refused(() => Write(database, executor, dbname, "UPDATE acme_orders SET status = 'x' WHERE id = 1"),
             CamusDBErrorCodes.UnknownColumn);
+        foreach (string source in new[] { "WHERE id = 1", "WHERE FALSE" })
+            Refused(() => Write(database, executor, dbname, "INSERT INTO acme_orders (id, status) SELECT id + 100, 'x' FROM orders " + source),
+                CamusDBErrorCodes.UnknownColumn, "Column 'status' does not exist in view 'acme_orders'");
 
         Assert.AreEqual(4, (await Query(database, executor, dbname, "SELECT id FROM orders")).Count, "nothing was written");
     }

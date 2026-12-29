@@ -216,6 +216,22 @@ public sealed class TestExtensionTriggers : ExtensionTestBase
         }
     }
 
+    /// <summary>A BEFORE trigger can change the values of a row and not the columns that a statement names.</summary>
+    [Test]
+    public async Task BeforeTrigger_TheColumnListOfInsertSelectIsCheckedWithNoSourceRow()
+    {
+        (string db, _, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+        await ExecDdl(executor, db, "CREATE TABLE guarded (id INT64 PRIMARY KEY, a INT64)");
+        await ExecDdl(executor, db, $"CREATE TRIGGER g ON guarded BEFORE INSERT, UPDATE EXTERNAL NAME '{Fixture}GuardTrigger'");
+
+        foreach (string source in new[] { "", " WHERE FALSE" })
+        {
+            CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(
+                () => ExecNonQuery(executor, db, "INSERT INTO guarded (id, nope) SELECT 1, 2" + source))!;
+            Assert.AreEqual((CamusDBErrorCodes.UnknownColumn, "Unknown column 'nope' in column list"), (ex.Code, ex.Message), source);
+        }
+    }
+
     [Test]
     public async Task BeforeTrigger_OutputMustFitADeclaredIntegerWidth()
     {
