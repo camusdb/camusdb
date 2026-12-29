@@ -122,11 +122,68 @@ internal sealed class RowCommandService
         TableDescriptor table = await context.TableOpener.Open(database, ticket.TableName).ConfigureAwait(false);
         SelectStatementExecutor.PinForWrite(database, table, ticket.TxnState, writeShapeEpoch);
 
-        InsertTicket defaulted = await ApplyColumnDefaultsAsync(database, table, ticket).ConfigureAwait(false);
+        InsertTicket prepared = await PrepareRowsAsync(database, table, ticket).ConfigureAwait(false);
 
-        int inserted = await rowInserter.Insert(database, table, defaulted).ConfigureAwait(false);
-        context.Statistics.TrackInsert(database, table, inserted, defaulted.Values);
+        int inserted = await rowInserter.Insert(database, table, prepared).ConfigureAwait(false);
+        context.Statistics.TrackInsert(database, table, inserted, prepared.Values);
         return new(database, table, inserted);
+    }
+
+    /// <summary>
+    /// Gives the rows of a typed insert the form that every later step reads: the names of the schema, in
+    /// a dictionary that ignores letter case, with the defaults of the omitted columns.
+    ///
+    /// <para><b>The caller's rows are never modified.</b> Each prepared row is a new dictionary. The
+    /// transports keep the request's row and hand it to every serializable retry; a row that had
+    /// absorbed the first attempt's defaults would replay them as supplied values — a stale sequence
+    /// value, and a refusal for an ALWAYS identity column the caller never named.</para>
+    /// </summary>
+    private async Task<InsertTicket> PrepareRowsAsync(DatabaseDescriptor database, TableDescriptor table, InsertTicket ticket)
+    {
+        List<TableColumnSchema> columns = table.Schema.Columns!;
+        List<Dictionary<string, ColumnValue>> rows = ToSchemaRows(columns, ticket.Values);
+
+        if (HasDefaultingColumn(columns))
+            await ApplyColumnDefaultsAsync(database, table, ticket, rows).ConfigureAwait(false);
+
+        return new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, rows);
+    }
+
+    /// <summary>
+    /// Copies each row into a dictionary that ignores letter case, like a row SQL INSERT builds, with
+    /// each value under the schema's spelling of its column. An unknown name is kept as written; the
+    /// insert validation refuses it by name. Two keys that name one column in different case are
+    /// refused rather than resolved by whichever came last.
+    ///
+    /// <para>A row is copied also when its keys already have the schema's spelling. The transports send
+    /// a case-sensitive dictionary, and some readers of the row use another spelling: a CHECK condition
+    /// names its columns as the DDL wrote them. <c>CHECK (V &gt; 0)</c> on column <c>v</c> does not find
+    /// the value in a case-sensitive row, reads NULL, and accepts a row that violates it.</para>
+    /// </summary>
+    private static List<Dictionary<string, ColumnValue>> ToSchemaRows(List<TableColumnSchema> columns, List<Dictionary<string, ColumnValue>> supplied)
+    {
+        Dictionary<string, string> schemaNames = new(columns.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (TableColumnSchema column in columns)
+            schemaNames.TryAdd(column.Name, column.Name);
+
+        List<Dictionary<string, ColumnValue>> rows = new(supplied.Count);
+
+        foreach (Dictionary<string, ColumnValue> values in supplied)
+        {
+            Dictionary<string, ColumnValue> row = new(columns.Count, StringComparer.OrdinalIgnoreCase);
+
+            foreach (KeyValuePair<string, ColumnValue> cell in values)
+            {
+                string name = schemaNames.TryGetValue(cell.Key, out string? schemaName) ? schemaName : cell.Key;
+
+                if (!row.TryAdd(name, cell.Value))
+                    throw AssignmentTargets.RepeatedInsertColumn(name, "the inserted row");
+            }
+
+            rows.Add(row);
+        }
+
+        return rows;
     }
 
     /// <summary>
@@ -145,52 +202,20 @@ internal sealed class RowCommandService
     /// the code INSERT runs — so the two paths cannot disagree about what a default is. Every value
     /// a statement draws is reserved in one call per sequence before the first row is defaulted.</para>
     ///
-    /// <para><b>The caller's rows are never modified.</b> Each defaulted row is a new dictionary.
-    /// The transports keep the request's row and hand it to every serializable retry; a row that had
-    /// absorbed the first attempt's defaults would replay them as supplied values — a stale sequence
-    /// value, and a refusal for an ALWAYS identity column the caller never named.</para>
-    ///
-    /// <para>The new rows look keys up case-insensitively, like a row SQL INSERT builds, and carry
-    /// each supplied value under the schema's spelling of its column. Two keys that name one column
-    /// in different case are refused rather than resolved by whichever came last.</para>
-    ///
-    /// <para>Returns <paramref name="ticket"/> unchanged when the table has no column that defaults,
-    /// which keeps the common case free of any copy.</para>
+    /// <para>Changes <paramref name="rows"/>, which must be the copies that <see cref="ToSchemaRows"/>
+    /// made and never the rows of the caller.</para>
     /// </summary>
-    private async Task<InsertTicket> ApplyColumnDefaultsAsync(DatabaseDescriptor database, TableDescriptor table, InsertTicket ticket)
+    private async Task ApplyColumnDefaultsAsync(DatabaseDescriptor database, TableDescriptor table, InsertTicket ticket, List<Dictionary<string, ColumnValue>> rows)
     {
-        List<TableColumnSchema> columns = table.Schema.Columns!;
-
-        if (!HasDefaultingColumn(columns))
-            return ticket;
-
-        Dictionary<string, string> schemaNames = new(columns.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (TableColumnSchema column in columns)
-            schemaNames.TryAdd(column.Name, column.Name);
-
-        List<Dictionary<string, ColumnValue>> rows = new(ticket.Values.Count);
-        InsertRowShaper[] shapers = new InsertRowShaper[ticket.Values.Count];
+        InsertRowShaper[] shapers = new InsertRowShaper[rows.Count];
         List<string> sequenceDemand = [];
         bool defaultsReadStatementClock = false;
 
         InsertRowShaper? previous = null;
 
-        for (int i = 0; i < ticket.Values.Count; i++)
+        for (int i = 0; i < rows.Count; i++)
         {
-            Dictionary<string, ColumnValue> supplied = ticket.Values[i];
-            Dictionary<string, ColumnValue> row = new(columns.Count, StringComparer.OrdinalIgnoreCase);
-            List<string> fields = new(supplied.Count);
-
-            foreach (KeyValuePair<string, ColumnValue> cell in supplied)
-            {
-                // An unknown name is kept as written; the insert validation refuses it by name.
-                string name = schemaNames.TryGetValue(cell.Key, out string? schemaName) ? schemaName : cell.Key;
-
-                if (!row.TryAdd(name, cell.Value))
-                    throw AssignmentTargets.RepeatedInsertColumn(name, "the inserted row");
-
-                fields.Add(name);
-            }
+            List<string> fields = new(rows[i].Keys);
 
             Functions.SequenceDefaults.RequireNoValueForAlwaysIdentity(table.Schema, fields);
 
@@ -203,7 +228,6 @@ internal sealed class RowCommandService
             shapers[i] = shaper;
             sequenceDemand.AddRange(shaper.DefaultSequenceIds);
             defaultsReadStatementClock |= shaper.DefaultsReadStatementClock;
-            rows.Add(row);
         }
 
         ExecuteSQLTicket bound = await sequenceBinder.BindAsync(
@@ -227,8 +251,6 @@ internal sealed class RowCommandService
             shapers[i].ApplyOmittedDefaults(rows[i], bound.Parameters);
 
         Functions.SequenceStatementBinder.RecordDrawnValues(bound.Parameters, ticket.TxnState);
-
-        return new InsertTicket(ticket.TxnState, ticket.DatabaseName, ticket.TableName, rows);
     }
 
     /// <summary>True when some writable column of the table gives an omitted value a default.</summary>
@@ -295,7 +317,11 @@ internal sealed class RowCommandService
             ticket.TxnState, out Kommander.Time.HLCTimestamp timestamp) ? timestamp : null;
 
         int updated = await rowUpdater.Update(queryExecutor, database, table, ticket, statementTimestamp: statementTimestamp).ConfigureAwait(false);
-        context.Statistics.TrackUpdate(database, table, updated, ticket.PlainValues);
+
+        // The statistics look a column up by the schema's spelling, and the keys of the request can have
+        // another letter case.
+        Dictionary<string, ColumnValue>? assigned = ticket.PlainValues is null ? null : new(ticket.PlainValues, StringComparer.OrdinalIgnoreCase);
+        context.Statistics.TrackUpdate(database, table, updated, assigned);
         return new(database, table, updated);
     }
 

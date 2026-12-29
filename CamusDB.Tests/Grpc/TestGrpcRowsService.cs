@@ -186,6 +186,29 @@ public class TestGrpcRowsService : BaseTest
         Assert.That(row.Values[names.IndexOf("n")].Int64Value, Is.EqualTo(1));
     }
 
+    /// <summary>
+    /// A name of the request matches its column without letter case, in a table that has no default. The
+    /// value was lost before, and the reply reported one row.
+    /// </summary>
+    [Test]
+    public async Task InsertRow_AColumnInAnotherLetterCase_KeepsItsValue()
+    {
+        string db = await CreateTestDatabaseAsync();
+        await CreateTestTableAsync(db);
+        string id = NewId();
+
+        NonQueryReply reply = await rowsService.InsertRow(
+            InsertReq(db, "users", new() { ["ID"] = Id(id), ["Name"] = Str("Alice"), ["AGE"] = Int64(30) }), Ctx());
+        Assert.That(reply.AffectedRows, Is.EqualTo(1));
+
+        (List<QueryStreamMessage> msgs, _) = await QueryByIdAsync(db, "users", id);
+        List<string> names = GrpcAssert.AssertSchemaFirst(msgs, expectedRowCount: 1).Columns.Select(c => c.Name).ToList();
+        ResultRow row = msgs[1].Row;
+
+        Assert.That(row.Values[names.IndexOf("name")].StringValue, Is.EqualTo("Alice"));
+        Assert.That(row.Values[names.IndexOf("age")].Int64Value, Is.EqualTo(30));
+    }
+
     [Test]
     public async Task InsertRow_UnknownTable_Throws()
     {

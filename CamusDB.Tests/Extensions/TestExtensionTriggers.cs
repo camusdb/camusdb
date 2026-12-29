@@ -285,6 +285,34 @@ public sealed class TestExtensionTriggers : ExtensionTestBase
         Assert.AreEqual("TYPED", (await Audit(executor, db)).Single()["detail"].StrValue);
     }
 
+    /// <summary>
+    /// A typed row can name a column in another letter case. The table has no default, so nothing else
+    /// gives the row the names of the schema.
+    /// </summary>
+    [TestCase("id", "name")]
+    [TestCase("ID", "Name")]
+    public async Task TypedInsert_TriggersReadAndChangeAColumnInAnotherLetterCase(string idKey, string nameKey)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabaseWithGoodFixture();
+        await CreateTables(executor, db);
+        await ExecDdl(executor, db, "CREATE TABLE plain (id INT64 PRIMARY KEY, name STRING NOT NULL)");
+        await ExecDdl(executor, db, $"CREATE TRIGGER audit ON plain AFTER INSERT EXTERNAL NAME '{Fixture}AuditTrigger'");
+        await ExecDdl(executor, db, $"CREATE TRIGGER upper ON plain BEFORE INSERT EXTERNAL NAME '{Fixture}UppercaseTrigger'");
+
+        Dictionary<string, ColumnValue> row = new()
+        {
+            [idKey] = new ColumnValue(ColumnType.Integer64, 1L),
+            [nameKey] = new ColumnValue(ColumnType.String, "typed"),
+        };
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        await executor.Insert(new InsertTicket(tx, db, "plain", [row]));
+        await database.Transactions.CommitAsync(tx);
+
+        Assert.AreEqual("TYPED", (await Scalar(executor, db, "SELECT name FROM plain WHERE id = 1")).StrValue);
+        Assert.AreEqual("TYPED", (await Audit(executor, db)).Single()["detail"].StrValue);
+    }
+
     // ── errors and rollback ───────────────────────────────────────────────────
 
     [Test]
