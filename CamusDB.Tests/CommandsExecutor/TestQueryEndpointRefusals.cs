@@ -5,30 +5,13 @@
  * file that was distributed with this source code.
  */
 
-using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Text.Json;
 using System.Threading.Tasks;
-
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Logging;
 
 using NUnit.Framework;
 
-using CamusDB.App.Controllers;
-using CamusDB.App.Grpc;
-using CamusDB.App.Models;
-using CamusDB.App.Services;
 using CamusDB.Core;
-using CamusDB.Core.Catalogs;
-using CamusDB.Core.CommandsExecutor;
-using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
-using CamusDB.Core.CommandsValidator;
 using CamusDB.Core.SQLParser;
 using CamusDB.Core.Transactions;
 using CamusDB.Grpc;
@@ -46,10 +29,11 @@ namespace CamusDB.Tests.CommandsExecutor;
 /// </summary>
 [TestFixture]
 [NonParallelizable]
-internal sealed class TestQueryEndpointRefusals : BaseTest
+internal sealed class TestQueryEndpointRefusals : SqlEndpointFixture
 {
     /// <summary>Each entry point that answers with rows.</summary>
-    public enum Transport { RestQuery, RestQueryStream, GrpcQuery, GrpcBatchQuery }
+    private static readonly Transport[] QueryTransports =
+        [Transport.RestQuery, Transport.RestQueryStream, Transport.GrpcQuery, Transport.GrpcBatchQuery];
 
     /// <summary>One statement that the query entry points refuse, and the name its refusal gives it.</summary>
     private sealed record Refused(string Command, string Sql);
@@ -87,168 +71,6 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
         new("EVICT CACHE", "EVICT CACHE ALL"),
     ];
 
-    private static readonly JsonSerializerOptions WireJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-
-    private ILogger<ICamusDB> Logger => logger;
-
-    private CommandExecutor executor = null!;
-    private HttpTransactionCoordinator coordinator = null!;
-    private PreparedStatementRegistry registry = null!;
-    private CamusSqlService grpc = null!;
-
-    /// <summary>A database whose table <c>t</c> holds one row, id 1 with n 5.</summary>
-    private string database = "";
-
-    [SetUp]
-    public async Task SetUpTransports()
-    {
-        executor = new(new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
-            sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false);
-        coordinator = new(executor);
-        registry = new(Options);
-        grpc = new(executor, coordinator, logger, TestHostApplicationLifetime.Instance, new ForegroundRequestGauge(), Options);
-
-        database = "qeref" + Guid.NewGuid().ToString("n");
-        await executor.CreateDatabase(new CreateDatabaseTicket(name: database, ifNotExists: false));
-        TrackDatabase(database, executor);
-
-        await grpc.ExecuteDdl(new SqlRequest { Database = database, Sql = "CREATE TABLE t (id INT64 PRIMARY KEY, n INT64)" }, new TestServerCallContext());
-        await RunNonQuery("INSERT INTO t (id, n) VALUES (1, 5)");
-    }
-
-    [TearDown]
-    public async Task TearDownTransports()
-    {
-        try { await executor.DisposeAsync(); } catch { }
-    }
-
-    // ─── Transport helpers ────────────────────────────────────────────────────
-
-    /// <summary>
-    /// The answer of one statement: a null code when it ran. <c>ClientError</c> is true when the transport
-    /// reports the failure as a mistake of the client: HTTP 400, or gRPC INVALID_ARGUMENT. A batch op has no
-    /// status of its own, so it is null there.
-    /// </summary>
-    private readonly record struct Answer(string? Code, string? Message, bool? ClientError);
-
-    private static bool IsRest(Transport transport) => transport <= Transport.RestQueryStream;
-
-    private static ControllerContext Context(object body)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(body, WireJson));
-        DefaultHttpContext http = new();
-        http.Request.Body = new MemoryStream(bytes);
-        http.Request.ContentLength = bytes.Length;
-        http.Request.IsHttps = true;
-        http.Response.Body = new MemoryStream();
-        return new ControllerContext { HttpContext = http };
-    }
-
-    private async Task<Answer> SendRest(Transport transport, object body)
-    {
-        ExecuteSQLController controller = new(executor, coordinator, registry, Logger, Options) { ControllerContext = Context(body) };
-
-        if (transport == Transport.RestQuery)
-        {
-            JsonResult result = await controller.ExecuteSQLQuery();
-            ExecuteSQLQueryResponse response = (ExecuteSQLQueryResponse)result.Value!;
-            return response.Status == "ok" ? default : new Answer(response.Code, response.Message, result.StatusCode == 400);
-        }
-
-        await controller.ExecuteSQLQueryStream();
-        controller.Response.Body.Position = 0;
-        using StreamReader reader = new(controller.Response.Body);
-
-        // The last line is the trailer of a stream, or the whole error body.
-        string last = (await reader.ReadToEndAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1];
-        using JsonDocument json = JsonDocument.Parse(last);
-        JsonElement root = json.RootElement;
-
-        return root.GetProperty("status").GetString() == "ok"
-            ? default
-            : new Answer(root.GetProperty("code").GetString(), root.GetProperty("message").GetString(), controller.Response.StatusCode == 400);
-    }
-
-    private async Task<Answer> SendGrpc(Transport transport, SqlRequest request)
-    {
-        if (transport == Transport.GrpcBatchQuery)
-            return (await SendBatch((BatchStatementKind.Query, request)))[0];
-
-        try
-        {
-            await grpc.ExecuteQuery(request, new CapturingStreamWriter<QueryStreamMessage>(), new TestServerCallContext());
-            return default;
-        }
-        catch (global::Grpc.Core.RpcException error)
-        {
-            return new Answer(
-                error.Trailers.GetValue("camus-error-code"), error.Status.Detail,
-                error.StatusCode == global::Grpc.Core.StatusCode.InvalidArgument);
-        }
-    }
-
-    /// <summary>Sends the ops on one batch stream, each after the answer of the one before, and returns the answers in order.</summary>
-    private async Task<Answer[]> SendBatch(params (BatchStatementKind Kind, SqlRequest Request)[] ops)
-    {
-        ChannelAsyncStreamReader<BatchExecuteRequest> reader = new();
-        ObservingStreamWriter<BatchExecuteResponse> writer = new();
-        Task server = grpc.BatchExecute(reader, writer, new TestServerCallContext());
-        Answer[] answers = new Answer[ops.Length];
-
-        for (int i = 0; i < ops.Length; i++)
-        {
-            int id = i + 1;
-            reader.Push(new BatchExecuteRequest { RequestId = id, Kind = ops[i].Kind, Request = ops[i].Request });
-
-            BatchExecuteResponse response = await writer.WaitFor(m => m.RequestId == id && m.PayloadCase is
-                BatchExecuteResponse.PayloadOneofCase.QueryComplete or BatchExecuteResponse.PayloadOneofCase.PrepareReply or
-                BatchExecuteResponse.PayloadOneofCase.Error);
-
-            if (response.PayloadCase == BatchExecuteResponse.PayloadOneofCase.Error)
-                answers[i] = new Answer(response.Error.Code, response.Error.Message, null);
-        }
-
-        reader.Complete();
-        await server;
-        return answers;
-    }
-
-    /// <summary>Sends <paramref name="sql"/>, in the transaction of <paramref name="handle"/> when given.</summary>
-    private Task<Answer> Send(Transport transport, string sql, string db, TxnHandle? handle = null)
-    {
-        if (IsRest(transport))
-            return SendRest(transport, new { databaseName = db, sql, txnIdPT = handle?.TxnIdPt ?? 0, txnIdCounter = handle?.TxnIdCounter ?? 0 });
-
-        SqlRequest request = new() { Database = db, Sql = sql };
-        if (handle is not null)
-            request.TxnHandle = handle;
-
-        return SendGrpc(transport, request);
-    }
-
-    private async Task RunNonQuery(string sql, TxnHandle? handle = null)
-    {
-        SqlRequest request = new() { Database = database, Sql = sql };
-        if (handle is not null)
-            request.TxnHandle = handle;
-
-        await grpc.ExecuteNonQuery(request, new TestServerCallContext());
-    }
-
-    private async Task<TxnHandle> Begin() =>
-        await grpc.StartTransaction(new StartTxnRequest { Database = database }, new TestServerCallContext());
-
-    /// <summary>The committed (id, n) pairs of <c>t</c>, by id.</summary>
-    private async Task<(long, long)[]> Rows()
-    {
-        CapturingStreamWriter<QueryStreamMessage> writer = new();
-        await grpc.ExecuteQuery(new SqlRequest { Database = database, Sql = "SELECT id, n FROM t ORDER BY id" }, writer, new TestServerCallContext());
-        return writer.Written
-            .Where(m => m.PayloadCase == QueryStreamMessage.PayloadOneofCase.Row)
-            .Select(m => (m.Row.Values[0].Int64Value, m.Row.Values[1].Int64Value))
-            .ToArray();
-    }
-
     /// <summary>The entry point that a refusal names for a statement that is not a transaction command.</summary>
     private static string NonQueryEndpoint(Transport transport) => transport switch
     {
@@ -257,18 +79,14 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
         _ => "/execute-sql-non-query",
     };
 
-    private static void AssertRefused(Answer answer, string statement, string alternative, string sql = "")
-    {
-        Assert.AreEqual(CamusDBErrorCodes.InvalidInput, answer.Code, $"{sql}: {answer.Message}");
-        Assert.AreEqual($"{statement} returns no rows, so a query endpoint cannot run it. Use {alternative} instead.", answer.Message, sql);
-        Assert.AreNotEqual(false, answer.ClientError, $"{sql}: the failure is a mistake of the client");
-    }
+    private static void AssertRefused(Answer answer, string statement, string alternative, string sql = "") =>
+        AssertInvalidInput(answer, $"{statement} returns no rows, so a query endpoint cannot run it. Use {alternative} instead.", sql);
 
     // ─── Refused statements ───────────────────────────────────────────────────
 
     /// <summary>One test for all the statements of a transport, because each test creates a database.</summary>
     [Test]
-    public async Task AStatementWithoutRows_IsRefusedByName_WithAndWithoutADatabase([Values] Transport transport)
+    public async Task AStatementWithoutRows_IsRefusedByName_WithAndWithoutADatabase([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         foreach (Refused refused in RefusedStatements())
         {
@@ -296,23 +114,9 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
     [TestCase("UPSERT INTO t (id, n) VALUES (1, @id)", "UPSERT without RETURNING")]
     public async Task APreparedStatementWithoutRows_IsRefusedByName(string sql, string statement)
     {
-        PreparedStatementsController prepare = new(executor, coordinator, registry, Logger, Options)
-        {
-            ControllerContext = Context(new { databaseName = database, sql }),
-        };
-        string? id = ((PrepareStatementResponse)(await prepare.PrepareSQLStatement()).Value!).StatementId;
-        object execution = new { statementId = id, positionalParameters = new object[] { new { type = (int)ColumnType.Integer64, longValue = 9L } } };
-
-        AssertRefused(await SendRest(Transport.RestQuery, execution), statement, "/execute-sql-non-query");
-        AssertRefused(await SendRest(Transport.RestQueryStream, execution), statement, "/execute-sql-non-query");
-
-        SqlRequest byId = new() { StatementId = 1 };
-        byId.PositionalParameters.Add(new Value { Int64Value = 9 });
-        Answer[] batch = await SendBatch(
-            (BatchStatementKind.Prepare, new SqlRequest { Database = database, Sql = sql }), (BatchStatementKind.Query, byId));
-
-        Assert.IsNull(batch[0].Code, batch[0].Message);
-        AssertRefused(batch[1], statement, "a NON_QUERY op");
+        AssertRefused(await SendRestPrepared(Transport.RestQuery, sql), statement, "/execute-sql-non-query");
+        AssertRefused(await SendRestPrepared(Transport.RestQueryStream, sql), statement, "/execute-sql-non-query");
+        AssertRefused(await SendBatchPrepared(BatchStatementKind.Query, sql), statement, "a NON_QUERY op");
         CollectionAssert.AreEqual(new[] { (1L, 5L) }, await Rows());
     }
 
@@ -320,7 +124,7 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
 
     /// <summary>A refused statement is a failed statement of the transaction, so the write before it is not stored.</summary>
     [Test]
-    public async Task ARefusedWrite_EndsTheOpenTransaction([Values] Transport transport)
+    public async Task ARefusedWrite_EndsTheOpenTransaction([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         TxnHandle handle = await Begin();
         await RunNonQuery("UPDATE t SET n = n + 10 WHERE id = 1", handle);
@@ -337,7 +141,7 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
     /// endpoints that run them. Sending one to the wrong endpoint does not end it either.
     /// </summary>
     [Test]
-    public async Task ARefusedStatementThatRunsBesideTheTransaction_LeavesItOpen([Values] Transport transport)
+    public async Task ARefusedStatementThatRunsBesideTheTransaction_LeavesItOpen([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         TxnHandle handle = await Begin();
         await RunNonQuery("UPDATE t SET n = n + 10 WHERE id = 1", handle);
@@ -350,6 +154,10 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
         CollectionAssert.AreEqual(new[] { (1L, 15L) }, await Rows());
     }
 
+    [Test]
+    public async Task ATransactionThatTakesNoMoreStatements_ReportsItsOwnError([ValueSource(nameof(QueryTransports))] Transport transport) =>
+        await AssertTheErrorOfTheTransactionComesFirst(transport, "UPDATE t SET n = 0 WHERE id = 1");
+
     // ─── Statements that the query entry points run ───────────────────────────
 
     /// <summary>
@@ -357,7 +165,7 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
     /// SET TRANSACTION, which returns no rows and which a client can send to either kind of entry point.
     /// </summary>
     [Test]
-    public async Task AStatementThatTheQueryEntryPointsRun_StillRuns([Values] Transport transport)
+    public async Task AStatementThatTheQueryEntryPointsRun_StillRuns([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         string[] statements =
         [
@@ -374,7 +182,7 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
     }
 
     [Test]
-    public async Task SetTransaction_RunsInAnOpenTransaction([Values] Transport transport)
+    public async Task SetTransaction_RunsInAnOpenTransaction([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         TxnHandle handle = await Begin();
 
@@ -388,7 +196,7 @@ internal sealed class TestQueryEndpointRefusals : BaseTest
 
     /// <summary>A server-level query needs no database, and a database query without one still says so.</summary>
     [Test]
-    public async Task AQueryWithoutADatabase_KeepsItsAnswer([Values] Transport transport)
+    public async Task AQueryWithoutADatabase_KeepsItsAnswer([ValueSource(nameof(QueryTransports))] Transport transport)
     {
         Answer serverLevel = await Send(transport, "SHOW QUERIES", "");
         Assert.IsNull(serverLevel.Code, serverLevel.Message);

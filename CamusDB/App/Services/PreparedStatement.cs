@@ -32,7 +32,7 @@ namespace CamusDB.App.Services;
 /// answer for <c>SHOW GRANTS FOR PUBLIC</c>.
 /// </param>
 /// <param name="RefusedCommand">
-/// <see cref="QueryEndpointRule.RefusedCommand"/> of the statement: null when the query endpoints run it. The root
+/// <see cref="SqlEndpointRule.RefusedCommand"/> of the statement: null when the query endpoints run it. The root
 /// node alone does not show whether a write has a RETURNING list.
 /// </param>
 public sealed record PreparedStatement(

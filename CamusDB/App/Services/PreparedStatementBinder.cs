@@ -127,7 +127,7 @@ public static class PreparedStatementBinder
 
         return new PreparedStatement(
             database, sql, ast.nodeType, PlaceholderCollector.Collect(ast), StatementScope.IsServerLevelQuery(ast),
-            QueryEndpointRule.RefusedCommand(ast));
+            SqlEndpointRule.RefusedCommand(ast));
     }
 
     /// <summary>

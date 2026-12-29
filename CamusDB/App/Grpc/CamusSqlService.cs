@@ -201,7 +201,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             string sql = request.Sql ?? "";
             NodeAst ast = await ParseUnaryAsync(request, "ExecuteQuery").ConfigureAwait(false);
-            await RequireQueryAsync(request, QueryEndpointRule.RefusedCommand(ast), ast.nodeType, QueryEndpoint.GrpcCall).ConfigureAwait(false);
+            await EnforceEndpointAsync(
+                request, SqlEndpointRule.QueryRefusal(SqlEndpointRule.RefusedCommand(ast), ast.nodeType, SqlTransport.GrpcCall), ast.nodeType).ConfigureAwait(false);
             QueryStreamSink sink = new(responseStream);
 
             // A write with a RETURNING list (INSERT, UPDATE or DELETE), and a SELECT … FOR UPDATE, whose
@@ -570,6 +571,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             // refuses the others, which commit at once and which a ROLLBACK could not undo. A cancel, a kill or a
             // flush runs beside an open transaction, which stays open even when the statement fails.
             NodeAst root = await ParseUnaryAsync(request, "ExecuteNonQuery").ConfigureAwait(false);
+            await EnforceEndpointAsync(request, SqlEndpointRule.NonQueryRefusal(root.nodeType, SqlTransport.GrpcCall), root.nodeType).ConfigureAwait(false);
 
             if (StatementScope.IsDatabaseScopedMutation(root.nodeType)
                 && !(request.TxnHandle is { TxnIdPt: > 0 } && StatementScope.TakesOpenTransaction(root.nodeType)))
@@ -697,6 +699,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             Principal? principal = await ResolvePrincipalAsync(context).ConfigureAwait(false);
             string sql = request.Sql ?? "";
             NodeAst ast = await ParseUnaryAsync(request, "ExecuteDdl").ConfigureAwait(false);
+            await EnforceEndpointAsync(request, SqlEndpointRule.DdlRefusal(ast, SqlTransport.GrpcCall), ast.nodeType).ConfigureAwait(false);
 
             // Sent in an open transaction, a database-scoped statement resumes it and starts none: the engine runs a
             // GRANT on a function there and refuses the others, which commit at once and which a ROLLBACK could not undo.
@@ -1631,7 +1634,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         ResolvedStatement resolved;
         using (QueryStageProfile.Measure(QueryStage.Resolve))
             resolved = await ResolveBatchStatementAsync(request, prepared).ConfigureAwait(false);
-        await RequireQueryAsync(request, resolved.RefusedCommand, resolved.RootType, QueryEndpoint.GrpcBatch).ConfigureAwait(false);
+        await EnforceEndpointAsync(
+            request, SqlEndpointRule.QueryRefusal(resolved.RefusedCommand, resolved.RootType, SqlTransport.GrpcBatch), resolved.RootType).ConfigureAwait(false);
         string sql = resolved.Sql;
         BatchQuerySink sink = new(writer, requestId);
 
@@ -1814,6 +1818,8 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
         CancellationToken ct)
     {
         ResolvedStatement resolved = await ResolveBatchStatementAsync(request, prepared).ConfigureAwait(false);
+        await EnforceEndpointAsync(
+            request, SqlEndpointRule.NonQueryRefusal(resolved.RootType, SqlTransport.GrpcBatch), resolved.RootType).ConfigureAwait(false);
         (CamusIsolationLevel? reqLevel, CamusTransactionMode? reqMode, KeyValueTransactionLocking? reqLocking, EnginePriority? reqPriority) =
             ParseLevelMode(request);
         NonQueryReply reply;
@@ -2528,7 +2534,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             NodeAst ast = executor.ParseSql(sql);
             return new ResolvedStatement(
                 request.Database, sql, ToColumnValueMap(request.Parameters), ast.nodeType, StatementScope.IsServerLevelQuery(ast),
-                QueryEndpointRule.RefusedCommand(ast));
+                SqlEndpointRule.RefusedCommand(ast));
         }
 
         PreparedStatementBinder.ValidateNoInlineFields(
@@ -2565,12 +2571,12 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
     }
 
     /// <summary>
-    /// Refuses a statement that returns no rows on a query entry point; see
-    /// <see cref="QueryEndpointRule.EnforceAsync"/>. Call it before a database is opened or a transaction begins.
+    /// Throws <paramref name="refusal"/> when the entry point does not run the statement; see
+    /// <see cref="SqlEndpointRule"/>. Call it before a database is opened or a transaction begins.
     /// </summary>
-    private ValueTask RequireQueryAsync(SqlRequest request, string? refusedCommand, NodeType rootType, QueryEndpoint endpoint) =>
-        QueryEndpointRule.EnforceAsync(
-            refusedCommand, rootType, endpoint, transactions, request.TxnHandle?.TxnIdPt ?? 0, request.TxnHandle?.TxnIdCounter ?? 0);
+    private ValueTask EnforceEndpointAsync(SqlRequest request, CamusDBException? refusal, NodeType rootType) =>
+        SqlEndpointRule.EnforceAsync(
+            refusal, rootType, transactions, request.TxnHandle?.TxnIdPt ?? 0, request.TxnHandle?.TxnIdCounter ?? 0);
 
     /// <summary>
     /// Parses the SQL of a unary request, and refuses the prepared-statement fields that only the batch
