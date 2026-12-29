@@ -167,6 +167,19 @@ CREATE TABLE   orders_restored RELINK TO 'A0';
 
   An index that a foreign key created and owned remains as an ordinary index. For more information,
   see [foreign-keys.md](foreign-keys.md).
+- **A recovered table keeps its identity columns.** The drop retains the sequence that an identity
+  column owns, so the next insert continues from that sequence. A default on a free-standing sequence
+  (`DEFAULT nextval('s')`) comes back too, if the sequence still exists. If the sequence was dropped
+  while the table was an orphan, the column comes back without a default, and the SQL `RELINK` returns
+  a warning that names it.
+
+  ```text
+  Table 'x' was restored without the sequence defaults of these columns: (…). Each sequence was dropped,
+  or belongs to another table. An INSERT must supply a value for these columns.
+  ```
+
+  The identity columns of `retired contents` do not come back. For more information, see
+  [`TRUNCATE TABLE` → Recovering the previous contents](truncate-table.md#recovering-the-previous-contents).
 - **A recovered table comes back with its public indexes only.** An index that a `CREATE INDEX` or a
   `DROP INDEX` left between states when the table was dropped does not come back: the drop of the table
   deleted the job that would have finished it. The table drop also keeps the purge of an unfinished

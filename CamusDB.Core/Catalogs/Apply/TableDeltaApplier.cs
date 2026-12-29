@@ -189,6 +189,9 @@ internal static class TableDeltaApplier
     /// instead it leaves <see cref="TableSchema.SchemaHistory"/> null and configures the lazy loader that
     /// reads the retained on-disk history keys, exactly like a table loaded from disk. Runs on every node
     /// (proposer + followers) through the replicated apply, so all reconstruct an identical table.
+    ///
+    /// <para>A column keeps its default on a sequence when the table can still draw from it
+    /// (<see cref="MayDrawFromSequence"/>). A dropped table keeps its id, so its identity columns do.</para>
     /// </summary>
     internal static TableSchema ApplyRelinkTable(Schema schema, DatabaseDescriptor database, SchemaRelinkTablePayload payload)
     {
@@ -222,6 +225,8 @@ internal static class TableDeltaApplier
 
         foreach (SchemaColumnPayload column in payload.Columns)
         {
+            bool keepsSequence = MayDrawFromSequence(schema, tableSchema.Id, column.DefaultSequenceId);
+
             tableSchema.Columns.Add(
                 new TableColumnSchema(
                     id: string.IsNullOrWhiteSpace(column.Id) ? ObjectIdGenerator.Generate().ToString() : column.Id,
@@ -237,7 +242,9 @@ internal static class TableDeltaApplier
                     defaultFunction: column.DefaultFunction,
                     notNullConstraintName: column.NotNullConstraintName,
                     comment: column.Comment,
-                    storage: column.Storage
+                    storage: column.Storage,
+                    defaultSequenceId: keepsSequence ? column.DefaultSequenceId : null,
+                    identityAlways: keepsSequence && column.IdentityAlways
                 )
             );
         }
@@ -264,6 +271,26 @@ internal static class TableDeltaApplier
         schema.ReplaceViewDependencyEdges(tableSchema.Id, null, tableSchema.ViewDefinition);
 
         return tableSchema;
+    }
+
+    /// <summary>
+    /// True when a column of the relinked table <paramref name="tableId"/> can keep its default on
+    /// <paramref name="sequenceId"/>: the sequence exists, and it is free-standing or that table owns it.
+    ///
+    /// <para>A free-standing sequence can be dropped while the table is an orphan, because only a live table
+    /// keeps it from being dropped. Contents that a TRUNCATE retired come back under a new table id, while the
+    /// identity sequence belongs to the truncated table and is dropped with it. In both cases the column comes
+    /// back without the default. No statement can change the default of an existing column, so a default that
+    /// names a missing sequence would fail every insert that omits the column, with no way to repair it.</para>
+    ///
+    /// <para>Reads the schema the entry applies to, so every node keeps the same defaults.</para>
+    /// </summary>
+    private static bool MayDrawFromSequence(Schema schema, string tableId, string? sequenceId)
+    {
+        if (sequenceId is not { Length: > 0 } || schema.FindSequenceById(sequenceId) is not { } sequence)
+            return false;
+
+        return sequence.OwnedByTableId is not { Length: > 0 } owner || string.Equals(owner, tableId, StringComparison.Ordinal);
     }
 
     internal static TableSchema? ApplyDropTable(Schema schema, SchemaDropTablePayload payload)

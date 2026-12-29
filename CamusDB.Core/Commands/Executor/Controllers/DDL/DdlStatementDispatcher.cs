@@ -724,13 +724,14 @@ internal sealed class DdlStatementDispatcher
                         DML.SQLExecutorBaseCreator.UnquoteStringLiteral(ast.rightAst!.yytext!));
 
                     // Read before the relink, which deletes the record: a restored table comes back
-                    // without its foreign keys, and the statement says which ones the user must add again.
+                    // without its foreign keys, and sometimes without a sequence default. The statement names
+                    // what is missing.
                     OrphanTableRecord? relinkRecord = await catalogs.TryGetTableOrphanAsync(database, relinkTicket.OrphanTableId).ConfigureAwait(false);
 
                     // Delegate to the executor method so fencing, forwarding, and orphan-load live in one place.
                     bool relinked = await schemaDdl.RelinkTable(relinkTicket).ConfigureAwait(false);
 
-                    return new ExecuteDDLSQLResult(database, relinked, 0, relinked ? DroppedForeignKeysWarning(database, relinkRecord, relinkTicket.NewTableName) : null);
+                    return new ExecuteDDLSQLResult(database, relinked, 0, relinked ? RelinkWarning(database, relinkRecord, relinkTicket.NewTableName) : null);
                 }
 
             case NodeType.AlterTableAlterColumnType:
@@ -1140,6 +1141,50 @@ internal sealed class DdlStatementDispatcher
                 throw new CamusDBException(CamusDBErrorCodes.InvalidAstStmt, "Unknown DDL AST stmt: " + ast.nodeType);
         }
     }
+
+    /// <summary>
+    /// What a relink left out of the restored table <paramref name="tableName"/>: its foreign keys, and each
+    /// sequence default it could not keep. Null when nothing is missing.
+    /// </summary>
+    private static string? RelinkWarning(DatabaseDescriptor database, OrphanTableRecord? record, string tableName)
+    {
+        string? foreignKeys = DroppedForeignKeysWarning(database, record, tableName);
+        string? sequenceDefaults = DroppedSequenceDefaultsWarning(database, record, tableName);
+
+        return foreignKeys is null || sequenceDefaults is null
+            ? foreignKeys ?? sequenceDefaults
+            : foreignKeys + " " + sequenceDefaults;
+    }
+
+    /// <summary>
+    /// Names the columns that drew their default from a sequence before the drop and came back without it (see
+    /// <see cref="Catalogs.Apply.TableDeltaApplier.ApplyRelinkTable"/>). Null when there are none. An INSERT
+    /// that omits such a column stores NULL when the column is nullable, with no error, so the user must know.
+    /// </summary>
+    private static string? DroppedSequenceDefaultsWarning(DatabaseDescriptor database, OrphanTableRecord? record, string tableName)
+    {
+        if (record?.Schema.Columns is not { } formerColumns
+            || !database.Schema.Tables.TryGetValue(tableName, out TableSchema? restored)
+            || restored.Columns is not { } restoredColumns)
+            return null;
+
+        List<string>? lost = null;
+        foreach (TableColumnSchema former in formerColumns)
+        {
+            if (former.DefaultSequenceId is not { Length: > 0 })
+                continue;
+
+            TableColumnSchema? column = restoredColumns.Find(c => string.Equals(c.Name, former.Name, StringComparison.Ordinal));
+            if (column is { DefaultSequenceId: null })
+                (lost ??= []).Add(former.Name);
+        }
+
+        return lost is null
+            ? null
+            : $"Table '{tableName}' was restored without the sequence defaults of these columns: ({string.Join(", ", lost)}). " +
+              "Each sequence was dropped, or belongs to another table. An INSERT must supply a value for these columns.";
+    }
+
     /// <summary>
     /// The warning a RELINK returns when the restored table had foreign keys. They are not restored:
     /// while the table was detached, no parent-side check could see its rows, so the parents they

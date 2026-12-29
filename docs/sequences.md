@@ -257,7 +257,8 @@ auto-increment column.
   `DROP TABLE … FORCE` removes the sequence from the catalog with the table, in one schema change, and its
   counter with the table's data, in the background purge after the statement.
 - `DROP TABLE` without `FORCE` is a *deferred* drop. The relation is retained and can be relinked.
-  Its sequence is also retained. It goes when the garbage collector reclaims the orphan.
+  Its sequence is also retained, and the column of the relinked table continues to draw from it. The
+  sequence goes when the garbage collector reclaims the orphan.
 - `TRUNCATE … RESTART IDENTITY` returns it to its start value.
 
 A free-standing sequence a column merely defaults from is **not** owned, and none of the above
