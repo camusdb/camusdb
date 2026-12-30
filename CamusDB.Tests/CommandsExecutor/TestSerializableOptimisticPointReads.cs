@@ -538,9 +538,6 @@ internal sealed class TestSerializableOptimisticPointReads : BaseTest
     [TestCase("DELETE FROM accounts WHERE id = 1")]
     public async Task AYoungerWriteThatHoldsNothing_WaitsForTheOlderReader_AndBothCommit(string write)
     {
-        if (pointLocks)
-            Assert.Ignore("With the read locks on, the younger transaction takes a lock of its own at its read, so it does not wait.");
-
         (string db, DatabaseDescriptor database, CommandExecutor executor) = await SetupAsync();
 
         KvTransaction older = await BeginAsync(database);

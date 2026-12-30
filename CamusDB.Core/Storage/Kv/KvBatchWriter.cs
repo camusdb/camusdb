@@ -860,7 +860,7 @@ internal sealed class KvBatchWriter
     /// later write of the row in the same transaction asks again and is granted at once.
     ///
     /// <para>Unlike <see cref="AcquireRowLocksForMutationAsync"/> it locks at <b>every</b> isolation
-    /// level. A Serializable UPDATE relies on its shared point lock and takes the key lock at write; a
+    /// level. A Serializable UPDATE relies on its exclusive point lock and takes the key lock at write; a
     /// FOR UPDATE writes nothing, and without the key lock a Read Committed FOR UPDATE of the same row
     /// would not see it, because the key-lock grant does not consult range locks. The caller refuses an
     /// optimistic transaction, which takes no locks at all.</para>

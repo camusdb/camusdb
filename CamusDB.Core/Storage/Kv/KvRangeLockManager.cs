@@ -764,6 +764,79 @@ internal sealed class KvRangeLockManager
     }
 
     /// <summary>
+    /// True when a statement of <paramref name="tx"/> that writes the rows of <paramref name="bucketPrefix"/>
+    /// takes the exclusive point lock of a row before it reads the row. It holds for a Serializable read-write
+    /// transaction that locks its reads. A transaction that holds a lock on the whole bucket needs no lock per
+    /// row, and one that proves its reads at commit (<see cref="ValidatesPointReadsAtCommit"/>) takes none.
+    /// </summary>
+    internal bool LocksRowsBeforeWriteRead(KvTransaction tx, string bucketPrefix)
+        => IsSerializableReadWrite(tx) && !ValidatesPointReadsAtCommit(tx) && !tx.HasWholeBucketLock(bucketPrefix);
+
+    /// <summary>
+    /// Takes the exclusive point lock on one row that an UPDATE or a DELETE reads and then writes. The caller
+    /// asks <see cref="LocksRowsBeforeWriteRead"/> first.
+    ///
+    /// <para><b>Why the lock is exclusive from the start.</b> Shared locks are compatible, so two statements
+    /// could both read the row and then each block the upgrade of the other: the younger transaction fails
+    /// although it could have waited. The shared lock also makes the transaction a holder, and a younger holder
+    /// may not wait (see <see cref="KvTransaction.HoldsNoLocksOrWrites"/>). With the exclusive lock as its first
+    /// lock, a statement waits for the holder of the row whatever the age of the two transactions.</para>
+    ///
+    /// <para><b>Escalation stays with the read.</b> When one more point lock would pass
+    /// <see cref="CamusDBOptions.LockEscalationThreshold"/>, this method takes nothing, and the locked read that
+    /// follows takes the lock on the whole bucket (<see cref="AcquireSharedPointLockAsync"/>).</para>
+    /// </summary>
+    internal Task AcquireExclusiveRowLockAsync(KvTransaction tx, string bucketPrefix, string rowKey, CancellationToken cancellationToken)
+    {
+        if (tx.HasPointLock(bucketPrefix, rowKey, RangeLockMode.Exclusive))
+            return Task.CompletedTask;
+
+        if (!tx.HasPointLock(bucketPrefix, rowKey) && tx.CountPointLocksForBucket(bucketPrefix) >= options.LockEscalationThreshold)
+            return Task.CompletedTask;
+
+        return AcquireRangeLockAsync(tx, bucketPrefix, rowKey, true, rowKey, true, cancellationToken, RangeLockMode.Exclusive);
+    }
+
+    /// <summary>
+    /// The batch form of <see cref="AcquireExclusiveRowLockAsync"/>, for the rows of one write phase. It decides
+    /// escalation once for the batch, as <see cref="AcquireSharedPointLocksAsync"/> does, and then takes the
+    /// locks with the same bounded concurrency. The write that follows has no shared lock to upgrade, and an
+    /// upgrade costs one more round trip for each row.
+    /// </summary>
+    internal async Task AcquireExclusiveRowLocksAsync(KvTransaction tx, string bucketPrefix, IReadOnlyList<string> rowKeys, CancellationToken cancellationToken)
+    {
+        List<string> pending = new(rowKeys.Count);
+        HashSet<string> seen = new(rowKeys.Count, StringComparer.Ordinal);
+        int added = 0;
+
+        for (int i = 0; i < rowKeys.Count; i++)
+        {
+            string key = rowKeys[i];
+
+            if (!seen.Add(key) || tx.HasPointLock(bucketPrefix, key, RangeLockMode.Exclusive))
+                continue;
+
+            pending.Add(key);
+
+            // An upgrade replaces the shared entry, so it does not add to the count.
+            if (!tx.HasPointLock(bucketPrefix, key))
+                added++;
+        }
+
+        if (added > 0 && (long)tx.CountPointLocksForBucket(bucketPrefix) + added > options.LockEscalationThreshold)
+            return;
+
+        if (pending.Count == 0)
+            return;
+
+        await Parallel.ForEachAsync(
+            pending,
+            new ParallelOptions { MaxDegreeOfParallelism = KvStoreConstants.PointLockConcurrency, CancellationToken = cancellationToken },
+            (key, ct) => new ValueTask(AcquireRangeLockAsync(tx, bucketPrefix, key, true, key, true, ct, RangeLockMode.Exclusive))
+        ).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Takes the foreign-key rendezvous lock — a shared point lock — on each key of a parent's
     /// referenced unique index. A child writer holds it until commit, so a parent writer that deletes
     /// or re-keys the entry is fenced until the child finishes, and a child that arrives while a parent

@@ -593,7 +593,11 @@ With auth enabled, each statement is checked before it is executed.
   endpoints, partitions and leaders. `/v1/cluster/leave` and `/v1/cluster/replication-factor` require
   a superuser, and are loopback-only when authentication is off. A standalone node refuses
   `/v1/cluster/leave` with HTTP 409 and the outcome `RefusedInsufficientVoters`, because it is the only
-  voter of its data. To retire a standalone node, stop the process.
+  voter of its data. To retire a standalone node, stop the process. Servers 0.20.3 and earlier accept
+  the request on a standalone node, answer `Committed`, and remove the node from its own roster. Such
+  a node can't be repaired: it reports `NotMember`, no write commits, and a restart on the same data
+  directory keeps that state. The data stays in the data directory. Do not send the request to a
+  standalone node that runs one of those versions.
 - **Database visibility** — a database you have no grant on is reported as `DatabaseDoesntExist`
   (`CADB0010`, HTTP 404, gRPC `NotFound`), with exactly the message an unregistered name gets. This
   applies to all statements executed in that database, `FROM`-less `SELECT` and `SHOW TABLES`

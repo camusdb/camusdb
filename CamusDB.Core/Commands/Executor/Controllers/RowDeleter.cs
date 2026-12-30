@@ -315,7 +315,7 @@ internal sealed class RowDeleter
             exclusivePredicateLocks: true,
             probe: ticket.Probe,
             existsSubqueries: ticket.ExistsSubqueries
-        );
+        ) { WritesLocatedRows = true };
 
         // The locate scan reads at the statement timestamp, and the snapshot closes before the write
         // phase: the lock-then-read there must see the latest value. See DeleteFluxState.StatementTimestamp.

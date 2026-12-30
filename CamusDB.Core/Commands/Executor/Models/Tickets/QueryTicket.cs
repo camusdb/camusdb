@@ -107,6 +107,16 @@ public sealed class QueryTicket
     internal bool ExclusivePredicateLocks { get; }
 
     /// <summary>
+    /// True for the locate scan of an UPDATE or a DELETE: the statement writes the rows that the scan finds. A
+    /// read of a row by a unique key then takes the exclusive point lock before the read
+    /// (<see cref="Storage.Kv.KvRangeLockManager.AcquireExclusiveRowLockAsync"/>).
+    ///
+    /// <para><see cref="ExclusivePredicateLocks"/> does not imply it. The source of an INSERT … SELECT sets that
+    /// flag too, and the statement only reads those rows, so they keep the shared lock of a read.</para>
+    /// </summary>
+    internal bool WritesLocatedRows { get; init; }
+
+    /// <summary>
     /// Cross-execution memo for <see cref="RequiredColumnAnalyzer.ComputeSingleTable"/>, attached by
     /// the bound-query cache. Only attach it for a statement with no API filters, no semi-join specs,
     /// and no prepared EXISTS subqueries: those are the ticket inputs that can change the analysis
@@ -240,5 +250,6 @@ public sealed class QueryTicket
     {
         RowLocking = RowLocking,
         BoundLayout = BoundLayout,
+        WritesLocatedRows = WritesLocatedRows,
     };
 }
