@@ -118,10 +118,13 @@ mount a separate disk there. Otherwise, there is no second entry.
 | `engine_bytes` | Bytes of the storage engine's own files on this volume: the key/value store, plus the WAL when it is on the same volume. `0` for an in-memory engine. |
 
 **`below_watermark` is the write gate's own answer.** When `available_bytes` on the data volume falls
-below `min_free_disk_bytes` (default 64 MiB), new writes return
-`InsufficientDiskSpace` (`CADB0536`). Reads, DDL and `DROP` continue to work. This means that you can
-free space. The
-stats call reads the same cached probe and the same live watermark that the gate reads. So when
+below `min_free_disk_bytes` (default 64 MiB), new writes of rows and index entries return
+`InsufficientDiskSpace` (`CADB0536`). This includes DDL that writes rows or index entries: `CREATE INDEX`
+on a table with rows, `CREATE TABLE ... AS`, `ADD COLUMN` with a default, `REFRESH MATERIALIZED VIEW` and
+`REWRITE STORAGE`. A refused `CREATE INDEX` leaves no index. The gate applies also when
+`max_mutations_per_transaction` is `0`. Reads, `ROLLBACK`, and DDL that writes only schema keys continue
+to work. This means that you can free space with `DROP` and `TRUNCATE`. A `DELETE` is a write and is
+refused. The stats call reads the same cached probe and the same live watermark that the gate reads. So when
 `below_watermark` is `true`, writes on that node fail, and when it is `false`, the gate admits them.
 A change of `min_free_disk_bytes` (for example with `SET CLUSTER SETTING`) shows in the next call.
 

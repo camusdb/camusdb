@@ -1026,7 +1026,8 @@ public class ConfigDefinition
 
     /// <summary>
     /// Max rows one user transaction may mutate before it is rejected. &lt;= 0 disables (unlimited);
-    /// DDL/backfill always run unlimited. Default 20 000. Maps to
+    /// DDL and index builds always run unlimited. The free-disk gate (<see cref="MinFreeDiskBytes"/>)
+    /// applies without a limit too. Default 20 000. Maps to
     /// <c>CamusDBOptions.MaxMutationsPerTransaction</c>.
     /// </summary>
     public int MaxMutationsPerTransaction { get; set; } = 20_000;
@@ -1086,8 +1087,9 @@ public class ConfigDefinition
     public int MaxViewExpandedRelations { get; set; } = 10_000;
 
     /// <summary>
-    /// Free-space watermark (bytes) on the data directory's volume below which new user DML is
-    /// refused with CADB0536; reads, DDL, and internal transactions stay admitted. &lt;= 0 disables.
+    /// Free-space watermark (bytes) on the data directory's volume below which new writes of rows and
+    /// index entries are refused with CADB0536, index builds included; reads and DDL that writes only
+    /// schema keys, such as DROP and TRUNCATE, stay admitted. &lt;= 0 disables.
     /// Default 64 MiB. Maps to <c>CamusDBOptions.MinFreeDiskBytes</c>.
     /// </summary>
     public long MinFreeDiskBytes { get; set; } = 64 * 1024 * 1024;

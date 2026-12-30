@@ -521,8 +521,10 @@ public static class CamusDBErrorCodes
     /// before any mutation reaches the storage engine, which keeps flushes and the WAL out of a
     /// hard ENOSPC failure and leaves headroom to persist what is already buffered.
     ///
-    /// <para>Reads keep working, and DDL/system transactions are exempt on purpose — an operator
-    /// must be able to <c>DROP TABLE</c>/<c>DROP DATABASE</c> to recover space. Retryable only
+    /// <para>DDL that writes rows or index entries is refused too, such as <c>CREATE INDEX</c> on a
+    /// table with rows and <c>CREATE TABLE AS</c>, and leaves no partial object. Reads keep working, and
+    /// so does DDL that writes only schema keys: an operator must be able to
+    /// <c>DROP TABLE</c>/<c>DROP DATABASE</c> to recover space. Retryable only
     /// after space is freed on this node (or the threshold is lowered at runtime), so it maps to
     /// HTTP 507 (Insufficient Storage) rather than a generic 503.</para>
     ///

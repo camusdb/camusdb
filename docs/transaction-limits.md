@@ -56,8 +56,8 @@ the transaction commits.
 `max_mutations_per_transaction: 20000` in the configuration file, which maps to
 `CamusDBOptions.MaxMutationsPerTransaction`.
 
-Setting this to `<= 0` disables the limit entirely (the reservation becomes a no-op and
-the transaction behaves identically to pre-cap CamusDB).
+Setting this to `<= 0` disables the limit. The free-disk gate still applies: while the data volume is
+below `min_free_disk_bytes`, writes return `CADB0536`. See [node stats](node-stats.md).
 
 ### Error CADB0506
 
@@ -105,6 +105,8 @@ disabled (`mutationLimit = 0`). This covers CREATE INDEX and DROP INDEX, as well
 COLUMN.
 These system-internal operations may legitimately touch millions of index entries; they are
 intentionally uncounted. Statistics and database-registry writes are also exempt.
+The exemption covers the mutation limit only. An index build is refused with `CADB0536` while the data
+volume is below `min_free_disk_bytes`.
 
 User DML (INSERT / UPDATE / DELETE) is always counted, regardless of isolation level.
 
