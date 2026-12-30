@@ -362,13 +362,14 @@ public sealed partial class KvTableStore
     /// ancestry rules. <paramref name="largeValues"/> selects the compressed and out-of-line cells to
     /// resolve before the bytes are returned; null resolves them all. With <paramref name="aborts"/>, a
     /// retryable abort is recorded there instead of thrown and the answer is a null the caller must not
-    /// use (see <see cref="RetryableAbortSink"/>).
+    /// use (see <see cref="RetryableAbortSink"/>). An UPDATE or a DELETE that finds its row by a unique key
+    /// passes <paramref name="forWrite"/>, which locks the row exclusively before the read.
     /// </summary>
-    public async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null)
+    public async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null, bool forWrite = false)
     {
         CheckRowRead(tx);
 
-        ReadOnlyMemory<byte>? row = await rows.GetRow(tx, rowId, cancellationToken, aborts).ConfigureAwait(false);
+        ReadOnlyMemory<byte>? row = await rows.GetRow(tx, rowId, cancellationToken, aborts, forWrite).ConfigureAwait(false);
         if (row is not { } data || !RowStorageForms.HasTrailer(data.Span) || largeValues is { IsRaw: true })
             return row;
 
@@ -439,11 +440,11 @@ public sealed partial class KvTableStore
     ///
     /// <para><b>Per transaction shape.</b> A pessimistic transaction below Serializable takes the
     /// exclusive row locks here (<see cref="KvBatchWriter.AcquireRowLocksForMutationAsync"/>). A
-    /// Serializable read-write transaction, pessimistic or optimistic, keeps its shared point lock, taken
-    /// before the read and held to commit, which already blocks a competing commit; the write upgrades it
-    /// to exclusive, with wait-die, before it writes. An optimistic transaction below Serializable takes
-    /// no lock: its batch read is folded into the commit-time read set, so a competing commit aborts it
-    /// at commit.
+    /// Serializable read-write transaction that locks its reads takes the exclusive point lock of each row
+    /// here (<see cref="KvRowAccessor.LockRowsForWriteAsync"/>), so the write has no shared lock to upgrade.
+    /// Past the escalation threshold it takes the shared lock on the whole bucket instead, as a read does.
+    /// An optimistic transaction takes no lock: its batch read is folded into the commit-time read set, so
+    /// a competing commit aborts it at commit.
     /// </para>
     ///
     /// <para>A row that a concurrent commit deleted comes back null, as it does from every batch read.
@@ -461,6 +462,8 @@ public sealed partial class KvTableStore
         await batch.AcquireRowLocksForMutationAsync(tx, rowIds, cancellationToken, aborts).ConfigureAwait(false);
         if (aborts is { HasAbort: true })
             return new ReadOnlyMemory<byte>?[rowIds.Count];
+
+        await rows.LockRowsForWriteAsync(tx, rowIds, cancellationToken).ConfigureAwait(false);
 
         // The write phase computes from these rows and writes them back, so a row this transaction
         // already read by key can stand in for the read (KvRangeLockManager.ReusesPointReadsForWrites).

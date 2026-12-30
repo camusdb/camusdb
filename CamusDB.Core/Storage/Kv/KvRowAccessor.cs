@@ -101,8 +101,12 @@ internal sealed class KvRowAccessor
     /// See the class summary for the snapshot, locking and ancestry rules that apply.
     /// With <paramref name="aborts"/>, a read Kahuna aborted is recorded there and answered as
     /// <c>null</c>, which the caller must not take for a miss (see <see cref="RetryableAbortSink"/>).
+    ///
+    /// <para><paramref name="forWrite"/> is for the read of an UPDATE or a DELETE that finds its row by a unique
+    /// key. A transaction that locks its reads then takes the exclusive point lock before the read
+    /// (<see cref="KvRangeLockManager.AcquireExclusiveRowLockAsync"/>).</para>
     /// </summary>
-    internal async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null)
+    internal async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null, bool forWrite = false)
     {
         Interlocked.Increment(ref pointReadCalls);
 
@@ -116,7 +120,13 @@ internal sealed class KvRowAccessor
         // transaction takes it. An optimistic one takes it only when the node is configured to lock
         // single-key reads; by default the lock manager returns at once and the read is proved at commit.
         if (tx.IsolationLevel == CamusIsolationLevel.Serializable && tx.TransactionMode == CamusTransactionMode.ReadWrite)
+        {
+            if (forWrite && locks.LocksRowsBeforeWriteRead(tx, keys.RowBucketPrefix))
+                await locks.AcquireExclusiveRowLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);
+
+            // Takes nothing when the exclusive lock covers the row.
             await locks.AcquireSharedPointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);
+        }
 
         KvReadView view = tx.QueryReadView;
         BranchKvValue probe = await branch.ProbeRaw(tx.TransactionId, view.Timestamp, key, cancellationToken, tx.ReadRegistrationKey(key), aborts, view.Mode, retry.IntentWaitFor(tx, view)).ConfigureAwait(false);
@@ -295,6 +305,26 @@ internal sealed class KvRowAccessor
         return await GetRowsBatch(tx, rowIds, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Takes the exclusive point lock on the rows a write phase is about to read and write, for a Serializable
+    /// read-write transaction that locks its reads (<see cref="KvRangeLockManager.AcquireExclusiveRowLockAsync"/>
+    /// gives the reason). Every other transaction takes nothing here. The caller then reads with
+    /// <see cref="GetRowsBatchLockedForMutation"/>, which locks the rows this call left out when it met the
+    /// escalation threshold.
+    /// </summary>
+    internal async Task LockRowsForWriteAsync(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken)
+    {
+        if (rowIds.Count == 0 || !locks.LocksRowsBeforeWriteRead(tx, keys.RowBucketPrefix))
+            return;
+
+        await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
+
+        if (rowIds.Count == 1)
+            await locks.AcquireExclusiveRowLockAsync(tx, keys.RowBucketPrefix, keys.BuildRowKey(rowIds[0]), cancellationToken).ConfigureAwait(false);
+        else
+            await locks.AcquireExclusiveRowLocksAsync(tx, keys.RowBucketPrefix, BuildRowKeys(rowIds), cancellationToken).ConfigureAwait(false);
+    }
+
     private string[] BuildRowKeys(IReadOnlyList<ObjectIdValue> rowIds)
     {
         string[] rowKeys = new string[rowIds.Count];
@@ -327,8 +357,8 @@ internal sealed class KvRowAccessor
     /// The acquired locks cover every row a sequence of per-row <see cref="GetRow"/> calls would lock.
     /// The batch decides whole-bucket escalation once
     /// (<see cref="KvRangeLockManager.AcquireSharedPointLocksAsync"/>), and the reads are one round
-    /// trip. The subsequent exclusive batch write then upgrades/covers these same keys, exactly as the
-    /// per-row <see cref="GetRow"/> path already did.
+    /// trip. A row whose exclusive lock the write phase already took (<see cref="LockRowsForWriteAsync"/>)
+    /// is covered and is not locked again.
     /// </para>
     ///
     /// <para>

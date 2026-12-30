@@ -459,7 +459,7 @@ public sealed class RowUpdater
             probe: ticket.Probe,
             retryableAborts: state.RetryableAborts,
             existsSubqueries: ticket.ExistsSubqueries
-        );
+        ) { WritesLocatedRows = true };
 
         // The locate scan reads at the statement timestamp, and the snapshot closes before the write
         // phase: the lock-then-read there must see the latest value. See UpdateFluxState.StatementTimestamp.

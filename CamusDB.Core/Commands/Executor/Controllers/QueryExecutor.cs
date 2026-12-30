@@ -1003,7 +1003,7 @@ internal sealed class QueryExecutor
         // opted in; the scan then ends, and the consumer reports the abort instead of an empty result.
         ReadOnlyMemory<byte>? data;
         using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.RowGet))
-            data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts).ConfigureAwait(false);
+            data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
         if (ticket.RetryableAborts is { HasAbort: true })
             yield break;
 
@@ -1026,7 +1026,7 @@ internal sealed class QueryExecutor
                     yield break;
 
                 using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.RowGet))
-                    data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts).ConfigureAwait(false);
+                    data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
                 if (ticket.RetryableAborts is { HasAbort: true })
                     yield break;
             }
@@ -1325,7 +1325,7 @@ internal sealed class QueryExecutor
                 if (rowId is null || !seen.Add(rowId.Value))
                     continue;
 
-                ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues).ConfigureAwait(false);
+                ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
                 if (data is null || data.Value.Length == 0)
                     continue;
 

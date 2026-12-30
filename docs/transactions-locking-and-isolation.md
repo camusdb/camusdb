@@ -218,10 +218,18 @@ isolation level:
 
 A transaction's age is its Kahuna transaction id. The id is minted when the deferred session opens, at
 the first read or write (`KvTransaction.EnsureSessionStartedAsync`). `BEGIN` does not open the session,
-so a transaction that ran `BEGIN` first can be the younger one. At Serializable, an `UPDATE` takes the
-shared point lock of its read before it asks for the exclusive lock. It is then a holder, so it fails at
-once against an older transaction's read lock on the row, also as the first statement of its
-transaction.
+so a transaction that ran `BEGIN` first can be the younger one.
+
+At Serializable, an `UPDATE` or `DELETE` that finds its row by primary key takes the exclusive point lock
+of the row before it reads the row (§6.3). As the first statement of its transaction it holds nothing at
+that moment, so it waits for the holder of the row whatever its age. It is a holder before it asks for the
+row, and a younger one then fails at once, in these cases:
+
+- The transaction already ran a statement that took a lock.
+- The statement finds its rows through another index or with a scan. It then holds a lock on the index
+  entry, or on the range it scanned.
+- The node has not looked up this primary key before, or no longer remembers it. The lookup then reads the
+  primary-key entry first and locks it.
 
 Each failure is `CADB0502` (`TransactionConflict`), retryable from `BEGIN`. A wait always points from
 an older transaction to a younger one, or starts from a transaction that holds nothing. So two
@@ -309,7 +317,13 @@ makes "read a row, then act on it" safe: no other transaction can change that ex
 - A writer trying to change a key a serializable reader holds is **held back / fails to commit** until
   the reader finishes.
 - If the *same* transaction later **writes** a key it read, its shared lock is **promoted to exclusive**
-  in place, so from that point no one else can even read that key until it commits.
+  in place, so from that point no other transaction that locks its reads can read that key until it
+  commits.
+- An `UPDATE` or `DELETE` takes the exclusive lock of each row **before** it reads the row for the write,
+  so there is no shared lock to promote. Two statements that write the same row then wait for each other
+  in turn. With a shared lock first, both could hold it, and the younger transaction would fail. A row
+  that the statement finds by a unique key and that its `WHERE` clause then rejects stays locked
+  exclusively until the transaction ends. The source rows of an `INSERT … SELECT` keep the shared lock.
 
 **Which read paths take them.** Every path that reads a row by its id or an index entry by its key:
 the point read of `SELECT … WHERE pk = …`, the row fetch behind an index scan, the unique probe of an
@@ -345,9 +359,11 @@ the locks with bounded concurrency. A page that crosses the threshold takes only
 Read Committed (opt-out)    no locks                      one per-key lock per modified key
 Serializable read-only      no locks (consistent          (read-only — no writes)
                             MVCC snapshot, §9)
-Serializable read-write     shared point lock per key     per-key lock; plus any key it read
-                            read; shared range lock        is promoted from shared→exclusive.
-                            per scan (held to commit)      A write into a range/key another txn
+Serializable read-write     shared point lock per key     per-key lock; an UPDATE/DELETE takes
+                            read; shared range lock        the exclusive point lock of a row before
+                            per scan (held to commit)      it reads it; any key read earlier is
+                                                           promoted from shared→exclusive.
+                                                           A write into a range/key another txn
                                                            locked is held back (phantom + write
                                                            conflict protection)
 ```
@@ -406,7 +422,7 @@ by the commit. A row the transaction has written is always read again, so a stat
 transaction's own writes. `transaction_read_reuse_enabled: false` restores the second read.
 
 `serializable_optimistic_point_locks: true` restores the earlier form, in which a Serializable read takes
-a shared lock on each key it reads and a following write upgrades it to exclusive, even when the
+a shared lock on each key it reads and an exclusive lock on each row it updates or deletes, even when the
 transaction is optimistic. That form blocks writers behind readers, and every commit of such a
 transaction takes the two-phase path. **Read Committed + Optimistic** is lock-free in both forms (and is
 phantom-vulnerable: its validation covers the specific rows it read, not predicates). See
