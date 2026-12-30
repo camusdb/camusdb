@@ -95,6 +95,12 @@ but it does not make it take more attempts. This means that a cap on attempts wo
 budget exactly when the node most needs it. Raise the setting on nodes that run
 hot; lower it if you would rather take the unresolved answer sooner and retry it yourself.
 
+With the query result cache on, a commit first closes the session of the transaction, to learn which
+cached results it makes stale. That close is sent once and is not repeated, and its time counts toward the
+same budget. When the node of the session is out of reach, the close takes a few seconds and gets no
+answer. The commit request follows at once and gives the outcome. The error message of a commit names both
+times: `after 2510 ms (session close: 2003 ms)`.
+
 If the outcome is unresolved when the budget is used up, `CommitAsync`/`RollbackAsync` throw
 **CADB0509 `TransactionFinalizeUnresolved`**. The engine does not guess the outcome. When this happens,
 the transaction is left unfinished, and only its finalize can be resumed.

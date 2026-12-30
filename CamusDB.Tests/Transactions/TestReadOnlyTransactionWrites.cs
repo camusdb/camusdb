@@ -619,7 +619,7 @@ internal sealed class TestReadOnlyTransactionWrites : BaseTest
             KvTransaction tx = await database.Transactions.BeginAsync(level, CamusTransactionMode.ReadOnly, deferStart: deferStart);
             try
             {
-                CamusDBException error = Assert.Throws<CamusDBException>(() => tx.ReserveMutations(1))!;
+                CamusDBException error = Assert.Throws<CamusDBException>(() => tx.ReserveMutations(1, "db:probe|r"))!;
                 Assert.That(error.Code, Is.EqualTo(CamusDBErrorCodes.ReadOnlyTransaction), $"{level}, deferred: {deferStart}");
                 Assert.That(tx.WriteCount, Is.Zero);
             }

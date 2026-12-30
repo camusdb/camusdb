@@ -1311,7 +1311,7 @@ internal sealed class KvIndexAccessor
             ? keys.BuildUniqueIndexKey(indexId, key)
             : keys.BuildNonUniqueIndexKey(indexId, key, rowId);
 
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, keys.RowBucketPrefix);
 
         string indexBucketPrefixDel = keys.BuildIndexBucketPrefix(indexId);
         if (KvRangeLockManager.IsSerializableReadWrite(tx) && KvRangeLockManager.HasSharedPointLock(tx, indexBucketPrefixDel, kvKey))

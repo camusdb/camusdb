@@ -6,6 +6,8 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Storage.Kv;
+
 namespace CamusDB.Core.Cache;
 
 /// <summary>
@@ -122,6 +124,31 @@ internal sealed class DependencyIndex
         return _rangeIndex.TryGetValue(keyspace, out HashSet<string>? ids)
             ? (IEnumerable<string>)ids
             : [];
+    }
+
+    /// <summary>
+    /// Adds to <paramref name="entryIds"/> every entry with a range dep on a bucket of the table that
+    /// <paramref name="rowKeySpace"/> names: its rows, its large values or any of its indexes. A point dep
+    /// is always recorded beside a range dep of the same table, so the ranges find every entry that read
+    /// the table.
+    ///
+    /// <para>Walks all buckets, and there is one for each table and index that a cached result read. The
+    /// storage id in the bucket decides, as for a modified key: the table id of a schema dep differs from
+    /// it for a materialized view that was refreshed.</para>
+    /// </summary>
+    public void CollectByTable(string rowKeySpace, HashSet<string> entryIds)
+    {
+        // "{dbId}:{tableId}|": the separator keeps a table id from matching a longer one.
+        ReadOnlySpan<char> tablePrefix = rowKeySpace.AsSpan(0, rowKeySpace.IndexOf(KvKeyBuilder.GroupSeparator) + 1);
+
+        if (tablePrefix.IsEmpty)
+            return;
+
+        foreach ((string bucket, HashSet<string> ids) in _rangeIndex)
+        {
+            if (bucket.AsSpan().StartsWith(tablePrefix, StringComparison.Ordinal))
+                entryIds.UnionWith(ids);
+        }
     }
 
     /// <summary>

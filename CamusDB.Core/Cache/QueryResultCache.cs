@@ -381,6 +381,27 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     }
 
     /// <inheritdoc />
+    public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces)
+    {
+        if (rowKeySpaces.Count == 0)
+            return;
+
+        lock (_lock)
+        {
+            HashSet<string> toRemove = new(StringComparer.Ordinal);
+
+            foreach (string rowKeySpace in rowKeySpaces)
+                _depIndex.CollectByTable(rowKeySpace, toRemove);
+
+            foreach (string fp in toRemove)
+            {
+                if (_entries.TryGetValue(fp, out CacheEntry? entry))
+                    RemoveEntryLocked(entry);
+            }
+        }
+    }
+
+    /// <inheritdoc />
     public void InvalidateByTableId(string databaseId, string tableId)
     {
         lock (_lock)

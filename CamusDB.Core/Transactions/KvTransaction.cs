@@ -64,9 +64,8 @@ public readonly record struct RangeLockBounds(
 /// <see cref="Handle"/> — the client forwards no key list at commit/rollback. The only local
 /// bookkeeping kept here is <b>in-transaction</b> state that the client itself consults while the
 /// transaction runs: the range-lock coverage index (for lock-coverage/escalation decisions) and the
-/// modified-key set (used to invalidate the query result cache when the frozen server working set is
-/// unavailable — see <see cref="KvTransactionsManager.CloseServerWorkingSetAsync"/>). Neither is
-/// replayed at finalize.
+/// modified-key set. Neither is replayed at finalize. The tables it wrote to are kept too, for the
+/// result cache (<see cref="GetWrittenRowKeySpaces"/>).
 ///
 /// This object is NOT thread-safe — one transaction per logical thread/task.
 /// </summary>
@@ -234,6 +233,10 @@ public sealed class KvTransaction
     /// </summary>
     private Dictionary<string, (int Points, int Total)>? rangeLockCounts;
     private HashSet<(string key, KeyValueDurability durability)>? modifiedKeys;
+
+    // The row key space of each table this transaction reserved a write to. Guarded by trackSync.
+    // See GetWrittenRowKeySpaces.
+    private HashSet<string>? writtenRowKeySpaces;
 
     /// <summary>
     /// The stored bytes of rows this transaction read by key and has not written since, by row key.
@@ -1060,8 +1063,14 @@ public sealed class KvTransaction
     /// locks, so this is the last check before a write reaches Kahuna. The write statements refuse
     /// earlier, with the statement's name (<see cref="RequireWritable"/>); this check catches a write
     /// path that does not.</para>
+    ///
+    /// <para>Also records the table, whatever the limit (<see cref="GetWrittenRowKeySpaces"/>). The table
+    /// is a parameter here because this call precedes every write to a table, also a write that the
+    /// statement of the user does not name: one of a trigger, a view refresh or an index backfill.</para>
     /// </summary>
-    public void ReserveMutations(int count)
+    /// <param name="count">How many keys the batch writes.</param>
+    /// <param name="rowKeySpace">The row key space of the written table (<c>{dbId}:{tableId}|r</c>).</param>
+    public void ReserveMutations(int count, string rowKeySpace)
     {
         if (count == 0)
             return;
@@ -1081,13 +1090,16 @@ public sealed class KvTransaction
         // nothing from one that did. See WriteCount.
         Interlocked.Increment(ref writeBatches);
 
-        if (mutationLimit <= 0)
-            return;
-
-        WriteAdmissionGate?.Invoke();
+        if (mutationLimit > 0)
+            WriteAdmissionGate?.Invoke();
 
         lock (trackSync)
         {
+            (writtenRowKeySpaces ??= new(StringComparer.Ordinal)).Add(rowKeySpace);
+
+            if (mutationLimit <= 0)
+                return;
+
             if ((long)mutationCount + count > mutationLimit)
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionMutationLimitExceeded,
@@ -2795,16 +2807,27 @@ public sealed class KvTransaction
     }
 
     /// <summary>
-    /// Returns the modified-keys set as raw (key, durability) pairs. Used by the cache
-    /// invalidation path, which needs the keys in tuple form to call
-    /// <see cref="IQueryResultCache.InvalidateByModifiedKeys"/> without an extra allocation.
+    /// Returns a copy of the keys this transaction wrote, as far as it knows: a key is recorded after its
+    /// write succeeded, so a write that still runs is missing. Use <see cref="GetWrittenRowKeySpaces"/>
+    /// where a missing write matters.
     /// </summary>
     public List<(string key, KeyValueDurability durability)> GetModifiedKeyPairs()
     {
-        if (modifiedKeys is null)
-            return [];
+        lock (trackSync)
+            return modifiedKeys is null ? [] : [.. modifiedKeys];
+    }
 
-        return [.. modifiedKeys];
+    /// <summary>
+    /// Returns the row key space (<c>{dbId}:{tableId}|r</c>) of each table this transaction can have written
+    /// to. A table is recorded before its first write is sent (<see cref="ReserveMutations"/>), so the
+    /// tables cover every key of a table that a commit can store, also the key of a write that still runs.
+    /// The commit evicts cached results by these tables when the coordinator does not name the exact keys
+    /// (<see cref="Cache.CommitCacheFence"/>).
+    /// </summary>
+    internal List<string> GetWrittenRowKeySpaces()
+    {
+        lock (trackSync)
+            return writtenRowKeySpaces is null ? [] : [.. writtenRowKeySpaces];
     }
 
     /// <param name="Group">The group the pin was taken in; see <see cref="BeginSchemaPinGroup"/>.</param>

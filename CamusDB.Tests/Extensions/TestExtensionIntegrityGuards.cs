@@ -358,7 +358,7 @@ public sealed class TestExtensionIntegrityGuards : ExtensionTestBase
         Assert.IsTrue(NonQueryStatementDispatcher.RetryFenceInSameTransaction(fence, 0, tx, before));
         Assert.IsFalse(NonQueryStatementDispatcher.FenceAfterWrite(fence, tx, before));
 
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, "db:probe|r");
 
         Assert.IsFalse(NonQueryStatementDispatcher.RetryFenceInSameTransaction(fence, 0, tx, before), "a write happened");
         Assert.IsTrue(NonQueryStatementDispatcher.FenceAfterWrite(fence, tx, before), "it becomes a retry from a new transaction");

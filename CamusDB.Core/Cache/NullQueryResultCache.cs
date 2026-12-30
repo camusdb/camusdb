@@ -53,6 +53,8 @@ public sealed class NullQueryResultCache : IQueryResultCache
 
     public void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys) { }
 
+    public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
+
     public void InvalidateByTableId(string databaseId, string tableId) { }
 
     public void InvalidateDatabase(string databaseId) { }

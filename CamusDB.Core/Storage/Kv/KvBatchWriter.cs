@@ -211,7 +211,7 @@ internal sealed class KvBatchWriter
             }
         }
 
-        tx.ReserveMutations(lockKeys.Count);
+        tx.ReserveMutations(lockKeys.Count, keys.RowBucketPrefix);
 
         await UpgradeSharedPointLocksAsync(tx, upgrades, cancellationToken).ConfigureAwait(false);
 
@@ -423,7 +423,7 @@ internal sealed class KvBatchWriter
                 CollectSharedPointLock(tx, bucketPrefix, kvKey, ref upgrades);
         }
 
-        tx.ReserveMutations(lockKeys.Count);
+        tx.ReserveMutations(lockKeys.Count, keys.RowBucketPrefix);
 
         await UpgradeSharedPointLocksAsync(tx, upgrades, cancellationToken).ConfigureAwait(false);
         await AcquireManyWithRetry(tx, lockKeys, cancellationToken).ConfigureAwait(false);
@@ -673,7 +673,7 @@ internal sealed class KvBatchWriter
             }
         }
 
-        tx.ReserveMutations(lockKeys.Count);
+        tx.ReserveMutations(lockKeys.Count, keys.RowBucketPrefix);
 
         await UpgradeSharedPointLocksAsync(tx, upgrades, cancellationToken).ConfigureAwait(false);
 
@@ -977,7 +977,7 @@ internal sealed class KvBatchWriter
             }
         }
 
-        tx.ReserveMutations(deleteKeys.Count);
+        tx.ReserveMutations(deleteKeys.Count, keys.RowBucketPrefix);
 
         await UpgradeSharedPointLocksAsync(tx, upgrades, cancellationToken).ConfigureAwait(false);
 

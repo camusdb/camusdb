@@ -1237,9 +1237,10 @@ public sealed record CamusDBOptions
     public int EditionHistoryLimit { get; init; } = 20;
 
     /// <summary>
-    /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c>, <c>ROLLBACK</c>,
-    /// or working-set close against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is
-    /// not known yet; retry the same handle". Once the budget is exhausted the finalize surfaces
+    /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c> or <c>ROLLBACK</c>
+    /// against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is not known yet; retry the
+    /// same handle". The close of the session that precedes a commit is sent once, and its time counts
+    /// toward the budget of the commit. Once the budget is exhausted the finalize surfaces
     /// <see cref="CamusDBErrorCodes.TransactionFinalizeUnresolved"/> and the caller must retry the
     /// <em>same</em> finalize; the business operation is never replayed, because the write may already
     /// have committed.

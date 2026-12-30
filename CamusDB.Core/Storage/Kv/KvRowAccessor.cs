@@ -657,7 +657,7 @@ internal sealed class KvRowAccessor
     /// </summary>
     internal async Task WriteRow(KvTransaction tx, ObjectIdValue rowId, byte[] data, CancellationToken cancellationToken)
     {
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, keys.RowBucketPrefix);
         string key = keys.BuildRowKey(rowId);
 
         if (KvRangeLockManager.IsSerializableReadWrite(tx) && KvRangeLockManager.HasSharedPointLock(tx, keys.RowBucketPrefix, key))
@@ -694,7 +694,7 @@ internal sealed class KvRowAccessor
     {
         string key = keys.BuildRowKey(rowId);
 
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, keys.RowBucketPrefix);
 
         if (KvRangeLockManager.IsSerializableReadWrite(tx) && KvRangeLockManager.HasSharedPointLock(tx, keys.RowBucketPrefix, key))
             await locks.UpgradeToExclusivePointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);

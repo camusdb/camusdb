@@ -239,6 +239,9 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Debug, Message = "Transaction {Outcome}: tx={TxId} in {ElapsedMs} ms")]
     public static partial void LogTransactionFinalized(ILogger logger, string outcome, string txId, long elapsedMs);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Transaction committed: tx={TxId} in {ElapsedMs} ms (session close: {CloseMs} ms)")]
+    public static partial void LogTransactionCommitted(ILogger logger, string txId, long elapsedMs, long closeMs);
+
     // Follow-up of a transaction that its client left without an outcome
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Transaction tx={TxId} was left without an outcome by its client; the node ended it as {Outcome} after {Attempts} attempt(s), {ElapsedMs} ms after the client's last one")]
