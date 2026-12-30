@@ -132,9 +132,9 @@ A query goes through the cache path only if it meets **all** of the following co
   client-supplied transaction id. An explicit `BEGIN … READ ONLY` carries a separate pinned
   snapshot. It is deliberately excluded and always reads live storage.
 - It is a **single-table** query. Joins are served by a separate executor and bypass the cache.
-- It has no correlated subquery that runs for each row (`correlated-subquery`). Such a subquery reads
-  a table the entry does not fence. A subquery that runs as a semi or anti join records its table as
-  a dependency of the entry, and can be cached.
+- It has no correlated subquery that runs for each row (`correlated-subquery`). The entry key (§8) does
+  not hold the text of such a subquery, so two different subqueries would share an entry. The condition of
+  a subquery that runs as a semi or anti join is part of the key, and the query can be cached.
 - It calls no volatile function (`non-deterministic`), for example `now()`, `random()`, `gen_id()` or
   `nextval()`. A call in a subquery or in the body of a view counts too.
 - It has no `AS OF SYSTEM TIME` clause (`as-of-system-time`). An entry holds the current rows, so a
@@ -212,6 +212,8 @@ The following reasons come with `evicted-before-publish`.
 - `oversized-result`: the result exceeded the per-entry row/byte cap, or the cache is full.
 - `dependency-limit`: there were too many dependencies to record completely, or a strict entry's
   per-row dependencies were truncated.
+- `unrecorded-read`: the query read a table or an index and recorded no dependency on it (§4). A client
+  request has a transaction of its own, so this reason in a response is a fault of the engine. Report it.
 
 Other reason strings exist in the envelope schema but are not produced by the current code.
 
@@ -285,6 +287,17 @@ The collector is on the transaction of the statement (`KvTransaction.DependencyC
 query of a statement has a ticket and a plan of its own, but it reads with the same transaction. Every
 plan of the statement therefore records in the same collector, and no plan can lose it.
 
+**Check of each read.** The store asks the collector about each read of the statement. A scan or an index
+lookup must have a record of its key space, and a read of rows by their ids must have a record of the schema
+version of the table. If the record is not there, the statement returns its rows, and the entry is refused
+with `unrecorded-read`. A read path that has no record would store an entry that no write evicts, so the
+check makes that fault visible in the response. The following cases are not faults.
+
+- The planner reads the rows of a small table to price a join order. The read decides no row of the result,
+  so it asks for no check (`KvTableStore.ScanRows` with `forEstimate`).
+- Code that embeds the engine can keep a cursor open on a transaction and start a cached statement on the
+  same transaction. The later reads of the first cursor refuse the entry of the second.
+
 A statement with a collector reads every span on its own node. It sends no fragment to another node: not
 for a filtered scan, for a broadcast join or for a partial aggregate. A peer returns rows and no record of
 what it read.
@@ -307,6 +320,10 @@ The recorded dependencies depend on the scan shape.
   the index that the join can probe, along with its schema version. An inner row is recorded as a point
   dep when it passed the filter of the subquery, or when it gave an index probe its match. A row that the
   filter dropped is not recorded: a delete of it changes nothing, and the row bucket catches an update.
+- **Correlated `EXISTS` over one table** that runs for each outer row reads the store without a plan
+  (`ExistsSubqueryExecutor`). It records the same dependencies as a scan or an index scan, for each row that
+  it reads. An outer row that gets the answer of an earlier run records nothing, because the earlier run is
+  part of the same statement. A `NULL` outer value reads nothing: an equality with `NULL` is never true.
 
 **Caps and truncation.** Point dependencies are capped per entry. Beyond the cap they are dropped
 and the range dep provides coverage. This is safe for non-strict entries, because same-node

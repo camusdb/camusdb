@@ -131,9 +131,9 @@ public enum QueryCacheBypassReason
     /// <summary>
     /// The query has a correlated subquery that runs for each outer row: one under <c>OR</c>,
     /// <c>NOT</c> or <c>CASE</c>, one in the select list, or an <c>EXISTS</c> with no equality key.
-    /// It reads a table whose row keyspace the entry does not fence, so a committed write to that
-    /// table would not evict the entry. A subquery that runs as a semi or anti join records its
-    /// table as a dependency of the entry and does not bypass.
+    /// The bind puts a marker in the place of such a subquery, and the key of an entry is built from the
+    /// bound statement, so the key would not tell two different subqueries apart. The condition of a
+    /// subquery that runs as a semi or anti join is part of the key, so it does not bypass.
     /// </summary>
     CorrelatedSubquery,
 
@@ -142,4 +142,11 @@ public enum QueryCacheBypassReason
     /// evicted when they change, so a read of the past can neither use one nor store one.
     /// </summary>
     AsOfSystemTime,
+
+    /// <summary>
+    /// The statement read a table or an index and recorded no dependency on it, so a write to that table
+    /// would not evict the entry (<see cref="QueryDependencyCollector.CheckRead"/>). The rows are correct and
+    /// are not stored. With one open cursor for each transaction this is a fault of the engine.
+    /// </summary>
+    UnrecordedRead,
 }

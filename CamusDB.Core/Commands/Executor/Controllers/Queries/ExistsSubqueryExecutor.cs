@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
@@ -20,6 +21,10 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <summary>
 /// Executes uncorrelated and correlated EXISTS subqueries. A correlated one is prepared by
 /// <see cref="ExistsSubqueryPreparer"/> in one of two forms, see <see cref="PreparedExistsSubquery"/>.
+///
+/// <para>The fast form reads the store with no plan and no ticket, so no scan operator records its reads in the
+/// dependencies of a cached statement. The two read methods here do it themselves. They find the
+/// <see cref="QueryDependencyCollector"/> on the transaction.</para>
 /// </summary>
 internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecutor = null)
 {
@@ -56,7 +61,8 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
     ///
     /// <para>When the prepared subquery has a result cache, an outer row with the same outer values as an
     /// earlier row gets the earlier answer, and the body does not run; see
-    /// <see cref="CorrelatedResultCache{T}"/>.</para>
+    /// <see cref="CorrelatedResultCache{T}"/>. The run that gave the answer recorded its reads in the same
+    /// statement, so a kept answer has nothing to record.</para>
     /// </summary>
     public static async Task<bool> ExecuteCorrelatedAsync(
         DatabaseDescriptor database,
@@ -156,6 +162,10 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
         // exactly as the seek path above fences the range it reads.
         await innerTable.Store.AcquireRowRangeLockAsync(txnState, cancellationToken: cancellationToken).ConfigureAwait(false);
 
+        QueryDependencyCollector? deps = txnState.DependencyCollector;
+        deps?.RecordRows(innerTable.Store);
+        deps?.RecordSchema(innerTable, innerSource.Layout.Version);
+
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in innerTable.Store.ScanRows(
             txnState, cancellationToken: cancellationToken).ConfigureAwait(false))
         {
@@ -163,6 +173,8 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
 
             if (data.Length == 0)
                 continue;
+
+            deps?.RecordPoint(innerTable.Store.RowPointKey(rowId));
 
             // With no inner predicate, any surviving row proves existence — decoding and merging it
             // would only produce a value nothing reads.
@@ -263,6 +275,10 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
 
         CompositeColumnValue seekKey = new(prefix);
 
+        QueryDependencyCollector? deps = txnState.DependencyCollector;
+        deps?.RecordIndex(innerTable.Store, seekPlan.Index.KvId);
+        deps?.RecordSchema(innerTable, innerSource.Layout.Version);
+
         await innerTable.Store.AcquireBoundedIndexRangeLockAsync(
             txnState,
             seekPlan.Index.KvId,
@@ -282,6 +298,10 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
             cancellationToken: cancellationToken)).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            // Recorded for a row that the predicate rejects too: an update of a column outside the index can
+            // make it a match, and it writes no key of the index.
+            deps?.RecordPoint(innerTable.Store.RowPointKey(rowId));
 
             ReadOnlyMemory<byte>? data = await innerTable.Store.GetRow(txnState, rowId, cancellationToken).ConfigureAwait(false);
 

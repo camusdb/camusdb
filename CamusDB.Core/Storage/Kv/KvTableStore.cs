@@ -342,6 +342,12 @@ public sealed partial class KvTableStore
     /// <inheritdoc cref="KvRowAccessor.BatchReadCalls"/>
     internal long PrimaryRowBatchReadCalls => rows.BatchReadCalls;
 
+    // Each read checks that the statement recorded it, when the statement has a dependency collector. The
+    // LockAnd… methods have no check: only a write calls them, and a statement with a collector is read-only.
+    private void CheckRowRead(KvTransaction tx) => tx.DependencyCollector?.CheckRead(RowKeySpace, null);
+
+    private void CheckIndexRead(KvTransaction tx, string indexId) => tx.DependencyCollector?.CheckRead(RowKeySpace, IndexKeySpace(indexId));
+
     /// <inheritdoc cref="KvComparedRowWriter.ReadCalls"/>
     internal long PrimaryRowComparedReadCalls => comparedRows.ReadCalls;
 
@@ -360,6 +366,8 @@ public sealed partial class KvTableStore
     /// </summary>
     public async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null)
     {
+        CheckRowRead(tx);
+
         ReadOnlyMemory<byte>? row = await rows.GetRow(tx, rowId, cancellationToken, aborts).ConfigureAwait(false);
         if (row is not { } data || !RowStorageForms.HasTrailer(data.Span) || largeValues is { IsRaw: true })
             return row;
@@ -375,6 +383,8 @@ public sealed partial class KvTableStore
     /// </summary>
     public async Task<ReadOnlyMemory<byte>?[]> GetRowsBatch(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null)
     {
+        CheckRowRead(tx);
+
         ReadOnlyMemory<byte>?[] result = await rows.GetRowsBatch(tx, rowIds, cancellationToken).ConfigureAwait(false);
         await this.largeValues.ResolveAsync(tx, rowIds, result, largeValues, cancellationToken).ConfigureAwait(false);
         return result;
@@ -388,6 +398,8 @@ public sealed partial class KvTableStore
     /// </summary>
     public async Task<ReadOnlyMemory<byte>?[]> GetRowsBatchForRead(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null)
     {
+        CheckRowRead(tx);
+
         ReadOnlyMemory<byte>?[] result = await rows.GetRowsBatchForRead(tx, rowIds, cancellationToken).ConfigureAwait(false);
         await this.largeValues.ResolveAsync(tx, rowIds, result, largeValues, cancellationToken).ConfigureAwait(false);
         return result;
@@ -400,6 +412,9 @@ public sealed partial class KvTableStore
     /// </summary>
     public async Task<ReadOnlyMemory<byte>?[]> GetRowsBatchLockedForMutation(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null, bool mayReuseReads = false)
     {
+        // The leaf scans and the index probes of a join fetch their rows here too.
+        CheckRowRead(tx);
+
         ReadOnlyMemory<byte>?[] result = await rows.GetRowsBatchLockedForMutation(tx, rowIds, cancellationToken, aborts, mayReuseReads).ConfigureAwait(false);
         if (aborts is { HasAbort: true })
             return result;
@@ -561,6 +576,9 @@ public sealed partial class KvTableStore
     /// <see cref="CamusDBOptions.LargeValueResolveBatchBytes"/>, so a window of large compressible values
     /// never holds more than that bound plus one row; such a window does not grow the next one. A row a
     /// read-committed re-read finds deleted is skipped.
+    ///
+    /// <para>Pass <paramref name="forEstimate"/> only when the rows set the price of a plan and never a row of
+    /// the result. The scan is then no dependency of a cached statement.</para>
     /// </summary>
     public async IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> ScanRows(
         KvTransaction tx,
@@ -569,8 +587,12 @@ public sealed partial class KvTableStore
         [EnumeratorCancellation] CancellationToken cancellationToken = default,
         ObjectIdValue? untilRowId = null,
         ObjectIdValue? fromRowId = null,
-        LargeValueFetch? largeValues = null)
+        LargeValueFetch? largeValues = null,
+        bool forEstimate = false)
     {
+        if (!forEstimate)
+            tx.DependencyCollector?.CheckRead(RowKeySpace, RowKeySpace);
+
         IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> source =
             rows.ScanRows(tx, maxRows, afterRowId, cancellationToken, untilRowId, fromRowId);
 
@@ -678,7 +700,10 @@ public sealed partial class KvTableStore
 
     /// <inheritdoc cref="KvIndexAccessor.LookupUnique"/>
     public ValueTask<ObjectIdValue?> LookupUnique(KvTransaction tx, string indexId, CompositeColumnValue key, CancellationToken cancellationToken = default)
-        => indexes.LookupUnique(tx, indexId, key, cancellationToken);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.LookupUnique(tx, indexId, key, cancellationToken);
+    }
 
     /// <summary>Whether this store remembers key → row-id mappings for its unique lookups (root database, feature on).</summary>
     public bool RemembersUniqueRowIds => rowIdCache is not null;
@@ -707,11 +732,17 @@ public sealed partial class KvTableStore
 
     /// <inheritdoc cref="KvIndexAccessor.LookupUniqueManyAsync"/>
     internal Task<bool[]> LookupUniqueManyAsync(KvTransaction tx, string indexId, IReadOnlyList<CompositeColumnValue> keys, CancellationToken cancellationToken = default)
-        => indexes.LookupUniqueManyAsync(tx, indexId, keys, cancellationToken);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.LookupUniqueManyAsync(tx, indexId, keys, cancellationToken);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.LookupUniqueRowIdsAsync"/>
     internal Task<ObjectIdValue?[]> LookupUniqueRowIdsAsync(KvTransaction tx, string indexId, IReadOnlyList<CompositeColumnValue> keys, CancellationToken cancellationToken = default)
-        => indexes.LookupUniqueRowIdsAsync(tx, indexId, keys, cancellationToken);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.LookupUniqueRowIdsAsync(tx, indexId, keys, cancellationToken);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.LockAndLookupUniqueManyAsync"/>
     internal Task<bool[]> LockAndLookupUniqueManyAsync(KvTransaction tx, string indexId, IReadOnlyList<CompositeColumnValue> keys, CancellationToken cancellationToken = default)
@@ -727,7 +758,10 @@ public sealed partial class KvTableStore
 
     /// <inheritdoc cref="KvIndexAccessor.IndexPrefixExistsAsync"/>
     internal Task<bool> IndexPrefixExistsAsync(KvTransaction tx, string indexId, ColumnType[] keyTypes, CompositeColumnValue prefix, bool unique, CancellationToken cancellationToken = default)
-        => indexes.IndexPrefixExistsAsync(tx, indexId, keyTypes, prefix, unique, cancellationToken);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.IndexPrefixExistsAsync(tx, indexId, keyTypes, prefix, unique, cancellationToken);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.LookupUniqueUntracked"/>
     internal Task<ObjectIdValue?> LookupUniqueUntracked(string indexId, CompositeColumnValue key, CancellationToken cancellationToken = default)
@@ -739,7 +773,10 @@ public sealed partial class KvTableStore
         string indexId,
         CompositeColumnValue key,
         CancellationToken cancellationToken = default)
-        => indexes.LookupUniqueCovering(tx, indexId, key, cancellationToken);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.LookupUniqueCovering(tx, indexId, key, cancellationToken);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.ScanIndex"/>
     public IAsyncEnumerable<(CompositeColumnValue key, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple)> ScanIndex(
@@ -754,7 +791,10 @@ public sealed partial class KvTableStore
         long? maxRows = null,
         CancellationToken cancellationToken = default,
         bool boundsInIndexOrder = false)
-        => indexes.ScanIndex(tx, indexId, keyTypes, from, to, unique, fromInclusive, toInclusive, maxRows, cancellationToken, boundsInIndexOrder: boundsInIndexOrder);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.ScanIndex(tx, indexId, keyTypes, from, to, unique, fromInclusive, toInclusive, maxRows, cancellationToken, boundsInIndexOrder: boundsInIndexOrder);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.ScanIndexEquality"/>
     public IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple)> ScanIndexEquality(
@@ -765,7 +805,10 @@ public sealed partial class KvTableStore
         int pageSize,
         CancellationToken cancellationToken = default,
         bool unique = false)
-        => indexes.ScanIndexEquality(tx, indexId, keyTypes, key, pageSize, cancellationToken, unique);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.ScanIndexEquality(tx, indexId, keyTypes, key, pageSize, cancellationToken, unique);
+    }
 
     /// <inheritdoc cref="KvIndexAccessor.ScanIndexEqualityManyAsync"/>
     internal Task<KvIndexAccessor.IndexEqualityProbe[]> ScanIndexEqualityManyAsync(
@@ -776,7 +819,10 @@ public sealed partial class KvTableStore
         int pageSize,
         CancellationToken cancellationToken = default,
         bool unique = false)
-        => indexes.ScanIndexEqualityManyAsync(tx, indexId, keyTypes, keys, pageSize, cancellationToken, unique);
+    {
+        CheckIndexRead(tx, indexId);
+        return indexes.ScanIndexEqualityManyAsync(tx, indexId, keyTypes, keys, pageSize, cancellationToken, unique);
+    }
 
     /// <summary>Writes one index entry: <see cref="KvBatchWriter.PutIndexEntriesBatch"/> with one entry.</summary>
     public Task PutIndexEntry(

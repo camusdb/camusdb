@@ -36,6 +36,10 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
         ("left join", "SELECT o.id, r.id AS r FROM orders o LEFT JOIN refunds r ON r.order_id = o.id"),
         ("cross join", "SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r"),
         ("join with an index probe", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r @{FORCE_INDEX=refunds_order} ON r.order_id = o.id"),
+        ("join with an IN list on a key", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r ON r.order_id = o.id WHERE r.id IN ('r1', 'r2')"),
+        ("join with an IN list on an index", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r @{FORCE_INDEX=refunds_order} ON r.order_id = o.id WHERE r.order_id IN ('a', 'b')"),
+        ("join with a range on an index", "SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r @{FORCE_INDEX=refunds_order} WHERE r.order_id >= 'a'"),
+        ("join on the primary key", "SELECT r.id AS r, o.amount FROM refunds r JOIN orders o ON o.id = r.order_id WHERE r.id = 'r1'"),
         ("derived table", "SELECT d.order_id FROM (SELECT order_id FROM refunds) AS d JOIN orders o ON o.id = d.order_id"),
         ("derived table that keeps its rows", "SELECT d.order_id FROM (SELECT DISTINCT order_id FROM refunds LIMIT 5) AS d JOIN orders o ON o.id = d.order_id"),
         ("view", "SELECT v.order_id FROM refunded v JOIN orders o ON o.id = v.order_id"),
@@ -55,6 +59,10 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
         ("IN under OR", "SELECT id FROM orders WHERE amount = 1 OR id IN (SELECT order_id FROM refunds)"),
         ("EXISTS", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
         ("NOT EXISTS", "SELECT id FROM orders WHERE NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
+        ("EXISTS under OR, with an index seek", "SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
+        ("EXISTS under OR, with a table scan", "SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)"),
+        ("EXISTS with no equality", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)"),
+        ("NOT EXISTS in the select list", "SELECT id, NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id) AS e FROM orders"),
         ("ANY", "SELECT id FROM orders WHERE id = ANY (SELECT order_id FROM refunds)"),
         ("ALL", "SELECT id FROM orders WHERE id >= ALL (SELECT order_id FROM refunds)"),
         ("correlated scalar subquery", "SELECT id, (SELECT COUNT(*) FROM refunds r WHERE r.order_id = orders.id) AS n FROM orders"),
@@ -96,11 +104,34 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
             Assert.That(collector.Build().SchemaDeps.Select(dep => dep.TableId), Does.Contain(descriptor.Id), table);
         }
 
-        Assert.That(collector.Seal(out CacheGenerationToken? token, out _), Is.EqualTo(QueryCacheBypassReason.None));
+        Assert.That(collector.Seal(out CacheGenerationToken? token, out _), Is.EqualTo(QueryCacheBypassReason.None), collector.UnrecordedRead);
         Assert.That(Cache.PublishGate.CanPublish(token!), Is.True);
 
         await Write(dbname, database, executor, "INSERT INTO refunds (id, order_id) VALUES ('r9', 'a')");
         Assert.That(Cache.PublishGate.CanPublish(token!), Is.False, "a write to the second table");
+    }
+
+    /// <summary>
+    /// The caps count the dependencies of every table together. A scan of the three orders records two key
+    /// spaces, three rows and one schema version, and a scan of the one refund records four more.
+    /// </summary>
+    [TestCase("SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r")]
+    [TestCase("SELECT id FROM orders UNION ALL SELECT id FROM refunds")]
+    [TestCase("SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)")]
+    public async Task TheCaps_CountTheWholeStatement(string sql)
+    {
+        foreach ((int cap, QueryCacheStatus expected) in new[] { (10, QueryCacheStatus.Miss), (9, QueryCacheStatus.EvictedBeforePublish) })
+        {
+            (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
+                await CreateOrders(Options with { QueryResultCacheMaxDeps = cap });
+
+            (string rows, QueryCacheStatus status, QueryDependencyCollector collector) = await Keep(dbname, database, executor, sql);
+
+            Assert.That(status, Is.EqualTo(expected), $"cap {cap}");
+            Assert.That(collector.CapExceeded, Is.EqualTo(cap == 9));
+            Assert.That(await Kept(database, sql), cap == 9 ? Is.Null : Is.Not.Null);
+            Assert.That(rows, Is.EqualTo(await LiveRows(dbname, database, executor, sql)));
+        }
     }
 
     /// <summary>

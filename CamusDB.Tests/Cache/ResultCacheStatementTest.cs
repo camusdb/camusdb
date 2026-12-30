@@ -103,6 +103,38 @@ public abstract class ResultCacheStatementTest : CommandsExecutor.BaseTest
         return new Read(string.Join(",", rows), meta.Status, CacheMetadataHolder.ToBypassReasonString(meta.BypassReason));
     }
 
+    /// <summary>
+    /// Runs a statement with no hint and stores its rows as the cached path stores the rows of a hinted one:
+    /// the same collector, runner, gate and eviction, with the text as the key. It serves the shapes that
+    /// the cached path refuses, so a test can show what a write does to an entry of such a shape.
+    /// </summary>
+    private protected static async Task<(string Rows, QueryCacheStatus Status, QueryDependencyCollector Collector)> Keep(
+        string dbname, DatabaseDescriptor database, CommandExecutor executor, string sql, bool strict = false)
+    {
+        KvTransaction tx = database.Transactions.BeginReadOnly();
+        QueryDependencyCollector collector = new(database.Cache!.PublishGate, tx.ReadTimestamp, database.Options, strict);
+        CachedQueryRunner runner = new(
+            database.Cache,
+            new CachedQueryResult("kept", database.Id, [], sql, tx.ReadTimestamp, QueryCacheStatus.Miss, HintTtlMs: 600_000, HintIsStrict: strict),
+            collector, database.Options);
+
+        tx.BeginDependencyCapture(collector);
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null));
+
+        List<string> rows = [];
+        await foreach (QueryResultRow row in runner.DrainAsync(cursor))
+            rows.Add(Render(row));
+
+        tx.EndDependencyCapture(collector);
+        (QueryCacheStatus status, _) = await runner.FinalizeAsync();
+
+        return (string.Join(",", rows), status, collector);
+    }
+
+    /// <summary>The entry that <see cref="Keep"/> stored for <paramref name="sql"/>, or null when it is gone.</summary>
+    private protected static Task<(CachedQueryResult Result, QueryDependencySet Deps)?> Kept(DatabaseDescriptor database, string sql) =>
+        database.Cache!.TryGetWithDepsAsync(database.Id, "kept", sql);
+
     /// <summary>The rows of the statement with every cache hint removed.</summary>
     protected static async Task<string> LiveRows(
         string dbname, DatabaseDescriptor database, CommandExecutor executor, string sql, Dictionary<string, ColumnValue>? parameters = null)

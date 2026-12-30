@@ -91,6 +91,7 @@ public sealed class CacheMetadataHolder
         QueryCacheBypassReason.InnerHint             => "inner-hint",
         QueryCacheBypassReason.CorrelatedSubquery    => "correlated-subquery",
         QueryCacheBypassReason.AsOfSystemTime        => "as-of-system-time",
+        QueryCacheBypassReason.UnrecordedRead        => "unrecorded-read",
         _                                            => null,
     };
 }

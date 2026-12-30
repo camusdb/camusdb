@@ -667,6 +667,7 @@ public sealed class TestClusterGatherTransactionView
         CollectionAssert.AreEquivalent(expected, collected);
         Assert.AreEqual(0, Transport.ExecutedCount, "A statement with a collector must send no fragment");
         Assert.IsTrue(collector.HasTouched(table.Store));
+        Assert.IsNull(collector.UnrecordedRead);
     }
 
     private static List<string> Render(List<QueryResultRow> rows) => rows

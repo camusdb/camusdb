@@ -31,6 +31,10 @@ namespace CamusDB.Core.Cache;
 /// <see cref="PublishBlocked"/> is set. A write after the touch changes the generation, and the gate refuses
 /// the publish.</para>
 ///
+/// <para><b>No read without a record.</b> The store asks the collector about each read of the statement
+/// (<see cref="CheckRead"/>). A read path that forgot its record would give an entry that a write to its table
+/// does not evict, and no error would show it. Such a read refuses the entry instead.</para>
+///
 /// <para><b>Design contract:</b></para>
 /// <list type="bullet">
 ///   <item><description>
@@ -113,6 +117,11 @@ internal sealed class QueryDependencyCollector
     
     private readonly List<(string TableId, int SchemaVersion, long ContentsGeneration)> _schemaDeps = new();
 
+    /// <summary>The row keyspace of each table in <see cref="_schemaDeps"/>, because the store does not know a table id.</summary>
+    private readonly HashSet<string> _schemaKeySpaces = new(StringComparer.Ordinal);
+
+    private string? _unrecordedRead;
+
     private bool _capExceeded;
     
     private bool _pointDepsTruncated;
@@ -129,7 +138,7 @@ internal sealed class QueryDependencyCollector
     /// <summary>
     /// True when the result must not become an entry, whatever the gate says at the publish: a write to a
     /// touched table was in progress, a write above the snapshot of the statement was committed before the
-    /// touch, or another statement took over the transaction. It stays set.
+    /// touch, another statement took over the transaction, or a read had no record. It stays set.
     /// </summary>
     public bool PublishBlocked
     {
@@ -200,6 +209,44 @@ internal sealed class QueryDependencyCollector
     {
         lock (_sync)
             return _generations.ContainsKey(store.RowKeySpace);
+    }
+
+    /// <summary>
+    /// Refuses the entry when the statement reads something that it did not record. The store calls it before
+    /// each read, and a correct scan recorded the range and the schema version before that.
+    ///
+    /// <para>The row keys are not checked here. A scan that stops early fetched rows that it never looked at,
+    /// and those rows need no record.</para>
+    ///
+    /// <para>One correct statement can fail the check: a cursor of the same transaction that was open before
+    /// this statement started, and that goes on while this one is open. Its later reads belong to a scan that
+    /// this collector did not see start. The refused entry costs one more miss.</para>
+    /// </summary>
+    /// <param name="rowKeySpace">The row keyspace of the table that is read.</param>
+    /// <param name="keyspaceBucket">
+    /// The bucket that a scan or an index lookup reads. Null for a read of rows by their ids: the ids come from
+    /// a scan that was checked itself.
+    /// </param>
+    internal void CheckRead(string rowKeySpace, string? keyspaceBucket)
+    {
+        lock (_sync)
+        {
+            // After a cap is passed the records are dropped, and the entry is refused for that reason.
+            if (_capExceeded)
+                return;
+
+            if (_schemaKeySpaces.Contains(rowKeySpace) && (keyspaceBucket is null || _rangeDeps.Contains(keyspaceBucket)))
+                return;
+
+            _unrecordedRead ??= keyspaceBucket ?? rowKeySpace;
+            BlockLocked(QueryCacheBypassReason.UnrecordedRead);
+        }
+    }
+
+    /// <summary>The keyspace of the first read that had no record, or null. A test names it in its message.</summary>
+    internal string? UnrecordedRead
+    {
+        get { lock (_sync) return _unrecordedRead; }
     }
 
     /// <summary>
@@ -334,6 +381,9 @@ internal sealed class QueryDependencyCollector
         {
             TouchTableLocked(rowKeySpace);
             RecordSchemaLocked(tableId, schemaVersion, contentsGeneration);
+
+            if (!_capExceeded)
+                _schemaKeySpaces.Add(rowKeySpace);
         }
     }
 

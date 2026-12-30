@@ -57,6 +57,9 @@ public sealed record PlanTimeLeafKeys(int RowCount, IReadOnlyDictionary<string, 
 /// <para>A leaf whose table the statement opened on <c>MONITOR</c> alone is not read
 /// (<see cref="AuthorizationScope.LacksRowAccess"/>): the caller may not read its rows, and an
 /// estimate from them would show how many rows a value names.</para>
+///
+/// <para>The rows read here are no dependency of a cached statement. They set the price of a join order, and
+/// every join order gives a correct result. The leaf records the table when the chosen plan reads it.</para>
 /// </summary>
 internal static class PlanTimeLeafLookup
 {
@@ -185,7 +188,7 @@ internal static class PlanTimeLeafLookup
         int kept = 0;
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
-            ticket.TxnState, cancellationToken: ticket.CancellationToken).ConfigureAwait(false))
+            ticket.TxnState, cancellationToken: ticket.CancellationToken, forEstimate: true).ConfigureAwait(false))
         {
             if (data.Length == 0)
                 continue;

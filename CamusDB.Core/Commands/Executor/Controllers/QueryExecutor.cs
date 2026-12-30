@@ -175,8 +175,8 @@ internal sealed class QueryExecutor
                 && (ticket.TxnState.TransactionId == HLCTimestamp.Zero
                     || ticket.TxnState.ReadTimestamp == HLCTimestamp.Zero))
         {
-            // A correlated subquery that runs for each row reads a table the entry does not fence:
-            // a write to it would leave the stored rows in place.
+            // The bind replaced each correlated subquery that runs for each row with a marker, so the key
+            // of an entry would not tell two different subqueries apart.
             if (ticket.ExistsSubqueries is not null)
             {
                 if (metaOut is not null)
