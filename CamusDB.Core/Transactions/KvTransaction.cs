@@ -8,6 +8,7 @@
 
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using CamusDB.Core.Cache;
 using Kahuna.Server.KeyValues;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
@@ -842,6 +843,38 @@ public sealed class KvTransaction
     /// </summary>
     internal void EndStatementSnapshot(object token) =>
         Interlocked.CompareExchange(ref statementSnapshot, null, token as StatementSnapshot);
+
+    private QueryDependencyCollector? dependencyCollector;
+
+    /// <summary>
+    /// The dependency collector of the cached statement that this transaction runs now, or null. It is null for
+    /// every statement with no cache hint.
+    ///
+    /// <para>The collector is here because the transaction is the one object that every read of a statement
+    /// has. A subquery, a derived table and a correlated subquery build tickets and plans of their own, and a
+    /// correlated <c>EXISTS</c> reads the store with neither. A collector on the ticket would be lost by the
+    /// first of them that does not copy it, and the entry would then miss a table with no error.</para>
+    /// </summary>
+    internal QueryDependencyCollector? DependencyCollector => Volatile.Read(ref dependencyCollector);
+
+    /// <summary>
+    /// Makes <paramref name="collector"/> record every read of this transaction, until
+    /// <see cref="EndDependencyCapture"/>. Call it before the first read of the cached statement.
+    ///
+    /// <para>One transaction can have two open cursors. The second cached statement takes over the capture, and
+    /// the first one is refused as an entry, because its later reads record in the collector of the second.
+    /// The collector of the second then holds more than its own reads, which can cost an eviction and never
+    /// a wrong row. A statement with no hint that runs in between is recorded in the same way.</para>
+    /// </summary>
+    internal void BeginDependencyCapture(QueryDependencyCollector collector) =>
+        Interlocked.Exchange(ref dependencyCollector, collector)?.BlockPublish(QueryCacheBypassReason.InTransaction);
+
+    /// <summary>
+    /// Ends the capture that <paramref name="collector"/> began. A no-op when a later statement took it over, so
+    /// the end of one cursor never stops the records of another.
+    /// </summary>
+    internal void EndDependencyCapture(QueryDependencyCollector collector) =>
+        Interlocked.CompareExchange(ref dependencyCollector, null, collector);
 
     /// <summary>
     /// The timestamp and read mode a <b>query</b> read of this transaction uses: a point read, a batched

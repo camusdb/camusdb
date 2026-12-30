@@ -15,6 +15,7 @@ using NUnit.Framework;
 using Microsoft.Extensions.Logging;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Plans;
@@ -633,4 +634,42 @@ public sealed class TestClusterGatherTransactionView
     [TestCase(2)]
     public Task BroadcastJoin_ReadsOneViewWhileATransferCommits(int remoteSpans) =>
         AssertStatementReadsOneViewAsync("join", remoteSpans, (_, _) => JoinSql, AssertBothRowsAreOfOneView);
+
+    /// <summary>
+    /// The rows of a statement whose dependencies are collected all come through this node. A peer returns
+    /// rows and no record of what it read, so a result with rows of a peer would have an unknown dependency.
+    /// The nested shapes plan on their own, and each plan must find the collector.
+    /// </summary>
+    [TestCase("SELECT num, balance FROM accounts WHERE num >= 50 AND num < 150")]
+    [TestCase(SumSql)]
+    [TestCase("SELECT bucket, SUM(balance) AS total FROM accounts GROUP BY bucket")]
+    [TestCase(JoinSql)]
+    [TestCase("SELECT d.num FROM (SELECT num FROM accounts WHERE num >= 50 LIMIT 500) AS d")]
+    [TestCase("SELECT d.total FROM (SELECT SUM(balance) AS total FROM accounts) AS d")]
+    [TestCase("SELECT num FROM accounts WHERE num = (SELECT MAX(num) AS m FROM accounts WHERE num < 77)")]
+    [TestCase("WITH c AS (SELECT num FROM accounts WHERE num < 20) SELECT num FROM c")]
+    [TestCase("SELECT num FROM accounts WHERE num < 10 UNION ALL SELECT num FROM accounts WHERE num >= 190")]
+    public async Task AStatementWithADependencyCollector_ReadsEverySpanOnItsOwnNode(string sql)
+    {
+        (InProcessSchemaCluster.Node coordinator, _) = PickRowReadThroughAPeer();
+        TableDescriptor table = await coordinator.Database!.TableDescriptors["accounts"];
+
+        List<string> expected = Render(await QueryInAsync(coordinator, coordinator.Database.Transactions.BeginReadOnly(), sql));
+        Assert.Greater(Transport.ExecutedCount, 0, "Without a collector the statement must read a span through a peer");
+
+        Transport.ResetExecuted();
+        KvTransaction tx = coordinator.Database.Transactions.BeginReadOnly();
+        QueryDependencyCollector collector = new(new CachePublishGate(), tx.ReadTimestamp, coordinator.Database.Options);
+        tx.BeginDependencyCapture(collector);
+
+        List<string> collected = Render(await QueryInAsync(coordinator, tx, sql));
+
+        CollectionAssert.AreEquivalent(expected, collected);
+        Assert.AreEqual(0, Transport.ExecutedCount, "A statement with a collector must send no fragment");
+        Assert.IsTrue(collector.HasTouched(table.Store));
+    }
+
+    private static List<string> Render(List<QueryResultRow> rows) => rows
+        .Select(row => string.Join(", ", row.Row.OrderBy(cell => cell.Key, StringComparer.Ordinal).Select(cell => $"{cell.Key}={cell.Value}")))
+        .ToList();
 }

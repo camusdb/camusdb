@@ -64,7 +64,11 @@ public enum QueryCacheBypassReason
 {
     None,
 
-    /// <summary>The request is inside an explicit open transaction, which must read live storage.</summary>
+    /// <summary>
+    /// The request is inside an explicit open transaction, which must read live storage. With
+    /// <see cref="QueryCacheStatus.EvictedBeforePublish"/>: a second cached query of the same transaction
+    /// started while this one was open, so the reads of this one were not all recorded.
+    /// </summary>
     InTransaction,
 
     /// <summary>
@@ -104,17 +108,15 @@ public enum QueryCacheBypassReason
     UnsupportedStatementType,
 
     /// <summary>
-    /// The query is a multi-source JOIN. The result cache fences only a single table's row
-    /// keyspace per entry; caching a join result would require fencing all joined tables.
-    /// Until multi-keyspace fencing is implemented, all hinted join queries bypass the cache.
+    /// The query is a multi-source JOIN. The key of an entry is built from the shape and the values of a
+    /// single-table plan, so it cannot tell two joins apart. All hinted join queries bypass the cache.
     /// </summary>
     Join,
 
     /// <summary>
     /// The query reads through a view. A view is expanded into a derived table before binding, and
-    /// the result cache fences a single physical table's row keyspace per entry — a derived source
-    /// has no keyspace of its own to fence, and the tables underneath it are exactly the set that
-    /// multi-keyspace fencing does not yet cover. Reported separately from <see cref="Join"/> so a
+    /// the key of an entry is built from a single-table plan, which does not hold the body of a derived
+    /// table. Reported separately from <see cref="Join"/> so a
     /// caller is not sent looking for a join they did not write.
     /// </summary>
     DerivedSource,

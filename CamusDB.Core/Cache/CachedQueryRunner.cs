@@ -20,8 +20,11 @@ namespace CamusDB.Core.Cache;
 ///   <item><description>The read transaction finalized successfully (caller signals this via <see cref="FinalizeAsync"/>).</description></item>
 ///   <item><description>The generation fence still holds — the store happens through
 ///     <see cref="CachePublishGate.TryPublishUnderGeneration"/> (invoked by the cache's
-///     <see cref="IQueryResultCache.TryPublishAsync"/>), which atomically re-checks the token
-///     minted before execution and inserts only if no overlapping write committed meanwhile.</description></item>
+///     <see cref="IQueryResultCache.TryPublishAsync"/>), which atomically re-checks the token of the
+///     <see cref="QueryDependencyCollector"/> and inserts only if no overlapping write committed since
+///     the statement took the fence of each table.</description></item>
+///   <item><description>The collector gives a token: no write blocked the publish, and the dependencies are
+///     complete (<see cref="QueryDependencyCollector.Seal"/>).</description></item>
 /// </list>
 ///
 /// If any step fails — cancellation, an operator exception, a transaction abort, a cap breach,
@@ -31,16 +34,18 @@ namespace CamusDB.Core.Cache;
 ///
 /// <para><b>Usage pattern:</b></para>
 /// <code>
-///   var token = cache.PublishGate.SnapshotGenerations(keyspaces);
-///   var runner = new CachedQueryRunner(cache, result, token, ct);
-///   await foreach (var row in runner.DrainAsync())
+///   var collector = new QueryDependencyCollector(cache.PublishGate, readTimestamp, options);
+///   var runner = new CachedQueryRunner(cache, result, collector, options, ct);
+///   tx.BeginDependencyCapture(collector);
+///   await foreach (var row in runner.DrainAsync(rows))
 ///       yield return row;
-///   await runner.FinalizeAsync();  // called only after full drain
+///   tx.EndDependencyCapture(collector);
+///   await runner.FinalizeAsync();
 /// </code>
 ///
 /// <para><b>Concurrency:</b> one instance per request; not thread-safe.</para>
 /// </summary>
-public sealed class CachedQueryRunner
+internal sealed class CachedQueryRunner
 {
     private readonly IQueryResultCache _cache;
 
@@ -49,16 +54,13 @@ public sealed class CachedQueryRunner
     
     private readonly CachedQueryResult _pendingResult;
     
-    private readonly CacheGenerationToken _token;
-    
-    private readonly CancellationToken _ct;
-
     /// <summary>
-    /// Optional dep collector attached to the query plan. Populated by the scan path during
-    /// <see cref="DrainAsync"/> and forwarded to <see cref="IQueryResultCache.TryPublishAsync"/>
-    /// in <see cref="FinalizeAsync"/>. Null means no dep capture (uncached or non-dep path).
+    /// What the statement read, with the fence of each table. The scans fill it during
+    /// <see cref="DrainAsync"/>, and <see cref="FinalizeAsync"/> publishes under its token.
     /// </summary>
-    internal QueryDependencyCollector? DepCollector { get; set; }
+    private readonly QueryDependencyCollector _collector;
+
+    private readonly CancellationToken _ct;
 
     private bool _drainCompleted;
     private bool _capBreached;
@@ -68,18 +70,18 @@ public sealed class CachedQueryRunner
     public CachedQueryRunner(
         IQueryResultCache cache,
         CachedQueryResult pendingResult,
-        CacheGenerationToken token,
+        QueryDependencyCollector collector,
         CamusDBOptions options,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(pendingResult);
-        ArgumentNullException.ThrowIfNull(token);
+        ArgumentNullException.ThrowIfNull(collector);
 
         _cache         = cache;
         _options       = options;
         _pendingResult = pendingResult;
-        _token         = token;
+        _collector     = collector;
         _ct            = ct;
     }
 
@@ -147,25 +149,17 @@ public sealed class CachedQueryRunner
         if (_capBreached)
             return (QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult);
 
-        // If the total dep cap was exceeded, bypass rather than storing an incomplete dep set.
-        if (DepCollector is not null && DepCollector.CapExceeded)
-            return (QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.DependencyLimitExceeded);
+        // The collector refuses an incomplete set of dependencies and a statement that met a write at a
+        // first touch. A strict entry also needs the key of every row that it read: a physical delete
+        // removes the key, so the scan of the strict validator finds nothing newer than CachedAt and
+        // reports the entry as valid. Any other entry is safe without them, because the invalidation of
+        // this node matches the range.
+        QueryCacheBypassReason refusal = _collector.Seal(out CacheGenerationToken? token, out QueryDependencySet deps);
 
-        // For strict entries, a truncated point-dep set is also unsafe: a physical delete removes
-        // the key from Kahuna entirely, so the strict validator's range scan sees nothing newer
-        // than CachedAt and wrongly reports the entry as valid. Serving stale rows that include
-        // the deleted row is incorrect. Non-strict entries are fine — same-node range invalidation
-        // catches deletes regardless of point capping.
-        if (_pendingResult.HintIsStrict
-                && DepCollector is not null
-                && DepCollector.PointDepsTruncated)
-            return (QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.DependencyLimitExceeded);
-
-        QueryDependencySet? deps = DepCollector is not null
-            ? DepCollector.Build()
-            : null;
+        if (token is null)
+            return (QueryCacheStatus.EvictedBeforePublish, refusal);
 
         CachedQueryResult result = _pendingResult with { Rows = _accumulatedRows };
-        return await _cache.TryPublishAsync(result, _token, deps, _ct).ConfigureAwait(false);
+        return await _cache.TryPublishAsync(result, token, deps, _ct).ConfigureAwait(false);
     }
 }

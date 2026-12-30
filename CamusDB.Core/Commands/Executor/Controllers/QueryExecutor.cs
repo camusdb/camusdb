@@ -226,19 +226,18 @@ internal sealed class QueryExecutor
     /// snapshot (<see cref="KvTransaction.ReadTimestamp"/> != Zero); serving them a cached result
     /// from a different snapshot would violate their isolation guarantee.
     ///
-    /// <para><b>Single-table only.</b> The generation fence snapshots the row keyspace of the primary
-    /// table and of the inner table of each semi or anti join (<see cref="FencedKeyspacesOf"/>).
-    /// Multi-source (join) plans must never be routed here — they require all involved
-    /// tables' row keyspaces to be fenced, or a write to a non-primary table would go undetected.
+    /// <para><b>Single-table only.</b> The <see cref="QueryDependencyCollector"/> fences every table that a
+    /// scan of the statement records, whatever the shape. The key of the entry does not: it is built from the
+    /// shape and the values of a single-table plan. Multi-source (join) plans must never be routed here.
     /// This invariant is enforced by routing <c>IsMultiSource</c> queries to
     /// <c>QueryJoinExecutor.ExecuteJoinQuery</c> before this path is reachable (see
     /// <c>CommandExecutor.ExecuteSQLQuery</c>).</para>
     ///
     /// <para>On a cache hit the stored rows are yielded immediately. On a miss, the real plan
-    /// executes while a <see cref="QueryDependencyCollector"/> captures range/schema deps; after the
-    /// drain the entry is published through the generation fence (see <see cref="CachePublishGate"/>).
-    /// If a write is in-flight for the table's row keyspace the live rows are served without
-    /// publishing to avoid a stale-hit window.</para>
+    /// executes while a <see cref="QueryDependencyCollector"/> captures the ranges, the rows and the schema
+    /// versions that it reads, with the fence of each table; after the drain the entry is published through
+    /// the generation fence (see <see cref="CachePublishGate"/>). If a write is in-flight for a table that the
+    /// plan names, the live rows are served without publishing to avoid a stale-hit window.</para>
     ///
     /// <para><b>Single-flight is a completion notification only.</b> Concurrent callers for the same
     /// fingerprint wait for the owner and then re-run the same probe every other reader runs; they
@@ -342,9 +341,9 @@ internal sealed class QueryExecutor
         // execution under a thundering-herd cold-cache burst. If the wait times out, the owner
         // fails, or the published entry is already gone, fall through and execute independently.
         //
-        // The gate is entered BEFORE SnapshotGenerations so a waiter that ends up serving a cached
-        // entry never needs to take a generation snapshot. The owner takes the snapshot and executes
-        // normally in the code that follows.
+        // The gate is entered BEFORE the first fence is taken, so a waiter that ends up serving a cached
+        // entry never needs one. The owner takes the fences and executes normally in the code that
+        // follows.
         SingleFlightSlot sfSlot = cache.EnterSingleFlight(fingerprint);
         bool isSingleFlightOwner = sfSlot.IsOwner;
 
@@ -377,8 +376,8 @@ internal sealed class QueryExecutor
         }
 
         // ── Owner liveness guard ──────────────────────────────────────────────
-        // The code from here to the inner try/finally (SnapshotGenerations, HasInFlightWrite,
-        // runner setup) is in-memory and rarely throws, but if it does and we are the owner,
+        // The code from here to the inner try/finally (the fences of the named tables, the runner
+        // setup) is in-memory and rarely throws, but if it does and we are the owner,
         // the TCS stays in _inFlight permanently — every future request for this fingerprint
         // becomes a waiter and blocks for SingleFlightWaitMs on a dead TCS. The outer
         // try/finally below is the safety net: ExitSingleFlight is idempotent (the second call
@@ -387,18 +386,19 @@ internal sealed class QueryExecutor
         try
         {
 
-        // ── Generation snapshot ───────────────────────────────────────────────
-        // Snapshots the row keyspace of each table the plan reads. Every INSERT/UPDATE/DELETE
-        // on a table bumps its bucket's generation, so the fence catches any concurrent write
-        // during the query's execution — including writes that go through a secondary index scan.
-        // The token also takes the snapshot of the statement. It was chosen before the bind, so a write
-        // can commit above it and be fenced before this line; the gate compares its commit time with
-        // the snapshot and refuses the publish. The snapshot is not moved up here to save that miss:
-        // the statement bound its schema, and read its uncorrelated subqueries, at the one it has.
-        string[] keyspaces = FencedKeyspacesOf(plan);
+        // ── Fence of the tables the plan names ───────────────────────────────
+        // The collector takes the fence of each table at the first record of a scan. The tables that the
+        // plan names are touched here, before the run, so a write that is in progress on one of them is
+        // reported as a bypass and the run keeps no copy of its rows.
+        // The snapshot of the statement was chosen before the bind, so a write can commit above it and be
+        // fenced before this line; the gate compares its commit time with the snapshot and refuses the
+        // publish. The snapshot is not moved up here to save that miss: the statement bound its schema,
+        // and read its uncorrelated subqueries, at the one it has.
+        KvTransaction tx = plan.Ticket.TxnState;
+        QueryDependencyCollector collector = new(cache.PublishGate, tx.QueryReadView.Timestamp, options, hint.IsStrict);
+        TouchNamedTables(plan, collector);
 
-        CacheGenerationToken token = cache.PublishGate.SnapshotGenerations(keyspaces, plan.Ticket.TxnState.QueryReadView.Timestamp);
-        if (cache.PublishGate.HasInFlightWrite(keyspaces))
+        if (collector.SawWriteInProgress)
         {
             // An in-flight write is detected: serve live rows without caching. If we are the
             // single-flight owner, wake waiters immediately with null so they execute
@@ -417,9 +417,6 @@ internal sealed class QueryExecutor
             yield break;
         }
 
-        var depCollector = new QueryDependencyCollector(options);
-        plan.DepCollector = depCollector;
-
         CachedQueryResult pending = new(
             CacheName: hint.CacheName,
             DatabaseId: database.Id,
@@ -430,16 +427,19 @@ internal sealed class QueryExecutor
             HintTtlMs: hint.TtlMs,
             HintIsStrict: hint.IsStrict);
 
-        CachedQueryRunner runner = new(cache, pending, token, options, ct);
-        runner.DepCollector = depCollector;
+        CachedQueryRunner runner = new(cache, pending, collector, options, ct);
 
         try
         {
+            tx.BeginDependencyCapture(collector);
+
             await foreach (QueryResultRow row in runner.DrainAsync(ExecuteQueryPlanInternal(plan)).WithCancellation(ct).ConfigureAwait(false))
                 yield return row;
         }
         finally
         {
+            tx.EndDependencyCapture(collector);
+
             (QueryCacheStatus finalStatus, QueryCacheBypassReason finalReason) = await runner.FinalizeAsync().ConfigureAwait(false);
 
             if (isSingleFlightOwner)
@@ -469,7 +469,7 @@ internal sealed class QueryExecutor
         finally
         {
             // Safety net: if an exception escaped the inner finally without calling
-            // ExitSingleFlight (e.g. a throw in SnapshotGenerations or runner setup), and
+            // ExitSingleFlight (e.g. a throw in the fence or runner setup), and
             // we are the owner, wake waiters with null so they execute independently.
             // No-op when ExitSingleFlight was already called (idempotent _inFlight.Remove).
             if (isSingleFlightOwner)
@@ -492,25 +492,19 @@ internal sealed class QueryExecutor
     }
 
     /// <summary>
-    /// The row keyspaces whose writes can change the rows of a cached plan: that of its table, and that of
-    /// the inner table of each semi or anti join. The bind took those inner tables out of the
-    /// <c>WHERE</c>, so the plan names them nowhere else. Every write to a table writes a row key, so an
-    /// index keyspace needs no fence of its own.
+    /// Takes the fence of each table that a plan names: its own table, and the inner table of each semi or
+    /// anti join. The bind took those inner tables out of the <c>WHERE</c>, so the plan names them nowhere
+    /// else. A table that this list misses is not a hole: the scan that reads it takes the fence.
     /// </summary>
-    private static string[] FencedKeyspacesOf(QueryPlan plan)
+    private static void TouchNamedTables(QueryPlan plan, QueryDependencyCollector collector)
     {
-        string own = plan.Table.Store.RowKeySpace;
+        collector.TouchTable(plan.Table.Store);
 
-        if (plan.Ticket.SemiJoinSpecs is not { Count: > 0 } semiJoins)
-            return [own];
+        if (plan.Ticket.SemiJoinSpecs is not { } semiJoins)
+            return;
 
-        string[] keyspaces = new string[semiJoins.Count + 1];
-        keyspaces[0] = own;
-
-        for (int i = 0; i < semiJoins.Count; i++)
-            keyspaces[i + 1] = semiJoins[i].InnerTable.Store.RowKeySpace;
-
-        return keyspaces;
+        foreach (SemiJoinSpec semiJoin in semiJoins)
+            collector.TouchTable(semiJoin.InnerTable.Store);
     }
 
     /// <summary>
@@ -1303,8 +1297,8 @@ internal sealed class QueryExecutor
         CamusDB.Core.Diagnostics.StatementProbe? probe = plan.Ticket.Probe;
         QueryDependencyCollector? deps = plan.DepCollector;
 
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         // One index read per lookup, whether the row id then comes from the index or from the
         // remembered-row-id cache: the plan chose this index either way.
@@ -1329,7 +1323,11 @@ internal sealed class QueryExecutor
             ColumnValue[] values = QueryScanner.SynthesizeCoveredValues(coveredLayout, lookupKey, covering.Value.includeTuple.Span);
             QueryRow coveredRow = new(covering.Value.rowId, coveredLayout.Layout, values);
             if (await queryFilterer.MeetPlanFilterAsync(plan, coveredRow).ConfigureAwait(false))
+            {
+                deps?.RecordCoveredRow(table.Store, covering.Value.rowId);
                 yield return new(covering.Value.rowId, coveredRow);
+            }
+
             yield break;
         }
 
@@ -1487,8 +1485,8 @@ internal sealed class QueryExecutor
         // A write never observes the token at its deadline; it stops here instead (statement_timeout_ms).
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         // Acquire a range lock scoped to [fromBound, toBound]. Shared for SELECT; Exclusive for
         // UPDATE/DELETE so concurrent Serializable+RW readers cannot enter the mutated sub-range.
@@ -1528,7 +1526,10 @@ internal sealed class QueryExecutor
                 QueryRow queryRow = new(rowId, covered.Layout, values);
 
                 if (await queryFilterer.MeetPlanFilterAsync(plan, queryRow).ConfigureAwait(false))
+                {
+                    deps?.RecordCoveredRow(table.Store, rowId);
                     yield return new(rowId, queryRow);
+                }
             }
             yield break;
         }
@@ -1642,8 +1643,8 @@ internal sealed class QueryExecutor
         // A write never observes the token at its deadline; it stops here instead (statement_timeout_ms).
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         HashSet<ObjectIdValue> seen = new();
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
@@ -1806,8 +1807,8 @@ internal sealed class QueryExecutor
         // A write never observes the token at its deadline; it stops here instead (statement_timeout_ms).
         StatementDeadline? statementDeadline = StatementDeadline.Current;
 
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
         CamusDB.Core.Diagnostics.IndexUsageCounters? usage = table.Store.IndexUsage?.BeginRead(index.KvId);

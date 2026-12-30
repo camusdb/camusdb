@@ -115,9 +115,8 @@ internal sealed class QueryScanner
             exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: cancellationToken).ConfigureAwait(false);
 
         // Full table scan: the entire row-bucket range is a dependency (catches phantom inserts).
-        deps?.RecordRange(table.Store.RowKeySpace);
-        deps?.RecordRange(table.Store.LargeValueKeySpace);
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordRows(table.Store);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         // One RowLayout per stored schema version. Most scans touch only one version so this
         // holds one entry; mixed-version scans hold a handful. The layout is identical for all
@@ -715,9 +714,8 @@ internal sealed class QueryScanner
         await table.Store.AcquireRowRangeLockAsync(plan.Ticket.TxnState,
             exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        deps?.RecordRange(table.Store.RowKeySpace);
-        deps?.RecordRange(table.Store.LargeValueKeySpace);
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordRows(table.Store);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         using System.Diagnostics.Activity? storageSpan =
             Diagnostics.ServerDiagnostics.StartSpan(Diagnostics.ServerDiagnostics.Spans.StorageRead);
@@ -1120,8 +1118,8 @@ internal sealed class QueryScanner
             exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: cancellationToken).ConfigureAwait(false);
 
         // Full index scan: record the index bucket range and the schema version.
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, plan.TableSchemaVersion, table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, plan.TableSchemaVersion);
 
         // Focused scan instrumentation for the index-driven scan shape. Recorded once on completion
         // (covering path's yield break and the paged path both flow through finally).
@@ -1138,8 +1136,8 @@ internal sealed class QueryScanner
             // Covering (index-only) path: every needed column is already in the decoded index
             // key or is the primary-key (row-id) column. Synthesize the QueryRow directly from
             // the scan entry — no GetRow call and no RowEncoder.DecodeAsync call.
-            // No per-row point dep is recorded because no primary row was read; the range dep
-            // above and the schema dep cover snapshot correctness for the index scan.
+            // No primary row is read, so the range of the index is the dependency. A strict entry
+            // also gets the key of each row that is returned (RecordCoveredRow).
             IndexOnlyLayout covered = BuildIndexOnlyLayout(plan.TableLayout, plan.ScanRequiredColumns, index);
 
             await foreach ((CompositeColumnValue decodedKey, ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple) in Diagnostics.TableIndexUsage.Count(table.Store.IndexUsage, index.KvId, table.Store.ScanIndex(
@@ -1165,7 +1163,10 @@ internal sealed class QueryScanner
                 QueryRow queryRow = new(rowId, covered.Layout, values);
 
                 if (await queryFilterer.MeetPlanFilterAsync(plan, queryRow).ConfigureAwait(false))
+                {
+                    deps?.RecordCoveredRow(table.Store, rowId);
                     yield return new QueryResultRow(rowId, queryRow);
+                }
             }
             yield break;
         }

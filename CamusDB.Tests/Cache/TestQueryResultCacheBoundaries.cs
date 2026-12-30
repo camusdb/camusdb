@@ -78,6 +78,17 @@ public class TestQueryResultCacheBoundaries
         public void ApplyOptions(CamusDBOptions next) { }
     }
 
+    /// <summary>A collector that took the fence of each table, as the scans of a statement do before they read.</summary>
+    private static QueryDependencyCollector CollectorOf(IQueryResultCache cache, params string[] rowKeySpaces)
+    {
+        QueryDependencyCollector collector = new(cache.PublishGate, HLCTimestamp.Zero, CamusDBOptions.Default);
+
+        foreach (string rowKeySpace in rowKeySpaces)
+            collector.TouchTable(rowKeySpace);
+
+        return collector;
+    }
+
     /// <summary>Yields <paramref name="count"/> rows, then cancels if a token was provided.</summary>
     private static async IAsyncEnumerable<QueryResultRow> RowSource(
         int count, bool cancelAfterFirst = false,
@@ -111,10 +122,10 @@ public class TestQueryResultCacheBoundaries
     {
         using var cts = new CancellationTokenSource();
         RecordingCache cache = new();
-        var token = cache.PublishGate.SnapshotGenerations(["db1:t1|r"]);
+        QueryDependencyCollector collector = CollectorOf(cache, "db1:t1|r");
         var result = MakePendingResult();
 
-        var runner = new CachedQueryRunner(cache, result, token, CamusDBOptions.Default, cts.Token);
+        var runner = new CachedQueryRunner(cache, result, collector, CamusDBOptions.Default, cts.Token);
 
         // Cancel before the drain begins — the enumerable will throw OperationCanceledException
         cts.Cancel();
@@ -138,10 +149,10 @@ public class TestQueryResultCacheBoundaries
         // Simulate a caller that breaks out of the loop after the first row
         // (e.g. an operator error or a LIMIT that stops the outer foreach early).
         RecordingCache cache = new();
-        var token = cache.PublishGate.SnapshotGenerations(["db1:t1|r"]);
+        QueryDependencyCollector collector = CollectorOf(cache, "db1:t1|r");
         var result = MakePendingResult("fp2");
 
-        var runner = new CachedQueryRunner(cache, result, token, CamusDBOptions.Default);
+        var runner = new CachedQueryRunner(cache, result, collector, CamusDBOptions.Default);
 
         // Only consume the first row from a 5-row source — drain is incomplete.
         await foreach (var row in runner.DrainAsync(RowSource(5, cancelAfterFirst: true)))
@@ -164,10 +175,10 @@ public class TestQueryResultCacheBoundaries
         // RecordingCache returns Miss (distinct from Bypass) on a successful publish, so this
         // asserts real publication rather than the ambiguous Bypass a null cache would give.
         RecordingCache cache = new();
-        var token = cache.PublishGate.SnapshotGenerations(["db1:t1|r"]);
+        QueryDependencyCollector collector = CollectorOf(cache, "db1:t1|r");
         var result = MakePendingResult("fp3");
 
-        var runner = new CachedQueryRunner(cache, result, token, CamusDBOptions.Default);
+        var runner = new CachedQueryRunner(cache, result, collector, CamusDBOptions.Default);
 
         await foreach (var _ in runner.DrainAsync(RowSource(3))) { }
 
@@ -186,10 +197,10 @@ public class TestQueryResultCacheBoundaries
         // though the drain finished — proving the runner does not blindly store on completion.
         RecordingCache cache = new();
         string[] ks = ["db1:t1|r"];
-        var token = cache.PublishGate.SnapshotGenerations(ks); // gen=0
+        QueryDependencyCollector collector = CollectorOf(cache, ks); // gen=0
         var result = MakePendingResult("fp4");
 
-        var runner = new CachedQueryRunner(cache, result, token, CamusDBOptions.Default);
+        var runner = new CachedQueryRunner(cache, result, collector, CamusDBOptions.Default);
 
         await foreach (var _ in runner.DrainAsync(RowSource(3))) { }
 

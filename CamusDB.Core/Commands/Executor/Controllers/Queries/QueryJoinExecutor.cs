@@ -30,14 +30,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// rows through <see cref="JoinLeafScanner"/>.
 ///
 /// <para><b>Cache bypass:</b> join queries deliberately ignore any <c>{cache=name}</c> hint on
-/// the ticket. Caching a multi-table result requires the generation fence to snapshot the row
-/// keyspace for <em>every</em> table in the plan, not just one. Until that multi-keyspace fence
-/// is implemented (deferred), routing join results through
-/// <see cref="QueryExecutor.QueryWithCache"/> would silently under-fence the non-primary tables
-/// and risk serving a stale result as if it were fresh. The dispatch in
+/// the ticket. The scans of a join record their tables in the dependency collector of the statement, but
+/// the key of an entry (see <see cref="QueryExecutor.QueryWithCache"/>) is built from the shape and the
+/// values of a single-table plan, so two different joins could share an entry. The dispatch in
 /// <c>CommandExecutor.ExecuteSQLQuery</c> routes <c>IsMultiSource</c> queries here before
-/// any cache probe is performed. The scaffolding that the deferred fence will need is kept alive
-/// in <see cref="JoinLeafScanner"/>.</para>
+/// any cache probe is performed.</para>
 /// </summary>
 internal sealed class QueryJoinExecutor : IJoinNodeExecutor
 {

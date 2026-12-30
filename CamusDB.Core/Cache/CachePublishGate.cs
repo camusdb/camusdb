@@ -24,33 +24,23 @@ namespace CamusDB.Core.Cache;
 /// entry per open table/index) but <em>not</em> at row-key or index-entry granularity
 /// (one entry per row = unbounded leak). Never pass a per-row or per-entry key to this gate.</para>
 ///
-/// <para><b>Required read-path call ordering.</b> The probe path must call these methods
-/// in this exact order to avoid subtle races:</para>
+/// <para><b>Required read-path call ordering.</b> A cached statement takes the fence of each table before
+/// it reads the first row of that table, and publishes after its last read:</para>
 /// <list type="number">
 ///   <item><description>
-///     <see cref="SnapshotGenerations"/> — records the current generation for each keyspace
-///     the query will scan, and the snapshot the query reads at. Must come <em>first</em> so the
-///     token captures the pre-execution state of every relevant keyspace. The snapshot of an
-///     autocommit read is older than this call: a write that committed between the two is fenced
-///     already, so only its commit time shows that the query does not see it.
+///     <see cref="Observe"/> — reads the generation of the row keyspace of the table together with its
+///     highest commit time, and then the in-flight marks. A write that marks itself between the two reads
+///     gives a mark, so the statement does not publish. A write that marks itself and commits between
+///     them leaves no mark, but it raised the generation, and step 3 refuses the token.
+///     <see cref="QueryDependencyCollector.TouchTable(CamusDB.Core.Storage.Kv.KvTableStore)"/> makes the
+///     call and keeps the answer.
 ///   </description></item>
 ///   <item><description>
-///     <see cref="HasInFlightWrite"/> — if <c>true</c>, bypass the cache entirely; do not
-///     execute the query for cache purposes. Must come <em>after</em>
-///     <see cref="SnapshotGenerations"/> so the snapshot is already taken before the check.
-///     If a write marks itself in-flight between these two calls, <c>HasInFlightWrite</c>
-///     returns <c>true</c> and the query is conservatively bypassed. If the write completes
-///     (both <see cref="MarkWriteInFlight"/> and <see cref="CommitWrite"/>) between the two
-///     calls, <c>HasInFlightWrite</c> returns <c>false</c> (in-flight mark cleared) but the
-///     generation was bumped — <see cref="TryPublishUnderGeneration"/> will detect the stale
-///     token and reject it.
-///   </description></item>
-///   <item><description>
-///     Execute the query against live storage.
+///     Read the table from live storage.
 ///   </description></item>
 ///   <item><description>
 ///     <see cref="TryPublishUnderGeneration"/> — atomically re-checks the generation and the
-///     highest commit time, and stores the entry. This is the only correct publish API.
+///     highest commit time of every table, and stores the entry. This is the only correct publish API.
 ///   </description></item>
 /// </list>
 ///
@@ -86,7 +76,7 @@ namespace CamusDB.Core.Cache;
 /// write lock across both operations.</para>
 ///
 /// <para><b>Thread safety:</b> all public methods are safe to call concurrently from
-/// multiple query and write threads/tasks. <see cref="SnapshotGenerations"/> and
+/// multiple query and write threads/tasks. <see cref="Observe"/>, <see cref="SnapshotGenerations"/> and
 /// <see cref="HasInFlightWrite"/> are lock-free advisory reads; their accuracy outside
 /// the critical section is intentional and correct by monotonicity of generation counters.</para>
 ///
@@ -117,11 +107,11 @@ public sealed class CachePublishGate
     }
 
     // The fenced writes per keyspace. Both parts only grow. Changed inside _writeLock by
-    // FenceAndInvalidate; read lock-free by SnapshotGenerations (safe by monotonicity).
+    // FenceAndInvalidate; read lock-free by Observe and SnapshotGenerations (safe by monotonicity).
     private readonly ConcurrentDictionary<string, KeyspaceWrites> _writes = new(StringComparer.Ordinal);
 
     // Count of active in-flight write marks per keyspace.
-    // Lock-free reads by HasInFlightWrite (advisory only).
+    // Lock-free reads by Observe and HasInFlightWrite (advisory only).
     private readonly ConcurrentDictionary<string, int> _inFlight = new(StringComparer.Ordinal);
 
     // Guards the critical section: generation bump + invalidation + entry insert.
@@ -130,8 +120,41 @@ public sealed class CachePublishGate
     private readonly Lock _writeLock = new();
 
     /// <summary>
-    /// Captures the current generation counter for every keyspace in <paramref name="keyspaces"/>.
-    /// Keyspaces that have never had a committed write are recorded at generation 0, so any
+    /// What a statement learns about one keyspace when it takes the fence, before it reads the keyspace.
+    /// </summary>
+    /// <param name="Generation">The generation that must still hold when the statement publishes.</param>
+    /// <param name="WriteInProgress">A write to the keyspace was between its mark and its outcome.</param>
+    /// <param name="CommittedAfterRead">
+    /// A write that is fenced already committed above the snapshot of the statement, so its rows are not in
+    /// the result. The generation is current and cannot show it.
+    /// </param>
+    internal readonly record struct Observation(long Generation, bool WriteInProgress, bool CommittedAfterRead);
+
+    /// <summary>
+    /// Takes the fence of one keyspace for a statement that is about to read it at
+    /// <paramref name="readTimestamp"/> (Zero when it reads the latest committed values).
+    ///
+    /// <para>The writes are read before the marks. A write raises its mark, commits, raises the generation and
+    /// only then clears its mark. A write that completes between the two reads shows no mark here, but the
+    /// generation in the answer is the older one, so the publish is refused.</para>
+    ///
+    /// <para>The three answers are advisory for the statement, which can stop its work for the cache early.
+    /// <see cref="TryPublishUnderGeneration"/> checks the generation and the commit time again under the
+    /// lock. A mark is not checked there, so a statement that saw one must not publish.</para>
+    /// </summary>
+    internal Observation Observe(string keyspace, HLCTimestamp readTimestamp)
+    {
+        KeyspaceWrites writes = _writes.GetValueOrDefault(keyspace);
+        bool writeInProgress = _inFlight.TryGetValue(keyspace, out int count) && count > 0;
+
+        return new Observation(
+            writes.Generation, writeInProgress, !writes.AreAllVisibleTo(writes.Generation, readTimestamp));
+    }
+
+    /// <summary>
+    /// Captures the current generation counter for every keyspace in <paramref name="keyspaces"/>, for a
+    /// caller that names all its keyspaces before it reads one. A statement uses <see cref="Observe"/> for
+    /// each table that it reaches; the tests of the gate use this form. Keyspaces that have never had a committed write are recorded at generation 0, so any
     /// future commit (which sets generation ≥ 1) will be detected.
     ///
     /// <para>This read is lock-free. It is safe by monotonicity: generation counters only increase,

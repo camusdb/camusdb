@@ -117,13 +117,12 @@ internal sealed class SemiJoinExecutor
             return;
 
         TableDescriptor inner = node.Spec.InnerTable;
-        deps.RecordRange(inner.Store.RowKeySpace);
-        deps.RecordRange(inner.Store.LargeValueKeySpace);
+        deps.RecordRows(inner.Store);
 
         if (node.InnerIndex is not null)
-            deps.RecordRange(inner.Store.IndexKeySpace(node.InnerIndex.KvId));
+            deps.RecordIndex(inner.Store, node.InnerIndex.KvId);
 
-        deps.RecordSchema(inner.Id, node.Spec.InnerLayout.Version, inner.Schema.ContentsGeneration);
+        deps.RecordSchema(inner, node.Spec.InnerLayout.Version);
     }
 
     /// <summary>

@@ -6,15 +6,30 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Util.ObjectIds;
+using Kommander.Time;
 
 namespace CamusDB.Core.Cache;
 
 /// <summary>
-/// Per-request mutable accumulator for cache dependency facts collected during query execution.
-/// Call <see cref="RecordRange"/>, <see cref="RecordPoint"/>, and <see cref="RecordSchema"/>
-/// as rows are read; then call <see cref="Build"/> once after execution completes to obtain the
-/// immutable <see cref="QueryDependencySet"/> to attach to the published cache entry.
+/// What one cached statement read, and the fence of each table that it read. Every plan of the statement
+/// records in the same collector: the plan of the outer query and the plans of its derived tables,
+/// subqueries and set operation branches. They reach it through the transaction of the statement
+/// (<see cref="CamusDB.Core.Transactions.KvTransaction.DependencyCollector"/>).
+///
+/// <para><b>First-touch fence.</b> The first record for a table takes the fence of that table from the
+/// <see cref="CachePublishGate"/> (<see cref="TouchTable(KvTableStore)"/>), so a scan must record before it
+/// reads its first row. The fence belongs to the read, because only the read knows its table. A list of
+/// tables made before the run misses a table that a nested query reads, and a write to that table would then
+/// leave the entry in place. The fence covers the row keyspace alone: every write to a table writes a row
+/// key, so it raises the generation of that keyspace also when the statement read an index.</para>
+///
+/// <para>A fence that is taken late is as safe as one taken at the start. A write that committed before the
+/// touch and that the statement does not see has a commit time above the snapshot of the statement, and
+/// <see cref="PublishBlocked"/> is set. A write after the touch changes the generation, and the gate refuses
+/// the publish.</para>
 ///
 /// <para><b>Design contract:</b></para>
 /// <list type="bullet">
@@ -33,7 +48,8 @@ namespace CamusDB.Core.Cache;
 ///     Index-scan paths record the index bucket keyspace (<c>{dbId}:{tableId}|i:{indexId}</c>)
 ///     as a range dep plus each fetched row's point dep. Both must be present: the index range
 ///     catches phantom inserts / membership changes; the row point catches updates to projected
-///     non-indexed columns.
+///     non-indexed columns. A covering scan fetches no row and records the row keys for a strict
+///     entry only (<see cref="RecordCoveredRow"/>).
 ///   </description></item>
 ///   <item><description>
 ///     <see cref="CamusDBOptions.QueryResultCacheMaxDeps"/> caps the total dep count across all
@@ -49,14 +65,47 @@ namespace CamusDB.Core.Cache;
 ///   </description></item>
 /// </list>
 ///
-/// <para><b>Thread safety:</b> not thread-safe; one instance per request.</para>
+/// <para><b>Thread safety:</b> every member takes one lock. The operators of a statement record one after the
+/// other, because the parallel parts of a scan leave the records to the consumer of their rows. A second
+/// statement of the same transaction can record while the first still reads, and
+/// <see cref="Seal"/> must give one consistent answer.</para>
 /// </summary>
 internal sealed class QueryDependencyCollector
 {
     /// <summary>Configuration for this engine; injected, never ambient.</summary>
     private readonly CamusDBOptions options;
 
-    public QueryDependencyCollector(CamusDBOptions options) => this.options = options;
+    private readonly CachePublishGate gate;
+
+    private readonly HLCTimestamp readTimestamp;
+
+    private readonly bool strict;
+
+    /// <param name="gate">The gate of the cache that the statement publishes to.</param>
+    /// <param name="readTimestamp">
+    /// The snapshot that every read of the statement uses, or Zero when it reads the latest committed values.
+    /// </param>
+    /// <param name="options">The caps of the entry.</param>
+    /// <param name="strict">
+    /// True for an entry that is checked against the store at each hit. It finds a deleted row only through the
+    /// key of the row, so it needs the key of every row that the result rests on.
+    /// </param>
+    public QueryDependencyCollector(CachePublishGate gate, HLCTimestamp readTimestamp, CamusDBOptions options, bool strict = false)
+    {
+        this.gate = gate;
+        this.readTimestamp = readTimestamp;
+        this.options = options;
+        this.strict = strict;
+    }
+
+    private readonly Lock _sync = new();
+
+    /// <summary>The generation of each touched table at its first touch, by row keyspace.</summary>
+    private readonly Dictionary<string, long> _generations = new(StringComparer.Ordinal);
+
+    private QueryCacheBypassReason _blockReason;
+
+    private bool _sawWriteInProgress;
 
     private readonly HashSet<string> _rangeDeps  = new(StringComparer.Ordinal);
     
@@ -72,7 +121,29 @@ internal sealed class QueryDependencyCollector
     /// True if any dep cap was exceeded. When true, <see cref="Build"/> returns
     /// <see cref="QueryDependencySet.Empty"/> and the caller must bypass publish.
     /// </summary>
-    public bool CapExceeded => _capExceeded;
+    public bool CapExceeded
+    {
+        get { lock (_sync) return _capExceeded; }
+    }
+
+    /// <summary>
+    /// True when the result must not become an entry, whatever the gate says at the publish: a write to a
+    /// touched table was in progress, a write above the snapshot of the statement was committed before the
+    /// touch, or another statement took over the transaction. It stays set.
+    /// </summary>
+    public bool PublishBlocked
+    {
+        get { lock (_sync) return _blockReason != QueryCacheBypassReason.None; }
+    }
+
+    /// <summary>
+    /// True when a write to a touched table was between its mark and its outcome at the touch. The cached
+    /// read path reports this case as a bypass when it finds it before the statement runs.
+    /// </summary>
+    public bool SawWriteInProgress
+    {
+        get { lock (_sync) return _sawWriteInProgress; }
+    }
 
     /// <summary>
     /// True if <see cref="RecordPoint"/> silently dropped at least one point dep because the
@@ -89,12 +160,93 @@ internal sealed class QueryDependencyCollector
     /// (<see cref="CachedQueryRunner"/>) must bypass publish for strict entries when this flag
     /// is set.</para>
     /// </summary>
-    public bool PointDepsTruncated => _pointDepsTruncated;
+    public bool PointDepsTruncated
+    {
+        get { lock (_sync) return _pointDepsTruncated; }
+    }
+
+    /// <summary>
+    /// Takes the fence of a table at its first touch: the generation of its row keyspace, whether a write is
+    /// in progress, and whether a write that the statement does not see committed already
+    /// (<see cref="CachePublishGate.Observe"/>). A later touch of the same table changes nothing, because the
+    /// first one is the only one from before every read of the table. The record methods call it.
+    /// </summary>
+    public void TouchTable(KvTableStore store) => TouchTable(store.RowKeySpace);
+
+    /// <inheritdoc cref="TouchTable(KvTableStore)"/>
+    /// <param name="rowKeySpace">The row keyspace of the table (<c>{dbId}:{tableId}|r</c>).</param>
+    internal void TouchTable(string rowKeySpace)
+    {
+        lock (_sync)
+            TouchTableLocked(rowKeySpace);
+    }
+
+    private void TouchTableLocked(string rowKeySpace)
+    {
+        if (_generations.ContainsKey(rowKeySpace))
+            return;
+
+        CachePublishGate.Observation observed = gate.Observe(rowKeySpace, readTimestamp);
+        _generations.Add(rowKeySpace, observed.Generation);
+
+        _sawWriteInProgress |= observed.WriteInProgress;
+
+        if (observed.WriteInProgress || observed.CommittedAfterRead)
+            BlockLocked(QueryCacheBypassReason.InFlightWrite);
+    }
+
+    /// <summary>True when the statement recorded a read of <paramref name="store"/>, so its fence is taken.</summary>
+    internal bool HasTouched(KvTableStore store)
+    {
+        lock (_sync)
+            return _generations.ContainsKey(store.RowKeySpace);
+    }
+
+    /// <summary>
+    /// Refuses the publish for a reason that is not a write. The transaction calls it when a second cached
+    /// statement starts while this one is open: the later reads of this statement then record in the other
+    /// collector.
+    /// </summary>
+    internal void BlockPublish(QueryCacheBypassReason reason)
+    {
+        lock (_sync)
+            BlockLocked(reason);
+    }
+
+    // The first reason is the one the response reports.
+    private void BlockLocked(QueryCacheBypassReason reason)
+    {
+        if (_blockReason == QueryCacheBypassReason.None)
+            _blockReason = reason;
+    }
+
+    /// <summary>
+    /// Records a scan of the rows of a table. The out-of-line values belong to the rows: a write that moves a
+    /// cell out of a row writes both keyspaces.
+    /// </summary>
+    public void RecordRows(KvTableStore store)
+    {
+        RecordRange(store.RowKeySpace, store.RowKeySpace);
+        RecordRange(store.RowKeySpace, store.LargeValueKeySpace);
+    }
+
+    /// <summary>Records a scan or a lookup of one index of a table.</summary>
+    public void RecordIndex(KvTableStore store, string indexId) =>
+        RecordRange(store.RowKeySpace, store.IndexKeySpace(indexId));
+
+    /// <summary>
+    /// Records the schema version that the plan decodes the rows of a table with, and the generation of the
+    /// contents of the table.
+    /// </summary>
+    public void RecordSchema(TableDescriptor table, int schemaVersion) =>
+        RecordSchema(table.Store.RowKeySpace, table.Id, schemaVersion, table.Schema.ContentsGeneration);
 
     /// <summary>
     /// Records a keyspace range as a dependency (table row bucket or index bucket).
     /// The bucket string must use the real KvTableStore format:
     /// <c>{dbId}:{tableId}|r</c> for rows, <c>{dbId}:{tableId}|i:{indexId}</c> for indexes.
+    /// The row keyspace of its table is a parameter of its own, so no range is recorded without a fence.
+    /// Scans call <see cref="RecordRows"/> and <see cref="RecordIndex"/>.
     ///
     /// <para>Unlike the point-dep cap, a range-dep overflow cannot be silently truncated: dropping
     /// a range dep means any write into that keyspace would go undetected, violating the
@@ -102,7 +254,16 @@ internal sealed class QueryDependencyCollector
     /// is reached, <see cref="CapExceeded"/> is set and <see cref="Build"/> returns
     /// <see cref="QueryDependencySet.Empty"/> so the caller bypasses publish.</para>
     /// </summary>
-    public void RecordRange(string keyspaceBucket)
+    internal void RecordRange(string rowKeySpace, string keyspaceBucket)
+    {
+        lock (_sync)
+        {
+            TouchTableLocked(rowKeySpace);
+            RecordRangeLocked(keyspaceBucket);
+        }
+    }
+
+    private void RecordRangeLocked(string keyspaceBucket)
     {
         if (_capExceeded) return;
 
@@ -125,9 +286,27 @@ internal sealed class QueryDependencyCollector
     /// Records a concrete row point key (<c>{dbId}:{tableId}|r/{rowIdHex24}</c>).
     /// If the point-dep cap is reached the call is a no-op; the previously recorded range dep
     /// (which must already have been added via <see cref="RecordRange"/>) provides conservative
-    /// coverage.
+    /// coverage. It takes no fence for the same reason: the scan that found the row recorded its range.
     /// </summary>
     public void RecordPoint(string rowKey)
+    {
+        lock (_sync)
+            RecordPointLocked(rowKey);
+    }
+
+    /// <summary>
+    /// Records a row that a covering scan returned from the index alone. A strict entry needs it, because a
+    /// delete removes the index entry too and leaves nothing for the scan of the index range to find. Any other
+    /// entry does not get it: the range of the index covers every write that can change the row it returned, and
+    /// the row key would let an update of a column outside the index evict the entry.
+    /// </summary>
+    public void RecordCoveredRow(KvTableStore store, ObjectIdValue rowId)
+    {
+        if (strict)
+            RecordPoint(store.RowPointKey(rowId));
+    }
+
+    private void RecordPointLocked(string rowKey)
     {
         if (_capExceeded) return;
 
@@ -149,7 +328,16 @@ internal sealed class QueryDependencyCollector
     /// Records a schema version dependency — the table ID and the schema version the plan was
     /// built against. Duplicate (tableId, version) pairs are collapsed.
     /// </summary>
-    public void RecordSchema(string tableId, int schemaVersion, long contentsGeneration = 0)
+    internal void RecordSchema(string rowKeySpace, string tableId, int schemaVersion, long contentsGeneration = 0)
+    {
+        lock (_sync)
+        {
+            TouchTableLocked(rowKeySpace);
+            RecordSchemaLocked(tableId, schemaVersion, contentsGeneration);
+        }
+    }
+
+    private void RecordSchemaLocked(string tableId, int schemaVersion, long contentsGeneration)
     {
         if (_capExceeded) return;
 
@@ -171,13 +359,44 @@ internal sealed class QueryDependencyCollector
     /// </summary>
     public QueryDependencySet Build()
     {
-        if (_capExceeded)
-            return QueryDependencySet.Empty;
+        lock (_sync)
+        {
+            if (_capExceeded)
+                return QueryDependencySet.Empty;
 
-        return new QueryDependencySet(
-            [.. _rangeDeps],
-            [.. _pointDeps],
-            [.. _schemaDeps]);
+            return new QueryDependencySet(
+                [.. _rangeDeps],
+                [.. _pointDeps],
+                [.. _schemaDeps]);
+        }
+    }
+
+    /// <summary>
+    /// Gives the fence token and the dependencies of the entry, or the reason that there must be no entry.
+    /// Call it after the last read. The flags and the sets are read under one lock: a cap that is passed
+    /// between a check and a build would give an entry with no dependencies, which no write evicts. A strict
+    /// entry is refused when a row key was dropped (<see cref="PointDepsTruncated"/>).
+    /// </summary>
+    /// <param name="token">The token to publish under; null when the answer is a reason.</param>
+    /// <param name="deps">The dependencies of the entry; empty when the answer is a reason.</param>
+    /// <returns><see cref="QueryCacheBypassReason.None"/> when the entry can go to the gate.</returns>
+    public QueryCacheBypassReason Seal(out CacheGenerationToken? token, out QueryDependencySet deps)
+    {
+        lock (_sync)
+        {
+            token = null;
+            deps = QueryDependencySet.Empty;
+
+            if (_capExceeded || (strict && _pointDepsTruncated))
+                return QueryCacheBypassReason.DependencyLimitExceeded;
+
+            if (_blockReason != QueryCacheBypassReason.None)
+                return _blockReason;
+
+            token = new CacheGenerationToken(new Dictionary<string, long>(_generations, StringComparer.Ordinal), readTimestamp);
+            deps = Build();
+            return QueryCacheBypassReason.None;
+        }
     }
 
     private void CheckTotalCap()

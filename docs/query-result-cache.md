@@ -57,7 +57,7 @@ different queries never share a fingerprint (§8).
 **Dependency set** — what an entry depends on. A dependency is one of the following three kinds.
 - **range deps** — keyspace buckets scanned for membership (a table's row bucket, or an index
   bucket). These catch inserts and phantom rows.
-- **point deps** — the full KV keys of individual rows whose bytes were read. These catch content
+- **point deps** — the full KV keys of individual rows that the result uses. These catch content
   updates and deletes that a later range scan could miss.
 - **schema deps** — `(tableId, schemaVersion)` pairs the plan and row decoder relied on.
 
@@ -68,6 +68,9 @@ find affected entries. Buckets are deliberately coarse to keep the invalidation 
 **Publish gate** — the small concurrency primitive that makes commit-vs-publish safe: a
 monotonically increasing generation counter and the highest commit time per keyspace, plus a set of
 in-flight write marks (§6).
+
+**Fence** — the check that refuses a publish when a write to a table that the statement read could be
+missing from its rows. The statement takes the fence of a table at its first read of that table (§3).
 
 **T_cache** — the HLC snapshot timestamp at which a strict entry was computed. Strict validation
 compares each dependency's `LastModified` against it.
@@ -189,7 +192,10 @@ message means the statement carried no hint, exactly as an absent `cacheStatus` 
 
 **Reasons.** The following reasons come with `bypass`.
 
-- `in-transaction`: the read belongs to an explicit transaction.
+- `in-transaction`: the read belongs to an explicit transaction. This reason also comes with
+  `evicted-before-publish`, when a second cached statement started on the same transaction while this one
+  was still open. A client request has a transaction of its own, so only code that embeds the engine
+  can cause it.
 - `non-deterministic`: the statement calls a volatile function, at any depth.
 - `as-of-system-time`: the statement reads the past.
 - `join`: the query is a join.
@@ -225,16 +231,16 @@ For an eligible query, `QueryExecutor` executes the following steps (see `QueryW
 3. **Strict-without-snapshot guard.** A strict entry is meaningful only if `T_cache` is a real HLC
    snapshot. If the autocommit read does not have a pinned snapshot, serve live rows and do not
    publish.
-4. **Snapshot the generation.** Record the current generation counter for the row bucket of each table
-   the plan reads, and the read snapshot of the statement, *before* executing. If a write is already in
-   flight for one of those buckets, serve live rows and do not publish (`in-flight-write`). This avoids
-   a race with a write that is about to commit.
-5. **Execute and collect.** Execute the real plan through a dependency collector (§4), materializing
-   rows as they stream to the client.
+4. **Fence the named tables.** Make the dependency collector (§4), and take the fence of each table that
+   the plan names. If a write is already in flight for one of them, serve live rows and do not publish
+   (`bypass` with `in-flight-write`). This avoids a race with a write that is about to commit.
+5. **Execute and collect.** Put the collector on the transaction of the statement and execute the real
+   plan, materializing rows as they stream to the client. Each scan records what it reads. The first
+   record of a table takes the fence of that table, if step 4 did not take it.
 6. **Publish.** After the stream fully drains, attempt to store the entry through the publish gate.
    The gate re-checks the generation and the highest commit time. If a write that the statement did not
-   see committed into one of the buckets, the entry is not stored (§6). Row/byte/dependency caps also
-   gate the store here.
+   see committed into one of the buckets, the entry is not stored (§6). A fence that found such a write
+   in step 5 has the same effect. Row/byte/dependency caps also gate the store here.
 
 A cancelled or faulted enumeration never publishes. The runner marks the drain complete only after
 the last row, and publish is skipped otherwise. This is the *no partial publish* invariant.
@@ -249,20 +255,39 @@ waiter is a query that began *after* that invalidation. Handing it the owner's m
 would serve state older than a committed write. It would also skip the schema and strict checks
 that other readers perform. A waiter that times out, or whose owner failed, executes independently.
 
-Step 4 snapshots the **row** bucket of the table, even for an index scan. Each
-`INSERT`/`UPDATE`/`DELETE` on a table writes the row key. This means that the row bucket's
-generation bumps on *any* write to the table, and the row-bucket fence also covers an index scan.
-The step also snapshots the row bucket of the inner table of each `IN`, `NOT IN`, `EXISTS` and
-`NOT EXISTS` that runs as a semi or anti join. The inner table decides which rows pass, and a write to
-it can change the result. Joins must not use this path, because their other tables have no fence.
+**First-touch fence.** The fence of a table holds the generation of its **row** bucket at the first
+read, whether a write was in flight at that moment, and whether a write above the read snapshot of the
+statement was already committed. The following rules apply.
+
+- **A scan records before it reads its first row.** A fence that is taken after a read can miss a write
+  between the two.
+- **A later read of the same table keeps the first fence.** Only the first fence is from before every
+  read.
+- **The fence is on the row bucket, also for an index scan.** Each `INSERT`/`UPDATE`/`DELETE` on a table
+  writes the row key, so the generation of the row bucket changes on *any* write to the table.
+- **The fence belongs to the read.** A list of tables that is made before the run can miss a table that a
+  nested query reads. The scan that reads the table always knows it. Step 4 is an early check of the
+  tables that the plan names: its own table, and the inner table of each `IN`, `NOT IN`, `EXISTS` and
+  `NOT EXISTS` that runs as a semi or anti join.
+
+Joins must not use this path. Their tables have a fence, but the entry key (§8) describes a query of one
+table.
 
 ---
 
 ## 4. Dependency capture
 
-The scan and join operators feed a per-request collector (`QueryDependencyCollector`) as they read.
-The collector is attached on the cached path only. Each recording call is guarded. An uncached
-query pays no cost for it.
+The scan and join operators feed a per-statement collector (`QueryDependencyCollector`) as they read.
+The collector is attached on the cached path only. An uncached query pays one null check for each
+recording call.
+
+The collector is on the transaction of the statement (`KvTransaction.DependencyCollector`). Each nested
+query of a statement has a ticket and a plan of its own, but it reads with the same transaction. Every
+plan of the statement therefore records in the same collector, and no plan can lose it.
+
+A statement with a collector reads every span on its own node. It sends no fragment to another node: not
+for a filtered scan, for a broadcast join or for a partial aggregate. A peer returns rows and no record of
+what it read.
 
 The recorded dependencies depend on the scan shape.
 
@@ -272,6 +297,10 @@ The recorded dependencies depend on the scan shape.
   schema version. Each fetched row's key is recorded as a point dep. Both the index range *and* the
   row points matter. The index range catches phantom inserts and membership changes. The row point
   catches an update to a projected column that isn't part of the index.
+- **Covering index scan** (`index-only=true` in `EXPLAIN`) reads no row. For an entry that is not strict,
+  it records the index bucket and the schema version only, so an update of a column outside the index
+  keeps the entry. For a strict entry it also records the key of each row that it returns, because strict
+  validation finds a deleted row only through that key (§7).
 - Rows that a residual filter later drops are recorded too. A row that doesn't match today could
   match after an update. This means that it is a real dependency.
 - **Inner table of a semi or anti join** records its row bucket, its large value bucket and the bucket of
@@ -338,10 +367,10 @@ cannot happen on this node. For this reason, the unknown case is resolved conser
 caller later retries the same handle and resolves it, the second fence is a harmless no-op.
 Generations only move forward, and the entries are already gone.
 
-**Read path**: snapshot the keyspace generations before executing. If a keyspace is already
-in-flight, bypass. After execution, publish **only** through `TryPublishUnderGeneration`. Under the
-same lock that the commit path uses, it inserts the entry only if both of the following are true for
-each keyspace:
+**Read path**: take the fence of a keyspace before its first read (`Observe`). If a write is in flight on
+the keyspace, or a write above the read snapshot is already committed, the statement publishes nothing.
+After execution, publish **only** through `TryPublishUnderGeneration`. Under the same lock that the commit
+path uses, it inserts the entry only if both of the following are true for each keyspace:
 
 - the generation hasn't moved;
 - the highest commit time is at or below the read snapshot of the statement.
@@ -350,8 +379,8 @@ A publish either lands entirely before the write's invalidation (and is then rem
 discarded. There is no interleaving in between.
 
 **The commit time rule.** An autocommit read chooses its snapshot `T` when it begins, before the
-statement is bound and planned. The generation is read later. A write can commit above `T` and resolve
-its marks between the two. The generation is then current, but the rows at `T` are from before the
+statement is bound and planned. The generation is read later, at the first read of the table. A write can
+commit above `T` and resolve its marks between the two. The generation is then current, but the rows at `T` are from before the
 write. The comparison of the commit time with `T` refuses that entry. The rule relies on two properties
 of the store:
 
@@ -398,7 +427,7 @@ Note the following two correctness details.
   Only the row's point dependency catches the delete. For this reason, a strict entry whose point
   deps were truncated by the cap is **not stored at all**. If its point deps are incomplete, it
   could not detect a delete. The query bypasses publish. The rows of the inner table of a semi or anti
-  join count toward the same cap.
+  join count toward the same cap, and so do the rows that a covering index scan returns.
 - **Strict needs a snapshot.** If the autocommit read does not have a pinned HLC snapshot, `T_cache`
   would be meaningless. The `LastModified` comparisons would then fail. Such strict entries are not
   published. The query serves live rows.
@@ -506,8 +535,8 @@ bookkeeping, set `query_result_cache_enabled: false`.
 - **Write paths do not read the cache.** `UPDATE`/`DELETE … WHERE` evaluate against live storage.
 
 Possible future directions include cluster-wide eager invalidation and an index-scan fence that
-narrows the row-bucket snapshot. Caching for joins would require fencing each involved table. A
-shared or persistent second tier is another option. None of these change the correctness contract
+is narrower than the row bucket. Caching for joins needs an entry key that describes every table and
+every nested query of the statement. A shared or persistent second tier is another option. None of these change the correctness contract
 above.
 
 ---
@@ -524,8 +553,8 @@ The core types are in `CamusDB.Core/Cache/`.
 - `SingleFlightSlot` — the per-fingerprint completion signal concurrent misses wait on (§3).
 - `CachedQueryRunner` — wraps execution so publish happens only after a full, successful drain, with
   cap and dependency checks.
-- `QueryDependencyCollector` / `QueryDependencySet` / `DependencyIndex` — dependency capture, the
-  immutable captured set, and the bucket→entry index used for invalidation.
+- `QueryDependencyCollector` / `QueryDependencySet` / `DependencyIndex` — dependency capture with the
+  first-touch fence (§3), the immutable captured set, and the bucket→entry index used for invalidation.
 - `ResultFingerprintBuilder` — the injective canonical encoding and 128-bit hash.
 - `StatementValueHash` — the hash of the statement values that is part of the fingerprint (§8).
 - `ResultCacheEligibility` — the eligibility checks that must run before subqueries are evaluated (§2).
@@ -540,6 +569,7 @@ The cache is wired into the following files.
   dependency recording.
 - `Commands/Executor/Controllers/Queries/QueryScanner.cs` / `QueryJoinExecutor.cs` — per-scan
   dependency recording (the join sites are recorded but currently unused, since joins bypass).
+- `Transactions/KvTransaction.cs` — carries the collector of the cached statement that runs (§4).
 - `Transactions/KvTransactionsManager.cs` — the commit-time invalidation and gate protocol.
 - `Commands/Executor/CommandExecutor.cs` — DDL invalidation hooks and the `EVICT CACHE` handlers.
 - `CamusDB/Program.cs` — constructs the singleton cache when enabled (or passes none when disabled).

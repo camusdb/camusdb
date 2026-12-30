@@ -428,8 +428,8 @@ internal sealed class IndexNestedLoopJoinOperator
 
         // The index bucket range catches phantom inserts for every probed key; the row point deps are
         // recorded per row id below, before the fetch, as the per-key probe records them.
-        deps?.RecordRange(table.Store.IndexKeySpace(joinNode.Index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, joinNode.Index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         // The predicate lock of every probed key, taken before the index is read: under Serializable
         // read-write an entry another transaction inserts for one of these keys is held back until
@@ -527,8 +527,8 @@ internal sealed class IndexNestedLoopJoinOperator
         int count = batch.Keys.Count;
 
         // Unique index probe: record the index bucket range (membership check) and schema.
-        deps?.RecordRange(table.Store.IndexKeySpace(joinNode.Index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, joinNode.Index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         if (joinNode.Stats is { } stats)
         {
@@ -652,8 +652,8 @@ internal sealed class IndexNestedLoopJoinOperator
         bool uniqueIndex = joinNode.Index.Type == IndexType.Unique;
 
         // Index equality probe: the index bucket range catches phantom inserts for this key. Per-row point deps are recorded below as each row id is buffered.
-        deps?.RecordRange(table.Store.IndexKeySpace(joinNode.Index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, joinNode.Index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         // The predicate lock of this key (see ProbeKeyRanges); free when the batch already took it.
         await table.Store.AcquireIndexEqualityLockAsync(

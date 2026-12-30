@@ -10,6 +10,7 @@ using System.Linq;
 using NUnit.Framework;
 using CamusDB.Core;
 using CamusDB.Core.Cache;
+using Kommander.Time;
 
 namespace CamusDB.Tests.Cache;
 
@@ -19,18 +20,12 @@ namespace CamusDB.Tests.Cache;
 /// Covers the accumulator contract: correct recording, deduplication, cap enforcement,
 /// <see cref="QueryDependencySet"/> construction, and the empty-set cleanup invariant on
 /// <see cref="DependencyIndex.Remove"/>.
-///
-/// <para><b>Deferral note:</b> acceptance criteria that require an end-to-end wire-up
-/// ("update a projected non-indexed column invalidates the entry", "phantom insert into an
-/// index range invalidates", "residual-filter row flip invalidates") are not covered here.
-/// <see cref="QueryPlan.DepCollector"/> is never assigned on the production path until the
-/// cached-read path is installed, so all <c>deps?.Record*</c> call sites in the scanner and
-/// join executor are currently no-ops. The cached-read implementation must include real
-/// end-to-end assertions for all three scenarios — not just structural checks.</para>
 /// </summary>
 [TestFixture]
 public sealed class TestQueryDependencyCollector
 {
+    private static QueryDependencyCollector Collector(CamusDBOptions options) => new(new CachePublishGate(), HLCTimestamp.Zero, options);
+
     // ─────────────────────────────────────────────────────────────────────────
     // Basic record and build
     // ─────────────────────────────────────────────────────────────────────────
@@ -38,7 +33,7 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void EmptyCollector_BuildsEmptySet()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
+        var col = Collector(CamusDBOptions.Default);
         Assert.That(col.CapExceeded, Is.False);
 
         QueryDependencySet deps = col.Build();
@@ -50,9 +45,9 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void RecordRange_AppearsInBuild()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordRange("db1:tbl1|r");
-        col.RecordRange("db1:tbl1|i:idx-abc");
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordRange("db1:tbl1|r", "db1:tbl1|r");
+        col.RecordRange("db1:tbl1|r", "db1:tbl1|i:idx-abc");
 
         QueryDependencySet deps = col.Build();
         Assert.That(deps.RangeDeps, Contains.Item("db1:tbl1|r"));
@@ -62,9 +57,9 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void RecordRange_DedupesIdentical()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordRange("db1:tbl1|r");
-        col.RecordRange("db1:tbl1|r");
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordRange("db1:tbl1|r", "db1:tbl1|r");
+        col.RecordRange("db1:tbl1|r", "db1:tbl1|r");
 
         QueryDependencySet deps = col.Build();
         Assert.That(deps.RangeDeps.Count, Is.EqualTo(1));
@@ -73,8 +68,8 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void RecordPoint_AppearsInBuild()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordRange("db1:tbl1|r");
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordRange("db1:tbl1|r", "db1:tbl1|r");
         col.RecordPoint("db1:tbl1|r/000000000000000000000001");
         col.RecordPoint("db1:tbl1|r/000000000000000000000002");
 
@@ -86,8 +81,8 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void RecordSchema_AppearsInBuild()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordSchema("tbl-id-1", 3);
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordSchema("db1:tbl-id-1|r", "tbl-id-1", 3);
 
         QueryDependencySet deps = col.Build();
         Assert.That(deps.SchemaDeps.Count, Is.EqualTo(1));
@@ -98,10 +93,10 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void RecordSchema_DedupesForSameTableId()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordSchema("tbl-id-1", 3);
-        col.RecordSchema("tbl-id-1", 3);  // duplicate
-        col.RecordSchema("tbl-id-2", 1);
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordSchema("db1:tbl-id-1|r", "tbl-id-1", 3);
+        col.RecordSchema("db1:tbl-id-1|r", "tbl-id-1", 3);  // duplicate
+        col.RecordSchema("db1:tbl-id-2|r", "tbl-id-2", 1);
 
         QueryDependencySet deps = col.Build();
         Assert.That(deps.SchemaDeps.Count, Is.EqualTo(2));
@@ -116,12 +111,12 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 3 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 3 });
         {
-            col.RecordRange("r1");
-            col.RecordRange("r2");
-            col.RecordRange("r3");
-            col.RecordRange("r4");  // exceeds cap of 3
+            col.RecordRange("r1", "r1");
+            col.RecordRange("r2", "r2");
+            col.RecordRange("r3", "r3");
+            col.RecordRange("r4", "r4");  // exceeds cap of 3
 
             Assert.That(col.CapExceeded, Is.True);
         }
@@ -132,10 +127,10 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 1 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 1 });
         {
-            col.RecordRange("r1");
-            col.RecordRange("r2");
+            col.RecordRange("r1", "r1");
+            col.RecordRange("r2", "r2");
 
             Assert.That(col.CapExceeded, Is.True);
 
@@ -150,14 +145,14 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 1 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxDeps = 1 });
         {
-            col.RecordRange("r1");
-            col.RecordRange("r2");  // triggers cap
+            col.RecordRange("r1", "r1");
+            col.RecordRange("r2", "r2");  // triggers cap
 
-            Assert.DoesNotThrow(() => col.RecordRange("r3"));
+            Assert.DoesNotThrow(() => col.RecordRange("r3", "r3"));
             Assert.DoesNotThrow(() => col.RecordPoint("p1"));
-            Assert.DoesNotThrow(() => col.RecordSchema("t1", 1));
+            Assert.DoesNotThrow(() => col.RecordSchema("db1:t1|r", "t1", 1));
         }
     }
 
@@ -170,9 +165,9 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 2 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 2 });
         {
-            col.RecordRange("db:tbl|r");
+            col.RecordRange("db:tbl|r", "db:tbl|r");
             col.RecordPoint("db:tbl|r/aaaa");
             col.RecordPoint("db:tbl|r/bbbb");
             col.RecordPoint("db:tbl|r/cccc");  // silently dropped
@@ -195,7 +190,7 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void PointDepCap_ARepeatedKeyIsNotATruncation()
     {
-        QueryDependencyCollector collector = new(CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 2 });
+        QueryDependencyCollector collector = Collector(CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 2 });
 
         collector.RecordPoint("db:tbl|r/aaaa");
         collector.RecordPoint("db:tbl|r/bbbb");
@@ -218,11 +213,11 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 2 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 2 });
         {
-            col.RecordRange("db:tbl1|r");
-            col.RecordRange("db:tbl2|r");
-            col.RecordRange("db:tbl3|r");  // exceeds cap
+            col.RecordRange("db:tbl1|r", "db:tbl1|r");
+            col.RecordRange("db:tbl2|r", "db:tbl2|r");
+            col.RecordRange("db:tbl3|r", "db:tbl3|r");  // exceeds cap
 
             Assert.That(col.CapExceeded, Is.True,
                 "Exceeding the range-dep cap must set CapExceeded — a truncated range set is not safe to publish");
@@ -234,10 +229,10 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 1 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 1 });
         {
-            col.RecordRange("db:tbl1|r");
-            col.RecordRange("db:tbl2|r");  // triggers cap
+            col.RecordRange("db:tbl1|r", "db:tbl1|r");
+            col.RecordRange("db:tbl2|r", "db:tbl2|r");  // triggers cap
 
             QueryDependencySet deps = col.Build();
             Assert.That(deps.RangeDeps.Count, Is.EqualTo(0),
@@ -250,11 +245,11 @@ public sealed class TestQueryDependencyCollector
     {
         // The collector fixes its caps when constructed, so the cap under test is stated as options
         // rather than assigned to a global and restored afterwards.
-        var col = new QueryDependencyCollector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 1 });
+        var col = Collector(CamusDBOptions.Default with { QueryResultCacheMaxRanges = 1 });
         {
-            col.RecordRange("db:tbl1|r");
-            col.RecordRange("db:tbl1|r");  // duplicate — must not count
-            col.RecordRange("db:tbl1|r");  // duplicate — must not count
+            col.RecordRange("db:tbl1|r", "db:tbl1|r");
+            col.RecordRange("db:tbl1|r", "db:tbl1|r");  // duplicate — must not count
+            col.RecordRange("db:tbl1|r", "db:tbl1|r");  // duplicate — must not count
 
             // Only one distinct bucket was recorded; cap is 1 so it must not be exceeded.
             Assert.That(col.CapExceeded, Is.False,
@@ -272,11 +267,11 @@ public sealed class TestQueryDependencyCollector
     [Test]
     public void Build_RoundTrip_AllThreeKinds()
     {
-        var col = new QueryDependencyCollector(CamusDBOptions.Default);
-        col.RecordRange("db:tbl|r");
-        col.RecordRange("db:tbl|i:idx1");
+        var col = Collector(CamusDBOptions.Default);
+        col.RecordRange("db:tbl|r", "db:tbl|r");
+        col.RecordRange("db:tbl|r", "db:tbl|i:idx1");
         col.RecordPoint("db:tbl|r/000000000000000000000001");
-        col.RecordSchema("tbl-uuid", 5, 7L);
+        col.RecordSchema("db:tbl|r", "tbl-uuid", 5, 7L);
 
         QueryDependencySet deps = col.Build();
 

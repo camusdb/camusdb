@@ -35,12 +35,11 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// placement span each, and <see cref="JoinLeafRowPage"/> performs the batched row fetch this
 /// class and the index probe share.</para>
 ///
-/// <para><b>Dependency-collection scaffolding:</b> every scan here reads <c>plan.DepCollector</c>
-/// and calls <c>deps?.RecordRange / RecordPoint / RecordSchema</c>. Those calls are currently
-/// no-ops, because a join plan never assigns a collector (see <see cref="QueryJoinExecutor"/> for
-/// why the join path bypasses the result cache). They are kept deliberately: when the
-/// multi-keyspace cache fence lands, the join cache path assigns a collector and this
-/// instrumentation starts recording with no further change here.</para>
+/// <para><b>Dependencies:</b> every scan here records its range and its schema version in
+/// <see cref="QueryPlan.DepCollector"/> before it reads its first row, and each row key after that. The
+/// first record of a table takes the fence of that table. A join with a cache hint has no collector,
+/// because it does not use the result cache (see <see cref="QueryJoinExecutor"/>). A join that is a part of
+/// a statement with a collector records here.</para>
 ///
 /// <para><b>Runtime counters:</b> every read method takes an optional <see cref="PlanNodeStats"/>,
 /// the counters of the plan node the read is charged to. A leaf scan passes its own node's; a join
@@ -146,9 +145,8 @@ internal sealed class JoinLeafScanner
         await table.Store.AcquireRowRangeLockAsync(plan.Ticket.TxnState,
             exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: plan.Ticket.CancellationToken).ConfigureAwait(false);
 
-        deps?.RecordRange(table.Store.RowKeySpace);
-        deps?.RecordRange(table.Store.LargeValueKeySpace);
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordRows(table.Store);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
             plan.Ticket.TxnState, cancellationToken: plan.Ticket.CancellationToken,
@@ -210,8 +208,8 @@ internal sealed class JoinLeafScanner
 
         bool unique = index.Type == IndexType.Unique;
 
-        deps?.RecordRange(table.Store.IndexKeySpace(index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         using CancellationTokenSource? linked = JoinCancellation.Link(plan, cancellationToken);
         CancellationToken scanToken = linked?.Token ?? plan.Ticket.CancellationToken;
@@ -276,8 +274,8 @@ internal sealed class JoinLeafScanner
 
         // Index range scan: the index bucket range covers membership phantoms; per-row point
         // deps cover updates to non-indexed projected columns.
-        deps?.RecordRange(table.Store.IndexKeySpace(rangeNode.Index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, rangeNode.Index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         using CancellationTokenSource? linked = JoinCancellation.Link(plan, cancellationToken);
         CancellationToken scanToken = linked?.Token ?? plan.Ticket.CancellationToken;
@@ -360,8 +358,8 @@ internal sealed class JoinLeafScanner
         QueryDependencyCollector? deps = plan.DepCollector;
 
         // IN-list scan: record the index bucket once (covers all per-value range probes) and schema.
-        deps?.RecordRange(table.Store.IndexKeySpace(inListNode.Index.KvId));
-        deps?.RecordSchema(table.Id, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias), table.Schema.ContentsGeneration);
+        deps?.RecordIndex(table.Store, inListNode.Index.KvId);
+        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
 
         using CancellationTokenSource? linked = JoinCancellation.Link(plan, cancellationToken);
         CancellationToken scanToken = linked?.Token ?? plan.Ticket.CancellationToken;

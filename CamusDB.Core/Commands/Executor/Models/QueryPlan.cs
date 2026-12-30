@@ -206,14 +206,18 @@ public sealed class QueryPlan
     internal Controllers.Queries.ExplainedDerivedTables? ExplainedDerivedTables { get; set; }
 
     /// <summary>
-    /// Optional dependency collector attached by the cached-read path. When non-null,
-    /// scan methods record range and point deps into this collector as rows are read. After
-    /// execution completes, <see cref="QueryDependencyCollector.Build"/> returns the
-    /// <see cref="QueryDependencySet"/> to attach to the published entry.
-    /// Null on uncached queries — all collector calls are guarded by a null check so there is
-    /// no overhead on the normal execution path.
+    /// The dependency collector of the cached statement that this plan is a part of; null for a statement
+    /// with no cache hint, so a scan pays one null check for it. A scan reads it once, records its range and
+    /// schema before it reads its first row, and records each row after that.
+    ///
+    /// <para>It comes from the transaction at the time of the read
+    /// (<see cref="Transactions.KvTransaction.DependencyCollector"/>). A plan is made before the cached read
+    /// path decides whether the statement collects, and a nested plan is made by code that does not know. The
+    /// three places that send work to another node (the broadcast join, the remote spans of a scan and the
+    /// partial aggregation) read it too and stay local, because rows that another node filters away are not
+    /// recorded here.</para>
     /// </summary>
-    internal QueryDependencyCollector? DepCollector { get; set; }
+    internal QueryDependencyCollector? DepCollector => Ticket.TxnState?.DependencyCollector;
 
 	public QueryPlan(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket)
 	{
