@@ -205,6 +205,63 @@ internal sealed class KahunaRetryPolicy
     }
 
     /// <summary>
+    /// Lets Kahuna hold the next round of a batched set back for a key that another transaction holds, up to
+    /// <paramref name="deadline"/>. Kahuna wakes the write when the key is free, so the caller does not sleep
+    /// while nobody holds the key.
+    ///
+    /// <para>The writes that wait for one key go in arrival order, except a set that compares the revision of the
+    /// row. When another transaction commits the row, Kahuna answers every waiting set of this kind that the row
+    /// changed. Each statement then reads the row again and waits at the end of the line.</para>
+    ///
+    /// <para>Call it before every round. The time that is left shrinks, and a round that staged a write made
+    /// the transaction a holder. Kahuna applies the wait-die rule of the retry loops to the holder state given
+    /// here: a transaction that holds something and is younger than the holder is refused at once. A stale
+    /// "holds nothing" would let two transactions wait for each other until the limit.</para>
+    ///
+    /// <para>The retry loop stays in charge of every answer. Kahuna refuses at once, or at its own limit, when
+    /// too many writes wait for the key, when the key moves to another node, or when the refusal names no
+    /// holder. The loop then sleeps and sends the round again. The operation id of a repeated round stays
+    /// valid, because Kahuna does not count the wait as a part of the write.</para>
+    /// </summary>
+    internal void WaitForKeys(KvTransaction tx, List<KahunaSetKeyValueRequestItem> items, long deadline)
+    {
+        int waitMs = KeyWaitMs(deadline);
+        bool holdsLocks = !tx.HoldsNoLocksOrWrites;
+
+        foreach (KahunaSetKeyValueRequestItem item in items)
+        {
+            item.IntentWaitMs = waitMs;
+            item.IntentWaitHoldsLocks = holdsLocks;
+        }
+    }
+
+    /// <summary>The same for a batched delete. See the overload for sets.</summary>
+    internal void WaitForKeys(KvTransaction tx, List<KahunaDeleteKeyValueRequestItem> items, long deadline)
+    {
+        int waitMs = KeyWaitMs(deadline);
+        bool holdsLocks = !tx.HoldsNoLocksOrWrites;
+
+        foreach (KahunaDeleteKeyValueRequestItem item in items)
+        {
+            item.IntentWaitMs = waitMs;
+            item.IntentWaitHoldsLocks = holdsLocks;
+        }
+    }
+
+    /// <summary>
+    /// The milliseconds left until <paramref name="deadline"/>, a <see cref="Stopwatch"/> timestamp; zero, which
+    /// is no wait, past it or with <see cref="CamusDBOptions.WriteKeyWaitEnabled"/> off.
+    /// </summary>
+    private int KeyWaitMs(long deadline)
+    {
+        if (!options.WriteKeyWaitEnabled)
+            return 0;
+
+        double leftMs = (deadline - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency;
+        return (int)Math.Clamp(leftMs, 0, int.MaxValue);
+    }
+
+    /// <summary>
     /// Exponential back-off: 1 ms, 2 ms, 4 ms, … capped at <see cref="MaxRetryDelayMs"/>.
     /// Guards against int overflow: <c>1 &lt;&lt; attempt</c> becomes negative for attempt >= 31.
     /// </summary>

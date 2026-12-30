@@ -1366,6 +1366,10 @@ internal sealed class KvBatchWriter
     /// no holder (the partition turned the proposal away) and a <c>WaitingForReplication</c> answer
     /// wait as before, because no transaction that could wait for this one is behind them.</para>
     ///
+    /// <para>Kahuna does the wait for a held key and wakes the batch when the key is free (see
+    /// <see cref="KahunaRetryPolicy.WaitForKeys(KvTransaction, List{KahunaSetKeyValueRequestItem}, long)"/>).
+    /// The sleep between two rounds is for the refusals that Kahuna does not wait for.</para>
+    ///
     /// <para><b>A compared row.</b> With <paramref name="compare"/>, a <c>NotSet</c> of the row it names means
     /// that another transaction committed the row after the caller read it. Every value of the batch was
     /// computed from that read, so nothing of it is sent again: the method sets
@@ -1421,6 +1425,8 @@ internal sealed class KvBatchWriter
 
         while (pending.Count > 0)
         {
+            retry.WaitForKeys(tx, pending, deadline);
+
             // null: the forward was refused by the dead partition leader, so no key was answered — the
             // whole batch is transient and is resent unchanged under the same id (see AcquireManyWithRetry).
             List<KahunaSetKeyValueResponseItem>? responses =
@@ -1670,6 +1676,8 @@ internal sealed class KvBatchWriter
 
         while (pending.Count > 0)
         {
+            retry.WaitForKeys(tx, pending, deadline);
+
             // null: the forward was refused, no key was answered — resend the whole batch (see above).
             List<KahunaDeleteKeyValueResponseItem>? responses =
                 await KahunaRetryPolicy.InvokeOrUnanswered(

@@ -940,6 +940,9 @@ public class ConfigDefinition
     /// <summary>How long a row read of an optimistic read-write transaction waits for another transaction's uncommitted write of the row. 0 = no wait. Default 100 ms.</summary>
     public int OptimisticIntentWaitMs { get; set; } = 100;
 
+    /// <summary>Whether a batched write that another transaction holds back waits in Kahuna, which wakes it when the key is free, and does not sleep between attempts. Default true.</summary>
+    public bool WriteKeyWaitEnabled { get; set; } = true;
+
     public bool SerializableOptimisticPointLocks { get; set; } = false;
 
     /// <summary>Whether an UPDATE or DELETE of a Serializable optimistic transaction takes a row from the transaction's own earlier read by key and does not read it again. Default true.</summary>

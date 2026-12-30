@@ -1734,6 +1734,18 @@ public sealed record CamusDBOptions
     public int OptimisticIntentWaitMs { get; init; } = 100;
 
     /// <summary>
+    /// Whether an <c>INSERT</c>, <c>UPDATE</c> or <c>DELETE</c> that another transaction holds back waits in
+    /// Kahuna for the key. Kahuna wakes the write when the key is free. With false the statement sleeps between
+    /// two attempts (1, 2, 4 … up to 50 ms), so a key can be free while every writer of it sleeps. The limit of
+    /// the wait is <see cref="LockWaitDeadlineMs"/> with either value, and the wait-die rule is the same. A
+    /// pessimistic transaction waits for its key locks before it writes, and sleeps between those attempts with
+    /// either value.
+    /// Default: true.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public bool WriteKeyWaitEnabled { get; init; } = true;
+
+    /// <summary>
     /// Whether a Serializable read-write transaction with optimistic locking takes a shared lock on each
     /// single key it reads, and upgrades it to exclusive when it writes the key. With false, the default,
     /// such a transaction takes no lock for a read of one key: the read is recorded in the transaction's

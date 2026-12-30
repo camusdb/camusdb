@@ -391,6 +391,7 @@ public static class ConfigResolver
         LockEscalationThreshold = config.LockEscalationThreshold,
         LockWaitDeadlineMs = config.LockWaitDeadlineMs,
         OptimisticIntentWaitMs = config.OptimisticIntentWaitMs,
+        WriteKeyWaitEnabled = config.WriteKeyWaitEnabled,
         SerializableOptimisticPointLocks = config.SerializableOptimisticPointLocks,
         TransactionReadReuseEnabled = config.TransactionReadReuseEnabled,
         ReplicationWaitDeadlineMs = config.ReplicationWaitDeadlineMs,
