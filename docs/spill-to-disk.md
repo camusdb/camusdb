@@ -165,7 +165,7 @@ before it can take that space. Both of the following limits apply to each spill 
   node, summed over all queries that spill at the same time. A write that would pass it fails the
   statement with **CADB0549** (`SpillLimitExceeded`).
 - **Free-space floor.** A spill never takes the volume below `min_free_disk_bytes`, the same
-  watermark that stops DML. A write that would pass it fails the statement with **CADB0536**
+  watermark that stops writes of rows. A write that would pass it fails the statement with **CADB0536**
   (`InsufficientDiskSpace`). This means that a spilling query cannot be the cause that stops writes
   on the node.
 

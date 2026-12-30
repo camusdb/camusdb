@@ -1042,10 +1042,16 @@ public sealed class KvTransaction
     /// <summary>
     /// Disk-space admission gate installed by <see cref="KvTransactionsManager"/>: throws
     /// <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/> when the data volume's free space is
-    /// below the configured watermark. Invoked from <see cref="ReserveMutations"/> only for
-    /// transactions with a positive mutation budget, so DDL and internal system transactions
-    /// (budget disabled) are never refused — an operator must be able to drop objects to free
-    /// space. Null when no manager installed one (direct test constructions).
+    /// below the configured watermark. <see cref="ReserveMutations"/> invokes it for every batch of
+    /// row and index-entry writes, whatever the mutation limit is: an index build runs without a
+    /// limit and writes one entry for each row, and an operator can turn the limit off for all
+    /// transactions. Null when no manager installed one (direct test constructions).
+    ///
+    /// <para>The statements that free space need no exemption, because their work does not go through
+    /// <see cref="ReserveMutations"/>. DROP and TRUNCATE write schema keys, the purge of what they
+    /// leave behind deletes its keys in Kahuna directly, and a rollback writes nothing. A new path that
+    /// frees space must stay outside <see cref="ReserveMutations"/> too, or an operator cannot recover a
+    /// full node with it.</para>
     /// </summary>
     public Action? WriteAdmissionGate { get; set; }
 
@@ -1056,7 +1062,8 @@ public sealed class KvTransaction
     /// Also runs <see cref="WriteAdmissionGate"/> first, which throws
     /// <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/> while the node's data volume is below
     /// its free-space watermark — before the mutation is counted or any write is issued.
-    /// No-op when the limit is disabled (<c>&lt;= 0</c>) or <paramref name="count"/> is zero.
+    /// Nothing is counted when the limit is disabled (<c>&lt;= 0</c>); the gate still runs. No-op when
+    /// <paramref name="count"/> is zero.
     ///
     /// <para>Throws <see cref="CamusDBErrorCodes.ReadOnlyTransaction"/> for a read-only transaction
     /// (<see cref="RefusesWrites"/>). Every storage write path calls this before it takes the write
@@ -1090,8 +1097,8 @@ public sealed class KvTransaction
         // nothing from one that did. See WriteCount.
         Interlocked.Increment(ref writeBatches);
 
-        if (mutationLimit > 0)
-            WriteAdmissionGate?.Invoke();
+        // Whatever the limit is: a transaction without a limit fills the disk like any other.
+        WriteAdmissionGate?.Invoke();
 
         lock (trackSync)
         {

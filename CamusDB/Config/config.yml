@@ -297,11 +297,12 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # max_databases: 10000                  # databases in the registry; checked at CREATE DATABASE, branch and relink
 # max_index_columns: 32                 # key + INCLUDE columns in one index
 # max_index_include_tuple_bytes: 4096   # encoded bytes of one index entry's key + INCLUDE tuple, checked at write time
-# max_mutations_per_transaction: 20000  # rows one user transaction may mutate; DDL and backfill always run unlimited
+# max_mutations_per_transaction: 20000  # rows one user transaction may mutate; DDL and index builds always run unlimited
 # max_view_expansion_depth: 32          # view-over-view nesting depth; a backstop behind the cycle check at DDL time
 #
-# min_free_disk_bytes: free space on the data directory's volume below which new user DML is refused
-#   with CADB0536. Reads, DDL and internal transactions are still admitted. Default 64 MiB.
+# min_free_disk_bytes: free space on the data directory's volume below which new writes of rows and index
+#   entries are refused with CADB0536, index builds included and with any max_mutations_per_transaction.
+#   Reads, DROP, TRUNCATE and other DDL that writes only schema keys are still admitted. Default 64 MiB.
 # min_free_disk_bytes: 67108864
 
 # ── Inline functions ──────────────────────────────────────────────────────────
