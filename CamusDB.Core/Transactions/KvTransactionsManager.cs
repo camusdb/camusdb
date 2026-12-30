@@ -967,11 +967,11 @@ public sealed class KvTransactionsManager : IDisposable
     /// Throws <see cref="CamusDBException"/> if the transaction was already completed
     /// or if Kahuna aborts the commit.
     ///
-    /// <para>When a result cache is attached, this also drives the cache write protocol: the frozen
-    /// server-owned modified keyspaces are marked in flight before the commit request, and every exit
-    /// path resolves that mark. A commit and any <b>unknown</b> outcome (unresolved retries, an errored
-    /// or lost response, a cancellation or exception after the first commit request) fence the
-    /// generations and evict the frozen key set, because the write may already be readable on this
+    /// <para>When a result cache is attached, this also drives the cache write protocol: the key spaces of
+    /// the write are marked in flight before the commit request, and every exit path resolves that mark
+    /// (<see cref="Cache.CommitCacheFence"/>). A commit and any <b>unknown</b> outcome (unresolved retries,
+    /// an errored or lost response, a cancellation or exception after the first commit request) fence the
+    /// generations and evict the results of the write, because the write may already be readable on this
     /// node; only a definite abort leaves cached entries intact.</para>
     ///
     /// <para>The return value is the causal token: a reading of the local clock after the commit. A
@@ -1292,17 +1292,12 @@ public sealed class KvTransactionsManager : IDisposable
         if (!byNode)
             tx.NoteFinalizeAttemptStarted();
 
-        // Cache invalidation protocol — gate write path.
-        // The keys to invalidate are sourced from the coordinator's FROZEN server-owned working set,
-        // captured by closing the transaction to new registrations first (see CloseServerWorkingSetAsync).
-        // This is the authoritative set that the commit below finalizes against. Sourcing from it — rather
-        // than the client-side modified-key mirror — closes the window where a concurrent op folds a key
-        // into the working set after a client mirror was copied but before the fence installs. The
-        // affected keyspace buckets are marked in-flight so concurrent cache probes bypass rather than
-        // racing to publish against an uncommitted write.
-        List<(string key, KeyValueDurability durability)>? modKeys = null;
-        List<string>? keyspaces = null;
-        bool markedInFlight = false;
+        // Cache invalidation protocol — gate write path. The keys to invalidate come from the frozen
+        // working set of the coordinator, which is the set that the commit below finalizes
+        // (TryCloseServerWorkingSetAsync). Without it the written tables stand in for the keys. The key
+        // spaces of the write are marked in-flight, so a concurrent cache probe bypasses the cache and
+        // does not race to publish against an uncommitted write.
+        Cache.CommitCacheFence? cacheFence = null;
 
         // Finalize outcome semantics (Kahuna coordinator contract):
         //   Committed  → terminal success.
@@ -1317,7 +1312,7 @@ public sealed class KvTransactionsManager : IDisposable
         //
         // The result cache splits these on a different axis — "could this write be visible?" rather
         // than "did it commit?". Committed, MustRetry-exhausted and Errored all fence the affected
-        // keyspaces and evict the frozen modified-key set, because the coordinator can apply a commit
+        // keyspaces and evict the results of the write, because the coordinator can apply a commit
         // and still fail to report it. Only Aborted (and a failure raised before any commit request)
         // leaves cached entries in place. Over-evicting costs a re-execution; under-evicting serves
         // rows that predate a committed write.
@@ -1344,26 +1339,25 @@ public sealed class KvTransactionsManager : IDisposable
         // without that call (a cancellation, a domain error of the request, a failed close of the working
         // set) is handled for them in the finally block.
         bool schemaOutcomeReported = false;
+
+        // One timer for the close and the commit. Together they have one retry budget, because the client
+        // waits for one COMMIT and its timeout is set for one budget.
+        ValueStopwatch finalizeTimer = ValueStopwatch.StartNew();
+        long closeMs = 0;
+
         try
         {
             if (_cache is not null && !tx.IsReadOnly)
             {
-                modKeys = await CloseServerWorkingSetAsync(tx, cancellationToken).ConfigureAwait(false);
-                if (modKeys.Count > 0)
-                {
-                    keyspaces = ExtractUniqueKeyspaces(modKeys);
-                    if (keyspaces.Count > 0)
-                    {
-                        _cache.PublishGate.MarkWriteInFlight(keyspaces);
-                        markedInFlight = true;
-                    }
-                }
+                cacheFence = Cache.CommitCacheFence.Mark(
+                    _cache, tx, await TryCloseServerWorkingSetAsync(tx, cancellationToken).ConfigureAwait(false));
+
+                closeMs = finalizeTimer.GetElapsedMilliseconds();
             }
 
-            // Time the Kahuna 2PC commit itself — this is the span dominated by WAL fsync latency,
-            // so surfacing it in the finalize log makes slow-commit diagnosis (e.g. native fsync cost)
-            // directly observable per transaction. Started after the close of the working set, which is
-            // not part of it.
+            // Time the Kahuna 2PC commit itself — this is the span dominated by WAL fsync latency, so the
+            // commit duration metric makes a slow commit (e.g. native fsync cost) directly observable.
+            // Started after the close of the working set, which has a metric of its own.
             ValueStopwatch commitTimer = ValueStopwatch.StartNew();
             using System.Diagnostics.Activity? commitSpan =
                 Diagnostics.ServerDiagnostics.StartSpan(Diagnostics.ServerDiagnostics.Spans.Commit);
@@ -1411,7 +1405,7 @@ public sealed class KvTransactionsManager : IDisposable
                     if (byNode)
                         break;
 
-                    if (!await DelayBeforeFinalizeRetryAsync(attempt, commitTimer, cancellationToken).ConfigureAwait(false))
+                    if (!await DelayBeforeFinalizeRetryAsync(attempt, finalizeTimer, cancellationToken).ConfigureAwait(false))
                         break;
 
                     // The lease ran out while the commit had no outcome: the schema leader may go on
@@ -1444,7 +1438,7 @@ public sealed class KvTransactionsManager : IDisposable
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionFinalizeUnresolved,
                     $"Transaction {tx.UniqueId} commit outcome is unknown after {commitAttempts} attempt(s) " +
-                    $"over {commitTimer.GetElapsedMilliseconds()} ms ({ex.GetType().Name}: {ex.Message}); " +
+                    $"over {DescribeFinalizeTime(finalizeTimer, closeMs)} ({ex.GetType().Name}: {ex.Message}); " +
                     "retry COMMIT on the same transaction (do not re-run the operation)");
             }
 
@@ -1468,19 +1462,15 @@ public sealed class KvTransactionsManager : IDisposable
 
                 Diagnostics.ServerDiagnostics.RecordStagedMutations(tx.MutationCount);
                 if (lifecycleLogger.IsEnabled(LogLevel.Debug))
-                    Log.LogTransactionFinalized(lifecycleLogger, "committed", tx.UniqueId, (long)committedElapsedMs);
+                {
+                    long elapsedMs = finalizeTimer.GetElapsedMilliseconds();
+                    Log.LogTransactionCommitted(lifecycleLogger, tx.UniqueId, elapsedMs, closeMs);
+                }
 
                 // Gate: bump generation, evict stale entries, clear in-flight mark — all inside
                 // the gate's write lock so no concurrent publish can insert a stale entry.
-                if (markedInFlight)
-                {
-                    // A commit that names no time is fenced as one that could have landed until now.
-                    _cache!.PublishGate.CommitWrite(
-                        keyspaces!,
-                        commitTimestamp.IsNull() ? FenceTimeOfUnknownCommit() : commitTimestamp,
-                        _ => _cache.InvalidateByModifiedKeys(modKeys!));
-                    markedInFlight = false;
-                }
+                // A commit that names no time is fenced as one that could have landed until now.
+                cacheFence?.Committed(commitTimestamp.IsNull() ? FenceTimeOfUnknownCommit() : commitTimestamp);
 
                 Untrack(tx);
 
@@ -1507,20 +1497,16 @@ public sealed class KvTransactionsManager : IDisposable
                 //
                 // For the cache the unknown outcome must be treated as if the write had landed: the
                 // coordinator can apply a commit and still lose the response, so the data may already
-                // be readable on this node. Fence the generations and evict the frozen modified-key
-                // set before clearing the in-flight marks, so no query started after this point can
-                // still be served pre-write rows. If the retry later resolves, it fences the same
-                // frozen set again, which is a no-op.
-                if (markedInFlight)
-                {
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
-                    markedInFlight = false;
-                }
+                // be readable on this node. Fence the generations and evict the results of the write
+                // before clearing the in-flight marks, so no query started after this point can still
+                // be served pre-write rows. If the retry later resolves, it fences the same write
+                // again, which is a no-op.
+                cacheFence?.OutcomeUnknown(FenceTimeOfUnknownCommit());
 
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionFinalizeUnresolved,
                     $"Transaction {tx.UniqueId} commit outcome is not yet resolved after {commitAttempts} attempts " +
-                    $"over {commitTimer.GetElapsedMilliseconds()} ms ({DescribeRefusal(lastRefusal, lastReason, "no refusal reported")}); " +
+                    $"over {DescribeFinalizeTime(finalizeTimer, closeMs)} ({DescribeRefusal(lastRefusal, lastReason, "no refusal reported")}); " +
                     "retry COMMIT on the same transaction (do not re-run the operation)"
                 );
             }
@@ -1534,15 +1520,10 @@ public sealed class KvTransactionsManager : IDisposable
             // marks are cleared. Errored (and any unexpected response) means the coordinator session
             // is gone and the outcome is unavailable — the write may have landed, so it is fenced and
             // evicted exactly like a commit.
-            if (markedInFlight)
-            {
-                if (result == KeyValueResponseType.Aborted)
-                    _cache!.PublishGate.AbortWrite(keyspaces!);
-                else
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
-                
-                markedInFlight = false;
-            }
+            if (result == KeyValueResponseType.Aborted)
+                cacheFence?.NotCommitted();
+            else
+                cacheFence?.OutcomeUnknown(FenceTimeOfUnknownCommit());
 
             Untrack(tx);
 
@@ -1569,7 +1550,7 @@ public sealed class KvTransactionsManager : IDisposable
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionConflict,
                     $"Transaction {tx.UniqueId} commit of {tx.MutationCount} staged mutation(s) was aborted by the coordinator " +
-                    $"after {commitTimer.GetElapsedMilliseconds()} ms and {commitAttempts} attempt(s) " +
+                    $"after {DescribeFinalizeTime(finalizeTimer, closeMs)} and {commitAttempts} attempt(s) " +
                     $"({DescribeRefusal(lastRefusal, lastReason, "conflict or deadline")}); " +
                     "retry the operation from BeginAsync"
                 );
@@ -1594,12 +1575,12 @@ public sealed class KvTransactionsManager : IDisposable
             // forever. Which release is correct depends on whether a commit request was ever issued:
             // before that point nothing could have landed, after it the outcome is unknown and the
             // entries must be fenced and evicted.
-            if (markedInFlight)
+            if (cacheFence is { IsOpen: true })
             {
                 if (commitRequestIssued)
-                    _cache!.PublishGate.FenceAndInvalidate(keyspaces!, FenceTimeOfUnknownCommit(), _ => _cache.InvalidateByModifiedKeys(modKeys!));
+                    cacheFence.OutcomeUnknown(FenceTimeOfUnknownCommit());
                 else
-                    _cache!.PublishGate.AbortWrite(keyspaces!);
+                    cacheFence.NotCommitted();
             }
 
             // Every exit without an outcome: the transaction stays Finalizing, and a COMMIT retried on the
@@ -1817,78 +1798,54 @@ public sealed class KvTransactionsManager : IDisposable
     }
 
     /// <summary>
-    /// Closes the transaction's coordinator session to new registrations and returns the confirmed
-    /// modified keys from the <b>frozen server-owned working set</b> — the exact set the following commit
-    /// finalizes against. This is the authoritative source for cache invalidation: it waits for any
-    /// in-flight operation to drain and snapshots the result, so a key folded into the working set by a
-    /// concurrent op is included, unlike the client-side modified-key mirror which could miss it.
+    /// Closes the transaction's coordinator session to new registrations and returns the modified keys of
+    /// the <b>frozen working set</b>, the exact set that the following commit finalizes. Null when the
+    /// coordinator did not answer with a set. The keys serve the result cache only: with them a commit
+    /// evicts no more results than it made stale (<see cref="Cache.CommitCacheFence"/>).
     ///
-    /// <para>Close shares the finalize slot with commit but does <b>not</b> decide the transaction: it
-    /// leaves the session <see cref="KvTransactionStatus.Finalizing"/> and a later commit finalizes against
-    /// the same stored snapshot (repeated closes return it). A drain-deadline <c>MustRetry</c> is retried
-    /// with the same bounded back-off as commit; if the set still cannot be frozen, this falls back to the
-    /// client mirror so invalidation still happens (best-effort) and the commit below resolves the outcome.
-    /// The frozen record anchor is folded onto the handle here too, so it is known before the first commit.</para>
+    /// <para><b>Sent once.</b> A <c>MustRetry</c> means that the session did not drain in time, or that the
+    /// node that can hold it does not answer. The second case lasts as long as that node is out of reach. The
+    /// commit gives an answer in both cases without the close, and the cache has the written tables to go by,
+    /// so the client does not wait for a second try.</para>
+    ///
+    /// <para>The close shares the finalize slot with the commit and does <b>not</b> decide the transaction:
+    /// it leaves the session <see cref="KvTransactionStatus.Finalizing"/>, and a later commit finalizes the
+    /// same stored snapshot (repeated closes return it). The frozen record anchor is folded onto the handle
+    /// here, so it is known before the first commit.</para>
     /// </summary>
-    private async Task<List<(string key, KeyValueDurability durability)>> CloseServerWorkingSetAsync(
+    private async Task<List<(string key, KeyValueDurability durability)>?> TryCloseServerWorkingSetAsync(
         KvTransaction tx, CancellationToken cancellationToken)
     {
-        KeyValueResponseType result = KeyValueResponseType.MustRetry;
-        TransactionWorkingSet? snapshot = null;
         ValueStopwatch closeTimer = ValueStopwatch.StartNew();
-        for (int attempt = 0; ; attempt++)
-        {
-            (result, snapshot) = await kahuna.LocateAndCloseTransaction(
-                tx.CoordinatorKey, tx.TransactionId, cancellationToken).ConfigureAwait(false);
 
-            if (result != KeyValueResponseType.MustRetry)
-                break;
+        (KeyValueResponseType result, TransactionWorkingSet? snapshot) = await kahuna.LocateAndCloseTransaction(
+            tx.CoordinatorKey, tx.TransactionId, cancellationToken).ConfigureAwait(false);
 
-            if (!await DelayBeforeFinalizeRetryAsync(attempt, closeTimer, cancellationToken).ConfigureAwait(false))
-                break;
-        }
+        bool answered = result == KeyValueResponseType.Set && snapshot is not null;
 
-        if (result == KeyValueResponseType.Set && snapshot is not null)
-        {
-            // Fold the frozen record anchor onto the handle now, before the first commit attempt.
-            tx.CaptureRecordAnchor(snapshot.RecordAnchorKey);
+        Diagnostics.ServerDiagnostics.RecordTransactionCloseDuration(
+            answered ? Diagnostics.ServerDiagnostics.Tags.CloseResult.Answered : Diagnostics.ServerDiagnostics.Tags.CloseResult.Unanswered,
+            closeTimer.GetElapsedTime().TotalMilliseconds);
 
-            List<(string key, KeyValueDurability durability)> serverKeys = new(snapshot.ModifiedKeys.Count);
-            
-            foreach (KeyValueTransactionModifiedKey k in snapshot.ModifiedKeys)
-                serverKeys.Add((k.Key ?? string.Empty, k.Durability));
-            
-            return serverKeys;
-        }
+        if (!answered)
+            return null;
 
-        // Could not freeze the server set (drain-deadline MustRetry, or an unexpected close result):
-        // fall back to the client mirror so cache invalidation still happens on a best-effort basis.
-        return tx.GetModifiedKeyPairs();
+        tx.CaptureRecordAnchor(snapshot!.RecordAnchorKey);
+
+        List<(string key, KeyValueDurability durability)> serverKeys = new(snapshot.ModifiedKeys.Count);
+
+        foreach (KeyValueTransactionModifiedKey k in snapshot.ModifiedKeys)
+            serverKeys.Add((k.Key ?? string.Empty, k.Durability));
+
+        return serverKeys;
     }
 
     /// <summary>
-    /// Extracts the unique keyspace bucket strings from a set of modified KV keys.
-    /// Row keys (<c>{dbId}:{tableId}|r/{rowId}</c>) map to <c>{dbId}:{tableId}|r</c>;
-    /// index keys (<c>{dbId}:{tableId}|i:{indexId}/...</c>) map to <c>{dbId}:{tableId}|i:{indexId}</c>.
-    /// Keys that do not match either pattern (e.g. schema meta keys) are skipped — they are
-    /// invalidated by explicit <c>InvalidateByTableId</c> calls from DDL paths instead.
-    /// Delegates to <see cref="QueryResultCache.ExtractKeyspaceBucket"/> so the bucket derivation
-    /// is defined once and all three sites (dep collector, gate keyspaces, dep-index matching) agree.
+    /// The time a COMMIT took so far, for its error messages. It names the part that the close of the
+    /// session took, because a node that is out of reach shows there first.
     /// </summary>
-    private static List<string> ExtractUniqueKeyspaces(
-        List<(string key, KeyValueDurability _)> modKeys
-    )
-    {
-        HashSet<string> seen = new(StringComparer.Ordinal);
-        List<string> result = [];
-        foreach ((string key, _) in modKeys)
-        {
-            string bucket = QueryResultCache.ExtractKeyspaceBucket(key);
-            if (bucket.Length > 0 && seen.Add(bucket))
-                result.Add(bucket);
-        }
-        return result;
-    }
+    private static string DescribeFinalizeTime(ValueStopwatch finalizeTimer, long closeMs) =>
+        $"{finalizeTimer.GetElapsedMilliseconds()} ms (session close: {closeMs} ms)";
 
     /// <summary>
     /// Rolls back the transaction via Kahuna, releasing all acquired locks.

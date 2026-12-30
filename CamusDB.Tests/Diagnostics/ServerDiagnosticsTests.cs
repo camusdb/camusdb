@@ -129,12 +129,14 @@ public sealed class ServerDiagnosticsTests
         {
             ServerDiagnostics.Enabled = true;
             ServerDiagnostics.RecordCommitDuration(ServerDiagnostics.Tags.Outcome.Ok, 25.0);
+            ServerDiagnostics.RecordTransactionCloseDuration(ServerDiagnostics.Tags.CloseResult.Unanswered, 2000.0);
             ServerDiagnostics.RecordTransaction(ServerDiagnostics.Tags.Operation.Commit, ServerDiagnostics.Tags.Outcome.Ok);
             ServerDiagnostics.AddActiveTransaction(ServerDiagnostics.Tags.TransactionMode.ReadWrite, 1);
             listener.RecordObservableInstruments();
         }
 
         Assert.That(captured.Any(m => m.Instrument == "camus.transaction.commit.duration" && m.Value == 25.0));
+        Assert.That(captured.Any(m => m.Instrument == "camus.transaction.close.duration" && m.Value == 2000.0 && m.Tags["result"] == "unanswered"));
         Assert.That(captured.Any(m => m.Instrument == "camus.transaction.count" && m.Tags["operation"] == "commit"));
         Assert.That(captured.Any(m => m.Instrument == "camus.transaction.active" && m.Tags["transaction_mode"] == "read_write"));
     }

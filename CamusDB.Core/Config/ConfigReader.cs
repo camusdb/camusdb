@@ -136,6 +136,7 @@ public class ConfigReader
         "lock_escalation_threshold",
         "lock_wait_deadline_ms",
         "optimistic_intent_wait_ms",
+        "write_key_wait_enabled",
         "serializable_optimistic_point_locks",
         "transaction_read_reuse_enabled",
         "replication_wait_deadline_ms",

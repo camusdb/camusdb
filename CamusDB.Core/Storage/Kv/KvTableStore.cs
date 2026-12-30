@@ -927,7 +927,7 @@ public sealed partial class KvTableStore
     /// </summary>
     internal async Task WriteRowTombstoneForTesting(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default)
     {
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, keys.RowBucketPrefix);
         string key = keys.BuildRowKey(rowId);
         await locks.AcquireExclusiveKeyLockAsync(tx, key, cancellationToken).ConfigureAwait(false);
         await SetTombstoneForTesting(tx, key, cancellationToken).ConfigureAwait(false);
@@ -939,7 +939,7 @@ public sealed partial class KvTableStore
     /// </summary>
     internal async Task WriteUniqueIndexTombstoneForTesting(KvTransaction tx, string indexId, CompositeColumnValue key, CancellationToken cancellationToken = default)
     {
-        tx.ReserveMutations(1);
+        tx.ReserveMutations(1, keys.RowBucketPrefix);
         string kvKey = keys.BuildUniqueIndexKey(indexId, key);
         await locks.AcquireExclusiveKeyLockAsync(tx, kvKey, cancellationToken).ConfigureAwait(false);
         await SetTombstoneForTesting(tx, kvKey, cancellationToken).ConfigureAwait(false);

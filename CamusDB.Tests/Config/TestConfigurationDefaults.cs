@@ -106,6 +106,7 @@ public class TestConfigurationDefaults
         Assert.AreEqual(20_000, CamusDBOptions.Default.MaxMutationsPerTransaction, nameof(CamusDBOptions.Default.MaxMutationsPerTransaction));
         Assert.AreEqual(500, CamusDBOptions.Default.LockWaitDeadlineMs, nameof(CamusDBOptions.Default.LockWaitDeadlineMs));
         Assert.AreEqual(100, CamusDBOptions.Default.OptimisticIntentWaitMs, nameof(CamusDBOptions.Default.OptimisticIntentWaitMs));
+        Assert.AreEqual(true, CamusDBOptions.Default.WriteKeyWaitEnabled, nameof(CamusDBOptions.Default.WriteKeyWaitEnabled));
         Assert.AreEqual(5_000, CamusDBOptions.Default.ReplicationWaitDeadlineMs, nameof(CamusDBOptions.Default.ReplicationWaitDeadlineMs));
         Assert.AreEqual(64, CamusDBOptions.Default.MaxIdentifierLength, nameof(CamusDBOptions.Default.MaxIdentifierLength));
         Assert.AreEqual(512, CamusDBOptions.Default.MaxColumnsPerTable, nameof(CamusDBOptions.Default.MaxColumnsPerTable));

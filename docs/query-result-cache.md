@@ -393,6 +393,18 @@ row-bucket range dep (via its bucket) and a row point dep (exactly). This all ha
 publish gate. It is therefore atomic with respect to a concurrent publish (§6). A rolled-back
 transaction does not invalidate any entry.
 
+**Source of the modified keys.** The coordinator of the transaction holds the exact list. `CommitAsync`
+closes the session before it sends the commit, and the answer carries that list. The close is sent once.
+It gets no list when the node of the session is out of reach, or when an operation of the transaction does
+not end in time. The commit then goes on without the list, and the cache drops every entry that read rows
+or an index of a table that the transaction wrote to (`InvalidateByTables`). The transaction records a
+table before it sends the first write to it (`KvTransaction.ReserveMutations`), so a write that still runs
+is covered too. More entries go than necessary in this case, and the next query reads the rows again.
+`CommitCacheFence` makes the choice between the two.
+
+`camus.transaction.close.duration` counts and times the closes. Its `result` label is `answered` or
+`unanswered`.
+
 **Schema and catalog changes.** DDL doesn't touch row/index keys the same way. Schema invalidation
 is therefore separate. After a successful DDL commit, the executor evicts the entries that have a
 schema dependency on the affected table (`InvalidateByTableId`). Dropping a table or a database
@@ -402,7 +414,9 @@ in any case.
 
 The dependency index (`DependencyIndex`) maps buckets, point keys and `(database, table)` schema
 keys to the entry ids that depend on them. Invalidation cost therefore scales with the touched
-keyspaces and the overlapping entries. The total number of cached entries does not affect it.
+keyspaces and the overlapping entries. The total number of cached entries does not affect it. The
+invalidation by table is the exception: it walks all buckets, and there is one for each table and index
+that a cached result read.
 
 ---
 

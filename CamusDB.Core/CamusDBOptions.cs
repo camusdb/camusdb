@@ -1237,9 +1237,10 @@ public sealed record CamusDBOptions
     public int EditionHistoryLimit { get; init; } = 20;
 
     /// <summary>
-    /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c>, <c>ROLLBACK</c>,
-    /// or working-set close against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is
-    /// not known yet; retry the same handle". Once the budget is exhausted the finalize surfaces
+    /// Total wall-clock budget, in milliseconds, for retrying a single <c>COMMIT</c> or <c>ROLLBACK</c>
+    /// against the coordinator's non-terminal <c>MustRetry</c> — "the outcome is not known yet; retry the
+    /// same handle". The close of the session that precedes a commit is sent once, and its time counts
+    /// toward the budget of the commit. Once the budget is exhausted the finalize surfaces
     /// <see cref="CamusDBErrorCodes.TransactionFinalizeUnresolved"/> and the caller must retry the
     /// <em>same</em> finalize; the business operation is never replayed, because the write may already
     /// have committed.
@@ -1731,6 +1732,18 @@ public sealed record CamusDBOptions
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
     public int OptimisticIntentWaitMs { get; init; } = 100;
+
+    /// <summary>
+    /// Whether an <c>INSERT</c>, <c>UPDATE</c> or <c>DELETE</c> that another transaction holds back waits in
+    /// Kahuna for the key. Kahuna wakes the write when the key is free. With false the statement sleeps between
+    /// two attempts (1, 2, 4 … up to 50 ms), so a key can be free while every writer of it sleeps. The limit of
+    /// the wait is <see cref="LockWaitDeadlineMs"/> with either value, and the wait-die rule is the same. A
+    /// pessimistic transaction waits for its key locks before it writes, and sleeps between those attempts with
+    /// either value.
+    /// Default: true.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Cluster)]
+    public bool WriteKeyWaitEnabled { get; init; } = true;
 
     /// <summary>
     /// Whether a Serializable read-write transaction with optimistic locking takes a shared lock on each

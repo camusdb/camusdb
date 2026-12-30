@@ -358,6 +358,9 @@ public static class ServerDiagnostics
     private static readonly Histogram<double> CommitDuration =
         Meter.CreateHistogram<double>("camus.transaction.commit.duration", unit: "ms", description: "Durable 2PC finalize duration (WAL-dominated) within commit.");
 
+    private static readonly Histogram<double> TransactionCloseDuration =
+        Meter.CreateHistogram<double>("camus.transaction.close.duration", unit: "ms", description: "Close of the coordinator session that a commit sends before the 2PC finalize, for the result cache.");
+
     private static readonly Histogram<long> StagedMutations =
         Meter.CreateHistogram<long>("camus.transaction.staged_mutations", unit: "{mutation}", description: "Staged KV mutations per committed transaction.");
 
@@ -451,6 +454,17 @@ public static class ServerDiagnostics
         if (!Enabled)
             return;
         CommitDuration.Record(milliseconds, new TagList { { "outcome", outcome } });
+    }
+
+    /// <summary>
+    /// Records the close of the session that comes before a commit. It is not part of
+    /// <see cref="RecordCommitDuration"/>, and the client waits for both.
+    /// </summary>
+    public static void RecordTransactionCloseDuration(string result, double milliseconds)
+    {
+        if (!Enabled)
+            return;
+        TransactionCloseDuration.Record(milliseconds, new TagList { { "result", result } });
     }
 
     public static void RecordStagedMutations(long count)
@@ -580,6 +594,18 @@ public static class ServerDiagnostics
             public const string Canceled = "canceled";
             public const string InternalError = "internal_error";
             public static readonly IReadOnlyList<string> All = new[] { Ok, DomainError, Conflict, Canceled, InternalError };
+        }
+
+        /// <summary>Whether the coordinator named the modified keys when a commit closed its session.</summary>
+        public static class CloseResult
+        {
+            /// <summary>The commit evicts the cached results of the exact keys.</summary>
+            public const string Answered = "answered";
+
+            /// <summary>The commit evicts the cached results of every table that the transaction wrote to.</summary>
+            public const string Unanswered = "unanswered";
+
+            public static readonly IReadOnlyList<string> All = new[] { Answered, Unanswered };
         }
 
         /// <summary>

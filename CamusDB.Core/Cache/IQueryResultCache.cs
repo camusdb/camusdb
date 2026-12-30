@@ -176,6 +176,13 @@ public interface IQueryResultCache
     void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys);
 
     /// <summary>
+    /// Invalidates all entries that read rows or an index of a table in <paramref name="rowKeySpaces"/>
+    /// (<c>{dbId}:{tableId}|r</c>). For a write whose exact keys are not known. It drops more entries than
+    /// <see cref="InvalidateByModifiedKeys"/>: also an entry that rests on an index the write did not touch.
+    /// </summary>
+    void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces);
+
+    /// <summary>
     /// Invalidates all entries whose <c>schemaDeps</c> reference <paramref name="tableId"/>
     /// at any schema version. Called on DDL changes (drop table, alter column, drop index, etc.).
     /// </summary>

@@ -446,6 +446,16 @@ committed value as before. `0` turns the wait off. Three limits:
   It is refused at once with `CADB0504`, without waiting for the first transaction to commit, and the
   client retries the transaction.
 
+**A write waits for its key in Kahuna.** The write of an optimistic transaction can meet a key that
+another transaction holds: a range lock covers it, another transaction wrote it and did not commit, or at
+Serializable an older transaction read it and still runs. When the age rule of §9.3 lets the write wait,
+Kahuna keeps it until the key is free and then lets it go on. The writes that wait for one key go in the
+order in which they arrived. An `UPDATE` that must read its row again (see below) waits again at the end
+of the line, so such statements do not keep their order. The wait ends at `lock_wait_deadline_ms`. With `write_key_wait_enabled:
+false`, CamusDB sleeps 1 to 50 ms between two attempts, and the key can be free while every writer of it
+sleeps. CamusDB also sleeps between attempts when more than 64 writes wait for one key, and when the key
+moves to another node.
+
 **An `UPDATE` by primary key reads its row again after a wait.** `UPDATE t SET n = n + 1 WHERE id = 1`
 in an optimistic transaction reads the row, computes the new row and writes it. The write can wait for
 another transaction: one that wrote the row, or at Serializable an older one that read it. If that
