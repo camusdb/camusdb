@@ -91,8 +91,7 @@ public sealed class TestDiskFullAdmission : BaseTest
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
             await CreateDatabase(Options with { MinFreeDiskBytes = AboveAnyDisk });
 
-        // DDL is exempt from the gate: schema work runs with the mutation budget disabled,
-        // which is also what keeps DROP available to free space.
+        // A CREATE TABLE writes only schema keys, so the gate does not refuse it.
         await CreateRobotsTable(executor, dbname);
 
         CamusDBException exception = Assert.ThrowsAsync<CamusDBException>(() =>

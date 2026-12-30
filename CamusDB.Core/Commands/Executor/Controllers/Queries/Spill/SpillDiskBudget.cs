@@ -18,7 +18,7 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries.Spill;
 ///   scopes, so many concurrent spilling queries share one limit. Refused with
 ///   <see cref="CamusDBErrorCodes.SpillLimitExceeded"/>.</item>
 /// <item><b>Free-space floor</b> (<see cref="CamusDBOptions.MinFreeDiskBytes"/>, the same watermark
-///   that stops DML): a spill never takes the volume below the point where writes stop. Refused with
+///   that stops writes of rows): a spill never takes the volume below the point where writes stop. Refused with
 ///   <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/>.</item>
 /// </list>
 ///

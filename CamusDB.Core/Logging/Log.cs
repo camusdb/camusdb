@@ -275,7 +275,7 @@ internal static partial class Log
 
     // Disk-space write admission
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Free space {FreeBytes} bytes on the data volume is below the watermark {MinFreeBytes} bytes; new DML mutations will be refused (CADB0536) until space is freed")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Free space {FreeBytes} bytes on the data volume is below the watermark {MinFreeBytes} bytes; new writes of rows and index entries will be refused (CADB0536) until space is freed")]
     public static partial void LogDiskSpaceLow(ILogger logger, long freeBytes, long minFreeBytes);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Free space {FreeBytes} bytes on the data volume is above the watermark {MinFreeBytes} bytes again; DML admission restored")]

@@ -52,16 +52,19 @@ public sealed record CamusDBOptions
 
     /// <summary>
     /// Disk-space admission watermark: when free space on the volume that holds
-    /// <see cref="DataDirectory"/> drops below this many bytes, new user DML mutations are
+    /// <see cref="DataDirectory"/> drops below this many bytes, new writes of rows and index entries are
     /// refused with <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/> (<c>CADB0536</c>)
     /// before any write reaches the storage engine. Without this gate the node accepts writes
     /// into memtables until a flush hits a hard ENOSPC, which is far harder to recover from
     /// than a refused statement.
     ///
-    /// <para>Scope of the gate: only transactions that carry a positive mutation budget — user
-    /// DML. Reads, DDL, rollbacks, and internal system transactions (which run with the budget
-    /// disabled) stay admitted, so an operator can still drop objects to free space. In-flight
-    /// transactions are never aborted by the gate; only new mutations are refused.</para>
+    /// <para>Scope of the gate: every write of a row or of an index entry, whatever
+    /// <see cref="MaxMutationsPerTransaction"/> is. That is DML, and also the DDL and the internal work
+    /// that writes rows: an index build, CREATE TABLE AS, ADD COLUMN with a default, a
+    /// materialized-view refresh, a storage rewrite and the row-level TTL sweep. Reads, rollbacks, and
+    /// DDL that writes only schema keys stay admitted, so an operator can still drop or truncate
+    /// objects to free space. In-flight transactions are never aborted by the gate; only new mutations
+    /// are refused.</para>
     ///
     /// <para><c>&lt;= 0</c> disables the gate. Node-scoped on purpose: disks fill per node.
     /// Runtime-mutable: the gate re-reads the value from the current options snapshot on every
@@ -1498,7 +1501,8 @@ public sealed record CamusDBOptions
     /// caller must split the work into smaller transactions.</para>
     ///
     /// <para><c>&lt;= 0</c> — limit is disabled; equivalent to today's unlimited behaviour.
-    /// DDL and backfill transactions always run with limit = 0 regardless of this setting.</para>
+    /// DDL and index-build transactions always run with limit = 0 regardless of this setting. Without a
+    /// limit, the free-disk gate (<see cref="MinFreeDiskBytes"/>) still applies.</para>
     ///
     /// Default: <c>20_000</c> (matches Spanner's historical default).
     /// </summary>
@@ -1964,7 +1968,7 @@ public sealed record CamusDBOptions
     /// <para>Spill files share the volume with the storage engine, and a storage engine that hits a
     /// full disk enters an error state that a restart does not clear. This limit stops one large query
     /// from taking that space. A spill also never takes the volume below
-    /// <see cref="MinFreeDiskBytes"/>, the watermark that stops DML, whatever this limit is: that check
+    /// <see cref="MinFreeDiskBytes"/>, the watermark that stops writes of rows, whatever this limit is: that check
     /// fails with <see cref="CamusDBErrorCodes.InsufficientDiskSpace"/>. Size this limit to the space
     /// the node can lend to temporary files.</para>
     ///
