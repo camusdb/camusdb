@@ -273,6 +273,17 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Debug, Message = "SQL parser cache sweep: {Count} entries, {Hits} hits, {Misses} misses, {Evictions} evictions (cumulative)")]
     public static partial void LogParserCacheSweep(ILogger logger, int count, long hits, long misses, long evictions);
 
+    // Watches of the query result cache
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The result cache cannot watch {Keyspace} for the writes of other nodes: {Answer}. Until a watch opens, a cached result shows such a write only after its TTL")]
+    public static partial void LogCacheWatchRefused(ILogger logger, string keyspace, Kahuna.Shared.KeyValue.KeyValueResponseType answer);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The request to watch {Keyspace} for the result cache failed")]
+    public static partial void LogCacheWatchOpenFailed(ILogger logger, string keyspace, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "The reader of the result cache watch on {Keyspace} failed. The cached results of the keyspace are evicted, and the next cached query opens a new watch")]
+    public static partial void LogCacheWatchReaderFailed(ILogger logger, string keyspace, Exception ex);
+
     // Disk-space write admission
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Free space {FreeBytes} bytes on the data volume is below the watermark {MinFreeBytes} bytes; new DML mutations will be refused (CADB0536) until space is freed")]

@@ -68,6 +68,23 @@ namespace CamusDB.Core.Cache;
 ///   </description></item>
 /// </list>
 ///
+/// <para><b>Writes of other nodes.</b> The write protocol runs on the node that commits. On every other node
+/// a watch on the table reports the write (<see cref="Cluster.CacheWatch"/>), and only the commit time decides:</para>
+/// <list type="bullet">
+///   <item><description>
+///     <see cref="BeginWatch"/> when the watch is registered. It counts as a commit at that moment, because the
+///     watch reports no earlier one. A result read at or after that moment holds the earlier ones.
+///   </description></item>
+///   <item><description>
+///     <see cref="ApplyWatchedWrites"/> for the writes that the watch reports. An entry read at or above the
+///     commit time holds the write and stays, so the late report of a write of this node evicts nothing new.
+///   </description></item>
+///   <item><description>
+///     <see cref="EndWatch"/> when the watch ends for any reason. It can have missed a write, so it counts as a
+///     write with no known commit time.
+///   </description></item>
+/// </list>
+///
 /// <para><b>Why <c>CanPublish</c> alone is insufficient</b>: <c>CanPublish → insert</c>
 /// is a check-then-act sequence. Between the check returning <c>true</c> and the insert,
 /// <see cref="CommitWrite"/> can bump the generation and run the invalidation callback —
@@ -88,26 +105,33 @@ namespace CamusDB.Core.Cache;
 public sealed class CachePublishGate
 {
     /// <summary>
-    /// What the gate knows about the writes of one keyspace: how many were fenced, and the highest
-    /// commit time among them. One value, so that a reader with no lock never pairs the generation of one
-    /// write with the commit time of another.
+    /// What the gate knows about the writes of one keyspace: how many were fenced, the highest commit time
+    /// among them, and whether a watch reports the writes of the other nodes. One value, so that a reader
+    /// with no lock never pairs the generation of one write with the commit time of another.
     /// </summary>
-    private readonly record struct KeyspaceWrites(long Generation, HLCTimestamp HighestCommit)
+    private readonly record struct KeyspaceWrites(long Generation, HLCTimestamp HighestCommit, bool Watched)
     {
-        /// <summary>The state after one more fenced write. Commits reach the gate in any order, so the time keeps the highest.</summary>
-        public KeyspaceWrites After(HLCTimestamp commitTimestamp) =>
-            new(Generation + 1, commitTimestamp > HighestCommit ? commitTimestamp : HighestCommit);
+        /// <summary>The state after one more fenced write.</summary>
+        public KeyspaceWrites After(HLCTimestamp commitTimestamp) => UpTo(commitTimestamp) with { Generation = Generation + 1 };
+
+        /// <summary>
+        /// The state after a write whose commit time alone decides who saw it. Commits reach the gate in any
+        /// order, so the time keeps the highest.
+        /// </summary>
+        public KeyspaceWrites UpTo(HLCTimestamp commitTimestamp) =>
+            commitTimestamp > HighestCommit ? this with { HighestCommit = commitTimestamp } : this;
 
         /// <summary>
         /// True when a result read at <paramref name="readTimestamp"/> with <paramref name="generation"/>
-        /// observed before the read holds every fenced write of the keyspace.
+        /// observed before the read holds every fenced write of the keyspace. A read of the latest values has
+        /// no time to compare with a write that a watch reports, so its result is never complete there.
         /// </summary>
         public bool AreAllVisibleTo(long generation, HLCTimestamp readTimestamp) =>
-            Generation == generation && (readTimestamp.IsNull() || HighestCommit <= readTimestamp);
+            Generation == generation && (readTimestamp.IsNull() ? !Watched : HighestCommit <= readTimestamp);
     }
 
-    // The fenced writes per keyspace. Both parts only grow. Changed inside _writeLock by
-    // FenceAndInvalidate; read lock-free by Observe and SnapshotGenerations (safe by monotonicity).
+    // The fenced writes per keyspace. The generation and the time only grow. Changed inside _writeLock;
+    // read lock-free by Observe and SnapshotGenerations (safe by monotonicity).
     private readonly ConcurrentDictionary<string, KeyspaceWrites> _writes = new(StringComparer.Ordinal);
 
     // Count of active in-flight write marks per keyspace.
@@ -308,6 +332,70 @@ public sealed class CachePublishGate
     {
         foreach (string ks in keyspaces)
             _inFlight.AddOrUpdate(ks, 0, (_, c) => Math.Max(0, c - 1));
+    }
+
+    /// <summary>
+    /// A watch on the keyspace is registered, and reports every write that this node applies from now on.
+    /// <paramref name="since"/> is a reading of the local clock from after the registration: the node applied
+    /// each write that the watch did not report before it, and moved its clock past the commit time. A result
+    /// read at <paramref name="since"/> or later therefore holds those writes, and an older one is refused.
+    /// </summary>
+    /// <param name="evict">Removes the entries that depend on the keyspace. All of them are older than the watch.</param>
+    internal void BeginWatch(string keyspace, HLCTimestamp since, Action evict)
+    {
+        lock (_writeLock)
+        {
+            _writes[keyspace] = _writes.GetValueOrDefault(keyspace).UpTo(since) with { Watched = true };
+            evict();
+        }
+    }
+
+    /// <summary>
+    /// Applies writes that a watch reported. It raises the highest commit time and leaves the generation, so a
+    /// statement that reads at or above <paramref name="highestCommit"/> can still store its result. It leaves
+    /// the in-flight marks too: those belong to the commits of this node.
+    /// </summary>
+    /// <param name="evict">Removes each dependent entry that is older than the write it depends on.</param>
+    internal void ApplyWatchedWrites(string keyspace, HLCTimestamp highestCommit, Action evict)
+    {
+        lock (_writeLock)
+        {
+            _writes[keyspace] = _writes.GetValueOrDefault(keyspace).UpTo(highestCommit);
+            evict();
+        }
+    }
+
+    /// <summary>
+    /// The watch on the keyspace ended, so a write of another node can go unreported from now on or went
+    /// unreported already. Refuses every statement that took its fence before this call, and every statement
+    /// that reads below <paramref name="fenceTimestamp"/>.
+    /// </summary>
+    /// <param name="fenceTimestamp">A new reading of the local clock.</param>
+    /// <param name="evict">Removes the entries that depend on the keyspace.</param>
+    internal void EndWatch(string keyspace, HLCTimestamp fenceTimestamp, Action evict)
+    {
+        lock (_writeLock)
+        {
+            _writes[keyspace] = _writes.GetValueOrDefault(keyspace).After(fenceTimestamp) with { Watched = false };
+            evict();
+        }
+    }
+
+    /// <summary>
+    /// True when a watch reports the writes of other nodes to every keyspace of <paramref name="token"/>. Call it
+    /// from the store action of <see cref="TryPublishUnderGeneration"/>: the lock of the gate is held there, so no
+    /// watch can end between the answer and the insert. An entry that is stored without a watch is removed when
+    /// one begins.
+    /// </summary>
+    internal bool AreAllWatched(CacheGenerationToken token)
+    {
+        foreach (string keyspace in token.Generations.Keys)
+        {
+            if (!_writes.GetValueOrDefault(keyspace).Watched)
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>

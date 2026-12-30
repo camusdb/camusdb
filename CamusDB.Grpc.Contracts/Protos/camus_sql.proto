@@ -145,6 +145,10 @@ message CacheMetadata {
   HlcTimestamp cached_at_hlc = 4;
   // Approximate wall-clock age of a served entry. Present only on a cache hit.
   optional int64 age_ms = 5;
+  // Which writes evict a served entry: "every-write" (a write of any node), or "local-writes" (a
+  // write of the node that served it; a write of another node shows after the TTL). Empty unless
+  // the status is a cache hit.
+  string evicted_by = 6;
 }
 
 // Whether routing advice asks the client to remember or to forget a destination.

@@ -472,6 +472,9 @@ public static class ConfigResolver
         QueryResultCacheSingleFlightWaitMs = config.QueryResultCacheSingleflightWaitMs,
         QueryResultCacheStrictValidationMaxKeys = config.QueryResultCacheStrictValidationMaxKeys,
         QueryResultCacheSweepIntervalMs = config.QueryResultCacheSweepIntervalMs,
+        QueryResultCacheClusterEvictionEnabled = config.QueryResultCacheClusterEvictionEnabled,
+        QueryResultCacheWatchIdleCloseMs = config.QueryResultCacheWatchIdleCloseMs,
+        QueryResultCacheWatchOpenTimeoutMs = config.QueryResultCacheWatchOpenTimeoutMs,
 
             // Transport-security policy for authenticated requests. Applied unconditionally: authentication
             // itself is switched on later from the environment, so this must already hold the operator's

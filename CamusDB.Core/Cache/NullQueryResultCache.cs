@@ -28,6 +28,9 @@ public sealed class NullQueryResultCache : IQueryResultCache
 
     public CachePublishGate PublishGate { get; } = new();
 
+    public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken)
+        => ValueTask.CompletedTask;
+
     public Task<CachedQueryResult?> TryGetAsync(
         string databaseId,
         string cacheName,

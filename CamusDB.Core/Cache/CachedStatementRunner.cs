@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -37,6 +38,9 @@ namespace CamusDB.Core.Cache;
 /// capture of the dependencies therefore begins before the bind and ends with the last row
 /// (<see cref="MissCursor"/>). An autocommit statement takes a new snapshot first. The one it has can be older than a
 /// commit that is already fenced, and the entry would be refused for that commit.</para>
+///
+/// <para><b>Writes of other nodes.</b> A miss asks for a watch on each table before it takes the snapshot
+/// (<see cref="IQueryResultCache.WatchTablesAsync"/>). From then on a write of another node evicts the entry too.</para>
 ///
 /// <para><b>An attempt that is dropped.</b> <c>ConsistentSelectCursor</c> runs a statement again when a schema change
 /// ran across it. Each attempt has its own instance of this class. A dropped attempt stores nothing and releases its
@@ -215,6 +219,9 @@ internal sealed class CachedStatementRunner
     private async ValueTask<IAsyncEnumerable<QueryResultRow>> RunMissAsync(
         IQueryResultCache cache, string fingerprint, List<TableDescriptor> tables, SingleFlightSlot flight)
     {
+        // Before the snapshot, because the watch of a table reports nothing that this node applied before it.
+        await cache.WatchTablesAsync(database.Id, RowKeySpacesOf(tables), ticket.CancellationToken).ConfigureAwait(false);
+
         if (OwnsSnapshot)
             database.Transactions.RefreshStatementLocalSnapshot(tx, database.SchemaSnapshotFloor);
 
@@ -225,6 +232,10 @@ internal sealed class CachedStatementRunner
         // so a write that is in progress is found while there is still no work to waste on an entry.
         foreach (TableDescriptor table in tables)
             collector.TouchTable(table.Store);
+
+        // EVICT CACHE is a write to the markers of the database, so it also refuses the result of a run that began
+        // before it.
+        collector.TouchTable(MetaKeys.CacheEvictionKeyPrefix(database.Id));
 
         if (collector.SawWriteInProgress)
         {
@@ -252,13 +263,24 @@ internal sealed class CachedStatementRunner
         }
     }
 
+    private static List<string> RowKeySpacesOf(List<TableDescriptor> tables)
+    {
+        List<string> keyspaces = new(tables.Count);
+
+        foreach (TableDescriptor table in tables)
+            keyspaces.Add(table.Store.RowKeySpace);
+
+        return keyspaces;
+    }
+
     private void Report(QueryCacheStatus status, QueryCacheBypassReason reason, CachedQueryResult? served = null)
     {
         Metadata?.Set(
             Hint.CacheName, status, reason, served?.CachedAt,
-            served is { CreatedAtMs: not 0 } ? Environment.TickCount64 - served.CreatedAtMs : null);
+            served is { CreatedAtMs: not 0 } ? Environment.TickCount64 - served.CreatedAtMs : null,
+            served?.SeesEveryWrite);
 
-        ServerDiagnostics.RecordQueryCache(CacheMetadataHolder.ToStatusString(status));
+        ServerDiagnostics.RecordQueryCache(CacheMetadataHolder.ToStatusString(status), CacheMetadataHolder.ToBypassReasonString(reason));
     }
 
     /// <summary>

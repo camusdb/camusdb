@@ -159,8 +159,8 @@ QueryStreamMessage(routing_advice)  // at most one, strictly last — only when 
   column's declared type — the type in `ColumnSchema` is authoritative. Do not infer types from cell
   values.
 - **A cache verdict, when present, is last.** A `SELECT` carrying a `{cache=name}` hint ends with one
-  `CacheMetadata` message (`status`, `bypass_reason`, `name`, `cached_at_hlc`, `age_ms` — the same
-  values as in the REST envelope). It cannot precede the rows: the server only resolves the verdict
+  `CacheMetadata` message (`status`, `bypass_reason`, `name`, `cached_at_hlc`, `age_ms`, `evicted_by` —
+  the same values as in the REST envelope). It cannot precede the rows: the server only resolves the verdict
   once the cursor has drained. An **absent** message means the statement carried no hint, which is
   distinct from a hinted statement whose verdict was `bypass`. The message is backward compatible: a
   client that ignores it reads a well-formed result.
@@ -252,9 +252,11 @@ Each request type takes the token in a specific place.
 
 **A query with a `{cache=name}` hint.** The token applies to a query that runs. A hit of the
 [query result cache](query-result-cache.md) does not compare its entry with the token. If the token comes
-from a write on another node, the rows of a hit can be older than the token, for at most the TTL of the
-entry. A write on the same node evicts the entry, so a hit shows it. Add `strict` to the hint for a query
-that must show the write: `{cache=name, strict}`.
+from a write on another node, the rows of a hit can be older than the token until the node applies that
+write, and for at most the TTL of the entry. A write on the same node evicts the entry, so a hit shows it. Add
+`strict` to the hint for a query that must show the write: `{cache=name, strict}`. The field `evicted_by` of a
+hit says which writes evict the entry: `every-write`, or `local-writes` when the node cannot watch the table and
+a write of another node shows only after the TTL.
 
 **Limit.** Send a token exactly as the server returned it. A node refuses a token that is more than 5 s
 ahead of its clock with the retryable `CADB0504` (`ABORTED`), before it starts anything. A token whose

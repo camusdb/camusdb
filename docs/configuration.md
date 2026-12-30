@@ -122,6 +122,9 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `query_result_cache_singleflight_wait_ms` | — | `250` |
 | `query_result_cache_strict_validation_max_keys` | — | `10000` |
 | `query_result_cache_sweep_interval_ms` | — | `10000` |
+| `query_result_cache_cluster_eviction_enabled` | — | `true`; cluster mode only (see [query-result-cache.md](query-result-cache.md)) |
+| `query_result_cache_watch_idle_close_ms` | — | `60000` |
+| `query_result_cache_watch_open_timeout_ms` | — | `1000` |
 | `slow_query_log_enabled` | — | `false` |
 | `slow_query_log_threshold_ms` | — | `1000` |
 | `slow_query_log_max_entries` | — | `200` |

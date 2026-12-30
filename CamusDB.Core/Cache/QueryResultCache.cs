@@ -6,9 +6,12 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Cache.Cluster;
+using CamusDB.Core.Catalogs.Meta;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
+using CamusDB.Core.Diagnostics;
 using CamusDB.Core.Storage.Kv;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
@@ -41,12 +44,15 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         public string Fingerprint    { get; }
         public string CacheName      { get; }
         public string DatabaseId     { get; }
-        public CachedQueryResult Result { get; }
+        public CachedQueryResult Result { get; private set; }
         public QueryDependencySet Deps { get; }
         public long ByteSize         { get; }
         public long ExpiresAtMs      { get; }  // Environment.TickCount64 ticks
 
         public LinkedListNode<string>? LruNode;  // node in _lruList; null if evicted
+
+        /// <summary>Set once, before the entry is visible. See <see cref="CachedQueryResult.SeesEveryWrite"/>.</summary>
+        public bool SeesEveryWrite { set => Result = Result with { SeesEveryWrite = value }; }
 
         public CacheEntry(
             string entryId,
@@ -108,6 +114,12 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
 
     private readonly Timer _sweepTimer;
 
+    /// <summary>The watches that report the writes of other nodes, or null when there are none.</summary>
+    private WatchEvictionSubscriber? _watches;
+
+    /// <summary>True when other nodes write to the tables of this cache.</summary>
+    private volatile bool _hasOtherWriters;
+
     /// <param name="sweepIntervalMs">
     /// How often the background sweep removes expired entries.
     /// Pass a negative value (or omit) to disable the automatic sweep — the timer is created but
@@ -166,7 +178,31 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         }
 
         TrimToBounds();
+        Volatile.Read(ref _watches)?.ApplyOptions(next);
     }
+
+    /// <summary>
+    /// Tells the cache that its node is a member of a cluster, so a write can commit with no call to the publish gate
+    /// of this cache. The engine calls it before the first statement.
+    /// </summary>
+    /// <param name="watches">
+    /// The watches that report such a write, or null when <see cref="CamusDBOptions.QueryResultCacheClusterEvictionEnabled"/>
+    /// is off. An entry is then as old as its TTL allows.
+    /// </param>
+    internal void JoinCluster(WatchEvictionSubscriber? watches)
+    {
+        _hasOtherWriters = true;
+        Volatile.Write(ref _watches, watches);
+    }
+
+    /// <summary>The watches of this cache, or null when it has none. For tests.</summary>
+    internal WatchEvictionSubscriber? Watches => Volatile.Read(ref _watches);
+
+    /// <inheritdoc />
+    public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken) =>
+        Volatile.Read(ref _watches) is { } watches
+            ? watches.EnsureOpenAsync(databaseId, rowKeySpaces, cancellationToken)
+            : ValueTask.CompletedTask;
 
     /// <summary>
     /// Evicts LRU entries until the cache is within the configured entry and byte caps, mirroring
@@ -303,6 +339,9 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
 
         bool gateAllowed = PublishGate.TryPublishUnderGeneration(generationToken, () =>
         {
+            // The lock of the gate is held, so no watch can end before the entry is in the index that the end evicts.
+            entry.SeesEveryWrite = !_hasOtherWriters || PublishGate.AreAllWatched(generationToken);
+
             lock (_lock)
             {
                 // Idempotent: if a concurrent miss already stored this fingerprint, skip.
@@ -388,6 +427,104 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         }
     }
 
+    /// <summary>
+    /// Removes each entry that depends on the key of a write and that is older than the write, and returns the number
+    /// of entries removed. An entry whose snapshot is at or above the commit time was read after the commit and stays.
+    /// An entry with no snapshot is always removed.
+    ///
+    /// <para>For the writes that a watch reports (<see cref="CacheWatch"/>). A write of this node uses
+    /// <see cref="InvalidateByModifiedKeys"/>, which needs no time: no entry can be newer than a commit that is still
+    /// under the lock of the gate.</para>
+    /// </summary>
+    internal int InvalidateOlderThan(List<WatchedWrite> writes)
+    {
+        lock (_lock)
+        {
+            int before = _entries.Count;
+
+            if (before == 0)
+                return 0;
+
+            HashSet<string> dependents = new(StringComparer.Ordinal);
+            List<CacheEntry> stale = [];
+
+            // The keys of one statement come in runs of one bucket. All the writes of a run are one write at the
+            // highest of their times, as far as the entries with a range on the bucket are concerned.
+            string bucket = "";
+            HLCTimestamp bucketTime = HLCTimestamp.Zero;
+
+            foreach (WatchedWrite write in writes)
+            {
+                if (IsInBucket(write.Key, bucket))
+                {
+                    if (write.CommitTime > bucketTime)
+                        bucketTime = write.CommitTime;
+                }
+                else
+                {
+                    RemoveOlder(_depIndex.FindByKeyspace(bucket), bucketTime);
+                    bucket = ExtractKeyspaceBucket(write.Key);
+                    bucketTime = write.CommitTime;
+                }
+
+                RemoveOlder(_depIndex.FindByPoint(write.Key), write.CommitTime);
+
+                // A large value is written with its row, and the key of the row finds the entries. Any other key with
+                // no bucket has a form that this code does not know, so the whole table goes.
+                if (bucket.Length == 0 && !KvKeyBuilder.IsLargeValueKey(write.Key))
+                {
+                    ServerDiagnostics.RecordCacheWatchUnknownKey();
+                    dependents.Clear();
+                    _depIndex.CollectByTable(write.Key, dependents);
+                    RemoveOlder(dependents, write.CommitTime);
+                }
+            }
+
+            RemoveOlder(_depIndex.FindByKeyspace(bucket), bucketTime);
+            return before - _entries.Count;
+
+            void RemoveOlder(IEnumerable<string> entryIds, HLCTimestamp commitTime)
+            {
+                stale.Clear();
+
+                foreach (string id in entryIds)
+                {
+                    if (_entries.TryGetValue(id, out CacheEntry? entry) && IsOlderThan(entry, commitTime))
+                        stale.Add(entry);
+                }
+
+                // After the loop, because a removal changes the set that the loop reads.
+                foreach (CacheEntry entry in stale)
+                    RemoveEntryLocked(entry);
+            }
+        }
+    }
+
+    private static bool IsInBucket(string key, string bucket) =>
+        bucket.Length > 0 && key.Length > bucket.Length && key[bucket.Length] == '/' && key.StartsWith(bucket, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The keyspaces of the publish gate that an entry depends on: the row keyspace of each table that it read, and
+    /// the eviction markers of its database. A watch on any other keyspace serves no entry.
+    /// </summary>
+    internal HashSet<string> WatchedKeyspacesInUse()
+    {
+        HashSet<string> keyspaces = new(StringComparer.Ordinal);
+
+        lock (_lock)
+        {
+            _depIndex.CollectTables(keyspaces);
+
+            foreach ((string databaseId, HashSet<string> entries) in _byDatabaseId)
+            {
+                if (entries.Count > 0)
+                    keyspaces.Add(MetaKeys.CacheEvictionKeyPrefix(databaseId));
+            }
+        }
+
+        return keyspaces;
+    }
+
     /// <inheritdoc />
     public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces)
     {
@@ -426,40 +563,42 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     }
 
     /// <inheritdoc />
-    public void InvalidateDatabase(string databaseId)
-    {
-        lock (_lock)
-        {
-            if (!_byDatabaseId.TryGetValue(databaseId, out HashSet<string>? fps))
-                return;
-
-            // Snapshot before mutating — RemoveEntryLocked modifies _byDatabaseId
-            List<string> snapshot = new(fps);
-            foreach (string fp in snapshot)
-            {
-                if (_entries.TryGetValue(fp, out CacheEntry? entry))
-                    RemoveEntryLocked(entry);
-            }
-        }
-    }
+    public void InvalidateDatabase(string databaseId) => EvictFamily(databaseId, cacheName: null);
 
     /// <inheritdoc />
-    public void InvalidateCacheName(string databaseId, string cacheName)
+    public void InvalidateCacheName(string databaseId, string cacheName) => EvictFamily(databaseId, cacheName);
+
+    /// <summary>
+    /// Removes every entry of one cache name of a database, or every entry of the database when
+    /// <paramref name="cacheName"/> is null, and returns their number.
+    /// </summary>
+    internal int EvictFamily(string databaseId, string? cacheName)
     {
         lock (_lock)
         {
-            string compositeKey = databaseId + ":" + cacheName;
-            if (!_byCacheName.TryGetValue(compositeKey, out HashSet<string>? fps))
-                return;
+            HashSet<string>? family = cacheName is null
+                ? _byDatabaseId.GetValueOrDefault(databaseId)
+                : _byCacheName.GetValueOrDefault(databaseId + ":" + cacheName);
 
-            List<string> snapshot = new(fps);
-            foreach (string fp in snapshot)
+            if (family is null)
+                return 0;
+
+            int before = _entries.Count;
+
+            // A copy, because a removal changes the set.
+            foreach (string fingerprint in family.ToArray())
             {
-                if (_entries.TryGetValue(fp, out CacheEntry? entry))
+                if (_entries.TryGetValue(fingerprint, out CacheEntry? entry))
                     RemoveEntryLocked(entry);
             }
+
+            return before - _entries.Count;
         }
     }
+
+    /// <summary>True when the snapshot of the entry is below <paramref name="commitTime"/>, or when it has none.</summary>
+    private static bool IsOlderThan(CacheEntry entry, HLCTimestamp commitTime) =>
+        entry.Result.CachedAt.IsNull() || entry.Result.CachedAt < commitTime;
 
     // ──────────────────────────────────────────────────────────────────────────
     // Internal helpers — all must be called while holding _lock
@@ -526,8 +665,8 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Removes all entries whose TTL has elapsed. Called by the background timer
-    /// and may be called manually in tests.
+    /// Removes all entries whose TTL has elapsed, then closes the watches that no entry needs. Called by the
+    /// background timer and may be called manually in tests.
     /// </summary>
     public void Sweep()
     {
@@ -546,6 +685,8 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
                 foreach (CacheEntry e in expired)
                     RemoveEntryLocked(e);
         }
+
+        Volatile.Read(ref _watches)?.CloseIdle();
     }
 
     // ──────────────────────────────────────────────────────────────────────────

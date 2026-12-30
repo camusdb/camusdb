@@ -53,6 +53,14 @@ Prometheus exporter lowercases names and replaces `.` with `_`. It also appends 
 | `camus.query.rows` | `camus_query_rows_total` | counter | scan, stage (scanned/returned) |
 | `camus.query.scan.duration` | `camus_query_scan_duration_milliseconds` | histogram | scan |
 | `camus.query_cache.requests` | `camus_query_cache_requests_total` | counter | result |
+| `camus.query_cache.refusals` | `camus_query_cache_refusals_total` | counter | reason |
+| `camus.query_cache.watches` | `camus_query_cache_watches` | up-down | watch (table/evict-marker). Cluster mode only, as are the next six (see [Query result cache](./query-result-cache.md#71-watches)) |
+| `camus.query_cache.watch.refusals` | `camus_query_cache_watch_refusals_total` | counter | watch, answer |
+| `camus.query_cache.watch.closes` | `camus_query_cache_watch_closes_total` | counter | watch, reason |
+| `camus.query_cache.watch.events` | `camus_query_cache_watch_events_total` | counter | watch |
+| `camus.query_cache.watch.evictions` | `camus_query_cache_watch_evictions_total` | counter | watch |
+| `camus.query_cache.watch.unknown_keys` | `camus_query_cache_watch_unknown_keys_total` | counter | — |
+| `camus.query_cache.watch.delay` | `camus_query_cache_watch_delay_milliseconds` | histogram | watch |
 | `camus.transaction.count` | `camus_transaction_count_total` | counter | operation, outcome |
 | `camus.transaction.active` | `camus_transaction_active` | up-down | transaction_mode |
 | `camus.transaction.commit.duration` | `camus_transaction_commit_duration_milliseconds` | histogram | outcome |

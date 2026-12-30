@@ -152,6 +152,21 @@ internal sealed class DependencyIndex
     }
 
     /// <summary>
+    /// Adds to <paramref name="rowKeySpaces"/> the row key space of every table that an entry read. Like
+    /// <see cref="CollectByTable"/>, it walks all buckets.
+    /// </summary>
+    public void CollectTables(HashSet<string> rowKeySpaces)
+    {
+        foreach (string bucket in _rangeIndex.Keys)
+        {
+            int separator = bucket.IndexOf(KvKeyBuilder.GroupSeparator);
+
+            if (separator >= 0)
+                rowKeySpaces.Add(string.Concat(bucket.AsSpan(0, separator), KvKeyBuilder.RowSpaceSuffix));
+        }
+    }
+
+    /// <summary>
     /// Returns all entry IDs whose point dep set contains <paramref name="kvKey"/>.
     /// Empty if nothing matches.
     /// </summary>

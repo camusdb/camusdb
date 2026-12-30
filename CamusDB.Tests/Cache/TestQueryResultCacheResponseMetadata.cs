@@ -140,6 +140,7 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
         Assert.That(meta.CacheName, Is.EqualTo("orders_all"));
         Assert.That(meta.CachedAtHlc, Is.Null, "No HLC on a miss — entry was just stored, not served");
         Assert.That(meta.AgeMs, Is.Null, "No age on a miss");
+        Assert.That(meta.SeesEveryWrite, Is.Null, "nothing was served");
         Assert.That(CacheMetadataHolder.ToStatusString(meta.Status), Is.EqualTo("miss"));
     }
 
@@ -165,6 +166,7 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
         Assert.That(meta.CachedAtHlc, Is.Not.Null, "HLC must be set on a hit");
         Assert.That(meta.AgeMs, Is.Not.Null, "AgeMs must be set on a hit");
         Assert.That(meta.AgeMs!.Value, Is.GreaterThanOrEqualTo(0));
+        Assert.That(CacheMetadataHolder.ToEvictedByString(meta.SeesEveryWrite), Is.EqualTo("every-write"), "one node commits every write");
         Assert.That(CacheMetadataHolder.ToStatusString(meta.Status), Is.EqualTo("hit"));
     }
 

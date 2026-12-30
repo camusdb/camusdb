@@ -555,6 +555,9 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 # query_result_cache_singleflight_wait_ms: 250  # how long a concurrent miss waits for the first execution
 # query_result_cache_strict_validation_max_keys: 10000  # probe budget for strict validation
 # query_result_cache_sweep_interval_ms: 10000   # background TTL sweep interval
+# query_result_cache_cluster_eviction_enabled: true  # cluster mode: a write of another node evicts cached results
+# query_result_cache_watch_idle_close_ms: 60000 # how long a watch stays open with no cached result that needs it
+# query_result_cache_watch_open_timeout_ms: 1000  # how long a cached query waits for the watch of its table
 
 # ── Observability ─────────────────────────────────────────────────────────────
 # Slow query log: statements at or above the threshold are kept in a bounded in-memory ring, read

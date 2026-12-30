@@ -6,6 +6,7 @@
  * file that was distributed with this source code.
  */
 
+using CamusDB.Core.Cache.Cluster;
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.CommandsExecutor.Controllers.Auth;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
@@ -761,13 +762,13 @@ internal sealed class NonQueryStatementDispatcher
                 {
                     string cacheName = SqlStringLiteral.Decode(ast.yytext ?? string.Empty);
                     // Normalize to lowercase to match the hint grammar's ToLowerInvariant on identifier tokens.
-                    database.Cache?.InvalidateCacheName(database.Id, cacheName.ToLowerInvariant());
+                    await CacheEvictionMarker.EvictAsync(database, cacheName.ToLowerInvariant(), context.IsClusterMode).ConfigureAwait(false);
                     return new(database, null!, 0);
                 }
 
             case NodeType.EvictCacheAll:
                 {
-                    database.Cache?.InvalidateDatabase(database.Id);
+                    await CacheEvictionMarker.EvictAsync(database, cacheName: null, context.IsClusterMode).ConfigureAwait(false);
                     return new(database, null!, 0);
                 }
 

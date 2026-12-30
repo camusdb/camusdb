@@ -24,6 +24,7 @@ using Kommander.Data;
 using Kommander.Discovery;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -83,7 +84,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         Action<EmbeddedKahunaOptions>? ConfigureNode,
         Func<int, CamusDBOptions, CamusDBOptions>? ConfigureNodeOptions,
         ConcurrentDictionary<string, SchemaOpsProbeAnswer> ReportedSchemaOps,
-        ConcurrentDictionary<string, IExtensionPeerProbe> ExtensionProbes);
+        ConcurrentDictionary<string, IExtensionPeerProbe> ExtensionProbes,
+        bool ResultCaches);
 
     /// <summary>Wraps a started embedded node in an executor and registers it with the shared in-process transports.</summary>
     private static Node BuildNode(int index, EmbeddedKahuna kahuna, BuildContext context, int starts = 1)
@@ -99,10 +101,13 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         KillableSchemaTransport transport = new(context.SchemaTransport, context.ReportedSchemaOps, context.ExtensionProbes);
         kahuna.SetSchemaAckForwarder(transport);
 
+        QueryResultCache? cache = context.ResultCaches ? new(nodeOptions) : null;
+
         CommandExecutor executor = new(
             validator,
             catalogs,
             context.Logger, nodeOptions,
+            cache: cache,
             sharedNode: kahuna,
             schemaDdlForwarder: context.Forwarder is null ? null : transport,
             isClusterMode: true,
@@ -111,7 +116,7 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
 
         context.Registry.Register(kahuna, executor);
 
-        return new Node(index, kahuna, executor, starts, transport);
+        return new Node(index, kahuna, executor, starts, transport) { ResultCache = cache };
     }
 
     /// <summary>
@@ -193,7 +198,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         bool wireLeaderForwarder = false,
         CamusDBOptions? options = null,
         Action<EmbeddedKahunaOptions>? configureNode = null,
-        Func<int, CamusDBOptions, CamusDBOptions>? configureNodeOptions = null
+        Func<int, CamusDBOptions, CamusDBOptions>? configureNodeOptions = null,
+        bool resultCaches = false
     )
     {
         // Every node in the cluster is built with the same configuration, fixed when the cluster
@@ -311,7 +317,7 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
                 interNode, registry, schemaTransport, forwarder, fragmentTransport,
                 portBase, clusterId, partitions, loggerFactory, logger, effective,
                 configureNode, configureNodeOptions, new ConcurrentDictionary<string, SchemaOpsProbeAnswer>(StringComparer.Ordinal),
-                new ConcurrentDictionary<string, IExtensionPeerProbe>(StringComparer.Ordinal));
+                new ConcurrentDictionary<string, IExtensionPeerProbe>(StringComparer.Ordinal), resultCaches);
 
             Node[] nodes = kahunaNodes
                 .Select((kahuna, index) => BuildNode(index, kahuna, context))
@@ -1048,6 +1054,8 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
         {
             TestContext.Progress.WriteLine($"executor dispose timed out for {node.Kahuna.Raft.GetLocalNodeName()}");
         }
+
+        node.ResultCache?.Dispose();
     }
 
     private static async Task DisposeKahunaAsync(Node node)
@@ -1233,6 +1241,9 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
 
         public DatabaseDescriptor? Database { get; internal set; }
 
+        /// <summary>The query result cache of the node, when the cluster was started with <c>resultCaches</c>.</summary>
+        public QueryResultCache? ResultCache { get; internal init; }
+
         /// <summary>Set by <see cref="KillNodeAsync"/>. A killed node answers nothing, so the waits of the harness skip it.</summary>
         public bool IsKilled { get; internal set; }
 
@@ -1365,6 +1376,23 @@ public sealed class InProcessSchemaCluster : IAsyncDisposable
                 RetentionFloor = request.RetentionFloor,
                 RetentionBudget = request.RetentionBudget,
             };
+        }
+
+        /// <summary>
+        /// The interface has a default that rejects every snapshot. A follower whose entries the leader dropped would then
+        /// never catch up.
+        /// </summary>
+        public Task<SnapshotResponse> SendInstallSnapshot(RaftManager manager, RaftNode node, SnapshotRequest request, CancellationToken cancellationToken = default)
+        {
+            if (IsBlocked(manager, node)) return Task.FromResult(new SnapshotResponse(false));
+            return inner.SendInstallSnapshot(manager, node, request, cancellationToken);
+        }
+
+        /// <summary>The default never confirms a read index, and a leader exports a snapshot only when the index of the meta partition is confirmed.</summary>
+        public Task<GetReadIndexResponse> GetReadIndex(RaftManager manager, RaftNode node, GetReadIndexRequest request, CancellationToken cancellationToken = default)
+        {
+            if (IsBlocked(manager, node)) return Task.FromResult(new GetReadIndexResponse(false));
+            return inner.GetReadIndex(manager, node, request, cancellationToken);
         }
 
         public Task<JoinResponse> SendJoin(RaftManager manager, RaftNode node, JoinRequest request)

@@ -186,6 +186,12 @@ public sealed class ExecuteSQLQueryResponse
     /// <summary>Approximate age of the cache entry in milliseconds. Non-null only on a hit.</summary>
     public long? AgeMs { get; set; }
 
+    /// <summary>
+    /// Which writes evict the served entry: <c>every-write</c>, or <c>local-writes</c> when a write of another
+    /// node shows only after the TTL. Non-null only on a hit.
+    /// </summary>
+    public string? CacheEvictedBy { get; set; }
+
     /// <summary>Logical cache family name from the query hint. Non-null when the cache path was entered.</summary>
     public string? CacheName { get; set; }
 

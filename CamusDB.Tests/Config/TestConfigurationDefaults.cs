@@ -172,6 +172,9 @@ public class TestConfigurationDefaults
         Assert.AreEqual(250, CamusDBOptions.Default.QueryResultCacheSingleFlightWaitMs, nameof(CamusDBOptions.Default.QueryResultCacheSingleFlightWaitMs));
         Assert.AreEqual(10_000, CamusDBOptions.Default.QueryResultCacheStrictValidationMaxKeys, nameof(CamusDBOptions.Default.QueryResultCacheStrictValidationMaxKeys));
         Assert.AreEqual(10_000, CamusDBOptions.Default.QueryResultCacheSweepIntervalMs, nameof(CamusDBOptions.Default.QueryResultCacheSweepIntervalMs));
+        Assert.AreEqual(true, CamusDBOptions.Default.QueryResultCacheClusterEvictionEnabled, nameof(CamusDBOptions.Default.QueryResultCacheClusterEvictionEnabled));
+        Assert.AreEqual(60_000, CamusDBOptions.Default.QueryResultCacheWatchIdleCloseMs, nameof(CamusDBOptions.Default.QueryResultCacheWatchIdleCloseMs));
+        Assert.AreEqual(1_000, CamusDBOptions.Default.QueryResultCacheWatchOpenTimeoutMs, nameof(CamusDBOptions.Default.QueryResultCacheWatchOpenTimeoutMs));
     }
 
     /// <summary>

@@ -2808,7 +2808,34 @@ public sealed record CamusDBOptions
 
     /// <summary>
     /// How often, in milliseconds, the background sweep removes expired entries. Default: 10 000 ms.
+    /// The same sweep closes the watches that no entry needs
+    /// (<see cref="QueryResultCacheWatchIdleCloseMs"/>).
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheSweepIntervalMs { get; init; } = 10_000;
+
+    /// <summary>
+    /// In cluster mode, evict a cached result when another node commits a write to a table it read. The node
+    /// then keeps one Kahuna watch for each table that a cached query reads. With <c>false</c>, or in
+    /// standalone mode, there are no watches, and a write of another node shows after the TTL of the entry.
+    /// Read once, when the engine starts. Default: true.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
+    public bool QueryResultCacheClusterEvictionEnabled { get; init; } = true;
+
+    /// <summary>
+    /// How long, in milliseconds, a watch stays open with no cached result that needs it. The background sweep
+    /// closes it, so the watch lives up to one <see cref="QueryResultCacheSweepIntervalMs"/> longer. The next
+    /// cached query on the table opens it again. Default: 60 000 ms.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
+    public int QueryResultCacheWatchIdleCloseMs { get; init; } = 60_000;
+
+    /// <summary>
+    /// How long, in milliseconds, the first cached query on a table waits for its watch. The registration is
+    /// local and takes no time in the normal case. It waits while the ranges of the table change. After this
+    /// time the query runs, and its result is stored with no watch. Default: 1 000 ms.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
+    public int QueryResultCacheWatchOpenTimeoutMs { get; init; } = 1_000;
 }

@@ -3,8 +3,8 @@
 > **Audience:** operators enabling and tuning the cache, developers who want to understand what
 > `{cache=…}` does and when it is safe, and engineers maintaining or extending the caching layer.
 > **Scope:** how a `SELECT` opts into caching, how a result is served and published, and how writes
-> and DDL invalidate entries on the same node. The guide also covers how TTL and strict validation
-> bound cross-node staleness, the configuration knobs, and the current limitations.
+> and DDL invalidate entries on the same node. The guide also covers how the writes of other nodes evict
+> entries, what TTL and strict validation add, the configuration knobs, and the current limitations.
 
 > **Overview.** The query result cache is an **opt-in, per-node, in-memory** cache of fully
 > materialized `SELECT` results. A query joins it with an inline hint —
@@ -14,8 +14,9 @@
 > read of a view. The entry is the result of the complete statement. The
 > cache is **correct before it is fast**. A committed write on the same node evicts all dependent
 > entries before it becomes visible to a later probe. This means that a same-node reader never sees
-> stale data. Writes on *other* nodes are not seen eagerly. Their staleness is bounded by a
-> per-entry TTL, or eliminated per hit with the opt-in `strict` mode. The cache is enabled by
+> stale data. In a cluster, a write on *another* node evicts the entries a short time after its commit, when
+> this node applies the write. A per-entry TTL bounds the cases where that eviction is late or is not
+> possible, and the opt-in `strict` mode checks each hit against the store. The cache is enabled by
 > default, but it has no effect until a query opts in with a hint. Set
 > `query_result_cache_enabled: false` to turn it off entirely.
 
@@ -40,11 +41,12 @@ The cache rests on four ideas.
   the overlapping entries are dropped. Missing a dependency would be a correctness bug. Recording a
   slightly too-coarse one costs a false eviction, which is allowed.
 
-- **Same-node writes are exact; cross-node writes are TTL-bounded (or strict).** The publish/commit
+- **Same-node writes are exact; writes of other nodes follow the replica.** The publish/commit
   ordering (§6) guarantees that once a write commits on this node, no stale entry for the touched
-  keyspace can be served afterward. A write on another node is invisible to this node's cache until
-  the entry's TTL expires. The exception is a `strict` entry. Each hit on a strict entry is first
-  validated against live storage (§7).
+  keyspace can be served afterward. A write on another node evicts the entry when the replica of this node
+  applies the write (§7). A hit can return the older rows until then. A node that has no replica of the
+  table shows the write when the TTL of the entry expires. Each hit on a `strict` entry is first validated
+  against live storage, so it never returns the older rows.
 
 ### 1.1 Vocabulary
 
@@ -73,6 +75,9 @@ in-flight write marks (§6).
 
 **Fence** — the check that refuses a publish when a write to a table that the statement read could be
 missing from its rows. The statement takes the fence of a table at its first read of that table (§3).
+
+**Watch** — a stream that the store sends to a node. It names each key that a commit changed, from any node,
+in the order in which the replica of this node applies the commits (§7).
 
 **T_cache** — the HLC snapshot timestamp at which a strict entry was computed. Strict validation
 compares each dependency's `LastModified` against it.
@@ -137,6 +142,11 @@ entries. The family name is a quoted string and is matched case-insensitively. I
 line up with how the hint stores names. `EVICT` is a reserved word. `CACHE` and `ALL` are not
 reserved. This means that existing tables or columns named `cache`/`all` continue to work.
 
+In a cluster, the statement evicts on every node. The node that runs it evicts at once. The other nodes evict
+when they apply a marker that the statement writes to the store. A marker expires after five minutes. A node
+that has no watch on the markers (§7) keeps its entries until their TTL. The statement fails when it cannot
+write the marker. Send it again in that case: a repeated eviction is harmless.
+
 ### What is (and isn't) cache-eligible
 
 A query goes through the cache path only if it meets **all** of the following conditions.
@@ -189,7 +199,8 @@ following effect on a query with a hint.
 - A run, which is a miss or a bypass, obeys the token.
 - A hit with no `strict` does **not** compare its entry with the token. When the write was on the same
   node, the write evicted the entry, so the hit shows it. When the write was on another node, the hit can
-  return rows that are older than the token, for at most the TTL of the entry.
+  return rows that are older than the token until this node applies the write, and for at most the TTL of the
+  entry (§7).
 - A hit with `strict` compares its entry with the store. It shows every write that ended before it.
 
 Use `strict` on a query that must show a write of another node.
@@ -206,15 +217,17 @@ not have to guess from timing.
 | `cacheName` | the family name — present for every query with a hint |
 | `cachedAtHlc` | the HLC at which a served entry was computed (hits only) |
 | `ageMs` | approximate wall-clock age of a served entry in milliseconds (hits only) |
+| `cacheEvictedBy` | which writes evict the served entry (hits only): `every-write`, or `local-writes` when a write of another node shows only after the TTL (§7) |
 
 These fields are omitted entirely for a query that does not have a hint. Existing clients are not
 affected.
 
-The same five values are returned over gRPC. There, they cannot be part of a response envelope,
-because the verdict is known only once the cursor has been drained. They are sent as a trailing
-`CacheMetadata` message. On the unary `ExecuteQuery` stream, the message is appended after the last
-row. On a batched `BatchExecute` query, it is carried on the `QueryComplete` terminator. An absent
-message means the statement carried no hint, exactly as an absent `cacheStatus` does on REST.
+The same six values are returned over gRPC, with the names in snake case (`cacheEvictedBy` is `evicted_by`).
+There, they cannot be part of a response envelope, because the verdict is known only once the cursor has been
+drained. They are sent as a trailing `CacheMetadata` message. On the unary `ExecuteQuery` stream, the message
+is appended after the last row. On a batched `BatchExecute` query, it is carried on the `QueryComplete`
+terminator. An absent message means the statement carried no hint, exactly as an absent `cacheStatus` does on
+REST.
 
 **Status meanings.**
 
@@ -252,7 +265,9 @@ The reasons `join`, `derived-source`, `inner-hint` and `correlated-subquery` com
 version, which did not cache those statements. A current server does not send them.
 
 The metric `camus.query_cache.requests` counts each hinted query that ends with no error once, with its
-status in the `result` label. See [standalone-performance-diagnostics.md](standalone-performance-diagnostics.md).
+status in the `result` label. `camus.query_cache.refusals` counts those with a reason, with the reason in the
+`reason` label. The metrics of the watches are in §7. See
+[standalone-performance-diagnostics.md](standalone-performance-diagnostics.md).
 
 ---
 
@@ -275,20 +290,23 @@ the bind. It executes the following steps for an eligible statement.
    `stale-revalidated`.
 4. **Strict-without-snapshot guard.** A strict entry is meaningful only if `T_cache` is a real HLC
    snapshot. If the read has no snapshot, serve live rows and do not publish.
-5. **Take a new snapshot.** An autocommit statement moves its snapshot to the present time. The snapshot
+5. **Open the watches.** In a cluster, ask for the watch on each table that the statement names and for the
+   watch on the eviction markers of the database (§7). An open watch costs nothing here. A refused one does
+   not stop the statement.
+6. **Take a new snapshot.** An autocommit statement moves its snapshot to the present time. The snapshot
    that it started with can be older than a commit that already ended, and the entry would be refused for
    that commit (§6).
-6. **Fence the named tables.** Make the dependency collector (§4), and take the fence of each table that
+7. **Fence the named tables.** Make the dependency collector (§4), and take the fence of each table that
    the statement names. If a write is already in flight for one of them, serve live rows and do not publish
    (`bypass` with `in-flight-write`).
-7. **Execute and collect.** Put the collector on the transaction of the statement, and bind, plan and
+8. **Execute and collect.** Put the collector on the transaction of the statement, and bind, plan and
    execute the statement. The bind already runs the uncorrelated subqueries, so the collector is there
    before it. Each scan records what it reads. The first record of a table takes the fence of that table,
-   if step 6 did not take it.
-8. **Publish.** After the stream fully drains, attempt to store the entry through the publish gate.
+   if step 7 did not take it.
+9. **Publish.** After the stream fully drains, attempt to store the entry through the publish gate.
    The gate re-checks the generation and the highest commit time. If a write that the statement did not
    see committed into one of the buckets, the entry is not stored (§6). A fence that found such a write
-   in step 7 has the same effect. Row/byte/dependency caps also gate the store here.
+   in step 8 has the same effect. Row/byte/dependency caps also gate the store here.
 
 A cancelled or faulted enumeration never publishes. The runner marks the drain complete only after
 the last row, and publish is skipped otherwise. This is the *no partial publish* invariant.
@@ -320,7 +338,7 @@ statement was already committed. The following rules apply.
 - **The fence is on the row bucket, also for an index scan.** Each `INSERT`/`UPDATE`/`DELETE` on a table
   writes the row key, so the generation of the row bucket changes on *any* write to the table.
 - **The fence belongs to the read.** A list of tables that is made before the run can miss a table that a
-  nested query reads. The scan that reads the table always knows it. Step 6 is an early check of the
+  nested query reads. The scan that reads the table always knows it. Step 7 is an early check of the
   tables that the statement names. It finds a write before there is work to waste.
 
 ---
@@ -467,7 +485,8 @@ of the store:
    already fixed at or below `T`.
 2. After a read at `T`, a write to a row or into a range that was read commits above `T`.
 
-Both hold when the nodes have different clocks. A refused entry costs one more miss. The node moves its
+Both hold when the nodes have different clocks, so the rule also decides about a write that a watch reports
+(§7). A refused entry costs one more miss. The node moves its
 clock past each commit it finishes, so the next read has a snapshot above the commit.
 
 The lock covers in-memory bookkeeping only. It is not held across a Kahuna commit, which keeps it
@@ -476,16 +495,80 @@ row in the same bucket changed. A stale entry that survives a committed write is
 
 ---
 
-## 7. TTL and strict validation (bounding cross-node staleness)
+## 7. Writes on other nodes
 
-The same-node guarantees above do not cover a write on a *different* node. That node's commit does
-not reach this node's in-memory index. Two mechanisms bound the resulting staleness.
+The commit of another node does not run the protocol of §6 on this node. Three mechanisms cover it. Watches
+evict the entries a short time after the commit. The TTL bounds the cases that the watches do not cover.
+Strict validation checks each hit, for the queries that must not return older rows at all.
 
-**TTL.** Each entry has an expiry (the per-hint `ttl`, or the configured default). Expiry is
+### 7.1 Watches
+
+In a cluster, the first cached statement on a table opens a **watch** on that table in the local replica of the
+store. The watch reports the key of each write that the replica applies: rows, index entries and large values,
+from any node and any transaction. Kahuna, the store, sends the events from its own apply of the Raft log, so
+the watch adds no traffic between nodes.
+
+The node evicts an entry when a reported key matches one of its dependencies and the commit time of the write is
+above the snapshot of the entry. An entry with a snapshot at or above the commit time already holds the write,
+and stays. The same comparison refuses the result of a statement that still runs (§6).
+
+**Promise.** An entry with `cacheEvictedBy: every-write` goes away when this node applies the write. The time
+from the commit to the eviction is the replication delay of the node. With three nodes in one process it was
+5 to 6 milliseconds at the median, and 9 to 28 milliseconds at the 99th percentile. A network between the nodes
+adds its latency. `camus.query_cache.watch.delay` measures it on a running node.
+
+**Limits.** A hit can return rows that are older than a committed write of another node in the following cases:
+
+- during the replication delay;
+- while the node is cut off from the cluster, or its replica falls behind. The eviction comes when the replica
+  applies the write;
+- for a short time after the store moves the replica of the table to another node. The watch then ends when
+  the store starts to remove the old replica;
+- when the entry has `cacheEvictedBy: local-writes`, because no watch was open.
+
+The TTL ends each of these cases. A query that cannot accept them needs `strict`.
+
+**Entries with no watch.** A node can watch only the partitions that it hosts. With a replication factor below
+the number of nodes, some nodes host no replica of a table. The store also accepts at most 65,536 watches on a
+node, and an opening ends after `query_result_cache_watch_open_timeout_ms`. In each case the statement still
+stores its result. A write of this node evicts the entry, and a write of another node shows after the TTL. The
+node asks for the watch again after a pause that grows from 100 milliseconds to 10 seconds. When the watch
+opens, all entries of the table go away, so each later entry has the full promise.
+
+**End of a watch.** The store ends a watch when it cannot prove that it reported every write: the reader was too
+slow, a snapshot replaced the state of the partition, a range was split or merged, or the node stops. The node
+then evicts every entry of the table and refuses the statements that run. The next miss opens a new watch.
+
+**Cost.** A node that runs no cached statement opens no watch. There is one watch for each table that a cached
+result read, and one for the eviction markers of its database. A watch that no entry needs closes after
+`query_result_cache_watch_idle_close_ms`. The events carry keys and no values, and one background task for each
+watch reads them. A commit does not wait for a watch.
+
+**`EVICT CACHE`.** The statement writes a marker key under `{dbId}/meta/cacheevict:`, and the watch on that
+prefix evicts the family on the other nodes. A marker evicts every entry of its family, whatever its snapshot.
+The commit time of a marker is not comparable with a snapshot, because no statement reads the marker key.
+
+**Metrics.** The `watch` label is `table` or `evict-marker`.
+
+| Metric | Meaning |
+|--------|---------|
+| `camus.query_cache.watches` | watches that are open now |
+| `camus.query_cache.watch.refusals` | refused openings, by `answer`. `DoesNotExist` means that the node hosts no replica |
+| `camus.query_cache.watch.closes` | ended watches, by `reason`. `Overflow` means that the reader was too slow |
+| `camus.query_cache.watch.events` | reported writes |
+| `camus.query_cache.watch.evictions` | entries that the reported writes evicted |
+| `camus.query_cache.watch.delay` | milliseconds from a commit to its eviction on this node |
+| `camus.query_cache.watch.unknown_keys` | reported keys of a form that the cache does not know. Each one evicts the table. A value above zero is a fault of the engine. Report it |
+
+### 7.2 TTL
+
+Each entry has an expiry (the per-hint `ttl`, or the configured default). Expiry is
 checked on probe, where an expired entry misses and is removed. A background sweep also drops
 expired entries periodically. They do not remain in memory.
 
-**Strict validation.** A `strict` entry is validated against live storage on each hit before its
+### 7.3 Strict validation
+
+A `strict` entry is validated against live storage on each hit before its
 rows are served (`StrictValidator`). The checks are made in the following order.
 
 1. **Schema deps** — if any depended-on table is gone or now at a different schema version, the
@@ -512,7 +595,7 @@ Note the following two correctness details.
   published. The query serves live rows.
 
 Strict validation can be as expensive as a range scan. It is an opt-in correctness mode for
-multi-node reads. Do not use it as a general performance path.
+reads that must show every write of another node. Do not use it as a general performance path.
 
 ---
 
@@ -560,17 +643,19 @@ hashed once. A statement that sends its values as parameters profits most.
 
 ## 9. Configuration
 
-The cache is **on by default**. It has no effect until a query opts in with a `{cache=…}` hint.
-The knobs are set in the same `config.yml` the rest of the server reads. All knobs except
-`query_result_cache_enabled` can also change on a running node with `SET CLUSTER SETTING`
-(see `docs/runtime-cluster-settings.md`). `query_result_cache_enabled` needs a restart, because a
-disabled node builds no cache at all. Each kind of knob picks up a live change in a different way.
+The cache is **on by default**. It has no effect until a query opts in with a `{cache=…}` hint. The knobs are
+set in the same `config.yml` the rest of the server reads. All knobs except `query_result_cache_enabled` and
+`query_result_cache_cluster_eviction_enabled` can also change on a running node with `SET CLUSTER SETTING`
+(see `docs/runtime-cluster-settings.md`). These two need a restart: a disabled node builds no cache at all,
+and the reader of the watches is built with the engine. Each kind of knob picks up a live change in a
+different way.
 
 - **`default_ttl_ms`** governs entries published after the change. An entry retains the expiry it
   was stamped with. Lowering the TTL does not shorten entries already resident.
 - **`max_entries` / `max_bytes`** trim the resident population down to the new cap at once
   (least recently used first), and govern later publishes.
 - **`sweep_interval_ms`** re-arms the background sweep timer at the new interval.
+- **`watch_idle_close_ms` and `watch_open_timeout_ms`** apply to the next sweep and to the next opening.
 - The per-entry caps, dependency caps, single-flight wait and strict-validation budget are read
   per query. The next query uses the new value.
 
@@ -587,27 +672,35 @@ disabled node builds no cache at all. Each kind of knob picks up a live change i
 | `query_result_cache_max_ranges` | `256` | Range-dep cap per entry. |
 | `query_result_cache_singleflight_wait_ms` | `250` | How long a concurrent miss of the same fingerprint waits for the in-flight owner before executing independently (§3, *Single-flight*). |
 | `query_result_cache_strict_validation_max_keys` | `10000` | Probe-key budget for strict validation; exceeding it fails closed. |
-| `query_result_cache_sweep_interval_ms` | `10000` | Background TTL-sweep interval. |
+| `query_result_cache_sweep_interval_ms` | `10000` | Interval of the background sweep, which drops expired entries and closes idle watches. |
+| `query_result_cache_cluster_eviction_enabled` | `true` | In a cluster, evict the entries that a write of another node makes stale (§7.1). When off, such a write shows after the TTL. A standalone node ignores it. |
+| `query_result_cache_watch_idle_close_ms` | `60000` | How long a watch stays open after the last statement or entry that needs it. |
+| `query_result_cache_watch_open_timeout_ms` | `1000` | How long a cached statement waits for a watch to open. After it, the statement stores its result with no watch. |
 
 Any cap breach fails safe. The query returns correct live rows, and the cache either does not store
 the entry or evicts other entries to make room. It never stores an incomplete or oversized entry.
 
-**Operator guidance.** The cache is on by default but inert until a query opts in. Add a
-`{cache=…}` hint to read-heavy, frequently-repeated, parameterized queries where the data changes
-far less often than it is read. A query that does not have a hint is not cached. In a cluster, note
-that each node caches independently. With the default non-strict entries, a reader on one node can
-lag a write on another by up to the TTL. Lower `default_ttl_ms` to tighten that bound. You can also
-use `{cache=…, strict}` on the specific queries that must not lag, at the cost of a validation scan
-per hit. Size `max_bytes` / `max_entries` to the working set you want resident. Oversized results
-won't be cached. If a deployment does not use hints and you want to shave the small per-write gate
-bookkeeping, set `query_result_cache_enabled: false`.
+**Operator guidance.** The cache is on by default but inert until a query opts in. Add a `{cache=…}` hint to
+read-heavy, frequently-repeated, parameterized queries where the data changes far less often than it is read.
+A query that does not have a hint is not cached. In a cluster, note that each node caches independently. A
+write on one node reaches the entries of the others after the replication delay, so a longer TTL costs little
+freshness while the watches are open. Look at `cacheEvictedBy` and at `camus.query_cache.watch.refusals`
+before you raise it: an entry with `local-writes` can lag by the complete TTL. Use `{cache=…, strict}` on the
+specific queries that must not lag at all, at the cost of a validation scan per hit. Size `max_bytes` /
+`max_entries` to the working set you want resident. Oversized results won't be cached. If a deployment does
+not use hints and you want to shave the small per-write gate bookkeeping, set `query_result_cache_enabled:
+false`.
 
 ---
 
 ## 10. Limitations and non-goals
 
-- **Single-node L1 only.** No cross-node sharing, no eager cross-node invalidation, no persistence
-  across restart. Cross-node freshness is TTL-bounded or strict-validated. It is not eager.
+- **Single-node L1 only.** Each node has its own entries. The nodes share no entry, and no entry survives a
+  restart.
+- **Eviction by other nodes is asynchronous.** A client that writes on one node and reads on another can get
+  the older rows for the replication delay (§7.1). `strict` is the mode with no such delay.
+- **No watch without a replica.** A node that hosts no replica of a table does not see the writes of other
+  nodes to it before the TTL.
 - **The complete statement is the unit.** A subquery, a `WITH` query or a view is not stored alone, so two
   different statements that share a part share no entry.
 - **A miss runs on one node.** A hinted statement sends no fragment of its work to another node.
@@ -617,9 +710,9 @@ bookkeeping, set `query_result_cache_enabled: false`.
   such an input must be declared volatile, or the cache keeps a single evaluation of it.
 - **Write paths do not read the cache.** `UPDATE`/`DELETE … WHERE` evaluate against live storage.
 
-Possible future directions include cluster-wide eager invalidation and an index-scan fence that
-is narrower than the row bucket. A shared or persistent second tier is another option. None of these change the correctness contract
-above.
+Possible future directions include a watch on a partition that the node does not host, and an index-scan
+fence that is narrower than the row bucket. A shared or persistent second tier is another option. None of
+these change the correctness contract above.
 
 ---
 
@@ -643,6 +736,12 @@ The core types are in `CamusDB.Core/Cache/`.
 - `StatementValueHash` — the hash of the statement that is part of the fingerprint (§8).
 - `ResultCacheEligibility` — the volatile function and `AS OF SYSTEM TIME` checks (§2).
 - `StrictValidator` — per-hit validation of strict entries against live storage.
+- `Cluster/WatchEvictionSubscriber` — opens, shares and closes the watches of a node in a cluster (§7.1).
+- `Cluster/CacheWatch` — one watch: its states, its reader and its effect on the gate. `Cluster/TableWatch` and
+  `Cluster/EvictionMarkerWatch` say what an event evicts.
+- `Cluster/CacheEvictionMarker` — the marker that `EVICT CACHE` writes.
+- `Cluster/ICacheWatchSource` / `Cluster/KahunaCacheWatchSource` — the boundary to the store, which a test
+  replaces to control the events.
 - `CacheHintOptions` / `QueryCacheStatus` (statuses + bypass reasons) / `CacheMetadataHolder` — the
   parsed hint, the result/reason enums, and the response side-channel.
 
@@ -659,6 +758,7 @@ The cache is wired into the following files.
   recording.
 - `Transactions/KvTransaction.cs` — carries the collector of the cached statement that runs (§4).
 - `Transactions/KvTransactionsManager.cs` — the commit-time invalidation and gate protocol.
-- `Commands/Executor/CommandExecutor.cs` — DDL invalidation hooks and the `EVICT CACHE` handlers.
+- `Commands/Executor/CommandExecutor.cs` — DDL invalidation hooks, and the start and stop of the watches.
+- `Commands/Executor/Controllers/DML/NonQueryStatementDispatcher.cs` — the `EVICT CACHE` handlers.
 - `CamusDB/Program.cs` — constructs the singleton cache when enabled (or passes none when disabled).
 - `Config/` — the `query_result_cache_*` knobs.

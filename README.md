@@ -59,7 +59,7 @@ See [Time-Travel Reads](#time-travel-reads) below.
 
 ### Query result-set caching
 
-An inline hint caches the result of a read in memory on the node. You don't need an external cache tier, and a write on the same node invalidates the cached results that depend on it.
+An inline hint caches the result of a read in memory on the node. You don't need an external cache tier, and a write on any node of the cluster evicts the cached results that depend on it.
 
 ```sql
 SELECT id, total FROM orders {cache=recent_orders, ttl=30s} WHERE status = 1;
@@ -82,7 +82,7 @@ Features
 - **Copy-on-write database branching**: fork a database instantly with `CREATE DATABASE feature_x BRANCH FROM prod`; inspect the tree with `SHOW BRANCHES FROM db` and `SHOW ANCESTORS FROM db`.
 - **Recovering dropped objects**: a drop defers physical deletion unless it uses `FORCE`. `SHOW ORPHAN TABLES` and `SHOW ORPHAN DATABASES` list the dropped objects, and `RELINK TO '<id>'` brings one back. A background reclaimer deletes an orphan after its retention window.
 - **Time-travel reads**: `SELECT … AS OF SYSTEM TIME '-10s'` (or an absolute UTC timestamp or epoch ms) reads a consistent historical snapshot. The read takes no locks and doesn't block writers. You can use it to read back rows that were deleted or overwritten by mistake, while their history is retained.
-- **Query result cache**: opt-in per query with a `{cache=…}` hint. Writes on the same node invalidate the dependent entries before the writes become visible. For writes on other nodes, a TTL or `strict` per-hit validation limits staleness.
+- **Query result cache**: opt-in per query with a `{cache=…}` hint. Writes on the same node invalidate the dependent entries before the writes become visible. A write on another node evicts them when this node applies the write. A TTL or `strict` per-hit validation limits staleness further.
 - **Aggregation**: COUNT, SUM, AVG, MIN, MAX with GROUP BY and HAVING filters.
 - **Set operations**: `UNION`, `INTERSECT` and `EXCEPT`, each with `ALL` or `DISTINCT`. You can chain them, and `ORDER BY` and `LIMIT` apply to the combined result. See [docs/set-operations.md](docs/set-operations.md).
 - **Window functions**: ranking and offset functions such as `rank` and `lag`, and aggregates over a window with `OVER (PARTITION BY … ORDER BY …)`. See [docs/window-functions.md](docs/window-functions.md).
@@ -324,7 +324,7 @@ This is also a fine-grained recovery tool: after an accidental `DELETE` or a bad
 Query Result Cache
 ------------------
 
-Opt a read into an in-memory, per-node result cache with an inline hint: `SELECT * FROM orders {cache=recent_orders}`. An identical later query, with the same bound values and the same schema, is served from memory. A committed write on the same node evicts the dependent entries before the write becomes visible to a later read. This means that a reader on the same node doesn't see stale data. Staleness from writes on other nodes is bounded by a per-entry TTL, or removed per hit with `{cache=…, strict}`. Options include `ttl=30s` (units `ms`/`s`/`m`/`h`) and `strict`; entries are dropped manually with `EVICT CACHE 'name'` or `EVICT CACHE ALL`. The feature is on by default. It applies to a `SELECT` of any shape, for example a join, a subquery or a read of a view, outside an explicit transaction. A query is cached only if it has a `{cache=…}` hint. Set `query_result_cache_enabled: false` to disable the feature.
+Opt a read into an in-memory, per-node result cache with an inline hint: `SELECT * FROM orders {cache=recent_orders}`. An identical later query, with the same bound values and the same schema, is served from memory. A committed write on the same node evicts the dependent entries before the write becomes visible to a later read. This means that a reader on the same node doesn't see stale data. In a cluster, a write on another node evicts the entries when this node applies the write, usually a few milliseconds after the commit. A per-entry TTL bounds the staleness when a node cannot watch the table, and `{cache=…, strict}` removes it per hit. Options include `ttl=30s` (units `ms`/`s`/`m`/`h`) and `strict`; entries are dropped manually with `EVICT CACHE 'name'` or `EVICT CACHE ALL`. The feature is on by default. It applies to a `SELECT` of any shape, for example a join, a subquery or a read of a view, outside an explicit transaction. A query is cached only if it has a `{cache=…}` hint. Set `query_result_cache_enabled: false` to disable the feature.
 
 ```sql
 -- Cache this result under the "recent_orders" family, expiring after 30 seconds

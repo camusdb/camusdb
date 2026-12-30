@@ -226,6 +226,12 @@ public sealed class CommandExecutor : IAsyncDisposable
     private readonly IQueryResultCache? resultCache;
 
     /// <summary>
+    /// The watches that evict the cached results of this node when another node commits a write. Null in standalone
+    /// mode, with no cache, and with <see cref="CamusDBOptions.QueryResultCacheClusterEvictionEnabled"/> off.
+    /// </summary>
+    private readonly Cache.Cluster.WatchEvictionSubscriber? cacheWatches;
+
+    /// <summary>
     /// The node's data-volume monitor: the one cache behind every opened database's write-admission
     /// gate and behind the node stats call. Sharing it is what makes the stats call's
     /// <c>below_watermark</c> the gate's own answer instead of a second probe that can disagree near
@@ -619,6 +625,16 @@ public sealed class CommandExecutor : IAsyncDisposable
         this.sharedNode = sharedNode;
         this.clusterSettings = clusterSettings;
         resultCache = cache;
+
+        // A node of a cluster sees the writes of the other nodes only through a watch. A standalone node commits every
+        // write itself, and its publish gate knows them all.
+        if (isClusterMode && cache is Cache.QueryResultCache shared && sharedNode is not null)
+        {
+            if (options.QueryResultCacheClusterEvictionEnabled)
+                cacheWatches = new(shared, new Cache.Cluster.KahunaCacheWatchSource(sharedNode), options, logger);
+
+            shared.JoinCluster(cacheWatches);
+        }
 
         // The host builds the cache before the persisted cluster-settings overlay is published, so
         // its snapshot can be older than the one this engine starts from. Bring it level here; later
@@ -2633,6 +2649,13 @@ public sealed class CommandExecutor : IAsyncDisposable
         {
             EnterShutdownStep("stop the background schedulers");
             await backgroundSchedulers.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // The watches read from the node, and the node is stopped after this engine.
+        if (cacheWatches is not null)
+        {
+            EnterShutdownStep("close the result cache watches");
+            await cacheWatches.DisposeAsync().ConfigureAwait(false);
         }
 
         // Before the closer: stopping the sweep first means it can never be mid-eviction while

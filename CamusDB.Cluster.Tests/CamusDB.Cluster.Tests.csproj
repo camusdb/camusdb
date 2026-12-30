@@ -63,6 +63,8 @@
     <Compile Include="..\CamusDB.Tests\CommandsExecutor\TransactionalDdlStress.cs" Link="TransactionalDdlStress.cs" />
     <!-- The gate that holds a statement in the middle, for the same reason. -->
     <Compile Include="..\CamusDB.Tests\Utils\TableGate.cs" Link="Utils\TableGate.cs" />
+    <!-- The rule that a snapshot read must follow, for the cached reads of the cluster fixtures. -->
+    <Compile Include="..\CamusDB.Tests\Cache\SnapshotHistory.cs" Link="Cache\SnapshotHistory.cs" />
   </ItemGroup>
 
 </Project>

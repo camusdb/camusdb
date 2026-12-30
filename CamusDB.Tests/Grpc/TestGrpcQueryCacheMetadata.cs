@@ -138,6 +138,7 @@ public sealed class TestGrpcQueryCacheMetadata : BaseTest
         Assert.That(meta.BypassReason, Is.Empty, "A miss carries no bypass reason");
         Assert.That(meta.CachedAtHlc, Is.Null, "Nothing was served from the cache, so there is no stored-at instant");
         Assert.That(meta.HasAgeMs, Is.False);
+        Assert.That(meta.EvictedBy, Is.Empty);
 
         // Ordering: schema first, rows next, verdict strictly last.
         Assert.That(messages[0].PayloadCase, Is.EqualTo(QueryStreamMessage.PayloadOneofCase.Schema));
@@ -161,6 +162,7 @@ public sealed class TestGrpcQueryCacheMetadata : BaseTest
         Assert.That(meta.CachedAtHlc.L, Is.GreaterThan(0));
         Assert.That(meta.HasAgeMs, Is.True, "A served entry must report its age");
         Assert.That(meta.AgeMs, Is.GreaterThanOrEqualTo(0));
+        Assert.That(meta.EvictedBy, Is.EqualTo("every-write"));
 
         // The cached rows are still delivered — a hit must not short-circuit the result set.
         Assert.That(warm.Count(m => m.PayloadCase == QueryStreamMessage.PayloadOneofCase.Row), Is.EqualTo(1));
@@ -195,6 +197,7 @@ public sealed class TestGrpcQueryCacheMetadata : BaseTest
         Assert.That(warm.CacheMetadata.Status, Is.EqualTo("hit"));
         Assert.That(warm.CacheMetadata.CachedAtHlc, Is.Not.Null);
         Assert.That(warm.CacheMetadata.HasAgeMs, Is.True);
+        Assert.That(warm.CacheMetadata.EvictedBy, Is.EqualTo("every-write"));
     }
 
     [Test]

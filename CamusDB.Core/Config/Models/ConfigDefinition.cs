@@ -1435,6 +1435,15 @@ public class ConfigDefinition
     /// <summary>Background sweep interval in milliseconds for TTL expiry. Default: 10 000 ms. Maps to <c>CamusDBOptions.QueryResultCacheSweepIntervalMs</c>.</summary>
     public int QueryResultCacheSweepIntervalMs { get; set; } = 10_000;
 
+    /// <summary>Whether a write of another node evicts cached results in cluster mode. Default: true. Maps to <c>CamusDBOptions.QueryResultCacheClusterEvictionEnabled</c>.</summary>
+    public bool QueryResultCacheClusterEvictionEnabled { get; set; } = true;
+
+    /// <summary>How long, in milliseconds, a cache watch stays open with no cached result that needs it. Default: 60 000 ms. Maps to <c>CamusDBOptions.QueryResultCacheWatchIdleCloseMs</c>.</summary>
+    public int QueryResultCacheWatchIdleCloseMs { get; set; } = 60_000;
+
+    /// <summary>How long, in milliseconds, a cached query waits for the watch of its table. Default: 1 000 ms. Maps to <c>CamusDBOptions.QueryResultCacheWatchOpenTimeoutMs</c>.</summary>
+    public int QueryResultCacheWatchOpenTimeoutMs { get; set; } = 1_000;
+
     public bool IsClusterMode => Mode == "cluster" || Peers.Count > 0;
 
     /// <summary>Parses <see cref="DefaultIsolationLevel"/> to the engine enum.</summary>

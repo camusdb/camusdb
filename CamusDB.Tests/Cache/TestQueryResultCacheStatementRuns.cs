@@ -179,20 +179,21 @@ public sealed class TestQueryResultCacheStatementRuns : ResultCacheStatementTest
         const string sql = "SELECT o.id FROM orders o {cache=c} JOIN refunds r ON r.order_id = o.id";
 
         ConcurrentQueue<string> results = [];
+        ConcurrentQueue<string> refusals = [];
         object flow = new();
         OwningFlow.Value = flow;
 
         using MeterListener listener = new();
         listener.InstrumentPublished = (instrument, l) =>
         {
-            if (instrument.Meter.Name == ServerDiagnostics.MeterName && instrument.Name == "camus.query_cache.requests")
+            if (instrument.Meter.Name == ServerDiagnostics.MeterName && instrument.Name is "camus.query_cache.requests" or "camus.query_cache.refusals")
                 l.EnableMeasurementEvents(instrument);
         };
-        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
         {
             // The meter belongs to the process. An engine of another fixture can still run statements.
             if (ReferenceEquals(OwningFlow.Value, flow))
-                results.Enqueue($"{tags[0].Value}:{value}");
+                (instrument.Name == "camus.query_cache.requests" ? results : refusals).Enqueue($"{tags[0].Value}:{value}");
         });
         listener.Start();
         ServerDiagnostics.Enabled = true;
@@ -205,5 +206,6 @@ public sealed class TestQueryResultCacheStatementRuns : ResultCacheStatementTest
             afterFirstRow: () => Write(dbname, database, executor, "DELETE FROM refunds WHERE id = 'r1'"));
 
         Assert.That(results, Is.EqualTo(new[] { "miss:1", "hit:1", "bypass:1", "evicted-before-publish:1" }));
+        Assert.That(refusals, Is.EqualTo(new[] { "non-deterministic:1", "in-flight-write:1" }));
     }
 }

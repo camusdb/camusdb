@@ -330,6 +330,31 @@ public static class ServerDiagnostics
     private static readonly Counter<long> QueryCache =
         Meter.CreateCounter<long>("camus.query_cache.requests", unit: "{lookup}", description: "Query-result-cache lookups by result.");
 
+    // The watches that report the writes of other nodes to the result cache. "watch" is table or evict-marker.
+    private static readonly UpDownCounter<long> CacheWatches =
+        Meter.CreateUpDownCounter<long>("camus.query_cache.watches", unit: "{watch}", description: "Result-cache watches that are open now, by watch.");
+
+    private static readonly Counter<long> CacheWatchesRefused =
+        Meter.CreateCounter<long>("camus.query_cache.watch.refusals", unit: "{watch}", description: "Result-cache watches that the node refused, by watch and answer.");
+
+    private static readonly Counter<long> CacheWatchesClosed =
+        Meter.CreateCounter<long>("camus.query_cache.watch.closes", unit: "{watch}", description: "Result-cache watches that ended, by watch and reason. Each end evicts every cached result of the table, or of the database for evict-marker.");
+
+    private static readonly Counter<long> CacheWatchEvents =
+        Meter.CreateCounter<long>("camus.query_cache.watch.events", unit: "{event}", description: "Committed writes that the result-cache watches reported, by watch.");
+
+    private static readonly Counter<long> CacheWatchEvictions =
+        Meter.CreateCounter<long>("camus.query_cache.watch.evictions", unit: "{entry}", description: "Cached results evicted by a reported write, by watch.");
+
+    private static readonly Counter<long> CacheWatchUnknownKeys =
+        Meter.CreateCounter<long>("camus.query_cache.watch.unknown_keys", unit: "{event}", description: "Reported writes to a key of a form that the result cache does not know. Each one evicts every cached result of the table.");
+
+    private static readonly Histogram<double> CacheWatchDelay =
+        Meter.CreateHistogram<double>("camus.query_cache.watch.delay", unit: "ms", description: "Time from the commit of a reported write to its eviction on this node, by watch. One value for each batch of events, for its newest write.");
+
+    private static readonly Counter<long> QueryCacheRefusals =
+        Meter.CreateCounter<long>("camus.query_cache.refusals", unit: "{statement}", description: "Statements with a cache hint whose result was not stored or not served from the cache, by reason.");
+
     // ── Point-read row-id cache ──────────────────────────────────────────────────
     // hit: the row was read straight from the remembered id; miss: no mapping, the index was read;
     // stale: the remembered id pointed at a deleted row and the index was read after all.
@@ -519,11 +544,51 @@ public static class ServerDiagnostics
         ScanDuration.Record(milliseconds, new TagList { { "scan", scan } });
     }
 
-    public static void RecordQueryCache(string result)
+    /// <param name="refusal">Why the result was not stored or not served from the cache, or null.</param>
+    public static void RecordQueryCache(string result, string? refusal = null)
     {
         if (!Enabled)
             return;
         QueryCache.Add(1, new TagList { { "result", result } });
+
+        if (refusal is not null)
+            QueryCacheRefusals.Add(1, new TagList { { "reason", refusal } });
+    }
+
+    // The count of open watches is a sum of changes, so it is recorded also when the metrics are off. They can
+    // be turned on while watches are open.
+    public static void RecordCacheWatchOpened(string watch) => CacheWatches.Add(1, new TagList { { "watch", watch } });
+
+    public static void RecordCacheWatchClosed(string watch, string reason)
+    {
+        CacheWatches.Add(-1, new TagList { { "watch", watch } });
+        if (Enabled)
+            CacheWatchesClosed.Add(1, new TagList { { "watch", watch }, { "reason", reason } });
+    }
+
+    public static void RecordCacheWatchRefused(string watch, string answer)
+    {
+        if (Enabled)
+            CacheWatchesRefused.Add(1, new TagList { { "watch", watch }, { "answer", answer } });
+    }
+
+    public static void RecordCacheWatchUnknownKey()
+    {
+        if (Enabled)
+            CacheWatchUnknownKeys.Add(1);
+    }
+
+    public static void RecordCacheWatchEvents(string watch, int events, int evicted, long delayMs)
+    {
+        if (!Enabled)
+            return;
+
+        TagList tags = new() { { "watch", watch } };
+        CacheWatchEvents.Add(events, tags);
+        CacheWatchDelay.Record(Math.Max(0, delayMs), tags);
+
+        if (evicted > 0)
+            CacheWatchEvictions.Add(evicted, tags);
     }
 
     public static void RecordStaleIndexEntry(string table, string index)

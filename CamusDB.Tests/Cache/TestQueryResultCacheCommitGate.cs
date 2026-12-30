@@ -761,5 +761,8 @@ public sealed class TestQueryResultCacheCommitGate
         Assert.That(def.QueryResultCacheSingleflightWaitMs,      Is.EqualTo(defaults.QueryResultCacheSingleFlightWaitMs));
         Assert.That(def.QueryResultCacheStrictValidationMaxKeys, Is.EqualTo(defaults.QueryResultCacheStrictValidationMaxKeys));
         Assert.That(def.QueryResultCacheSweepIntervalMs,         Is.EqualTo(defaults.QueryResultCacheSweepIntervalMs));
+        Assert.That(def.QueryResultCacheClusterEvictionEnabled,  Is.EqualTo(defaults.QueryResultCacheClusterEvictionEnabled));
+        Assert.That(def.QueryResultCacheWatchIdleCloseMs,        Is.EqualTo(defaults.QueryResultCacheWatchIdleCloseMs));
+        Assert.That(def.QueryResultCacheWatchOpenTimeoutMs,      Is.EqualTo(defaults.QueryResultCacheWatchOpenTimeoutMs));
     }
 }

@@ -2367,6 +2367,7 @@ public sealed class CamusSqlService : CamusSql.CamusSqlBase
             Status       = CacheMetadataHolder.ToStatusString(meta.Status),
             BypassReason = CacheMetadataHolder.ToBypassReasonString(meta.BypassReason) ?? "",
             Name         = meta.CacheName ?? "",
+            EvictedBy    = CacheMetadataHolder.ToEvictedByString(meta.SeesEveryWrite) ?? "",
         };
 
         if (meta.CachedAtHlc is { } hlc)

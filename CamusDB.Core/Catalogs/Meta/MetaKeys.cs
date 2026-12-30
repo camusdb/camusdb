@@ -112,6 +112,13 @@ internal static class MetaKeys
     /// </summary>
     internal static string ProcedureKey(string dbId, string procedureName) => $"{ProcedureKeyPrefix(dbId)}{procedureName.ToLowerInvariant()}";
 
+    /// <summary>
+    /// The markers of <c>EVICT CACHE</c>, one for each cache name, each with an expiry
+    /// (<see cref="Cache.Cluster.CacheEvictionMarker"/>). The prefix is also the keyspace in the publish gate of the
+    /// result cache that an eviction fences.
+    /// </summary>
+    internal static string CacheEvictionKeyPrefix(string dbId) => $"{dbId}/meta/cacheevict:";
+
     internal static string CoordinatorKeyPrefix(string dbId) => $"{dbId}/meta/coordinator:";
 
 

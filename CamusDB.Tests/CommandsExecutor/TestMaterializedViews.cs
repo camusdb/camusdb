@@ -89,10 +89,14 @@ public sealed class TestMaterializedViews : SharedNodeBaseTest
 
     /// <summary>Runs a read in an autocommit snapshot so the cache is reachable at all — an explicit
     /// transaction must read live storage and bypasses it for that reason alone.</summary>
+    /// <summary>
+    /// Runs an autocommit read that can use the result cache. The transaction has a snapshot, as the server makes it: in
+    /// cluster mode a read with no snapshot stores no result.
+    /// </summary>
     private static async Task<List<QueryResultRow>> ExecQueryWithCacheMeta(
         DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql, CacheMetadataHolder meta)
     {
-        ExecuteSQLTicket ticket = new(txnState: KvTransaction.CreateReadOnly(), database: dbname, sql: sql, parameters: null);
+        ExecuteSQLTicket ticket = new(txnState: database.Transactions.BeginReadOnly(), database: dbname, sql: sql, parameters: null);
         (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(ticket, meta);
         return await cursor.ToListAsync();
     }

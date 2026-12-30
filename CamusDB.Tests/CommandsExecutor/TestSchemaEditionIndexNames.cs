@@ -183,12 +183,17 @@ internal abstract partial class SchemaEditionScenarios
         CollectionAssert.AreEqual(new long[] { 1 }, ids);
     }
 
-    /// <summary>Runs an autocommit read that can use the result cache, and gives its ids and its cache outcome.</summary>
+    /// <summary>
+    /// Runs an autocommit read that can use the result cache, and gives its ids and its cache outcome. The transaction
+    /// has a snapshot, as the server makes it: in cluster mode a read with no snapshot stores no result.
+    /// </summary>
     private static async Task<(long[] Ids, CamusDB.Core.Cache.CacheMetadataHolder Meta)> CachedIdsAs(CommandExecutor executor, string name, string sql)
     {
         CamusDB.Core.Cache.CacheMetadataHolder meta = new();
+        DatabaseDescriptor opened = await executor.OpenDatabase(
+            CamusDB.Core.Catalogs.Editions.EditionScope.SplitDatabaseName(name, executor.Options.MaxIdentifierLength, out _));
         (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-            new ExecuteSQLTicket(CamusDB.Core.Transactions.KvTransaction.CreateReadOnly(), name, sql, null), meta);
+            new ExecuteSQLTicket(opened.Transactions.BeginReadOnly(), name, sql, null), meta);
 
         List<long> ids = [];
         await foreach (QueryResultRow row in cursor)

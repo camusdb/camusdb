@@ -50,7 +50,8 @@ internal static class MetaKeyWriter
     private const int MetaKeyMaxRetries = 32;
 
     /// <param name="lockLeaseMs">The lease of the key's lock; zero ties it to the transaction (<see cref="CatalogKeyLock"/>).</param>
-    internal static async Task WriteMetaKey(IKahuna kahuna, KvTransaction tx, string key, byte[] value, int lockLeaseMs = 0)
+    /// <param name="expiresMs">How long the key lives after the write; zero for a key that does not expire.</param>
+    internal static async Task WriteMetaKey(IKahuna kahuna, KvTransaction tx, string key, byte[] value, int lockLeaseMs = 0, int expiresMs = 0)
     {
         if (SkipsCatalogWrite(tx))
             return;
@@ -72,7 +73,7 @@ internal static class MetaKeyWriter
 
             setType = tx.NoteWriteAnswer(await kahuna.LocateAndTrySetKeyValue(
                 tx.TransactionId, key, value, null, -1,
-                KeyValueFlags.Set, 0,
+                KeyValueFlags.Set, expiresMs,
                 KeyValueDurability.Persistent, CancellationToken.None,
                 coordinatorKey: tx.CoordinatorKey, operationId: setOperationId
             ).ConfigureAwait(false));

@@ -72,6 +72,7 @@ public class TestQueryResultCacheBoundaries
         public void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, Kahuna.Shared.KeyValue.KeyValueDurability durability)> modifiedKeys) { }
         public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
         public void InvalidateByTableId(string databaseId, string tableId) { }
+        public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken) => ValueTask.CompletedTask;
         public void InvalidateDatabase(string databaseId) { }
         public void InvalidateCacheName(string databaseId, string cacheName) { }
         public SingleFlightSlot EnterSingleFlight(string fingerprint) => new(fingerprint, isOwner: true, new());

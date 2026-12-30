@@ -7,7 +7,6 @@
 
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using CamusDB.Core;
@@ -31,17 +30,6 @@ public sealed class TestQueryResultCacheStatementShapes : ResultCacheStatementTe
     private static readonly Read Hit = new("", QueryCacheStatus.Hit, null);
 
     private static readonly Read Miss = new("", QueryCacheStatus.Miss, null);
-
-    /// <summary>
-    /// Writes the hint after the first table of the text. That table is in the outer query, in a subquery, in a
-    /// <c>WITH</c> query or in a branch of a set operation, so the shapes also cover the places of a hint.
-    /// </summary>
-    private static string Hinted(string sql, string hint = "{cache=c}")
-    {
-        string hinted = new Regex(@"FROM (orders|refunds|refunded|refunded_again)\b( [a-z]\b)?").Replace(sql, $"$0 {hint}", 1);
-        Assert.That(hinted, Is.Not.EqualTo(sql));
-        return hinted;
-    }
 
     private static async Task<(string Rows, string Columns)> SelectWithColumns(
         string dbname, DatabaseDescriptor database, CommandExecutor executor, string sql, QueryCacheStatus expected)

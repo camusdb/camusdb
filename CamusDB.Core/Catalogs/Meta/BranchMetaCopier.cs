@@ -46,7 +46,7 @@ internal static class BranchMetaCopier
     ///
     /// <para><b>Not every key in the source's meta bucket is part of its published schema.</b> Some
     /// keys record work the source is doing <em>right now</em>: a schema-change coordinator job, the
-    /// keyspace catalog (routing bookkeeping), and a materialized-view refresh job together with the
+    /// keyspace catalog (routing bookkeeping), an <c>EVICT CACHE</c> marker, and a materialized-view refresh job together with the
     /// staging relation it is building into. Those describe an operation owned by the source, fenced
     /// by keys in the source's own namespace; copied into a branch they describe nothing that is
     /// happening there, and a copied refresh job is worse than inert — the branch's abandoned-refresh
@@ -101,6 +101,7 @@ internal static class BranchMetaCopier
         string sourceDecisionPrefix = MetaKeys.ChangeSetDecisionKeyPrefix(source.Id);
         string sourcePurgePrefix = MetaKeys.PurgeKeyPrefix(source.Id);
         string sourceUsingOutcomePrefix = MetaKeys.UsingOutcomeKeyPrefix(source.Id);
+        string sourceCacheEvictionPrefix = MetaKeys.CacheEvictionKeyPrefix(source.Id);
 
         // The sequence records the branch inherits, so their counters can be created afterwards.
         // Collected here rather than re-scanned later because the copy already walks every key and
@@ -147,7 +148,8 @@ internal static class BranchMetaCopier
                 key.StartsWith(sourceKeyspacePrefix, StringComparison.Ordinal) ||
                 key.StartsWith(sourceDecisionPrefix, StringComparison.Ordinal) ||
                 key.StartsWith(sourcePurgePrefix, StringComparison.Ordinal) ||
-                key.StartsWith(sourceUsingOutcomePrefix, StringComparison.Ordinal))
+                key.StartsWith(sourceUsingOutcomePrefix, StringComparison.Ordinal) ||
+                key.StartsWith(sourceCacheEvictionPrefix, StringComparison.Ordinal))
                 continue;
 
             if (!key.StartsWith(sourcePrefix, StringComparison.Ordinal))

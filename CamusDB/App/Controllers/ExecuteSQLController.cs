@@ -386,6 +386,7 @@ public sealed class ExecuteSQLController : CommandsController
                 queryResponse.CacheBypassReason = CacheMetadataHolder.ToBypassReasonString(cacheMeta.BypassReason);
                 queryResponse.CachedAtHlc = cacheMeta.CachedAtHlc;
                 queryResponse.AgeMs = cacheMeta.AgeMs;
+                queryResponse.CacheEvictedBy = CacheMetadataHolder.ToEvictedByString(cacheMeta.SeesEveryWrite);
                 queryResponse.CacheName = cacheMeta.CacheName;
             }
 

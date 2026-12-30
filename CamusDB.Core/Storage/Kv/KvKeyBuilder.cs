@@ -151,6 +151,13 @@ internal sealed class KvKeyBuilder
     }
 
     /// <summary>
+    /// <c>{dbId}:{tableId}|</c> — the prefix that every row, large value and index key of a table starts with,
+    /// from its row key space. The separator at the end keeps a table id from matching a longer one, and it makes
+    /// the prefix resolve to one placement group.
+    /// </summary>
+    internal static string TableGroupPrefixOf(string rowKeySpace) => rowKeySpace[..(rowKeySpace.IndexOf(GroupSeparator) + 1)];
+
+    /// <summary>
     /// <c>{dbId}:{tableId}|r</c> — the row key space of a table, for callers that address a table
     /// without opening it (the whole-database purge, orphan reclaim, tests). Identical to
     /// <see cref="RowBucketPrefix"/> on an instance for the same pair.
@@ -171,6 +178,13 @@ internal sealed class KvKeyBuilder
     /// on an instance for the same pair.
     /// </summary>
     internal static string LargeValueSpaceOf(string dbId, string tableId) => string.Concat(dbId, ":", tableId, LargeValueSpaceSuffix);
+
+    /// <summary>True for the key of a cell that is stored outside its row (<c>{dbId}:{tableId}|v/…</c>).</summary>
+    internal static bool IsLargeValueKey(string key)
+    {
+        int separator = key.IndexOf(GroupSeparator);
+        return separator >= 0 && key.AsSpan(separator).StartsWith(LargeValueSpaceSuffix + "/", StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// <c>{placementGroup}|tx/{sessionId}</c> — the Kahuna coordinator key that anchors a

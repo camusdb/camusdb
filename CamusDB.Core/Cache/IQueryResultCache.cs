@@ -27,6 +27,7 @@ namespace CamusDB.Core.Cache;
 /// <param name="HintIsStrict">Whether the hint requested strict (read-your-writes) validation. Carried on the entry so revalidation can apply the same strictness the original query requested.</param>
 /// <param name="CreatedAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) stamped when the entry is stored. Used to compute <c>ageMs</c> in the response envelope. Zero for entries created before this field was added.</param>
 /// <param name="Columns">The output columns of the statement in order, with their types. A hit has no bind that could compute them, and a transport that sends rows by position needs them. Null means that the producer gave none.</param>
+/// <param name="SeesEveryWrite">True when every committed write to a table of the result removes the entry, whatever node commits it. False when only a write of this node does, so a write of another node shows after the TTL. The cache sets it when it stores the entry.</param>
 public sealed record CachedQueryResult(
     string CacheName,
     string DatabaseId,
@@ -37,7 +38,8 @@ public sealed record CachedQueryResult(
     int? HintTtlMs = null,
     bool HintIsStrict = false,
     long CreatedAtMs = 0,
-    IReadOnlyList<DerivedColumnSchema>? Columns = null);
+    IReadOnlyList<DerivedColumnSchema>? Columns = null,
+    bool SeesEveryWrite = false);
 
 /// <summary>
 /// Core contract for the per-node in-memory query result cache.
@@ -69,8 +71,10 @@ public sealed record CachedQueryResult(
 ///   </description></item>
 /// </list>
 ///
-/// <para>Cross-node writes are <em>not</em> covered by these invariants in v1; entries
-/// from writes on other nodes may be served until TTL expiry or strict revalidation.</para>
+/// <para><b>Writes of other nodes.</b> In a cluster a watch on each cached table reports them
+/// (<see cref="Cluster.CacheWatch"/>). A stale hit is possible between the commit on the other node and the moment
+/// when this node applies it. Where no watch can open, it is possible until the TTL ends
+/// (<see cref="CachedQueryResult.SeesEveryWrite"/>). A strict entry is checked at every hit.</para>
 /// </summary>
 public interface IQueryResultCache
 {
@@ -80,6 +84,16 @@ public interface IQueryResultCache
     /// without taking a direct dependency on the concrete cache implementation.
     /// </summary>
     CachePublishGate PublishGate { get; }
+
+    /// <summary>
+    /// Makes sure that the writes of other nodes to the tables of a statement reach this cache, and returns when they
+    /// do or when they cannot. Call it on a miss, <b>before</b> the statement takes its snapshot: a write that this
+    /// node applied before the watch is only in a snapshot from after it, and the gate refuses an older result.
+    ///
+    /// <para>Does nothing on a standalone node, where every write commits through this node.</para>
+    /// </summary>
+    /// <param name="rowKeySpaces">The row key space of each table (<c>{dbId}:{tableId}|r</c>).</param>
+    ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken);
 
     /// <summary>
     /// Probes the cache for a result matching <paramref name="fingerprint"/>.

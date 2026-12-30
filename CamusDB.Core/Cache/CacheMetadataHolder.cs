@@ -51,20 +51,40 @@ public sealed class CacheMetadataHolder
     public long? AgeMs { get; private set; }
 
     /// <summary>
+    /// Whether a write of any node evicts the served entry, or only a write of this node
+    /// (<see cref="CachedQueryResult.SeesEveryWrite"/>). Non-null only on a cache hit.
+    /// </summary>
+    public bool? SeesEveryWrite { get; private set; }
+
+    /// <summary>
     /// Logical cache family name from the query hint. Non-null when the cache path was entered
     /// (regardless of whether the result was a hit, miss, or stale revalidation).
     /// </summary>
     public string? CacheName { get; private set; }
 
     /// <summary>Writes the outcome of one run over whatever an earlier run left.</summary>
-    internal void Set(string cacheName, QueryCacheStatus status, QueryCacheBypassReason reason, HLCTimestamp? cachedAt = null, long? ageMs = null)
+    internal void Set(
+        string cacheName, QueryCacheStatus status, QueryCacheBypassReason reason,
+        HLCTimestamp? cachedAt = null, long? ageMs = null, bool? seesEveryWrite = null)
     {
         CacheName = cacheName;
         Status = status;
         BypassReason = reason;
         CachedAtHlc = cachedAt;
         AgeMs = ageMs;
+        SeesEveryWrite = seesEveryWrite;
     }
+
+    /// <summary>
+    /// Converts <see cref="SeesEveryWrite"/> to the value that both transports report: which writes evict the served
+    /// entry. A client that reads <c>local-writes</c> knows that a write of another node shows only after the TTL.
+    /// </summary>
+    public static string? ToEvictedByString(bool? seesEveryWrite) => seesEveryWrite switch
+    {
+        true  => "every-write",
+        false => "local-writes",
+        null  => null,
+    };
 
     /// <summary>
     /// Converts <see cref="QueryCacheStatus"/> to the lowercase-kebab string value surfaced in

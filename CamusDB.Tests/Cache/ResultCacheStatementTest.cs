@@ -37,12 +37,15 @@ public abstract class ResultCacheStatementTest : CommandsExecutor.BaseTest
     /// <summary>The cache of the engine that was built last.</summary>
     protected QueryResultCache Cache { get; private set; } = null!;
 
+    /// <summary>True when the engines run as nodes of a cluster, so their caches watch the store.</summary>
+    protected virtual bool IsClusterMode => false;
+
     protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options)
     {
         Cache = new QueryResultCache(options, sweepIntervalMs: -1);
 
         return new(new CommandValidator(options), new CatalogsManager(logger), logger, options,
-                   sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false, cache: Cache);
+                   sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: IsClusterMode, cache: Cache);
     }
 
     /// <summary>
@@ -101,6 +104,17 @@ public abstract class ResultCacheStatementTest : CommandsExecutor.BaseTest
         ("sorted join with a limit", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r ON r.order_id = o.id ORDER BY o.amount DESC LIMIT 1"),
         ("window over a join", "SELECT o.id, ROW_NUMBER() OVER (ORDER BY o.id) AS n FROM orders o JOIN refunds r ON r.order_id = o.id"),
     }.Select(shape => new TestCaseData(shape.Sql).SetArgDisplayNames(shape.Name)).ToArray();
+
+    /// <summary>
+    /// Writes the hint after the first table of the text. That table is in the outer query, in a subquery, in a
+    /// <c>WITH</c> query or in a branch of a set operation, so the shapes also cover the places of a hint.
+    /// </summary>
+    protected static string Hinted(string sql, string hint = "{cache=c}")
+    {
+        string hinted = new System.Text.RegularExpressions.Regex(@"FROM (orders|refunds|refunded|refunded_again)\b( [a-z]\b)?").Replace(sql, $"$0 {hint}", 1);
+        Assert.That(hinted, Is.Not.EqualTo(sql));
+        return hinted;
+    }
 
     /// <summary>Orders a (1), b (2) and c (3), and one refund, r1, of order b.</summary>
     protected async Task<(string DbName, DatabaseDescriptor Database, CommandExecutor Executor)> CreateOrders(CamusDBOptions? options = null)

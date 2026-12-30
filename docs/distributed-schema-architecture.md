@@ -1036,6 +1036,12 @@ To scale to databases with many tables, metadata is stored per object, not as on
                                           an edition block added: "failed:{message}" from a
                                           write of another transaction, or "sealed" from the
                                           commit of the block (§9.2)
+{db}/meta/cacheevict:{cacheName}        → the marker of an EVICT CACHE in a cluster. The name is
+                                          percent-encoded, and "*" stands for ALL. The nodes watch
+                                          this prefix and evict their cached results. A marker
+                                          expires after five minutes, and nothing reads its value.
+                                          The copy of a branch database leaves it out
+                                          (query-result-cache.md §7.1)
 {db}/meta/purge:{changeSetId}~{n}       → DeferredPurgeRecord — data a published change set made
                                           unreachable, removed after the publish (§9.2)
 {db}/meta/purge:index~{storageId}~{indexId}
