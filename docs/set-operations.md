@@ -228,5 +228,5 @@ planner does not estimate the result size of a set operation.
 
 - The plan cache keys each set operation by its operator, its `ALL` flag and the shapes of both
   operands. Two set operations over different operands do not share a plan.
-- The combined result of a set operation is not stored in the query-result cache. Like a join, it
-  reads more than one relation, and the cache fences one table per entry.
+- A `{cache=name}` hint on a table of any operand stores the combined result in the
+  [query result cache](query-result-cache.md). A write to a table of any operand evicts it.

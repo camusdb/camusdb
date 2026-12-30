@@ -8,8 +8,10 @@
 
 > **Overview.** The query result cache is an **opt-in, per-node, in-memory** cache of fully
 > materialized `SELECT` results. A query joins it with an inline hint —
-> `SELECT * FROM orders {cache=recent_orders}` — and an identical later query (same shape, same
+> `SELECT * FROM orders {cache=recent_orders}` — and an identical later query (same statement, same
 > bound values, same schema) can be served from memory. Storage is not read for such a query. The
+> `SELECT` can have any shape: a join, a subquery, a derived table, a `WITH` query, a set operation or a
+> read of a view. The entry is the result of the complete statement. The
 > cache is **correct before it is fast**. A committed write on the same node evicts all dependent
 > entries before it becomes visible to a later probe. This means that a same-node reader never sees
 > stale data. Writes on *other* nodes are not seen eagerly. Their staleness is bounded by a
@@ -24,9 +26,9 @@
 The cache rests on four ideas.
 
 - **Opt-in per query.** A `SELECT` result is cached only if the statement carries a `{cache=name}`
-  hint. The `name` is a *family*. The actual entry key also folds in the database id, the query
-  shape, the cache options and the schema versions used. It also contains each bound value with its
-  type. Two queries share one entry only if all of those match.
+  hint. The `name` is a *family*. The actual entry key also folds in the database id, the complete
+  statement, the cache options and the schema version of each relation. It also contains each bound
+  value with its type. Two queries share one entry only if all of those match.
 
 - **Per-node and in-memory (an L1 cache).** Each process owns one cache. It is not shared or
   replicated across a cluster, and it does not survive a restart. A hit on node A does not tell you
@@ -51,8 +53,8 @@ parameterized entries. `EVICT CACHE 'name'` targets one family. Names are lowerc
 This means that families are case-insensitive.
 
 **Result fingerprint** — the entry key. A 128-bit hash over a canonical encoding of `(database id,
-family name, query shape, statement values, typed bound values, schema versions, cache options)`. Two logically
-different queries never share a fingerprint (§8).
+family name, statement, typed bound values, relations with their schema versions, indexes of the index
+hints, installed functions, cache options)`. Two logically different queries never share a fingerprint (§8).
 
 **Dependency set** — what an entry depends on. A dependency is one of the following three kinds.
 - **range deps** — keyspace buckets scanned for membership (a table's row bucket, or an index
@@ -103,9 +105,21 @@ SELECT * FROM orders {cache=hot_orders, ttl=5m, strict};
 - **`strict`** turns on per-hit validation against live storage (§7). Use it when a reader must not
   see cross-node staleness.
 
-The hint applies to the complete `SELECT` result, whichever table it is attached to. Only one
-hint is allowed per statement, and a second one is a parse error. Unknown option names and unknown
-hint keys are parse errors.
+**One hint for the statement.** The hint applies to the result of the complete `SELECT`, whichever
+relation it is attached to. The relation can be in the outer `FROM`, a join, a derived table, a `WITH`
+query, a branch of a set operation or a subquery. No part of a statement is stored alone.
+
+```sql
+SELECT o.id, c.name FROM orders o {cache=order_names} JOIN customers c ON c.id = o.customer_id;
+SELECT id FROM orders WHERE customer_id IN (SELECT id FROM customers {cache=big_orders} WHERE tier = 3);
+```
+
+A statement can repeat its hint with the same name and the same options. Two different hints in one
+statement return the error `CADB0400`, because one result has one name and one lifetime. Unknown option
+names and unknown hint keys are parse errors.
+
+`INSERT … SELECT`, `CREATE TABLE … AS SELECT`, `UPDATE` and `DELETE` ignore a hint in the query that
+they run. They read live storage and store no entry.
 
 The `@`-prefixed form `@{cache=name}` (with the same options) is an accepted alias of `{cache=name}`.
 This is convenient because `@{…}` is also the index-hint syntax (`@{FORCE_INDEX=idx}`). Both forms
@@ -128,13 +142,9 @@ reserved. This means that existing tables or columns named `cache`/`all` continu
 A query goes through the cache path only if it meets **all** of the following conditions.
 
 - It carries a `{cache=…}` hint.
-- It is an **autocommit** read, which is a read-only transaction that does not have a
-  client-supplied transaction id. An explicit `BEGIN … READ ONLY` carries a separate pinned
-  snapshot. It is deliberately excluded and always reads live storage.
-- It is a **single-table** query. Joins are served by a separate executor and bypass the cache.
-- It has no correlated subquery that runs for each row (`correlated-subquery`). The entry key (§8) does
-  not hold the text of such a subquery, so two different subqueries would share an entry. The condition of
-  a subquery that runs as a semi or anti join is part of the key, and the query can be cached.
+- It is an **autocommit** read. Each statement of an explicit transaction reads live storage, also when the
+  transaction is read-only. The reason is `in-transaction`.
+- It has no `FOR UPDATE`. A hit would return rows that it did not lock. The reason is `in-transaction`.
 - It calls no volatile function (`non-deterministic`), for example `now()`, `random()`, `gen_id()` or
   `nextval()`. A call in a subquery or in the body of a view counts too.
 - It has no `AS OF SYSTEM TIME` clause (`as-of-system-time`). An entry holds the current rows, so a
@@ -143,20 +153,46 @@ A query goes through the cache path only if it meets **all** of the following co
 
 All other queries read live storage.
 
-Only the outer query of the statement uses the hint. A hint on a query inside the statement stores no
-entry and reads none. This applies to a derived table, a common table expression, an operand of a set
-operation, a `LATERAL` table and a subquery. A join with a hint executes live too.
+The shape of the `SELECT` is not a condition. Joins, correlated and uncorrelated subqueries, derived
+tables, `LATERAL`, `WITH RECURSIVE`, set operations, window functions, views and materialized views are
+all eligible. A hit runs no part of the statement: no subquery and no scan. A write to any table that the
+statement read, at any depth, evicts the entry.
 
-**Uncorrelated subqueries.** The engine runs an uncorrelated subquery once and puts its value in the
-statement, for example `WHERE id = (SELECT MAX(order_id) FROM refunds)`. The value is part of the entry
-key (§8). The subquery therefore runs again on each read, also on a hit. A write that changes its value
-gives a different key, and the read is a miss.
+**A statement that runs on several nodes.** A distributed join or aggregate with a hint runs on the node
+that received it when it is a miss, because a peer returns rows and no record of what it read (§4). The
+node fetches the rows from their partitions. Do not put a hint on a query that needs the CPU of the other
+nodes and is rarely repeated.
 
 During a [schema edition](schema-editions.md) migration, some queries read a derived view of the
 catalog, and these queries do not use the cache. They are a query that names the previous edition, and a
 query with no edition while the new edition is `Active` or `RollingBack`. A hinted query of this kind
 reports `bypass` with `cache-disabled`. A query that names the new edition reads the shared catalog and
 uses the cache as usual. With no live migration, every query uses the cache as usual.
+
+### Privileges
+
+An entry is shared by all users of the node. A hit asks for the same privileges as a run, and returns the
+same error when one is missing:
+
+- `SELECT` on each table and view that the statement names, for the user who runs it;
+- `SELECT` on each relation in the body of a view, for the owner of that view;
+- `EXECUTE` on each function, for the user or for the owner of the view that calls it.
+
+A user who can read a view needs no privilege on the tables behind it, for a run and for a hit.
+
+### Reads after a write on another node
+
+A client can send the causal token of its last write with a query, so the query reads at a snapshot that
+is not older than that write ([gRPC client protocol](grpc-client-protocol.md), §4.2). The token has the
+following effect on a query with a hint.
+
+- A run, which is a miss or a bypass, obeys the token.
+- A hit with no `strict` does **not** compare its entry with the token. When the write was on the same
+  node, the write evicted the entry, so the hit shows it. When the write was on another node, the hit can
+  return rows that are older than the token, for at most the TTL of the entry.
+- A hit with `strict` compares its entry with the store. It shows every write that ended before it.
+
+Use `strict` on a query that must show a write of another node.
 
 ### Observing what happened
 
@@ -167,7 +203,7 @@ not have to guess from timing.
 |-------|---------|
 | `cacheStatus` | `hit`, `miss`, `bypass`, `stale-revalidated`, or `evicted-before-publish` |
 | `cacheBypassReason` | why a bypass or failed publish happened (see below); null otherwise |
-| `cacheName` | the family name — present whenever the query was cache-eligible |
+| `cacheName` | the family name — present for every query with a hint |
 | `cachedAtHlc` | the HLC at which a served entry was computed (hits only) |
 | `ageMs` | approximate wall-clock age of a served entry in milliseconds (hits only) |
 
@@ -188,22 +224,19 @@ message means the statement carried no hint, exactly as an absent `cacheStatus` 
   flight.
 - `evicted-before-publish` executed live and returned correct rows, but the fresh entry could not be
   stored.
-- `stale-revalidated` found a strict entry that was stale, and then re-executed live.
+- `stale-revalidated` found an entry that failed its check (§3), and then executed live. The check of a
+  strict entry is the comparison with the store.
 
 **Reasons.** The following reasons come with `bypass`.
 
-- `in-transaction`: the read belongs to an explicit transaction. This reason also comes with
-  `evicted-before-publish`, when a second cached statement started on the same transaction while this one
-  was still open. A client request has a transaction of its own, so only code that embeds the engine
-  can cause it.
+- `in-transaction`: the read belongs to an explicit transaction, or it locks rows with `FOR UPDATE`. This
+  reason also comes with `evicted-before-publish`, when a second cached statement started on the same
+  transaction while this one was still open. A client request has a transaction of its own, so only code
+  that embeds the engine can cause it.
 - `non-deterministic`: the statement calls a volatile function, at any depth.
 - `as-of-system-time`: the statement reads the past.
-- `join`: the query is a join.
-- `derived-source`: the query reads a view, a derived table or a set operation.
-- `inner-hint`: the hint is on a subquery in the `WHERE` clause, and the outer query has no hint.
-- `correlated-subquery`: the query has a correlated subquery that runs for each row, under `OR`,
-  `NOT` or `CASE`, in the select list, or an `EXISTS` with no equality key.
-- `cache-disabled`: the feature is off, but the query was otherwise eligible.
+- `cache-disabled`: the feature is off, or the query reads a derived catalog of a schema edition. The
+  query was otherwise eligible.
 - `in-flight-write`: a write was committing into the scanned keyspace. This reason also comes with
   `evicted-before-publish`, when a write committed while the query ran.
 
@@ -215,47 +248,66 @@ The following reasons come with `evicted-before-publish`.
 - `unrecorded-read`: the query read a table or an index and recorded no dependency on it (§4). A client
   request has a transaction of its own, so this reason in a response is a fault of the engine. Report it.
 
-Other reason strings exist in the envelope schema but are not produced by the current code.
+The reasons `join`, `derived-source`, `inner-hint` and `correlated-subquery` come from servers of an older
+version, which did not cache those statements. A current server does not send them.
+
+The metric `camus.query_cache.requests` counts each hinted query that ends with no error once, with its
+status in the `result` label. See [standalone-performance-diagnostics.md](standalone-performance-diagnostics.md).
 
 ---
 
 ## 3. The read path
 
-For an eligible query, `QueryExecutor` executes the following steps (see `QueryWithCache`).
+A statement with a hint runs through `CachedStatementRunner`, after its views are written out and before
+the bind. It executes the following steps for an eligible statement.
 
-1. **Fingerprint.** Build the entry key from the plan's shape id, the values of the statement, the
-   bound parameters, the schema deps and the cache options.
-2. **Probe.** Look the fingerprint up. A live (non-expired) entry is a candidate hit.
+1. **Open the relations.** Open each relation and check each view that the statement names, at any depth
+   (`StatementRelations`). This gives the errors of a missing relation and of a missing privilege. A hit has
+   no bind, which is where a run finds them.
+2. **Fingerprint.** Build the entry key from the statement, the bound parameters, the relations, the
+   indexes that its index hints find and the cache options (§8).
+3. **Probe.** Look the fingerprint up. A live (non-expired) entry is a candidate hit. An entry holds the
+   rows and the output columns, so a hit needs no plan.
    - **Non-strict hit:** check that the entry's schema deps are current, then yield the stored rows.
-   - **Strict hit:** validate against live storage (§7). If the entry is valid, yield the stored
-     rows. If it is stale, evict it, remember that this was a revalidation, and fall through to live
-     execution. The final status becomes `stale-revalidated`.
-3. **Strict-without-snapshot guard.** A strict entry is meaningful only if `T_cache` is a real HLC
-   snapshot. If the autocommit read does not have a pinned snapshot, serve live rows and do not
-   publish.
-4. **Fence the named tables.** Make the dependency collector (§4), and take the fence of each table that
-   the plan names. If a write is already in flight for one of them, serve live rows and do not publish
-   (`bypass` with `in-flight-write`). This avoids a race with a write that is about to commit.
-5. **Execute and collect.** Put the collector on the transaction of the statement and execute the real
-   plan, materializing rows as they stream to the client. Each scan records what it reads. The first
-   record of a table takes the fence of that table, if step 4 did not take it.
-6. **Publish.** After the stream fully drains, attempt to store the entry through the publish gate.
+   - **Strict hit:** validate against live storage (§7). If the entry is valid, yield the stored rows.
+
+   An entry that fails its check is evicted, and the statement runs live. The final status is then
+   `stale-revalidated`.
+4. **Strict-without-snapshot guard.** A strict entry is meaningful only if `T_cache` is a real HLC
+   snapshot. If the read has no snapshot, serve live rows and do not publish.
+5. **Take a new snapshot.** An autocommit statement moves its snapshot to the present time. The snapshot
+   that it started with can be older than a commit that already ended, and the entry would be refused for
+   that commit (§6).
+6. **Fence the named tables.** Make the dependency collector (§4), and take the fence of each table that
+   the statement names. If a write is already in flight for one of them, serve live rows and do not publish
+   (`bypass` with `in-flight-write`).
+7. **Execute and collect.** Put the collector on the transaction of the statement, and bind, plan and
+   execute the statement. The bind already runs the uncorrelated subqueries, so the collector is there
+   before it. Each scan records what it reads. The first record of a table takes the fence of that table,
+   if step 6 did not take it.
+8. **Publish.** After the stream fully drains, attempt to store the entry through the publish gate.
    The gate re-checks the generation and the highest commit time. If a write that the statement did not
    see committed into one of the buckets, the entry is not stored (§6). A fence that found such a write
-   in step 5 has the same effect. Row/byte/dependency caps also gate the store here.
+   in step 7 has the same effect. Row/byte/dependency caps also gate the store here.
 
 A cancelled or faulted enumeration never publishes. The runner marks the drain complete only after
 the last row, and publish is skipped otherwise. This is the *no partial publish* invariant.
 
-**Single-flight.** Between steps 3 and 4, concurrent requests for the same fingerprint collapse onto
-one execution. The first caller becomes the owner and executes the sequence above, and the rest
+**A statement that starts again.** With `transactional_ddl_enabled`, a `SELECT` that met a schema change
+runs again from its bind. Each attempt does the steps above. An attempt that is dropped stores nothing,
+also when it already read its last row, and it releases the callers that wait for it.
+
+**Single-flight.** Between steps 4 and 5, concurrent requests for the same fingerprint collapse onto
+one execution. The first caller becomes the owner and executes the rest of the sequence, and the others
 wait. The slot carries a *completion signal only*, and rows are not passed through it. When the
-owner signals that it published, each waiter repeats step 2 itself. A waiter serves the entry only
+owner signals that it published, each waiter repeats step 3 itself. A waiter serves the entry only
 if its probe finds and validates it, and it executes live otherwise. The re-probe is needed because
 a write can commit and evict the entry between the owner's publish and the moment waiters wake. A
 waiter is a query that began *after* that invalidation. Handing it the owner's materialized rows
 would serve state older than a committed write. It would also skip the schema and strict checks
-that other readers perform. A waiter that times out, or whose owner failed, executes independently.
+that other readers perform. A waiter that times out, or whose owner failed, executes independently. The
+first waiter that times out becomes the owner of a new execution. An owner whose client went away before
+it read a row therefore delays one group of callers and no more.
 
 **First-touch fence.** The fence of a table holds the generation of its **row** bucket at the first
 read, whether a write was in flight at that moment, and whether a write above the read snapshot of the
@@ -268,12 +320,8 @@ statement was already committed. The following rules apply.
 - **The fence is on the row bucket, also for an index scan.** Each `INSERT`/`UPDATE`/`DELETE` on a table
   writes the row key, so the generation of the row bucket changes on *any* write to the table.
 - **The fence belongs to the read.** A list of tables that is made before the run can miss a table that a
-  nested query reads. The scan that reads the table always knows it. Step 4 is an early check of the
-  tables that the plan names: its own table, and the inner table of each `IN`, `NOT IN`, `EXISTS` and
-  `NOT EXISTS` that runs as a semi or anti join.
-
-Joins must not use this path. Their tables have a fence, but the entry key (§8) describes a query of one
-table.
+  nested query reads. The scan that reads the table always knows it. Step 6 is an early check of the
+  tables that the statement names. It finds a write before there is work to waste.
 
 ---
 
@@ -461,10 +509,20 @@ non-cryptographic hash (XxHash128) over an **injective** canonical string. It gu
 accidental collisions and is no security boundary. A fast hash over an unambiguous encoding is
 therefore sufficient.
 
-The canonical form contains the database id, the family name, the query shape id and the hash of the
-statement values. It also contains each bound parameter (sorted by name), the schema deps (sorted by
-table id, with version) and the cache options. The encoding has two safeguards, typed values and length
-prefixes.
+The canonical form contains the following parts:
+
+- the database id, the family name and the cache options;
+- the hash of the complete statement (below);
+- each bound parameter, sorted by name;
+- the id, the schema version and the contents generation of each relation that the statement names, in the
+  order of the statement. The order says which name each id had, so two tables that exchange their names
+  give another key. A refresh of a materialized view changes its contents generation;
+- the id of the index that each `FORCE_INDEX` hint finds, or a mark for a hint that finds no index that can
+  be read. A new, dropped or renamed index does not change the schema version of its table. A hint whose
+  index name stops to exist is therefore a miss, and the run returns its error;
+- the version of the installed extensions, functions and procedures of the database.
+
+The encoding has two safeguards, typed values and length prefixes.
 
 - **Typed values.** Each value is tagged by type. This means that integer `1` and string `"1"`
   never encode the same way. The same is true of `NULL` and an object id.
@@ -472,24 +530,17 @@ prefixes.
   structural delimiters can't be confused with a different set of values. Float formatting is
   culture-invariant so a node's locale can't change the fingerprint.
 
-The query **shape id** is a separate, smaller (64-bit) hash of the query's structure with literals
-replaced by placeholders. It is shared with the plan cache and identifies "same query modulo
-constants."
+**The statement hash** (`StatementValueHash`) is a second 128-bit hash. It covers the complete statement
+tree with each view replaced by its body: every operator, name, literal, alias, sort direction and hint, in
+every subquery, `WITH` query and branch of a set operation. A new body of a view therefore gives a new key.
 
-The **statement values** (`StatementValueHash`) are a second 128-bit hash. It covers what decides the
-rows and is not in the shape:
-
-- the select list with its output names, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` with its directions,
-  `LIMIT`, `OFFSET` and `DISTINCT`, with each literal;
-- the value of each uncorrelated subquery;
-- the condition of each `IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` that runs as a semi or anti join;
-- the result type of each `CASE`, `COALESCE` and `ARRAY[…]`, when the binding recorded one. An empty
-  subquery leaves only a `NULL` in the statement, and the type of its column decides between an integer
-  and a float division.
+The hash is not the query **shape id** of the plan cache. The shape id replaces each literal with a
+placeholder, so it cannot tell `LIMIT 1` from `LIMIT 2`.
 
 The hash reads the text of the statement after the parse. `'a'` and `"a"` are therefore two entries,
-although they are one value. The cost is proportional to the length of the statement: about 0.15 µs for
-a point read, and about 33 µs for an `IN` list of 1,000 values.
+although they are one value. The cost is proportional to the length of the statement. The parser cache
+keeps the parsed tree of a repeated text, and the hash is kept with that tree, so a repeated text is
+hashed once. A statement that sends its values as parameters profits most.
 
 ---
 
@@ -543,8 +594,9 @@ bookkeeping, set `query_result_cache_enabled: false`.
 
 - **Single-node L1 only.** No cross-node sharing, no eager cross-node invalidation, no persistence
   across restart. Cross-node freshness is TTL-bounded or strict-validated. It is not eager.
-- **Single-table reads only.** Joins bypass the cache. A hint on a join, or on a query inside the
-  statement, is inert.
+- **The complete statement is the unit.** A subquery, a `WITH` query or a view is not stored alone, so two
+  different statements that share a part share no entry.
+- **A miss runs on one node.** A hinted statement sends no fragment of its work to another node.
 - **Autocommit reads only.** Explicit transactions (including `READ ONLY`) always read live storage.
 - **Deterministic reads only.** Wall-clock time and session state are not part of the key. A statement
   that reads them with a built-in function bypasses the cache. An extension function that depends on
@@ -552,8 +604,7 @@ bookkeeping, set `query_result_cache_enabled: false`.
 - **Write paths do not read the cache.** `UPDATE`/`DELETE … WHERE` evaluate against live storage.
 
 Possible future directions include cluster-wide eager invalidation and an index-scan fence that
-is narrower than the row bucket. Caching for joins needs an entry key that describes every table and
-every nested query of the statement. A shared or persistent second tier is another option. None of these change the correctness contract
+is narrower than the row bucket. A shared or persistent second tier is another option. None of these change the correctness contract
 above.
 
 ---
@@ -568,13 +619,15 @@ The core types are in `CamusDB.Core/Cache/`.
 - `CachePublishGate` / `CacheGenerationToken` — the commit-safe generation fence and in-flight marks,
   including the committed-vs-unknown-vs-aborted resolution rules (§6).
 - `SingleFlightSlot` — the per-fingerprint completion signal concurrent misses wait on (§3).
+- `CachedStatementRunner` — the read path of §3: eligibility, relations, key, probe, single-flight and miss.
+- `HintedStatement` — the hint of a statement with the facts of its tree that the key needs, kept with the tree.
 - `CachedQueryRunner` — wraps execution so publish happens only after a full, successful drain, with
   cap and dependency checks.
 - `QueryDependencyCollector` / `QueryDependencySet` / `DependencyIndex` — dependency capture with the
   first-touch fence (§3), the immutable captured set, and the bucket→entry index used for invalidation.
 - `ResultFingerprintBuilder` — the injective canonical encoding and 128-bit hash.
-- `StatementValueHash` — the hash of the statement values that is part of the fingerprint (§8).
-- `ResultCacheEligibility` — the eligibility checks that must run before subqueries are evaluated (§2).
+- `StatementValueHash` — the hash of the statement that is part of the fingerprint (§8).
+- `ResultCacheEligibility` — the volatile function and `AS OF SYSTEM TIME` checks (§2).
 - `StrictValidator` — per-hit validation of strict entries against live storage.
 - `CacheHintOptions` / `QueryCacheStatus` (statuses + bypass reasons) / `CacheMetadataHolder` — the
   parsed hint, the result/reason enums, and the response side-channel.
@@ -582,10 +635,14 @@ The core types are in `CamusDB.Core/Cache/`.
 The cache is wired into the following files.
 
 - `SQLParser/` — the `{cache=…}` hint grammar and the `EVICT CACHE` statement.
-- `Commands/Executor/Controllers/QueryExecutor.cs` — the read path (`QueryWithCache`) and scan-level
-  dependency recording.
-- `Commands/Executor/Controllers/Queries/QueryScanner.cs` / `QueryJoinExecutor.cs` — per-scan
-  dependency recording (the join sites are recorded but currently unused, since joins bypass).
+- `Commands/Executor/Controllers/Queries/SelectStatementExecutor.cs` — starts a hinted statement through
+  `CachedStatementRunner`.
+- `Commands/Executor/Controllers/Queries/StatementRelations.cs` — the relations and views of a statement,
+  with their privilege checks.
+- `Commands/Executor/Controllers/Queries/ConsistentSelectCursor.cs` — the attempts of a statement that met a
+  schema change.
+- `Commands/Executor/Controllers/QueryExecutor.cs` and `Queries/QueryScanner.cs` — scan-level dependency
+  recording.
 - `Transactions/KvTransaction.cs` — carries the collector of the cached statement that runs (§4).
 - `Transactions/KvTransactionsManager.cs` — the commit-time invalidation and gate protocol.
 - `Commands/Executor/CommandExecutor.cs` — DDL invalidation hooks and the `EVICT CACHE` handlers.

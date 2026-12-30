@@ -264,6 +264,12 @@ internal sealed record TableRef(string Table, string Alias, string? IndexHint = 
     /// from parts of another one prints the plain table. The rows are the table's rows either way.
     /// </summary>
     public bool ViaCte { get; init; }
+
+    /// <summary>
+    /// The text in <c>{cache=…}</c>, or null for no cache hint. The generator writes none: the result-cache oracle adds
+    /// it to a query. It is not printed for a reference with an index hint, which cannot take both.
+    /// </summary>
+    public string? CacheHint { get; init; }
 }
 
 /// <summary>

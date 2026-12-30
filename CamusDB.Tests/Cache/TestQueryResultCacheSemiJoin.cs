@@ -102,7 +102,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
     public async Task AWriteOfAnotherNodeToTheInnerTable_MakesAStrictEntryStale([ValueSource(nameof(InnerTables))] string table)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersAndIndexedRefunds();
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
 
         foreach (string write in Writes)
@@ -137,7 +137,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
         [ValueSource(nameof(InnerTables))] string table, [ValueSource(nameof(Predicates))] string predicate)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersAndIndexedRefunds();
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         string sql = Query("{cache=c, strict}", predicate, table);
 
@@ -173,7 +173,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersAndIndexedRefunds();
         string sql = Query("{cache=c}", Predicates[0], table);
 
-        Core.Transactions.KvTransaction early = database.Transactions.BeginReadOnly();
+        Core.Transactions.KvTransaction early = Core.Transactions.KvTransaction.CreateSnapshotReadOnly(database.Transactions.BeginReadOnly().ReadTimestamp);
         await Write(dbname, database, executor, $"UPDATE {table} SET order_id = 'c' WHERE id = 'r1'");
 
         Read first = await Select(dbname, database, executor, sql, tx: early);
@@ -194,7 +194,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
         await Ddl(dbname, database, executor, "CREATE INDEX notes_order ON notes (order_id)");
         await Write(dbname, database, executor, "INSERT INTO notes (id, order_id) VALUES ('n1', 'b'), ('n2', NULL)");
 
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         string sql = $"SELECT id FROM orders {{cache=c, strict}} WHERE id NOT IN (SELECT order_id FROM notes{(index ? "@{FORCE_INDEX=notes_order}" : "")}) ORDER BY id";
 
@@ -215,7 +215,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
         await Write(dbname, database, executor, "CREATE TABLE notes (id STRING NOT NULL PRIMARY KEY, order_id STRING)");
         await Write(dbname, database, executor, "INSERT INTO notes (id, order_id) VALUES ('n1', NULL)");
 
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         string inner = index ? "refunds_ix@{FORCE_INDEX=refunds_ix_order}" : "refunds";
         string sql = $"SELECT id FROM notes {{cache=c, strict}} WHERE order_id NOT IN (SELECT order_id FROM {inner})";
@@ -239,7 +239,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
         await Write(dbname, database, executor, "INSERT INTO refunds (id, order_id) VALUES ('x1', 'a'), ('x2', 'c')");
 
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         const string sql = "SELECT id FROM orders {cache=c, strict} WHERE id IN (SELECT order_id FROM refunds WHERE id < 's') ORDER BY id";
 
@@ -289,7 +289,7 @@ public sealed class TestQueryResultCacheSemiJoin : ResultCacheStatementTest
 
         await Write(dbname, database, executor, "INSERT INTO refunds (id, order_id) VALUES ('r2', 'a'), ('r3', 'z')");
 
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         const string sql = "SELECT id FROM orders {cache=c, strict} WHERE id NOT IN (SELECT order_id FROM refunds) ORDER BY id";
 

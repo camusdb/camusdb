@@ -250,6 +250,12 @@ Each request type takes the token in a specific place.
   least this token. If you leave the token out, a transaction on a node whose clock
   is behind can miss your last commit (see `transactions-locking-and-isolation.md` §9.2).
 
+**A query with a `{cache=name}` hint.** The token applies to a query that runs. A hit of the
+[query result cache](query-result-cache.md) does not compare its entry with the token. If the token comes
+from a write on another node, the rows of a hit can be older than the token, for at most the TTL of the
+entry. A write on the same node evicts the entry, so a hit shows it. Add `strict` to the hint for a query
+that must show the write: `{cache=name, strict}`.
+
 **Limit.** Send a token exactly as the server returned it. A node refuses a token that is more than 5 s
 ahead of its clock with the retryable `CADB0504` (`ABORTED`), before it starts anything. A token whose
 `causal_token_l` is zero or negative, with another component set, gets `CADB0400` (`INVALID_ARGUMENT`).

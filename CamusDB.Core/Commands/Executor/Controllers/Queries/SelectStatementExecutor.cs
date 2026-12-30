@@ -914,16 +914,17 @@ internal sealed class SelectStatementExecutor
         // A SELECT whose snapshot the server picks sees a transaction that commits schema changes with
         // rows as a whole or not at all; see ConsistentSelectCursor. It takes its snapshot, expands its
         // views and binds as one attempt, and makes the attempt again when such a commit ran across it.
+        bool firstStatement = !ticket.TxnState.HasExecutedStatement;
+
         if (ast.nodeType == NodeType.Select
-            && ConsistentSelectCursor.AppliesTo(
-                database, ticket.TxnState, firstStatement: !ticket.TxnState.HasExecutedStatement, timeTravel: ast.extendedSeven is not null))
+            && ConsistentSelectCursor.AppliesTo(database, ticket.TxnState, firstStatement, timeTravel: ast.extendedSeven is not null))
         {
             Catalogs.Editions.EditionScope.BindAtFirstStatement(database, ticket.TxnState);
             ticket.TxnState.MarkStatementExecuted();
 
             IAsyncEnumerable<QueryResultRow> consistent = await ConsistentSelectCursor.RunAsync(
                 this, database, ticket.TxnState, beforeStartAgain,
-                new SelectAttempt(ast, ticket, metaOut, schemaOut, lockingClause)).ConfigureAwait(false);
+                new SelectAttempt(ast, ticket, metaOut, schemaOut, lockingClause, firstStatement)).ConfigureAwait(false);
 
             return (database, consistent);
         }
@@ -967,15 +968,15 @@ internal sealed class SelectStatementExecutor
                     // AS OF SYSTEM TIME clause rebinds the ticket to a snapshot.
                     KvTransaction statementTx = ticket.TxnState;
                     if (!database.Transactions.TryMintStatementTimestamp(statementTx, out HLCTimestamp statementTimestamp))
-                        return await ExecuteSelectAsync(database, ast, ticket, metaOut, schemaOut, lockingClause).ConfigureAwait(false);
+                        return (database, await ExecuteSelectAsync(database, ast, ticket, metaOut, schemaOut, lockingClause, firstStatement).ConfigureAwait(false));
 
                     object statementSnapshot = statementTx.BeginStatementSnapshot(statementTimestamp);
                     try
                     {
-                        (DatabaseDescriptor selectDatabase, IAsyncEnumerable<QueryResultRow> cursor) =
-                            await ExecuteSelectAsync(database, ast, ticket, metaOut, schemaOut, lockingClause).ConfigureAwait(false);
+                        IAsyncEnumerable<QueryResultRow> cursor =
+                            await ExecuteSelectAsync(database, ast, ticket, metaOut, schemaOut, lockingClause, firstStatement).ConfigureAwait(false);
 
-                        return (selectDatabase, CloseStatementSnapshotAtEnd(cursor, statementTx, statementSnapshot));
+                        return (database, CloseStatementSnapshotAtEnd(cursor, statementTx, statementSnapshot));
                     }
                     catch
                     {
@@ -1528,7 +1529,8 @@ internal sealed class SelectStatementExecutor
 
     /// <summary>What every attempt of one SELECT starts from: the parsed statement before its views are expanded, and its ticket.</summary>
     internal readonly record struct SelectAttempt(
-        NodeAst Statement, ExecuteSQLTicket Ticket, CacheMetadataHolder? MetaOut, QuerySchemaHolder? SchemaOut, NodeAst? LockingClause);
+        NodeAst Statement, ExecuteSQLTicket Ticket, CacheMetadataHolder? MetaOut, QuerySchemaHolder? SchemaOut, NodeAst? LockingClause,
+        bool FirstStatement);
 
     /// <summary>
     /// One attempt of a SELECT that <see cref="ConsistentSelectCursor"/> runs: expands the views of the
@@ -1551,10 +1553,8 @@ internal sealed class SelectStatementExecutor
 
         NestedAsOfSystemTime.RequireOnlyOnTheOuterQuery(ast);
 
-        (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> rows) =
-            await ExecuteSelectAsync(database, ast, ticket, attempt.MetaOut, attempt.SchemaOut, attempt.LockingClause).ConfigureAwait(false);
-
-        return rows;
+        return await ExecuteSelectAsync(
+            database, ast, ticket, attempt.MetaOut, attempt.SchemaOut, attempt.LockingClause, attempt.FirstStatement, cursor).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1567,17 +1567,60 @@ internal sealed class SelectStatementExecutor
     internal void EnforceTableLimit(NodeAst ast) => StatementTableCount.Enforce(ast, options.MaxTablesPerStatement);
 
     /// <summary>
-    /// Plans and starts one SELECT statement whose AST has been expanded: a FROM-less projection, a join
-    /// plan, or a single-source query. The caller owns the statement snapshot around it.
+    /// Plans and starts one SELECT statement whose AST has been expanded: from the result cache when it has a
+    /// <c>{cache=name}</c> hint (<see cref="CachedStatementRunner"/>), or live. The caller owns the statement
+    /// snapshot around it.
     /// </summary>
     /// <param name="lockingClause">
     /// The <see cref="NodeType.LockingClause"/> of a <c>SELECT … FOR UPDATE</c>, or null for a plain
-    /// read. With it, the statement and its transaction are checked before anything is bound
-    /// (<see cref="RowLockingRules"/>), and the single-table plan gets its lock step.
+    /// read.
     /// </param>
-    private async Task<(DatabaseDescriptor database, IAsyncEnumerable<QueryResultRow> cursor)> ExecuteSelectAsync(
+    /// <param name="firstStatement">True when no other statement ran in the transaction before this one.</param>
+    /// <param name="attemptOf">The cursor that runs the statement as attempts, or null for a statement that runs once.</param>
+    private Task<IAsyncEnumerable<QueryResultRow>> ExecuteSelectAsync(
         DatabaseDescriptor database, NodeAst ast, ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut, QuerySchemaHolder? schemaOut,
-        NodeAst? lockingClause = null)
+        NodeAst? lockingClause, bool firstStatement, ConsistentSelectCursor? attemptOf = null)
+        // The hint is read here, before the live path changes the tree.
+        => HintedStatement.Of(ast) is { } hinted
+            ? ExecuteHintedSelectAsync(database, ast, hinted, ticket, metaOut, schemaOut, lockingClause, firstStatement, attemptOf)
+            : ExecuteLiveSelectAsync(database, ast, ticket, schemaOut, lockingClause, hasCacheHint: false);
+
+    /// <summary>
+    /// Runs a SELECT that has a cache hint. A method of its own, so a statement with no hint does not allocate the
+    /// closure of the live path.
+    /// </summary>
+    private Task<IAsyncEnumerable<QueryResultRow>> ExecuteHintedSelectAsync(
+        DatabaseDescriptor database, NodeAst ast, HintedStatement hinted, ExecuteSQLTicket ticket, CacheMetadataHolder? metaOut,
+        QuerySchemaHolder? schemaOut, NodeAst? lockingClause, bool firstStatement, ConsistentSelectCursor? attemptOf)
+    {
+        // A hit has no bind that classifies the statement.
+        ticket.Routing?.MarkIneligible(Routing.StatementRoutingAdvice.ReasonCacheAffinity);
+
+        CachedStatementRunner runner = new(
+            database, ast, hinted, ticket, queryBinder, options,
+            columns => ExecuteLiveSelectAsync(database, ast, ticket, columns, lockingClause, hasCacheHint: true))
+        {
+            Metadata = metaOut,
+            Columns = schemaOut,
+            LocksRows = lockingClause is not null,
+            OwnsSnapshot = firstStatement && ticket.TxnState.SnapshotIsStatementLocal,
+            AttemptIsDropped = attemptOf is null ? null : attemptOf.MustStartAgain,
+        };
+
+        return runner.RunAsync();
+    }
+
+    /// <summary>
+    /// Plans and starts one SELECT from the tables: a FROM-less projection, a join plan, or a single-source query.
+    /// </summary>
+    /// <param name="lockingClause">
+    /// The locking clause of a <c>SELECT … FOR UPDATE</c>, or null. With it, the statement and its transaction are
+    /// checked before anything is bound (<see cref="RowLockingRules"/>), and the single-table plan gets its lock
+    /// step.
+    /// </param>
+    private async Task<IAsyncEnumerable<QueryResultRow>> ExecuteLiveSelectAsync(
+        DatabaseDescriptor database, NodeAst ast, ExecuteSQLTicket ticket, QuerySchemaHolder? schemaOut, NodeAst? lockingClause,
+        bool hasCacheHint)
     {
         RowLockWaitPolicy? lockPolicy = null;
         if (lockingClause is not null)
@@ -1592,7 +1635,7 @@ internal sealed class SelectStatementExecutor
         // synthetic row. With its WHERE already moved to the bound path, only a projection list plus
         // optional LIMIT/OFFSET reaches here, so there is no scan, join, filter, or grouping to plan.
         if (ast.rightAst is null)
-            return (database, await ExecuteFromlessSelectAsync(database, ast, ticket, schemaOut).ConfigureAwait(false));
+            return await ExecuteFromlessSelectAsync(database, ast, ticket, schemaOut).ConfigureAwait(false);
 
         // AS OF SYSTEM TIME: rebind the whole statement onto a read-only snapshot pinned
         // to the requested past timestamp, so every scan/join/subquery below reads that
@@ -1600,7 +1643,7 @@ internal sealed class SelectStatementExecutor
         ticket = ApplyAsOfSystemTime(ast, ticket);
 
         (BoundSelectQuery boundQuery, QueryTicket queryTicket) =
-            await BuildBoundQueryAsync(database, ast, ticket, metaOut: metaOut).ConfigureAwait(false);
+            await BuildBoundQueryAsync(database, ast, ticket).ConfigureAwait(false);
 
         if (lockPolicy is { } policy)
         {
@@ -1618,40 +1661,18 @@ internal sealed class SelectStatementExecutor
             boundQuery,
             hasTimeTravel: ast.extendedSeven is not null,
             hasSubquery: Routing.StatementRoutingCollector.ContainsSubqueryNodes(ast),
-            hasCacheHint: selectQuery.CacheHint is not null);
-
-        // Join queries bypass the result cache: caching a multi-table result
-        // requires fencing ALL involved tables' row keyspaces, not just one.
-        // Until the multi-keyspace fence is implemented, any {cache=name} hint
-        // on a join executes live every time. Surface the bypass so the response
-        // is not silently identical to an unhinted query.
-        if (boundQuery.IsMultiSource)
-        {
-            if (queryTicket.CacheHint is { } joinHint && metaOut is not null)
-            {
-                metaOut.CacheName = joinHint.CacheName;
-                metaOut.Status = QueryCacheStatus.Bypass;
-                // A query that reads through a view is multi-source only because expansion
-                // produced a derived table; reporting "Join" would send its author looking
-                // for a join they did not write.
-                metaOut.BypassReason =
-                    selectQuery.Source is JoinSource || boundQuery.Sources.Count > 1
-                        ? QueryCacheBypassReason.Join
-                        : QueryCacheBypassReason.DerivedSource;
-            }
-            if (schemaOut is not null)
-                schemaOut.Schema = DerivedTableSchemaBuilder.Build(selectQuery, boundQuery);
-
-            // Planned before the cursor is handed out, as a single-table query is: the
-            // plan-time lookup of the dimension leaves is the one awaited step.
-            QueryPlan joinPlan = await queryExecutor.PlanJoinQueryAsync(database, boundQuery, queryTicket).ConfigureAwait(false);
-            return (database, queryExecutor.ExecuteJoinPlan(joinPlan));
-        }
+            hasCacheHint);
 
         if (schemaOut is not null)
             schemaOut.Schema = DerivedTableSchemaBuilder.Build(selectQuery, boundQuery);
 
-        return (database, ExecuteBoundQuery(database, boundQuery, queryTicket, metaOut));
+        if (!boundQuery.IsMultiSource)
+            return ExecuteBoundQuery(database, boundQuery, queryTicket);
+
+        // Planned before the cursor is handed out, as a single-table query is: the
+        // plan-time lookup of the dimension leaves is the one awaited step.
+        QueryPlan joinPlan = await queryExecutor.PlanJoinQueryAsync(database, boundQuery, queryTicket).ConfigureAwait(false);
+        return queryExecutor.ExecuteJoinPlan(joinPlan);
     }
 
     /// <summary>
@@ -1750,27 +1771,22 @@ internal sealed class SelectStatementExecutor
     /// write-driving: predicate range locks become exclusive and the scan's reads fold into the
     /// commit-time read set.
     /// </param>
-    /// <param name="suppressCacheHint">True to ignore any <c>{cache=name}</c> hint on the query.</param>
     internal async Task<(BoundSelectQuery Bound, QueryTicket QueryTicket)> BuildBoundQueryAsync(
         DatabaseDescriptor database,
         NodeAst ast,
         ExecuteSQLTicket ticket,
-        bool exclusivePredicateLocks = false,
-        bool suppressCacheHint = false,
-        CacheMetadataHolder? metaOut = null)
+        bool exclusivePredicateLocks = false)
     {
         // Bound-statement reuse. The parse cache returns the same AST instance for repeated SQL
         // text, so a probe on that instance finds the binding a previous execution built. A hit is
         // only served after re-validation (same table descriptor instance, unchanged schema stamp)
-        // and after the per-execution guards below re-run inside the validation helper. The two
-        // metaOut inner-hint blocks further down are no-ops for a cached shape: eligibility
-        // requires no cache hint and no subquery in the WHERE, so there is nothing to surface.
+        // and after the per-execution guards below re-run inside the validation helper.
         BoundQuerySlot? slot = options.BoundQueryCacheEnabled ? database.BoundQueries.TryGet(ast) : null;
 
         if (slot is { Eligible: true })
         {
             (BoundSelectQuery Bound, QueryTicket QueryTicket)? cached = await TryUseCachedBoundQueryAsync(
-                database, slot, ticket, exclusivePredicateLocks, suppressCacheHint).ConfigureAwait(false);
+                database, slot, ticket, exclusivePredicateLocks).ConfigureAwait(false);
 
             if (cached is not null)
                 return cached.Value;
@@ -1795,12 +1811,12 @@ internal sealed class SelectStatementExecutor
         // (conservatively excluded until their reuse is proven safe).
         bool cacheCandidate = attemptCache
             && ast.extendedSeven is null
-            && selectQuery.CacheHint is null
             && selectQuery.Source is TableSource
             && (selectQuery.Where is null || !QueryTicketAdapter.ContainsSubquery(selectQuery.Where.Expression))
             && (selectQuery.Having is null || !QueryTicketAdapter.ContainsSubquery(selectQuery.Having.Expression))
             && !ProjectionsContainSubquery(selectQuery.Projections)
-            && !ScalarFunctionEvaluator.ContainsSessionScopedFunction(ast);
+            && !ScalarFunctionEvaluator.ContainsSessionScopedFunction(ast)
+            && HintedStatement.Of(ast) is null;
 
         // Schema stamp, read before the bind pipeline runs and re-checked at store time. Version
         // and contents generation are monotonic, so equal values on both reads prove no schema
@@ -1823,36 +1839,6 @@ internal sealed class SelectStatementExecutor
             stampGeneration = stampTable.Schema.ContentsGeneration;
         }
 
-        // Detect an inner subquery that carries a {cache=name} hint when the outer SELECT has none.
-        // SubqueryRewriter executes all inner subqueries live and discards inner cache hints — they
-        // are inert. Surface the bypass in the outer response so the caller sees an explicit
-        // "inner-hint" bypass rather than silence (which looks identical to an un-hinted query).
-        if (selectQuery.CacheHint is null && metaOut is not null)
-        {
-            CacheHintOptions? innerHint = FindInnerSubqueryCacheHint(selectQuery.Where?.Expression);
-            if (innerHint is not null)
-            {
-                metaOut.CacheName = innerHint.CacheName;
-                metaOut.Status = QueryCacheStatus.Bypass;
-                metaOut.BypassReason = QueryCacheBypassReason.InnerHint;
-            }
-        }
-
-        // Before the pipeline, which replaces a subquery with its value and so hides a volatile call in it.
-        if (!suppressCacheHint
-            && selectQuery.CacheHint is { } hint
-            && ResultCacheEligibility.BypassReasonOf(ast) is var bypass and not QueryCacheBypassReason.None)
-        {
-            suppressCacheHint = true;
-
-            if (metaOut is not null)
-            {
-                metaOut.CacheName = hint.CacheName;
-                metaOut.Status = QueryCacheStatus.Bypass;
-                metaOut.BypassReason = bypass;
-            }
-        }
-
         // Semi-join extraction, subquery materialization, binding and EXISTS preparation, in the
         // order the pipeline fixes. The same pipeline binds every nested subquery's SELECT.
         (BoundSelectQuery boundQuery, ExistsSubqueryRegistry? existsRegistry, List<SemiJoinSpec> semiJoinSpecs) =
@@ -1866,8 +1852,7 @@ internal sealed class SelectStatementExecutor
             : null;
 
         QueryTicket queryTicket = QueryTicketAdapter.ToQueryTicket(
-            boundQuery, ticket, existsRegistry, specs, exclusivePredicateLocks, useCacheHint: !suppressCacheHint,
-            newSlot?.RequiredColumns);
+            boundQuery, ticket, existsRegistry, specs, exclusivePredicateLocks, newSlot?.RequiredColumns);
         PinSchemaVersions(database, boundQuery.Sources, ticket.TxnState);
 
         return (boundQuery, queryTicket);
@@ -1887,8 +1872,7 @@ internal sealed class SelectStatementExecutor
         DatabaseDescriptor database,
         BoundQuerySlot slot,
         ExecuteSQLTicket ticket,
-        bool exclusivePredicateLocks,
-        bool suppressCacheHint)
+        bool exclusivePredicateLocks)
     {
         BoundSelectQuery bound = slot.Bound!;
 
@@ -1908,7 +1892,7 @@ internal sealed class SelectStatementExecutor
 
         QueryTicket queryTicket = QueryTicketAdapter.ToQueryTicket(
             bound, ticket, existsSubqueries: null, semiJoinSpecs: null,
-            exclusivePredicateLocks, useCacheHint: !suppressCacheHint, slot.RequiredColumns);
+            exclusivePredicateLocks, slot.RequiredColumns);
         PinSchemaVersions(database, bound.Sources, ticket.TxnState);
 
         return (bound, queryTicket);
@@ -1977,11 +1961,10 @@ internal sealed class SelectStatementExecutor
     internal IAsyncEnumerable<QueryResultRow> ExecuteBoundQuery(
         DatabaseDescriptor database,
         BoundSelectQuery bound,
-        QueryTicket queryTicket,
-        CacheMetadataHolder? metaOut = null)
+        QueryTicket queryTicket)
         => bound.IsMultiSource
             ? queryExecutor.ExecuteJoinQuery(database, bound, queryTicket)
-            : queryExecutor.Query(database, bound.PrimaryTable, queryTicket, metaOut);
+            : queryExecutor.Query(database, bound.PrimaryTable, queryTicket);
 
     /// <summary>
     /// Binds the source query of a statement that writes rows (<c>CREATE TABLE … AS SELECT</c>,
@@ -2056,8 +2039,7 @@ internal sealed class SelectStatementExecutor
                 // A historical source needs neither — no transaction can alter what was committed at a
                 // past timestamp, so there is no phantom to fence and nothing to detect at commit. That
                 // also means a large as-of copy does not block concurrent writers on the source range.
-                exclusivePredicateLocks: !isTimeTravel,
-                suppressCacheHint: true).ConfigureAwait(false);
+                exclusivePredicateLocks: !isTimeTravel).ConfigureAwait(false);
 
             // The statement stores the rows it reads now, so a parameter takes the type of its value: a
             // CREATE TABLE … AS SELECT of @p * 1.0 creates a FLOAT64 column. A stored definition (a view
@@ -2720,24 +2702,6 @@ internal sealed class SelectStatementExecutor
             $"the read in the source database at that time (SHOW ANCESTORS FROM {database.Name} lists it).");
     }
 
-    /// <summary>
-    /// Walks a WHERE-clause predicate AST looking for an IN/NOT IN/scalar subquery node whose
-    /// inner SELECT carries a <c>{cache=name}</c> table-reference hint.
-    /// Returns the first such <see cref="CacheHintOptions"/> found, or <c>null</c> if none.
-    ///
-    /// <para>Used to detect the "inner subquery hint" case, where the outer SELECT has no
-    /// cache hint but a subquery in its WHERE clause does. SubqueryRewriter executes such
-    /// subqueries live and silently discards the inner hint; calling this method before
-    /// SubqueryRewriter runs lets <c>ExecuteSQLQuery</c> surface an explicit
-    /// <see cref="QueryCacheBypassReason.InnerHint"/> bypass in the response metadata.</para>
-    ///
-    /// <para><b>Scope limitation:</b> this walks only the WHERE-clause predicate. A
-    /// <c>{cache=name}</c> hint on a subquery in the projection list, a FROM-derived table,
-    /// or a HAVING clause is <em>not</em> detected here and still produces a silent bypass
-    /// (the hint is discarded by SubqueryRewriter with no <c>InnerHint</c> metadata). WHERE is
-    /// the common case and the one the surfacing contract currently covers; extend this walk
-    /// if inner hints in those other positions need to be surfaced too.</para>
-    /// </summary>
     /// <summary>True when one select-list expression holds a subquery of any kind.</summary>
     private static bool ProjectionsContainSubquery(IReadOnlyList<ProjectionItem> projections)
     {
@@ -2748,31 +2712,6 @@ internal sealed class SelectStatementExecutor
         }
 
         return false;
-    }
-
-    internal static CacheHintOptions? FindInnerSubqueryCacheHint(NodeAst? node)
-    {
-        if (node is null)
-            return null;
-
-        // ExprInSubquery / ExprNotInSubquery: rightAst is the inner SELECT.
-        // ExprScalarSubquery: leftAst is the inner SELECT.
-        NodeAst? subSelect = node.nodeType switch
-        {
-            NodeType.ExprInSubquery or NodeType.ExprNotInSubquery => node.rightAst,
-            NodeType.ExprScalarSubquery                           => node.leftAst,
-            _                                                     => null,
-        };
-
-        if (subSelect is not null)
-        {
-            SelectQuery inner = new SelectQueryCreator().CreateSelectQuery(subSelect);
-            if (inner.CacheHint is not null)
-                return inner.CacheHint;
-        }
-
-        return FindInnerSubqueryCacheHint(node.leftAst)
-            ?? FindInnerSubqueryCacheHint(node.rightAst);
     }
 
     /// <summary>

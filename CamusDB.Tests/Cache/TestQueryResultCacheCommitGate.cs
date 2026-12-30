@@ -63,8 +63,8 @@ public sealed class TestQueryResultCacheCommitGate
 
     private static CacheHintOptions NoOpts => new("test");
 
-    private static IReadOnlyList<(string TableName, int SchemaVersion)> SchemaDeps(
-        string tableName, int version) => [(tableName, version)];
+    private static IReadOnlyList<(string TableId, int SchemaVersion, long ContentsGeneration)> SchemaDeps(
+        string tableId, int version) => [(tableId, version, 0)];
 
     // Mint a generation token with no keyspaces (queries without deps get an empty snapshot)
     private static CacheGenerationToken EmptyToken(QueryResultCache cache) =>
@@ -86,8 +86,8 @@ public sealed class TestQueryResultCacheCommitGate
             ["id"] = new ColumnValue(ColumnType.Integer64, null, 42, 0, false, null, null, ColumnType.Null),
         };
 
-        string f1 = ResultFingerprintBuilder.Build("db1", "cache1", "shape-x", params1, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db1", "cache1", "shape-x", params2, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db1", "cache1", 1, params1, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db1", "cache1", 1, params2, [], NoOpts);
 
         Assert.That(f1, Is.EqualTo(f2), "Identical inputs must produce identical fingerprints");
     }
@@ -95,8 +95,8 @@ public sealed class TestQueryResultCacheCommitGate
     [Test]
     public void Fingerprint_DifferentDatabaseIds_ProduceDifferentKeys()
     {
-        string f1 = ResultFingerprintBuilder.Build("db1", "cache1", "shape", null, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db2", "cache1", "shape", null, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db1", "cache1", 1, null, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db2", "cache1", 1, null, [], NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2));
     }
 
@@ -108,8 +108,8 @@ public sealed class TestQueryResultCacheCommitGate
         var p2 = new Dictionary<string, ColumnValue>
             { ["x"] = new ColumnValue(ColumnType.Integer64, null, 2, 0, false, null, null, ColumnType.Null) };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", p1, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", p2, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, p1, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, p2, [], NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2));
     }
 
@@ -122,16 +122,16 @@ public sealed class TestQueryResultCacheCommitGate
         var pStr = new Dictionary<string, ColumnValue>
             { ["v"] = new ColumnValue(ColumnType.String, "1", 0, 0, false, null, null, ColumnType.Null) };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", pInt, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", pStr, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, pInt, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, pStr, [], NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2), "Integer 1 and string '1' must not collide");
     }
 
     [Test]
     public void Fingerprint_DifferentSchemaVersions_ProduceDifferentKeys()
     {
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", null, SchemaDeps("orders", 1), NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", null, SchemaDeps("orders", 2), NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, null, SchemaDeps("orders", 1), NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, null, SchemaDeps("orders", 2), NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2), "Schema version bump must produce a different fingerprint");
     }
 
@@ -150,8 +150,8 @@ public sealed class TestQueryResultCacheCommitGate
             ["z"] = new ColumnValue(ColumnType.Integer64, null, 1, 0, false, null, null, ColumnType.Null),
         };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", p1, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", p2, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, p1, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, p2, [], NoOpts);
         Assert.That(f1, Is.EqualTo(f2), "Parameter order must not affect the fingerprint");
     }
 
@@ -171,8 +171,8 @@ public sealed class TestQueryResultCacheCommitGate
             ["a"] = new ColumnValue(ColumnType.String, "foo|b=s:3:bar", 0, 0, false, null, null, ColumnType.Null),
         };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", pTwo, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", pOne, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, pTwo, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, pOne, [], NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2),
             "Delimiter characters inside a string value must not produce the same fingerprint as two separate params");
     }
@@ -191,8 +191,8 @@ public sealed class TestQueryResultCacheCommitGate
             ["b"] = new ColumnValue(ColumnType.String, "x", 0, 0, false, null, null, ColumnType.Null),
         };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", pInjectedKey, null, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", pNormal, null, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, pInjectedKey, [], NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, pNormal, [], NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2),
             "A key containing delimiter characters must not collide with two separate keys");
     }
@@ -201,11 +201,11 @@ public sealed class TestQueryResultCacheCommitGate
     public void Fingerprint_TableNameWithDelimiter_DoesNotCollide()
     {
         // Table name "t1|t2" at version 1 vs two tables "t1" v1 and "t2" v1 must not collide.
-        var oneTableWithPipe  = new List<(string, int)> { ("t1|t2", 1) };
-        var twoSeparateTables = new List<(string, int)> { ("t1", 1), ("t2", 1) };
+        var oneTableWithPipe  = new List<(string, int, long)> { ("t1|t2", 1, 0) };
+        var twoSeparateTables = new List<(string, int, long)> { ("t1", 1, 0), ("t2", 1, 0) };
 
-        string f1 = ResultFingerprintBuilder.Build("db", "c", "s", null, oneTableWithPipe, NoOpts);
-        string f2 = ResultFingerprintBuilder.Build("db", "c", "s", null, twoSeparateTables, NoOpts);
+        string f1 = ResultFingerprintBuilder.Build("db", "c", 1, null, oneTableWithPipe, NoOpts);
+        string f2 = ResultFingerprintBuilder.Build("db", "c", 1, null, twoSeparateTables, NoOpts);
         Assert.That(f1, Is.Not.EqualTo(f2),
             "A table name containing the separator must not collide with two distinct table names");
     }
@@ -224,10 +224,10 @@ public sealed class TestQueryResultCacheCommitGate
         CultureInfo saved = Thread.CurrentThread.CurrentCulture;
         try
         {
-            string fInvariant = ResultFingerprintBuilder.Build("db", "c", "s", p, null, NoOpts);
+            string fInvariant = ResultFingerprintBuilder.Build("db", "c", 1, p, [], NoOpts);
 
             Thread.CurrentThread.CurrentCulture = new CultureInfo("fr-FR"); // comma decimal separator
-            string fCommaLocale = ResultFingerprintBuilder.Build("db", "c", "s", p, null, NoOpts);
+            string fCommaLocale = ResultFingerprintBuilder.Build("db", "c", 1, p, [], NoOpts);
 
             Assert.That(fInvariant, Is.EqualTo(fCommaLocale),
                 "Float64 fingerprint must be identical regardless of the thread culture");
@@ -249,10 +249,10 @@ public sealed class TestQueryResultCacheCommitGate
         CultureInfo saved = Thread.CurrentThread.CurrentCulture;
         try
         {
-            string fInvariant = ResultFingerprintBuilder.Build("db", "c", "s", p, null, NoOpts);
+            string fInvariant = ResultFingerprintBuilder.Build("db", "c", 1, p, [], NoOpts);
 
             Thread.CurrentThread.CurrentCulture = new CultureInfo("fr-FR");
-            string fCommaLocale = ResultFingerprintBuilder.Build("db", "c", "s", p, null, NoOpts);
+            string fCommaLocale = ResultFingerprintBuilder.Build("db", "c", 1, p, [], NoOpts);
 
             Assert.That(fInvariant, Is.EqualTo(fCommaLocale),
                 "Float32 fingerprint must be identical regardless of the thread culture");
@@ -271,7 +271,7 @@ public sealed class TestQueryResultCacheCommitGate
     public async Task HitAfterPublish()
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         CachedQueryResult result = MakeResult("db", "c", fp);
         CacheGenerationToken token = EmptyToken(cache);
 
@@ -287,7 +287,7 @@ public sealed class TestQueryResultCacheCommitGate
     public async Task MissWhenNotPublished()
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
 
         CachedQueryResult? hit = await cache.TryGetAsync("db", "c", fp);
         Assert.That(hit, Is.Null);
@@ -297,8 +297,8 @@ public sealed class TestQueryResultCacheCommitGate
     public async Task DifferentDatabaseIds_Miss()
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-        string fp = ResultFingerprintBuilder.Build("db1", "c", "s", null, null, NoOpts);
-        string fpOther = ResultFingerprintBuilder.Build("db2", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db1", "c", 1, null, [], NoOpts);
+        string fpOther = ResultFingerprintBuilder.Build("db2", "c", 1, null, [], NoOpts);
 
         CachedQueryResult result = MakeResult("db1", "c", fp);
         await cache.TryPublishAsync(result, EmptyToken(cache));
@@ -314,11 +314,11 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
 
         // Cache entry for schema version 1
-        string fp1 = ResultFingerprintBuilder.Build("db", "c", "s", null, SchemaDeps("orders", 1), NoOpts);
+        string fp1 = ResultFingerprintBuilder.Build("db", "c", 1, null, SchemaDeps("orders", 1), NoOpts);
         await cache.TryPublishAsync(MakeResult("db", "c", fp1), EmptyToken(cache));
 
         // After drop+recreate, the caller builds a fingerprint with version 2
-        string fp2 = ResultFingerprintBuilder.Build("db", "c", "s", null, SchemaDeps("orders", 2), NoOpts);
+        string fp2 = ResultFingerprintBuilder.Build("db", "c", 1, null, SchemaDeps("orders", 2), NoOpts);
         CachedQueryResult? hit = await cache.TryGetAsync("db", "c", fp2);
         Assert.That(hit, Is.Null, "Schema version change must produce a cache miss");
     }
@@ -338,7 +338,7 @@ public sealed class TestQueryResultCacheCommitGate
         {
             MakeRow("col", "a"), MakeRow("col", "b"), MakeRow("col", "c"),
         };
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         CachedQueryResult result = MakeResult("db", "c", fp, rows);
 
         (QueryCacheStatus status, QueryCacheBypassReason reason) = await cache.TryPublishAsync(result, EmptyToken(cache));
@@ -358,7 +358,7 @@ public sealed class TestQueryResultCacheCommitGate
             CacheOptions with { QueryResultCacheMaxEntryBytes = 1 }, sweepIntervalMs: -1);
 
         var rows = new List<QueryResultRow> { MakeRow("col", "hello") };
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
 
         (QueryCacheStatus status, QueryCacheBypassReason reason) = await cache.TryPublishAsync(
             MakeResult("db", "c", fp, rows), EmptyToken(cache));
@@ -376,9 +376,9 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(
             CacheOptions with { QueryResultCacheMaxEntries = 2 }, sweepIntervalMs: -1);
 
-        string fp1 = ResultFingerprintBuilder.Build("db", "c", "s1", null, null, NoOpts);
-        string fp2 = ResultFingerprintBuilder.Build("db", "c", "s2", null, null, NoOpts);
-        string fp3 = ResultFingerprintBuilder.Build("db", "c", "s3", null, null, NoOpts);
+        string fp1 = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
+        string fp2 = ResultFingerprintBuilder.Build("db", "c", 2, null, [], NoOpts);
+        string fp3 = ResultFingerprintBuilder.Build("db", "c", 3, null, [], NoOpts);
 
         await cache.TryPublishAsync(MakeResult("db", "c", fp1), EmptyToken(cache));
         await cache.TryPublishAsync(MakeResult("db", "c", fp2), EmptyToken(cache));
@@ -406,7 +406,7 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(
             CacheOptions with { QueryResultCacheDefaultTtlMs = 0 }, sweepIntervalMs: -1);
 
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         await cache.TryPublishAsync(MakeResult("db", "c", fp), EmptyToken(cache));
 
         // No sleep needed — TTL of 0 means expiry is at TickCount64 + 0 = the moment it was stored.
@@ -423,7 +423,7 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(
             CacheOptions with { QueryResultCacheDefaultTtlMs = 0 }, sweepIntervalMs: -1);
 
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         await cache.TryPublishAsync(MakeResult("db", "c", fp), EmptyToken(cache));
         Assert.That(cache.EntryCount, Is.EqualTo(1));
 
@@ -443,7 +443,7 @@ public sealed class TestQueryResultCacheCommitGate
             CacheOptions with { QueryResultCacheDefaultTtlMs = 60_000 }, sweepIntervalMs: -1);
 
         // Entry with a per-hint TTL of 1 ms
-        string fpShort = ResultFingerprintBuilder.Build("db", "short", "s", null, null, NoOpts);
+        string fpShort = ResultFingerprintBuilder.Build("db", "short", 1, null, [], NoOpts);
         var shortResult = new CachedQueryResult(
             CacheName: "short",
             DatabaseId: "db",
@@ -455,7 +455,7 @@ public sealed class TestQueryResultCacheCommitGate
         await cache.TryPublishAsync(shortResult, EmptyToken(cache));
 
         // Entry using the global default TTL (60 s)
-        string fpLong = ResultFingerprintBuilder.Build("db", "long", "s", null, null, NoOpts);
+        string fpLong = ResultFingerprintBuilder.Build("db", "long", 1, null, [], NoOpts);
         await cache.TryPublishAsync(MakeResult("db", "long", fpLong), EmptyToken(cache));
 
         // Let the 1 ms hint TTL elapse
@@ -477,7 +477,7 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(
             CacheOptions with { QueryResultCacheDefaultTtlMs = 60_000 }, sweepIntervalMs: -1);
 
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         var result = new CachedQueryResult(
             CacheName: "c",
             DatabaseId: "db",
@@ -503,8 +503,8 @@ public sealed class TestQueryResultCacheCommitGate
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
 
-        string fp1 = ResultFingerprintBuilder.Build("db", "orders", "s1", null, null, NoOpts);
-        string fp2 = ResultFingerprintBuilder.Build("db", "customers", "s2", null, null, NoOpts);
+        string fp1 = ResultFingerprintBuilder.Build("db", "orders", 1, null, [], NoOpts);
+        string fp2 = ResultFingerprintBuilder.Build("db", "customers", 2, null, [], NoOpts);
 
         await cache.TryPublishAsync(MakeResult("db", "orders", fp1), EmptyToken(cache));
         await cache.TryPublishAsync(MakeResult("db", "customers", fp2), EmptyToken(cache));
@@ -522,9 +522,9 @@ public sealed class TestQueryResultCacheCommitGate
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
 
-        string fp1 = ResultFingerprintBuilder.Build("db1", "c1", "s1", null, null, NoOpts);
-        string fp2 = ResultFingerprintBuilder.Build("db1", "c2", "s2", null, null, NoOpts);
-        string fp3 = ResultFingerprintBuilder.Build("db2", "c1", "s3", null, null, NoOpts);
+        string fp1 = ResultFingerprintBuilder.Build("db1", "c1", 1, null, [], NoOpts);
+        string fp2 = ResultFingerprintBuilder.Build("db1", "c2", 2, null, [], NoOpts);
+        string fp3 = ResultFingerprintBuilder.Build("db2", "c1", 3, null, [], NoOpts);
 
         await cache.TryPublishAsync(MakeResult("db1", "c1", fp1), EmptyToken(cache));
         await cache.TryPublishAsync(MakeResult("db1", "c2", fp2), EmptyToken(cache));
@@ -544,8 +544,8 @@ public sealed class TestQueryResultCacheCommitGate
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
 
         // Both databases have a cache named "orders"
-        string fp1 = ResultFingerprintBuilder.Build("db1", "orders", "s1", null, null, NoOpts);
-        string fp2 = ResultFingerprintBuilder.Build("db2", "orders", "s2", null, null, NoOpts);
+        string fp1 = ResultFingerprintBuilder.Build("db1", "orders", 1, null, [], NoOpts);
+        string fp2 = ResultFingerprintBuilder.Build("db2", "orders", 2, null, [], NoOpts);
 
         await cache.TryPublishAsync(MakeResult("db1", "orders", fp1), EmptyToken(cache));
         await cache.TryPublishAsync(MakeResult("db2", "orders", fp2), EmptyToken(cache));
@@ -574,7 +574,7 @@ public sealed class TestQueryResultCacheCommitGate
         cache.PublishGate.CommitWrite([keyspace], HLCTimestamp.Zero);
 
         // Publish attempt must be rejected because the generation moved
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         (QueryCacheStatus status, QueryCacheBypassReason reason) = await cache.TryPublishAsync(MakeResult("db", "c", fp), token);
 
         Assert.That(status, Is.EqualTo(QueryCacheStatus.EvictedBeforePublish),
@@ -594,7 +594,7 @@ public sealed class TestQueryResultCacheCommitGate
     {
         using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
 
-        string fp = ResultFingerprintBuilder.Build("db", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db", "c", 1, null, [], NoOpts);
         var rows = new List<QueryResultRow> { MakeRow("col", "hello world") };
         await cache.TryPublishAsync(MakeResult("db", "c", fp, rows), EmptyToken(cache));
 
@@ -628,7 +628,7 @@ public sealed class TestQueryResultCacheCommitGate
         // extraction path by publishing into a keyspace, committing a write to the same
         // keyspace (via CommitWrite to bump the generation), and confirming the entry is
         // gone. The InvalidateByModifiedKeys path runs on the committed key list.
-        string fp = ResultFingerprintBuilder.Build("db1", "c", "s", null, null, NoOpts);
+        string fp = ResultFingerprintBuilder.Build("db1", "c", 1, null, [], NoOpts);
         CacheGenerationToken token = cache.PublishGate.SnapshotGenerations([]);
         await cache.TryPublishAsync(MakeResult("db1", "c", fp), token);
         Assert.That(cache.EntryCount, Is.EqualTo(1));

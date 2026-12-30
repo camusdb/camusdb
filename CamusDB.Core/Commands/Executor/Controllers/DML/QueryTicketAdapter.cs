@@ -23,7 +23,7 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DML;
 internal static class QueryTicketAdapter
 {
     public static QueryTicket ToQueryTicket(SelectQuery query, ExecuteSQLTicket ticket) =>
-        ToQueryTicketInternal(query, ticket, rowNameResolver: null, useCacheHint: true);
+        ToQueryTicketInternal(query, ticket, rowNameResolver: null);
 
     public static QueryTicket ToQueryTicket(BoundSelectQuery bound, ExecuteSQLTicket ticket) =>
         ToQueryTicket(bound, ticket, existsSubqueries: null);
@@ -33,24 +33,16 @@ internal static class QueryTicketAdapter
     /// range locks must be exclusive and its reads must fold into the commit-time read set. Set by
     /// <c>INSERT … SELECT</c> for the same reason the UPDATE/DELETE locate scan sets it.
     /// </param>
-    /// <param name="useCacheHint">
-    /// True to keep the <c>{cache=name}</c> hint of the query. Only the outer query of a <c>SELECT</c> may
-    /// pass it, after <see cref="Cache.ResultCacheEligibility"/> accepted the whole statement. A query inside
-    /// a statement (a derived table, an operand of a set operation, a subquery) must not: its ticket does not
-    /// show that the statement reads the past, and the response could not report that an entry was used. The
-    /// source of a write must run live too, or it copies the rows of another time.
-    /// </param>
     public static QueryTicket ToQueryTicket(
         BoundSelectQuery bound,
         ExecuteSQLTicket ticket,
         ExistsSubqueryRegistry? existsSubqueries,
         IReadOnlyList<SemiJoinSpec>? semiJoinSpecs = null,
         bool exclusivePredicateLocks = false,
-        bool useCacheHint = false,
         SingleTableRequiredColumnsMemo? requiredColumnsMemo = null) =>
         ToQueryTicketInternal(
             bound.Query, ticket, bound.RowNames, existsSubqueries, semiJoinSpecs,
-            exclusivePredicateLocks, useCacheHint, requiredColumnsMemo,
+            exclusivePredicateLocks, requiredColumnsMemo,
             SetOperationColumns(bound),
             QueryBinder.ResolveOrderByPositions(bound),
             bound.IsMultiSource ? null : bound.Sources[0].Layout);
@@ -72,7 +64,6 @@ internal static class QueryTicketAdapter
         ExistsSubqueryRegistry? existsSubqueries = null,
         IReadOnlyList<SemiJoinSpec>? semiJoinSpecs = null,
         bool exclusivePredicateLocks = false,
-        bool useCacheHint = false,
         SingleTableRequiredColumnsMemo? requiredColumnsMemo = null,
         IReadOnlyList<DerivedColumnSchema>? setOperationColumns = null,
         IReadOnlyList<OrderByItem>? resolvedOrderBy = null,
@@ -119,7 +110,6 @@ internal static class QueryTicketAdapter
             preparedInSets: preparedInSets,
             probe: ticket.Probe,
             exclusivePredicateLocks: exclusivePredicateLocks,
-            cacheHint: useCacheHint ? query.CacheHint : null,
             requiredColumnsMemo: requiredColumnsMemo,
             // The single place the transport's request token crosses from the SQL ticket into the
             // query ticket. Every SELECT reaches its plan through here, so one copy covers the

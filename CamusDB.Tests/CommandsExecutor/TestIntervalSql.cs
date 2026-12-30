@@ -434,7 +434,7 @@ internal sealed class TestIntervalSql : BaseTest
     public void TheResultCacheFingerprint_SeesAllThreeParts()
     {
         static string Key(string interval) => ResultFingerprintBuilder.Build(
-            "db1", "c", "shape", new() { ["@p"] = ColumnValue.FromInterval(IntervalMath.Parse(interval)) }, null, new CacheHintOptions("test"));
+            "db1", "c", 1, new() { ["@p"] = ColumnValue.FromInterval(IntervalMath.Parse(interval)) }, [], new CacheHintOptions("test"));
 
         Assert.Multiple(() =>
         {

@@ -7,6 +7,7 @@
  */
 
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 
@@ -19,12 +20,13 @@ namespace CamusDB.Core.Cache;
 /// <param name="CacheName">Logical family name supplied by the query hint.</param>
 /// <param name="DatabaseId">Identifies the database so entries from different databases never collide.</param>
 /// <param name="Rows">Fully materialized result set; never partial.</param>
-/// <param name="ResultFingerprint">Stable, collision-resistant key that encodes query shape, typed parameters, schema versions, and cache options.</param>
+/// <param name="ResultFingerprint">Stable, collision-resistant key of the statement, its typed parameters, its relations and its cache options (<see cref="ResultFingerprintBuilder"/>).</param>
 /// <param name="CachedAt">HLC timestamp at which the result was computed; used by strict validation.</param>
 /// <param name="Status">Status to surface in the response envelope for this entry.</param>
 /// <param name="HintTtlMs">Per-query TTL from the <c>{cache=…, ttl=…}</c> hint, or <c>null</c> to use <see cref="CamusDBOptions.QueryResultCacheDefaultTtlMs"/>.</param>
 /// <param name="HintIsStrict">Whether the hint requested strict (read-your-writes) validation. Carried on the entry so revalidation can apply the same strictness the original query requested.</param>
 /// <param name="CreatedAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) stamped when the entry is stored. Used to compute <c>ageMs</c> in the response envelope. Zero for entries created before this field was added.</param>
+/// <param name="Columns">The output columns of the statement in order, with their types. A hit has no bind that could compute them, and a transport that sends rows by position needs them. Null means that the producer gave none.</param>
 public sealed record CachedQueryResult(
     string CacheName,
     string DatabaseId,
@@ -34,7 +36,8 @@ public sealed record CachedQueryResult(
     QueryCacheStatus Status,
     int? HintTtlMs = null,
     bool HintIsStrict = false,
-    long CreatedAtMs = 0);
+    long CreatedAtMs = 0,
+    IReadOnlyList<DerivedColumnSchema>? Columns = null);
 
 /// <summary>
 /// Core contract for the per-node in-memory query result cache.
@@ -197,9 +200,8 @@ public interface IQueryResultCache
     /// callers become <em>waiters</em> (<c>IsOwner</c> == <c>false</c>) and should call
     /// <see cref="SingleFlightSlot.WaitAsync"/> to block until the owner publishes an entry.
     ///
-    /// <para>The owner <b>must</b> call <see cref="ExitSingleFlight"/> exactly once — on
-    /// success or failure — to wake waiters and remove the in-flight registration. Failing to
-    /// call <see cref="ExitSingleFlight"/> leaves waiters blocked until their timeout.</para>
+    /// <para>The owner calls <see cref="ExitSingleFlight"/> when its run ends, on success and on
+    /// failure, to wake the waiters and remove the registration.</para>
     ///
     /// <para>Implementations that do not track in-flight state (e.g. <see cref="NullQueryResultCache"/>)
     /// always return a slot with <see cref="SingleFlightSlot.IsOwner"/> == <c>true</c> so the
@@ -208,10 +210,16 @@ public interface IQueryResultCache
     SingleFlightSlot EnterSingleFlight(string fingerprint);
 
     /// <summary>
-    /// Signals all waiters for <paramref name="fingerprint"/> and removes the in-flight
-    /// registration. Must be called exactly once by the owner after
-    /// <see cref="EnterSingleFlight"/> returned a slot with <see cref="SingleFlightSlot.IsOwner"/>
-    /// == <c>true</c>.
+    /// Makes a waiter whose wait ran out the owner of the fingerprint, and returns its new slot. The owner
+    /// that it waited for can be a statement whose cursor was lost: with no takeover, every later caller
+    /// would wait for the full time. Returns <paramref name="waiter"/> itself when the flight that it waited
+    /// for already ended or has a new owner. The caller then executes the plan with no flight.
+    /// </summary>
+    SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter);
+
+    /// <summary>
+    /// Ends the flight of <paramref name="slot"/>: wakes its waiters, and removes the registration unless
+    /// another caller took it over. Does nothing for the slot of a waiter, and nothing on a second call.
     ///
     /// <para>Pass <paramref name="published"/> == <c>true</c> when the owner successfully
     /// materialized and stored an entry, so waiters re-probe the cache instead of duplicating the
@@ -221,11 +229,8 @@ public interface IQueryResultCache
     /// <para>The signal is deliberately a flag rather than the result object: an entry published a
     /// moment ago can be evicted by a write committing before waiters wake, so only a fresh probe
     /// through the normal read path can decide whether serving it is still correct.</para>
-    ///
-    /// <para>A no-op when <paramref name="fingerprint"/> is not registered (e.g. after
-    /// <see cref="NullQueryResultCache"/> returned an always-owner slot).</para>
     /// </summary>
-    void ExitSingleFlight(string fingerprint, bool published);
+    void ExitSingleFlight(SingleFlightSlot slot, bool published);
 
     /// <summary>
     /// Installs a newly published configuration snapshot. The cache is a node singleton built

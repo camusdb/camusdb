@@ -9,7 +9,6 @@
 using System.Runtime.CompilerServices;
 using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
-using Kahuna;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Jsonb;
@@ -75,13 +74,6 @@ internal sealed class QueryExecutor
 
     internal readonly PlanCache PlanCache;
 
-    /// <summary>
-    /// Kahuna instance used by the strict-validation path to probe point and range deps.
-    /// Null when running in test contexts that do not inject a shared node; strict validation
-    /// fails closed (evicts the entry, serves live rows) when this is null.
-    /// </summary>
-    private readonly IKahuna? _kahuna;
-
     /// <summary>Node-to-node fragment channel; null in standalone mode. See <see cref="QueryScanner"/>.</summary>
     private readonly IQueryFragmentTransport? fragmentTransport;
 
@@ -100,11 +92,10 @@ internal sealed class QueryExecutor
     /// </summary>
     internal JoinFallbackMetrics JoinFallbacks { get; } = new();
 
-    public QueryExecutor(ILogger<ICamusDB> logger, CamusDBOptions options, StatisticsManager? stats = null, IKahuna? kahuna = null, IQueryFragmentTransport? fragmentTransport = null)
+    public QueryExecutor(ILogger<ICamusDB> logger, CamusDBOptions options, StatisticsManager? stats = null, IQueryFragmentTransport? fragmentTransport = null)
     {
         this.logger = logger;
         this.options = options;
-        _kahuna = kahuna;
         this.fragmentTransport = fragmentTransport;
         PlanCache = new PlanCache(options.PlanCacheMaxEntries);
         queryPlanner = new QueryPlanner(stats, PlanCache, options);
@@ -140,372 +131,12 @@ internal sealed class QueryExecutor
         DatabaseDescriptor database)
         => queryFilterer.MeetWhereAsync(predicate, row, locateTicket, database);
 
-    /// <param name="metaOut">
-    /// Optional holder populated with cache resolution metadata after the returned cursor is
-    /// fully drained. Pass a <see cref="CacheMetadataHolder"/> instance when the caller needs
-    /// to surface cache status in the response envelope; pass <c>null</c> for internal callers
-    /// (DML, DDL, subquery) that do not need the metadata.
-    /// </param>
-    public IAsyncEnumerable<QueryResultRow> Query(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket, CacheMetadataHolder? metaOut = null)
-    {
-        QueryPlan plan = queryPlanner.GetPlan(database, table, ticket);
-
-        // Only reads of the current committed state are cache-eligible (IsReadOnly ensures no
-        // writes). Two kinds are admitted:
-        //
-        // 1. Synthetic zero-snapshot reads (TransactionId == Zero): CreateReadOnly() and
-        //    CreateSnapshotReadOnly(T), the autocommit SELECT in every routing mode. These have
-        //    no Kahuna identity; T is minted from the local clock at begin, so the read sees the
-        //    current committed state.
-        //
-        // 2. Read-only transactions with a live Kahuna identity but no pinned read snapshot
-        //    (TransactionId != Zero, ReadTimestamp == Zero): an explicit Read Committed
-        //    read-only transaction. Each of its statements reads the latest committed state,
-        //    which is what a fenced cache entry holds, so it is equivalent to case 1.
-        //
-        // Excluded: explicit Serializable RO transactions (TransactionId != Zero AND
-        //    ReadTimestamp != Zero), opened via BeginAsync(Serializable, ReadOnly). These
-        //    pin a specific read snapshot; serving a cached result from a different snapshot
-        //    would violate their isolation guarantee.
-        //
-        // A statement that calls a volatile function or reads the past has no hint here: the bind
-        // hides both, so they are found before it (ResultCacheEligibility).
-        if (ticket.CacheHint is { } hint
-                && ticket.TxnState.IsReadOnly
-                && (ticket.TxnState.TransactionId == HLCTimestamp.Zero
-                    || ticket.TxnState.ReadTimestamp == HLCTimestamp.Zero))
-        {
-            // The bind replaced each correlated subquery that runs for each row with a marker, so the key
-            // of an entry would not tell two different subqueries apart.
-            if (ticket.ExistsSubqueries is not null)
-            {
-                if (metaOut is not null)
-                {
-                    metaOut.Status = QueryCacheStatus.Bypass;
-                    metaOut.BypassReason = QueryCacheBypassReason.CorrelatedSubquery;
-                    metaOut.CacheName = hint.CacheName;
-                }
-                return ExecuteQueryPlanInternal(plan);
-            }
-
-            if (database.Cache is { } cache)
-                return QueryWithCache(database, plan, hint, cache, metaOut);
-
-            // Cache is disabled (database.Cache == null). Report CacheDisabled so the client
-            // can distinguish "hint ignored due to config" from a non-hinted query where
-            // cacheName is absent entirely.
-            if (metaOut is not null)
-            {
-                metaOut.Status = QueryCacheStatus.Bypass;
-                metaOut.BypassReason = QueryCacheBypassReason.CacheDisabled;
-                metaOut.CacheName = hint.CacheName;
-            }
-        }
-        else if (ticket.CacheHint is { CacheName: { } txCacheName } && metaOut is not null)
-        {
-            // The hint was present but the gate rejected the transaction: either a write
-            // transaction (IsReadOnly == false) or an explicit Serializable RO transaction
-            // with a pinned read snapshot (TransactionId != Zero && ReadTimestamp != Zero).
-            // Execute live without caching and surface the bypass so the caller can
-            // distinguish "hint seen but ineligible" from "query had no hint at all."
-            metaOut.CacheName = txCacheName;
-            metaOut.Status = QueryCacheStatus.Bypass;
-            metaOut.BypassReason = QueryCacheBypassReason.InTransaction;
-        }
-
-        return ExecuteQueryPlanInternal(plan);
-    }
-
     /// <summary>
-    /// Executes a cached-read path for autocommit SELECTs with a <c>{cache=name}</c> hint.
-    /// Admitted are synthetic zero-snapshot reads (<see cref="KvTransaction.TransactionId"/> ==
-    /// <see cref="HLCTimestamp.Zero"/>), the shape of every autocommit SELECT, and read-only
-    /// transactions with a live identity but no pinned snapshot
-    /// (<see cref="KvTransaction.TransactionId"/> != Zero but <see cref="KvTransaction.ReadTimestamp"/>
-    /// == Zero), which read the latest committed state per statement. Excluded are explicit Serializable RO transactions, which have a pinned read
-    /// snapshot (<see cref="KvTransaction.ReadTimestamp"/> != Zero); serving them a cached result
-    /// from a different snapshot would violate their isolation guarantee.
-    ///
-    /// <para><b>Single-table only.</b> The <see cref="QueryDependencyCollector"/> fences every table that a
-    /// scan of the statement records, whatever the shape. The key of the entry does not: it is built from the
-    /// shape and the values of a single-table plan. Multi-source (join) plans must never be routed here.
-    /// This invariant is enforced by routing <c>IsMultiSource</c> queries to
-    /// <c>QueryJoinExecutor.ExecuteJoinQuery</c> before this path is reachable (see
-    /// <c>CommandExecutor.ExecuteSQLQuery</c>).</para>
-    ///
-    /// <para>On a cache hit the stored rows are yielded immediately. On a miss, the real plan
-    /// executes while a <see cref="QueryDependencyCollector"/> captures the ranges, the rows and the schema
-    /// versions that it reads, with the fence of each table; after the drain the entry is published through
-    /// the generation fence (see <see cref="CachePublishGate"/>). If a write is in-flight for a table that the
-    /// plan names, the live rows are served without publishing to avoid a stale-hit window.</para>
-    ///
-    /// <para><b>Single-flight is a completion notification only.</b> Concurrent callers for the same
-    /// fingerprint wait for the owner and then re-run the same probe every other reader runs; they
-    /// never receive the owner's materialized rows. Otherwise a write committing between the owner's
-    /// publish and its signal would leave a waiter — a query that began after that invalidation —
-    /// serving rows older than a committed write, and skipping strict/schema validation while doing
-    /// it. A waiter whose re-probe misses simply executes live.</para>
+    /// Plans and starts a single-table query. It never reads the result cache: an entry holds the result of a
+    /// whole statement, which <see cref="Cache.CachedStatementRunner"/> runs.
     /// </summary>
-    private async IAsyncEnumerable<QueryResultRow> QueryWithCache(
-        DatabaseDescriptor database,
-        QueryPlan plan,
-        CacheHintOptions hint,
-        IQueryResultCache cache,
-        CacheMetadataHolder? metaOut = null,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        // Belt-and-suspenders: the dispatch in CommandExecutor ensures this is never called for
-        // multi-source plans, but guard here so a future misrouting fails loudly.
-        System.Diagnostics.Debug.Assert(
-            plan.Table is not null,
-            "QueryWithCache must only be called for single-table plans; join plans bypass the cache.");
-
-        string fingerprint = ResultFingerprintBuilder.Build(
-            database.Id, hint.CacheName, plan.QueryShapeId,
-            plan.Ticket.Parameters, plan.SchemaDeps, hint,
-            database.Schema.CallableStamp,
-            StatementValueHash.Compute(plan.Ticket));
-
-        // Tracks that a strict entry was found but evicted as stale; live re-execution follows.
-        // Used to override the final status to StaleRevalidated rather than Miss.
-        bool wasStaleRevalidated = false;
-
-        // ── Cache probe ───────────────────────────────────────────────────────
-        // Fetch entry plus its deps, validate them, and return the entry only if it is still
-        // serveable. A stale entry is evicted here so the next probe skips re-validation, and the
-        // caller falls through to live execution.
-        //
-        // This runs both on the initial probe and again for a single-flight waiter that the owner
-        // woke: a waiter must reach a served entry through exactly this path — same eviction, same
-        // strict/schema validation — never through a result object handed over by the owner, which
-        // could already have been invalidated by a committed write.
-        async ValueTask<CachedQueryResult?> ProbeCacheAsync()
-        {
-            (CachedQueryResult Result, QueryDependencySet Deps)? hitWithDeps =
-                await cache.TryGetWithDepsAsync(database.Id, hint.CacheName, fingerprint, ct).ConfigureAwait(false);
-
-            if (hitWithDeps is not { } hd)
-                return null;
-
-            // Strict: validate every dep against current KV state, failing closed when Kahuna is
-            // unavailable or the probe limit is exceeded. Non-strict: validate schema deps in-memory,
-            // a cheap lock-free check that closes the DDL publish window — an in-flight miss that
-            // published after a DROP/ALTER invalidation is caught on the very next probe rather than
-            // replayed until TTL.
-            bool valid = hd.Result.HintIsStrict
-                ? _kahuna is not null
-                    && await StrictValidator.ValidateAsync(hd.Result, hd.Deps, database, _kahuna, ct).ConfigureAwait(false)
-                : SchemaDepsCurrent(hd.Deps, database);
-
-            if (valid)
-                return hd.Result;
-
-            cache.InvalidateEntry(database.Id, hd.Result.CacheName, fingerprint);
-            wasStaleRevalidated = true;
-            return null;
-        }
-
-        CachedQueryResult? hit = await ProbeCacheAsync().ConfigureAwait(false);
-        if (hit is not null)
-        {
-            RecordHitMetadata(hit);
-            foreach (QueryResultRow row in hit.Rows)
-                yield return row;
-            yield break;
-        }
-
-        // ── Strict-with-no-snapshot bypass ────────────────────────────────────
-        // For strict entries, T_cache must be a real HLC snapshot so that
-        // LastModified comparisons are meaningful. CreateReadOnly() uses
-        // HLCTimestamp.Zero as the read timestamp — storing a strict entry at Zero
-        // would make validation always fail (all rows have LastModified > Zero).
-        // Serve live rows without populating the cache in this case.
-        bool canPublishStrict = !hint.IsStrict
-            || plan.Ticket.TxnState.ReadTimestamp != HLCTimestamp.Zero;
-
-        if (!canPublishStrict)
-        {
-            if (metaOut is not null)
-            {
-                metaOut.Status = QueryCacheStatus.Bypass;
-                metaOut.CacheName = hint.CacheName;
-            }
-            await foreach (QueryResultRow row in ExecuteQueryPlanInternal(plan).WithCancellation(ct).ConfigureAwait(false))
-                yield return row;
-            yield break;
-        }
-
-        // ── Single-flight gate ────────────────────────────────────────────────
-        // If another concurrent request is already computing this fingerprint, block until it
-        // finishes and then take its published entry from the cache — avoiding redundant plan
-        // execution under a thundering-herd cold-cache burst. If the wait times out, the owner
-        // fails, or the published entry is already gone, fall through and execute independently.
-        //
-        // The gate is entered BEFORE the first fence is taken, so a waiter that ends up serving a cached
-        // entry never needs one. The owner takes the fences and executes normally in the code that
-        // follows.
-        SingleFlightSlot sfSlot = cache.EnterSingleFlight(fingerprint);
-        bool isSingleFlightOwner = sfSlot.IsOwner;
-
-        if (!isSingleFlightOwner)
-        {
-            // We are a waiter. Block until the owner signals completion or the timeout elapses.
-            bool ownerPublished = await sfSlot.WaitAsync(
-                options.QueryResultCacheSingleFlightWaitMs, ct).ConfigureAwait(false);
-
-            if (ownerPublished)
-            {
-                // The owner stored an entry — but between its store and this wakeup a write may have
-                // committed and evicted it, and this query began after that invalidation. So re-probe
-                // the cache rather than trusting the owner's materialized rows: serve only what the
-                // probe still finds and validates, and execute live otherwise.
-                CachedQueryResult? sfHit = await ProbeCacheAsync().ConfigureAwait(false);
-
-                if (sfHit is not null)
-                {
-                    RecordHitMetadata(sfHit);
-                    foreach (QueryResultRow row in sfHit.Rows)
-                        yield return row;
-                    yield break;
-                }
-            }
-
-            // Timeout, owner failure, or an entry that no longer exists: execute independently. We
-            // are not the single-flight owner, so we must NOT call ExitSingleFlight. The owner will
-            // signal when done.
-        }
-
-        // ── Owner liveness guard ──────────────────────────────────────────────
-        // The code from here to the inner try/finally (the fences of the named tables, the runner
-        // setup) is in-memory and rarely throws, but if it does and we are the owner,
-        // the TCS stays in _inFlight permanently — every future request for this fingerprint
-        // becomes a waiter and blocks for SingleFlightWaitMs on a dead TCS. The outer
-        // try/finally below is the safety net: ExitSingleFlight is idempotent (the second call
-        // from the inner finally is a no-op because _inFlight.Remove returns false), so
-        // composing both is always correct.
-        try
-        {
-
-        // ── Fence of the tables the plan names ───────────────────────────────
-        // The collector takes the fence of each table at the first record of a scan. The tables that the
-        // plan names are touched here, before the run, so a write that is in progress on one of them is
-        // reported as a bypass and the run keeps no copy of its rows.
-        // The snapshot of the statement was chosen before the bind, so a write can commit above it and be
-        // fenced before this line; the gate compares its commit time with the snapshot and refuses the
-        // publish. The snapshot is not moved up here to save that miss: the statement bound its schema,
-        // and read its uncorrelated subqueries, at the one it has.
-        KvTransaction tx = plan.Ticket.TxnState;
-        QueryDependencyCollector collector = new(cache.PublishGate, tx.QueryReadView.Timestamp, options, hint.IsStrict);
-        TouchNamedTables(plan, collector);
-
-        if (collector.SawWriteInProgress)
-        {
-            // An in-flight write is detected: serve live rows without caching. If we are the
-            // single-flight owner, wake waiters immediately with null so they execute
-            // independently rather than blocking until our timeout.
-            if (isSingleFlightOwner)
-                cache.ExitSingleFlight(fingerprint, published: false);
-
-            if (metaOut is not null)
-            {
-                metaOut.Status = QueryCacheStatus.Bypass;
-                metaOut.BypassReason = QueryCacheBypassReason.InFlightWrite;
-                metaOut.CacheName = hint.CacheName;
-            }
-            await foreach (QueryResultRow row in ExecuteQueryPlanInternal(plan).WithCancellation(ct).ConfigureAwait(false))
-                yield return row;
-            yield break;
-        }
-
-        CachedQueryResult pending = new(
-            CacheName: hint.CacheName,
-            DatabaseId: database.Id,
-            Rows: [],
-            ResultFingerprint: fingerprint,
-            CachedAt: plan.Ticket.TxnState.ReadTimestamp,
-            Status: QueryCacheStatus.Miss,
-            HintTtlMs: hint.TtlMs,
-            HintIsStrict: hint.IsStrict);
-
-        CachedQueryRunner runner = new(cache, pending, collector, options, ct);
-
-        try
-        {
-            tx.BeginDependencyCapture(collector);
-
-            await foreach (QueryResultRow row in runner.DrainAsync(ExecuteQueryPlanInternal(plan)).WithCancellation(ct).ConfigureAwait(false))
-                yield return row;
-        }
-        finally
-        {
-            tx.EndDependencyCapture(collector);
-
-            (QueryCacheStatus finalStatus, QueryCacheBypassReason finalReason) = await runner.FinalizeAsync().ConfigureAwait(false);
-
-            if (isSingleFlightOwner)
-            {
-                // Signal waiters: true when an entry was stored, so they re-probe the cache instead
-                // of duplicating this execution; false on any failure (generation fence rejected,
-                // byte cap exceeded, drain cancelled) so they execute independently. Only the flag
-                // crosses over — the rows a waiter serves must come from its own validated probe.
-                cache.ExitSingleFlight(fingerprint, published: finalStatus == QueryCacheStatus.Miss);
-            }
-
-            if (metaOut is not null)
-            {
-                // A stale strict hit that required live re-execution maps to StaleRevalidated
-                // rather than Miss/EvictedBeforePublish so the caller can distinguish "fresh miss"
-                // from "revalidation that could not re-publish". Bypass means the drain itself
-                // failed, in which case rows were never served and the revalidation signal is moot.
-                metaOut.Status = wasStaleRevalidated && finalStatus != QueryCacheStatus.Bypass
-                    ? QueryCacheStatus.StaleRevalidated
-                    : finalStatus;
-                metaOut.BypassReason = finalReason;
-                metaOut.CacheName = hint.CacheName;
-            }
-        }
-
-        } // end outer try
-        finally
-        {
-            // Safety net: if an exception escaped the inner finally without calling
-            // ExitSingleFlight (e.g. a throw in the fence or runner setup), and
-            // we are the owner, wake waiters with null so they execute independently.
-            // No-op when ExitSingleFlight was already called (idempotent _inFlight.Remove).
-            if (isSingleFlightOwner)
-                cache.ExitSingleFlight(fingerprint, published: false);
-        }
-
-        yield break;
-
-        void RecordHitMetadata(CachedQueryResult served)
-        {
-            if (metaOut is null)
-                return;
-
-            metaOut.Status = QueryCacheStatus.Hit;
-            metaOut.CacheName = hint.CacheName;
-            metaOut.CachedAtHlc = served.CachedAt;
-            metaOut.AgeMs = served.CreatedAtMs == 0
-                ? null : Environment.TickCount64 - served.CreatedAtMs;
-        }
-    }
-
-    /// <summary>
-    /// Takes the fence of each table that a plan names: its own table, and the inner table of each semi or
-    /// anti join. The bind took those inner tables out of the <c>WHERE</c>, so the plan names them nowhere
-    /// else. A table that this list misses is not a hole: the scan that reads it takes the fence.
-    /// </summary>
-    private static void TouchNamedTables(QueryPlan plan, QueryDependencyCollector collector)
-    {
-        collector.TouchTable(plan.Table.Store);
-
-        if (plan.Ticket.SemiJoinSpecs is not { } semiJoins)
-            return;
-
-        foreach (SemiJoinSpec semiJoin in semiJoins)
-            collector.TouchTable(semiJoin.InnerTable.Store);
-    }
+    public IAsyncEnumerable<QueryResultRow> Query(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket)
+        => ExecuteQueryPlanInternal(queryPlanner.GetPlan(database, table, ticket));
 
     /// <summary>
     /// Executes a pre-built <see cref="QueryPlan"/> directly.
@@ -517,8 +148,7 @@ internal sealed class QueryExecutor
     /// <summary>
     /// Plans a single-table query without running it, for a caller that reads the plan before it
     /// decides to run it (see <see cref="RememberedRowLocate"/>). Run it with
-    /// <see cref="ExecuteQueryPlan"/>, which is what <see cref="Query"/> does with its own plan for a
-    /// ticket with no cache hint.
+    /// <see cref="ExecuteQueryPlan"/>, which is what <see cref="Query"/> does with its own plan.
     /// </summary>
     internal QueryPlan PlanQuery(DatabaseDescriptor database, TableDescriptor table, QueryTicket ticket)
         => queryPlanner.GetPlan(database, table, ticket);
@@ -1976,56 +1606,5 @@ internal sealed class QueryExecutor
             rowId.Value,
             data.Value,
             visibilitySchemaVersion: table.Schema.Version).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Returns <c>true</c> if every schema dep in <paramref name="deps"/> still matches the
-    /// current in-memory schema of <paramref name="database"/>: the table exists and its
-    /// <see cref="TableSchema.Version"/> equals the version recorded at cache time.
-    ///
-    /// <para><b>This is a concurrency-only defense, not the primary schema fence.</b> The
-    /// schema version is already folded into the result fingerprint (see
-    /// <c>ResultFingerprintBuilder.Build</c>), and the planner always stamps the fingerprint
-    /// from the current live schema version. So in a single-threaded sequence a schema change
-    /// yields a different fingerprint — a natural miss — and this method is never reached; and
-    /// a fingerprint hit implies the versions already match, so this returns <c>true</c>. It
-    /// cannot evict on any non-concurrent path.</para>
-    ///
-    /// <para>It earns its keep as defense-in-depth for two states the fingerprint fence alone
-    /// does not cover. First, a TOCTOU race: a committing DDL can bump the version and run its
-    /// <c>InvalidateByTableId</c> in the window <em>after</em> the planner stamped the
-    /// fingerprint at the old version and <em>after</em> this probe already fetched the entry,
-    /// but before its rows are yielded — re-reading the live version here evicts rather than
-    /// serving a snapshot a concurrent commit just invalidated. Second, an entry whose stored
-    /// deps and fingerprint disagree (e.g. one that published after its <c>InvalidateByTableId</c>
-    /// already fired, so it is absent from the dependency index and a later
-    /// <c>InvalidateByTableId</c> cannot find it) — this re-check still catches it on the next
-    /// probe. The eviction logic is covered deterministically by
-    /// <c>TestQueryResultCacheSchemaFence.SchemaDepsCurrent_StaleDepVersion_EvictsEntryOnHit</c>
-    /// (via a test injection seam), and the primary version/id fingerprint fence that makes this
-    /// path almost never necessary is covered by the <c>Fingerprint_*</c> tests in the same
-    /// fixture.</para>
-    /// </summary>
-    private static bool SchemaDepsCurrent(QueryDependencySet deps, DatabaseDescriptor database)
-    {
-        foreach ((string tableId, int expectedVersion, long expectedContents) in deps.SchemaDeps)
-        {
-            TableSchema? schema = null;
-            
-            foreach (TableSchema s in database.Schema.Tables.Values)
-            {
-                if (s.Id == tableId) { schema = s; break; }
-            }
-            
-            if (schema is null)
-                return false;  // table was dropped
-            
-            if (schema.Version != expectedVersion)
-                return false;  // schema changed (column add/drop/rename, index add/drop)
-            
-            if (schema.ContentsGeneration != expectedContents)
-                return false;  // a materialized-view refresh replaced the rows these were read from
-        }
-        return true;
     }
 }

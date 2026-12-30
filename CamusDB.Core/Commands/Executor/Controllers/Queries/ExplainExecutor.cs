@@ -103,6 +103,9 @@ internal sealed class ExplainExecutor
         if (lockingClause is not null)
             RowLockingRules.RequireLockableSelect(selectAst);
 
+        // Before the next line changes the tree, as in a run of the statement.
+        IEnumerable<QueryResultRow> cacheRow = RenderCacheEligibility(database, selectAst, stage);
+
         selectAst = SelectQueryCreator.BindFromlessWhere(selectAst);
 
         // A FROM-less SELECT (null table node) never reaches the planner: it projects a single
@@ -110,7 +113,7 @@ internal sealed class ExplainExecutor
         // constant-source → project shape instead. Projection subqueries are left symbolic here
         // (their names only) — unlike a real query, EXPLAIN does not pre-materialize them.
         if (selectAst.rightAst is null)
-            return RenderFromlessPlan(selectAst, stage).ToAsyncEnumerable();
+            return RenderFromlessPlan(selectAst, stage).Concat(cacheRow).ToAsyncEnumerable();
 
         using ExplainedSubqueryBind.Scope planOnly = ExplainedSubqueryBind.Enter(EstimateSubqueryRows);
 
@@ -118,12 +121,11 @@ internal sealed class ExplainExecutor
         AttachSetOperationOperands(plan, ticket, traceEstimates: false, analyze: false);
         await AttachDerivedPlansAsync(plan, ticket, traceEstimates: false, analyze: false, new ExplainedDerivedTables()).ConfigureAwait(false);
 
-        return RenderPlan(plan, stage, ResultCacheEligibility.BypassReasonOf(selectAst)).ToAsyncEnumerable();
+        return RenderPlan(plan, stage).Concat(cacheRow).ToAsyncEnumerable();
     }
 
-    /// <summary>Renders one result row per plan node, plus the trailing plan-info, distribution and cache rows.</summary>
-    /// <param name="cacheBypass">The reason that the statement cannot use the result cache, found before its bind.</param>
-    private IEnumerable<QueryResultRow> RenderPlan(QueryPlan plan, string stage, QueryCacheBypassReason cacheBypass)
+    /// <summary>Renders one result row per plan node, plus the trailing plan-info and distribution rows.</summary>
+    private IEnumerable<QueryResultRow> RenderPlan(QueryPlan plan, string stage)
     {
         // Zip rendered (name, detail, depth) lines with plan nodes so we can emit cost estimates.
         List<PhysicalPlanNode> orderedNodes = WalkNodesOrdered(plan.Root);
@@ -186,53 +188,47 @@ internal sealed class ExplainExecutor
                 { "estimated_cost", ColumnValue.Null },
             });
         }
-
-        // Emit a cache-eligibility row when the query carries a {cache=...} hint, so EXPLAIN
-        // surfaces whether the result will be cached — and, when a hint is present but ignored
-        // (a volatile function, a read of the past, a join, or the cache disabled), why. This is a static plan property with no side
-        // effects: it never probes or populates the cache.
-        if (plan.Ticket.CacheHint is { } cacheHint)
-        {
-            yield return new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
-            {
-                { "stage",          new ColumnValue(ColumnType.String, stage) },
-                { "node",           new ColumnValue(ColumnType.String, "cache") },
-                { "detail",         new ColumnValue(ColumnType.String, DescribeCacheEligibility(plan, cacheHint, cacheBypass)) },
-                { "estimated_rows", ColumnValue.Null },
-                { "estimated_cost", ColumnValue.Null },
-            });
-        }
     }
 
     /// <summary>
-    /// Describes, at plan time, whether this query's result is eligible for the result cache.
-    /// A pure plan property with no side effects — it does not probe the cache or reveal whether
-    /// a live entry currently exists (that is inherently racy; the authoritative run-time outcome
-    /// is reported in the query response's <c>cacheStatus</c> instead).
+    /// The <c>cache</c> row of a statement with a <c>{cache=name}</c> hint, or no row for a statement with no hint. It
+    /// says whether the result of the statement can be cached, and the reason when it cannot, so a hint with no
+    /// effect is visible.
     ///
-    /// <para>A hint that is present but will be ignored is reported as <c>eligible=false</c> with
-    /// the reason, so a silently-dropped hint is visible: a volatile function and a read of the past
-    /// bypass the cache (<see cref="ResultCacheEligibility"/>), joins bypass it (they set
-    /// <see cref="QueryPlan.BoundQuery"/>), and a disabled cache ignores every hint. Eligibility
-    /// here is the plan-level view; at run time the cache additionally applies only to autocommit
-    /// reads (an explicit transaction reads live storage).</para>
+    /// <para>This is a property of the statement and the configuration. It does not read the cache and does not say
+    /// whether an entry exists: that can change at any moment, and the response of the statement reports it in
+    /// <c>cacheStatus</c>. The rule for the transaction is not applied either: a run in a transaction that can write
+    /// reads live (<see cref="CachedStatementRunner"/>).</para>
     /// </summary>
-    private string DescribeCacheEligibility(QueryPlan plan, CacheHintOptions hint, QueryCacheBypassReason bypass)
+    private static QueryResultRow[] RenderCacheEligibility(DatabaseDescriptor database, NodeAst selectAst, string stage)
     {
-        string opts =
-            $"ttl={(hint.TtlMs is { } ms ? ms + "ms" : "default")}, " +
-            $"strict={hint.IsStrict.ToString().ToLowerInvariant()}";
+        if (HintedStatement.Of(selectAst)?.Hint is not { } hint)
+            return [];
 
-        if (bypass != QueryCacheBypassReason.None)
-            return $"family={hint.CacheName}, eligible=false, reason={CacheMetadataHolder.ToBypassReasonString(bypass)}, {opts}";
+        QueryCacheBypassReason bypass = ResultCacheEligibility.BypassReasonOf(selectAst);
 
-        if (plan.BoundQuery is not null)
-            return $"family={hint.CacheName}, eligible=false, reason=join, {opts}";
+        if (bypass == QueryCacheBypassReason.None && database.Cache is null)
+            bypass = QueryCacheBypassReason.CacheDisabled;
 
-        if (!options.QueryResultCacheEnabled)
-            return $"family={hint.CacheName}, eligible=false, reason=cache-disabled, {opts}";
+        string eligible = bypass == QueryCacheBypassReason.None
+            ? "eligible=true"
+            : $"eligible=false, reason={CacheMetadataHolder.ToBypassReasonString(bypass)}";
 
-        return $"family={hint.CacheName}, eligible=true, {opts}";
+        string detail =
+            $"family={hint.CacheName}, {eligible}, " +
+            $"ttl={(hint.TtlMs is { } ms ? ms + "ms" : "default")}, strict={(hint.IsStrict ? "true" : "false")}";
+
+        return
+        [
+            new QueryResultRow(default, new Dictionary<string, ColumnValue>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "stage",          new ColumnValue(ColumnType.String, stage) },
+                { "node",           new ColumnValue(ColumnType.String, "cache") },
+                { "detail",         new ColumnValue(ColumnType.String, detail) },
+                { "estimated_rows", ColumnValue.Null },
+                { "estimated_cost", ColumnValue.Null },
+            }),
+        ];
     }
 
     /// <summary>
@@ -779,7 +775,7 @@ internal sealed class ExplainExecutor
         BoundSelectQuery boundQuery = bound.Bound;
 
         QueryTicket queryTicket = QueryTicketAdapter.ToQueryTicket(
-            boundQuery, ticket, bound.ExistsRegistry, bound.SemiJoinSpecsOrNull, useCacheHint: true);
+            boundQuery, ticket, bound.ExistsRegistry, bound.SemiJoinSpecsOrNull);
 
         if (lockingClause is not null)
         {

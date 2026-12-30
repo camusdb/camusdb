@@ -30,25 +30,64 @@ public sealed class TestQueryResultCacheSnapshotFence : ResultCacheStatementTest
 {
     private const string OrderA = "SELECT id, amount FROM orders {cache=c} WHERE id = 'a'";
 
+    /// <summary>
+    /// A commit falls between the snapshot of an autocommit read and its run. The server took that snapshot for this
+    /// statement alone, so the statement takes a newer one, shows the commit and stores its rows.
+    /// </summary>
     [Test]
-    public async Task CommitBetweenTheSnapshotAndTheExecution_IsNotHiddenByTheEntry()
+    public async Task ASnapshotTakenForTheStatement_MovesAboveAnEarlierCommit()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
 
         KvTransaction early = database.Transactions.BeginReadOnly();
         await Write(dbname, database, executor, "UPDATE orders SET amount = 10 WHERE id = 'a'");
 
-        Read first = await Select(dbname, database, executor, OrderA, tx: early);
-        Assert.That(first.Rows, Is.EqualTo("amount=1/id='a'"), "the statement reads at the snapshot it was given");
-        Assert.That(first.Status, Is.EqualTo(QueryCacheStatus.EvictedBeforePublish));
-        Assert.That(first.Reason, Is.EqualTo("in-flight-write"));
+        Assert.That(await Select(dbname, database, executor, OrderA, tx: early), Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Miss, null)));
+        Assert.That(await Select(dbname, database, executor, OrderA), Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Hit, null)));
+    }
 
-        Read second = await Select(dbname, database, executor, OrderA);
-        Assert.That(second.Rows, Is.EqualTo("amount=10/id='a'"));
-        Assert.That(second.Status, Is.EqualTo(QueryCacheStatus.Miss), "a snapshot above the commit can be stored");
+    [Test]
+    public async Task AFixedSnapshotBelowACommit_IsNotHiddenByTheEntry()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
 
-        Read third = await Select(dbname, database, executor, OrderA);
-        Assert.That(third, Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Hit, third.Reason)));
+        KvTransaction early = KvTransaction.CreateSnapshotReadOnly(database.Transactions.BeginReadOnly().ReadTimestamp);
+        await Write(dbname, database, executor, "UPDATE orders SET amount = 10 WHERE id = 'a'");
+
+        Assert.That(
+            await Select(dbname, database, executor, OrderA, tx: early),
+            Is.EqualTo(new Read("amount=1/id='a'", QueryCacheStatus.EvictedBeforePublish, "in-flight-write")),
+            "the statement reads at the snapshot it was given");
+
+        Assert.That(
+            await Select(dbname, database, executor, OrderA),
+            Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Miss, null)), "a snapshot above the commit can be stored");
+        Assert.That(await Select(dbname, database, executor, OrderA), Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Hit, null)));
+    }
+
+    /// <summary>
+    /// A cached statement runs while the cursor of an earlier statement of the same transaction is open. It must not
+    /// move the snapshot that the earlier statement still reads at.
+    /// </summary>
+    [Test]
+    public async Task AnOpenCursorOfAnEarlierStatement_KeepsItsSnapshot()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders(Options with { IndexScanFetchBatchSize = 1 });
+        await Ddl(dbname, database, executor, "CREATE INDEX orders_amount ON orders (amount)");
+
+        KvTransaction tx = database.Transactions.BeginReadOnly();
+        HLCTimestamp snapshot = tx.ReadTimestamp;
+
+        Read first = await Select(
+            dbname, database, executor, "SELECT id, amount FROM orders@{FORCE_INDEX=orders_amount} WHERE amount >= 1 ORDER BY amount", tx: tx,
+            afterFirstRow: async () =>
+            {
+                await Write(dbname, database, executor, "UPDATE orders SET amount = 30 WHERE id = 'c'");
+                await Select(dbname, database, executor, "SELECT id FROM refunds {cache=c}", tx: tx);
+            });
+
+        Assert.That(tx.ReadTimestamp, Is.EqualTo(snapshot));
+        Assert.That(first.Rows, Is.EqualTo("amount=1/id='a',amount=2/id='b',amount=3/id='c'"));
     }
 
     [Test]

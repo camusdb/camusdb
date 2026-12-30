@@ -49,6 +49,9 @@ internal sealed class FuzzCampaignTests
     [Test]
     public Task DmlIntegrity() => RunAsync(OracleKind.DmlIntegrity);
 
+    [Test]
+    public Task ResultCache() => RunAsync(OracleKind.ResultCache);
+
     private static async Task RunAsync(OracleKind kind)
     {
         FuzzSettings settings = FuzzSettings.FromEnvironment(Path.Combine(TestContext.CurrentContext.WorkDirectory, "sqlfuzz-findings"));

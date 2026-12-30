@@ -306,18 +306,16 @@ SELECT o.customer FROM open_orders o;           -- an explicit alias wins
   deeper cannot be expanded, and a column added to one of its tables would give its operands
   different column counts. See [set-operations.md](./set-operations.md#views).
 
-**A query that reads through a view is never served from the query-result cache.** The cache fences
-one physical table's row keyspace per entry. A view expands to a derived table, which does not have
-a keyspace. The same limitation makes joins uncacheable. A `{cache=name}` hint on a view reference
-is allowed, and the response shows it as a bypass (`DerivedSource`). This means that the outcome of
-the hint is visible. The rows are read from live storage each time.
+**A cache hint on a view reference works as on a table.** The [query result cache](query-result-cache.md)
+stores the result of the complete statement. A write to a table behind the view evicts it, and a new body
+of the view gives another entry. A hit needs the same privileges as a run: `SELECT` on the view for the
+user, and the privileges of the body for the owner of the view.
 
 An **index** hint on a view reference returns an error. A view does not have indexes. The hint could
 apply only to a relation that the statement does not name.
 
-A cache hint in a view *body* returns an error at `CREATE VIEW` time. None of this affects
-materialized views. A materialized view is a physical relation, and the cache treats it exactly as it
-treats a table.
+A cache hint in a view *body* returns an error at `CREATE VIEW` time. A materialized view is a physical
+relation. An index hint and a cache hint on it work as on a table.
 
 ---
 

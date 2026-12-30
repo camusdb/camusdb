@@ -14,10 +14,13 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
+using CamusDB.Core.Catalogs;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.CommandsValidator;
 using CamusDB.Core.Util.ObjectIds;
 using CamusDB.Core.Transactions;
 
@@ -33,6 +36,12 @@ namespace CamusDB.Tests.CommandsExecutor;
 public class TestExplainExecutor : SharedNodeBaseTest
 {
     // ── Fixture helpers ───────────────────────────────────────────────────────
+
+    /// <summary>The engine of the shared node, with a result cache as the host builds it: none when the cache is off.</summary>
+    protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options) => new(
+        new CommandValidator(options), new CatalogsManager(logger), logger, options,
+        sharedNode: SharedNode, registry: sharedRegistry!, isClusterMode: true,
+        cache: options.QueryResultCacheEnabled ? new QueryResultCache(options, sweepIntervalMs: -1) : null);
 
     /// <summary>Engine with the query-result cache on — hinted queries report as eligible.</summary>
     private CamusDBOptions CacheOn => Options with { QueryResultCacheEnabled = true };
@@ -716,17 +725,17 @@ public class TestExplainExecutor : SharedNodeBaseTest
         Assert.That(CacheDetail(rows), Does.Contain("family=hot").And.Contain("eligible=false").And.Contain($"reason={reason}"));
     }
 
-    [Test]
-    public async Task ExplainJoinWithHint_ReportsBypassJoin()
+    [TestCase("SELECT u.email, p.title FROM app_users u {cache=whole} INNER JOIN posts p ON p.user_id = u.id", TestName = "ExplainWithHint_Join")]
+    [TestCase("SELECT d.email FROM (SELECT email FROM app_users {cache=whole}) d", TestName = "ExplainWithHint_InADerivedTable")]
+    [TestCase("SELECT email FROM app_users WHERE id IN (SELECT user_id FROM posts {cache=whole})", TestName = "ExplainWithHint_InASubquery")]
+    [TestCase("SELECT email FROM app_users UNION SELECT title FROM posts {cache=whole}", TestName = "ExplainWithHint_InABranchOfAUnion")]
+    public async Task ExplainHintedQuery_OfAnyShape_IsEligible(string sql)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupTwoTables(CacheOn);
 
-        List<QueryResultRow> rows = await ExplainAsync(executor, database, dbname,
-            "EXPLAIN SELECT u.email, p.title FROM app_users u {cache=joined} INNER JOIN posts p ON p.user_id = u.id");
+        List<QueryResultRow> rows = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
 
-        string? detail = CacheDetail(rows);
-        Assert.IsNotNull(detail, "A hinted join must still emit a 'cache' row explaining the bypass");
-        Assert.That(detail, Does.Contain("family=joined").And.Contain("eligible=false").And.Contain("reason=join"));
+        Assert.That(CacheDetail(rows), Does.Contain("family=whole").And.Contain("eligible=true"));
     }
 
     [Test]

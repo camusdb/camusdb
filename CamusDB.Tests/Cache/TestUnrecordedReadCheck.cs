@@ -224,13 +224,14 @@ public sealed class TestUnrecordedReadCheck : ResultCacheStatementTest
         KvTransaction tx = database.Transactions.BeginReadOnly();
         CacheMetadataHolder meta = new();
         (_, IAsyncEnumerable<QueryResultRow> firstCursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, first, null));
-        (_, IAsyncEnumerable<QueryResultRow> secondCursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, second, null), meta);
 
         List<string> ids = [];
         await using (IAsyncEnumerator<QueryResultRow> outer = firstCursor.GetAsyncEnumerator())
         {
             Assert.That(await outer.MoveNextAsync(), Is.True);
             ids.Add(outer.Current.Row["id"].StrValue!);
+
+            (_, IAsyncEnumerable<QueryResultRow> secondCursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, second, null), meta);
 
             await foreach (QueryResultRow row in secondCursor)
             {

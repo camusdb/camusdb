@@ -23,6 +23,7 @@ using CamusDB.Core.CommandsExecutor.Controllers.DDL;
 using CamusDB.Core.CommandsExecutor.Models.Results;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.CommandsValidator;
 using CamusDB.Core.Transactions;
 
 namespace CamusDB.Tests.CommandsExecutor;
@@ -40,6 +41,12 @@ namespace CamusDB.Tests.CommandsExecutor;
 [NonParallelizable]
 public sealed class TestMaterializedViews : SharedNodeBaseTest
 {
+    /// <summary>The engine of the shared node, with a result cache as the host builds it: none when the cache is off.</summary>
+    protected override CommandExecutor BuildCommandExecutor(CamusDBOptions options) => new(
+        new CommandValidator(options), new CatalogsManager(logger), logger, options,
+        sharedNode: SharedNode, registry: sharedRegistry!, isClusterMode: true,
+        cache: options.QueryResultCacheEnabled ? new QueryResultCache(options, sweepIntervalMs: -1) : null);
+
     private static async Task ExecDdl(DatabaseDescriptor database, CommandExecutor executor, string dbname, string sql)
     {
         KvTransaction tx = await database.Transactions.BeginAsync();
@@ -710,17 +717,11 @@ public sealed class TestMaterializedViews : SharedNodeBaseTest
     }
 
     /// <summary>
-    /// A materialized view is a physical relation, so the result cache treats it exactly as it treats
-    /// a table — no special case, and the hint is accepted rather than refused.
-    ///
-    /// <para>A plain view is different, and the difference is worth pinning: expansion turns it into a
-    /// derived table, and the cache fences one physical table's row keyspace per entry, so there is
-    /// nothing to fence. The hint used to be <b>rejected outright</b> on a view, which failed the
-    /// whole query; it is now carried and reported as a bypass, the same treatment a join gets. That
-    /// is a truthful answer, not a fix: reading through a view is still not cached.</para>
+    /// A materialized view is a physical relation, and a plain view is written out into its body. A cache hint works
+    /// on both. An index hint works on the materialized view only, because a plain view has no index to name.
     /// </summary>
     [Test]
-    public async Task CacheHintIsAcceptedOnAMaterializedViewAndReportedAsBypassedOnAView()
+    public async Task ACacheHint_WorksOnAMaterializedViewAndOnAView()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
         await SeedOrders(database, executor, dbname);
@@ -729,30 +730,19 @@ public sealed class TestMaterializedViews : SharedNodeBaseTest
         await ExecDdl(database, executor, dbname,
             "CREATE MATERIALIZED VIEW order_totals AS SELECT id, total FROM orders");
 
-        // Through a view: returns rows, and says what became of the hint.
-        CacheMetadataHolder viewMeta = new();
-        Assert.AreEqual(5, (await ExecQueryWithCacheMeta(
-            database, executor, dbname, "SELECT id FROM open_orders {cache=c}", viewMeta)).Count,
-            "a cache hint on a view must no longer fail the query");
+        foreach (string relation in (string[])["open_orders", "order_totals"])
+        {
+            CacheMetadataHolder meta = new();
+            Assert.AreEqual(5, (await ExecQueryWithCacheMeta(
+                database, executor, dbname, $"SELECT id FROM {relation} {{cache=c}}", meta)).Count);
 
-        Assert.AreEqual("c", viewMeta.CacheName);
-        Assert.AreEqual(QueryCacheStatus.Bypass, viewMeta.Status);
-        Assert.AreEqual(QueryCacheBypassReason.DerivedSource, viewMeta.BypassReason,
-            "a view is not a join, and reporting one would send its author looking for a join they did not write");
+            Assert.AreEqual("c", meta.CacheName);
+            Assert.AreEqual(QueryCacheStatus.Miss, meta.Status, relation);
+        }
 
-        // An index hint stays refused: a view has no indexes for it to name.
         CamusDBException? indexHint = Assert.ThrowsAsync<CamusDBException>(async () =>
             await ExecQuery(database, executor, dbname, "SELECT id FROM open_orders @{force_index=id}"));
         Assert.AreEqual(CamusDBErrorCodes.InvalidInput, indexHint!.Code);
-
-        // Through a materialized view: accepted, and never reported as a derived-source bypass —
-        // it is a relation, so whatever the cache does with a table it does with this.
-        CacheMetadataHolder matViewMeta = new();
-        Assert.AreEqual(5, (await ExecQueryWithCacheMeta(
-            database, executor, dbname, "SELECT id FROM order_totals {cache=c}", matViewMeta)).Count);
-
-        Assert.AreNotEqual(QueryCacheBypassReason.DerivedSource, matViewMeta.BypassReason);
-        Assert.AreNotEqual(QueryCacheBypassReason.Join, matViewMeta.BypassReason);
     }
 
     /// <summary>

@@ -19,9 +19,9 @@ namespace CamusDB.Core.Cache;
 /// Builds a stable, collision-resistant cache-key fingerprint for a cacheable SELECT result.
 ///
 /// <para>The fingerprint encodes all inputs that distinguish one result from another:
-/// database identity, cache family name, query shape, the values of the statement
-/// (<see cref="StatementValueHash"/>), typed parameter values, schema versions, the stamp of the
-/// database's installed C# extensions, and cache options. Two queries that differ in any of these produce
+/// database identity, cache family name, the statement (<see cref="StatementValueHash"/>), typed
+/// parameter values, the relations that the statement names, the indexes that its index hints find, the
+/// stamp of the database's installed C# extensions, and cache options. Two queries that differ in any of these produce
 /// different fingerprints; two that are identical in all of them map to the same cache slot.</para>
 ///
 /// <para><b>Important invariants:</b></para>
@@ -45,7 +45,13 @@ namespace CamusDB.Core.Cache;
 ///     Immutable table IDs (not mutable table names) and schema versions are both included so a
 ///     drop-and-recreate of a table with the same name produces a different fingerprint: the new
 ///     table receives a fresh ID regardless of whether its schema version happens to match the
-///     dropped table.
+///     dropped table. The contents generation is included for a materialized view, whose refresh
+///     replaces its rows and changes neither the id nor the version.
+///   </description></item>
+///   <item><description>
+///     The relations are written in the order that the statement names them, and never sorted. A
+///     rename can exchange the names of two tables. The statement then reads each table in the
+///     place of the other, and a sorted list would be the same before and after.
 ///   </description></item>
 ///   <item><description>
 ///     The fingerprint is a lowercase 128-bit XxHash128 hex digest of an injective,
@@ -54,10 +60,6 @@ namespace CamusDB.Core.Cache;
 ///     key defends against accidental collisions in a local cache, not against an adversary.
 ///   </description></item>
 /// </list>
-///
-/// <para>The shape id leaves the literals of the statement out, for the plan cache. A caller with a
-/// statement must therefore pass its value hash too, or two statements that differ in one literal share an
-/// entry.</para>
 /// </summary>
 public static class ResultFingerprintBuilder
 {
@@ -65,25 +67,25 @@ public static class ResultFingerprintBuilder
     // entirely and only rent a pooled buffer for the rare oversized statement.
     private const int StackEncodeThreshold = 1024;
 
-    /// <summary>
-    /// Builds and returns the fingerprint string for the given query context.
-    ///
-    /// <para><paramref name="queryShapeId"/> may be null when the planner has not yet set it
-    /// (e.g. legacy non-SQL paths). The fingerprint still distinguishes by all other inputs;
-    /// the shape slot is left empty rather than omitted so the canonical form is stable.</para>
-    /// </summary>
-    /// <param name="statementValues">
-    /// The <see cref="StatementValueHash"/> of the bound statement. Zero is for a caller that has none.
+    /// <summary>Builds and returns the fingerprint string for the given query context.</summary>
+    /// <param name="statement">The <see cref="StatementValueHash"/> of the statement, with its views expanded.</param>
+    /// <param name="relations">
+    /// The relations that the statement names, in the order of its tree (<see cref="CommandsExecutor.Controllers.Queries.StatementRelations"/>).
+    /// </param>
+    /// <param name="extensionStamp">The <c>CallableStamp</c> of the database: which functions are installed, and in which version.</param>
+    /// <param name="hintedIndexes">
+    /// The id of the index that each index hint finds, in the order of the tree, with null for a hint that finds none.
+    /// Null for a statement with no index hint. The version of a table does not cover its indexes.
     /// </param>
     public static string Build(
         string databaseId,
         string cacheName,
-        string? queryShapeId,
+        UInt128 statement,
         Dictionary<string, ColumnValue>? parameters,
-        IReadOnlyList<(string TableId, int SchemaVersion)>? schemaDeps,
+        IReadOnlyList<(string TableId, int SchemaVersion, long ContentsGeneration)> relations,
         CacheHintOptions hint,
         long extensionStamp = 0,
-        UInt128 statementValues = default)
+        IReadOnlyList<string?>? hintedIndexes = null)
     {
         var sb = new StringBuilder(256);
 
@@ -96,11 +98,7 @@ public static class ResultFingerprintBuilder
         AppendLP(sb, cacheName);
         sb.Append('\n');
 
-        sb.Append("shape:");
-        AppendLP(sb, queryShapeId ?? "");
-        sb.Append('\n');
-
-        sb.Append("values:").Append(statementValues.ToString("x32", CultureInfo.InvariantCulture)).Append('\n');
+        sb.Append("statement:").Append(statement.ToString("x32", CultureInfo.InvariantCulture)).Append('\n');
 
         // Parameters — sorted by key for determinism; both key and value are injection-safe.
         if (parameters is { Count: > 0 })
@@ -125,24 +123,27 @@ public static class ResultFingerprintBuilder
             sb.Append("params:\n");
         }
 
-        // Schema deps — sorted by table name for determinism.
-        if (schemaDeps is { Count: > 0 })
+        sb.Append("relations:");
+        foreach ((string tableId, int schemaVersion, long contentsGeneration) in relations)
         {
-            List<(string, int)> sorted = new(schemaDeps);
-            sorted.Sort((a, b) => string.CompareOrdinal(a.Item1, b.Item1));
+            AppendLP(sb, tableId);
+            sb.Append('=').Append(schemaVersion).Append('/').Append(contentsGeneration).Append('|');
+        }
+        sb.Append('\n');
 
-            sb.Append("schema:");
-            for (int i = 0; i < sorted.Count; i++)
+        if (hintedIndexes is not null)
+        {
+            sb.Append("indexes:");
+            foreach (string? index in hintedIndexes)
             {
-                if (i > 0) sb.Append('|');
-                AppendLP(sb, sorted[i].Item1);
-                sb.Append('=').Append(sorted[i].Item2);
+                if (index is null)
+                    sb.Append('-');
+                else
+                    AppendLP(sb, index);
+
+                sb.Append('|');
             }
             sb.Append('\n');
-        }
-        else
-        {
-            sb.Append("schema:\n");
         }
 
         // The installed C# extensions of the database: a result computed with one set of extension

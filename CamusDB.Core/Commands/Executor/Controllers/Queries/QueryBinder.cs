@@ -421,6 +421,21 @@ internal sealed class QueryBinder
         return false;
     }
 
+    /// <summary>
+    /// Opens the relation <paramref name="tableName"/> for a read, with the rights of the principal in scope.
+    /// Every read opens its sources here: a top-level source, a join side, a subquery and a semi join. The
+    /// check for a materialized view that holds no rows yet is here and not in the table open, because
+    /// <c>DESCRIBE</c>, <c>CREATE INDEX</c> and <c>ANALYZE</c> open such a view too and may.
+    /// </summary>
+    internal async ValueTask<TableDescriptor> OpenForReadAsync(DatabaseDescriptor database, string tableName)
+    {
+        TableDescriptor table = await tableOpener.Open(database, tableName).ConfigureAwait(false);
+
+        MaterializedViewAccessGuard.RequireReadable(table);
+
+        return table;
+    }
+
     private async Task CollectBoundSourcesAsync(
         DatabaseDescriptor database,
         QuerySource source,
@@ -442,13 +457,7 @@ internal sealed class QueryBinder
                         $"Duplicate alias '{alias}'");
                 }
 
-                TableDescriptor table = await tableOpener.Open(database, tableSource.TableName).ConfigureAwait(false);
-
-                // Every read resolves its sources here — top-level, join, subquery and semi-join
-                // alike — which is why the unpopulated check belongs at this point rather than at the
-                // table open: opening is also what DESCRIBE, CREATE INDEX and ANALYZE do, and all
-                // three are legitimate on a materialized view that holds no rows yet.
-                MaterializedViewAccessGuard.RequireReadable(table);
+                TableDescriptor table = await OpenForReadAsync(database, tableSource.TableName).ConfigureAwait(false);
 
                 sources.Add(new BoundTableSource(tableSource, table, alias));
                 return;
@@ -584,7 +593,7 @@ internal sealed class QueryBinder
                 // the request entry points document. So the lookup happens in an awaited call and the
                 // scope is entered by a synchronous constructor here, where the write does flow into the
                 // BindAsync below.
-                Principal? owner = await ResolveOwnerAsync(derivedSource).ConfigureAwait(false);
+                Principal? owner = await ResolveOwnerAsync(derivedSource.OwnerName, derivedSource.OwnerId, derivedSource.Alias).ConfigureAwait(false);
 
                 using OwnerScope _ = new(owner);
 
@@ -887,19 +896,18 @@ internal sealed class QueryBinder
     }
 
     /// <summary>
-    /// Swaps the ambient principal to a view's owner for the duration of binding that view's body.
-    /// Returns a no-op scope for a derived table the user wrote themselves, and on an engine with
-    /// authentication disabled.
+    /// Finds the owner of the view that the statement reads as <paramref name="viewAlias"/>: the principal whose
+    /// rights the body of the view has. Null for a derived table that the user wrote, and on an engine with
+    /// authentication off. The caller enters the rights with <see cref="OwnerScope"/>.
     /// </summary>
     /// <remarks>
-    /// Fails closed. An owner that no longer resolves — the user was dropped, or the view was created
-    /// before owners were recorded — refuses the read rather than falling back to the caller's own
-    /// rights, because that fallback would silently convert a definer's-rights view into an
-    /// invoker's-rights one and hand out access the view was written to withhold.
+    /// Fails closed. An owner that is gone (the user was dropped, or the view was created before owners were
+    /// recorded) refuses the read. With the rights of the caller in its place, the view would give access that it
+    /// was written to withhold.
     /// </remarks>
-    private async Task<Principal?> ResolveOwnerAsync(DerivedTableSource derivedSource)
+    internal async Task<Principal?> ResolveOwnerAsync(string? ownerName, string? ownerId, string viewAlias)
     {
-        if (resolveOwner is null || derivedSource.OwnerId is not { Length: > 0 } ownerId)
+        if (resolveOwner is null || string.IsNullOrEmpty(ownerId))
             return null;
 
         // Nothing to swap on an unauthenticated flow: there is no principal, and the per-table check
@@ -907,12 +915,12 @@ internal sealed class QueryBinder
         if (AuthorizationContext.Current.Principal is null)
             return null;
 
-        Principal? owner = await resolveOwner(derivedSource.OwnerName ?? "", ownerId).ConfigureAwait(false);
+        Principal? owner = await resolveOwner(ownerName ?? "", ownerId).ConfigureAwait(false);
 
         if (owner is null)
             throw new CamusDBException(
                 CamusDBErrorCodes.InsufficientPrivilege,
-                $"The owner of view '{derivedSource.Alias}' no longer exists, so the view cannot be read. " +
+                $"The owner of view '{viewAlias}' no longer exists, so the view cannot be read. " +
                 "Recreate it under a current user, or transfer it with ALTER VIEW ... OWNER TO.");
 
         return owner;
@@ -921,9 +929,9 @@ internal sealed class QueryBinder
     /// <summary>
     /// Restores the previous authorization scope when disposed, on every path including an exception
     /// thrown while binding the view's body — a body that throws must not leave the owner's principal
-    /// ambient for the rest of the statement.
+    /// ambient for the rest of the statement. With no owner it changes nothing.
     /// </summary>
-    private readonly struct OwnerScope : IDisposable
+    internal readonly struct OwnerScope : IDisposable
     {
         private readonly AuthorizationScope previous;
         private readonly bool entered;

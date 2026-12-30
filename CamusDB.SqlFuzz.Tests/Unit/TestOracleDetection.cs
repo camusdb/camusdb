@@ -8,6 +8,7 @@
 using NUnit.Framework;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
@@ -74,6 +75,60 @@ internal sealed class TestOracleDetection
         Assert.That(faulty.Applied, Is.GreaterThan(0), "the fault never applied, so the test proves nothing");
         Assert.That(result.Status, Is.EqualTo(CheckStatus.Fail), "the planted fault was not reported");
         Assert.That(result.Signature, Is.EqualTo(signature));
+    }
+
+    // -- Result cache ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// The check passes on the real cache, for a hint at each place of the statement and for each engine that writes. It
+    /// reports a hit that lost a row, an entry that a write did not evict, and a read that is never a hit.
+    /// </summary>
+    [Test]
+    public async Task ResultCacheReportsAWrongHitAStaleHitAndAMissingHit([Values(0, 1, 2)] int place, [Values] bool otherEngine)
+    {
+        FuzzArm db = await engine.CreateDatabaseAsync();
+        SqlRunner local = new(db);
+        await RunOn(local, StatementRoute.Ddl, "CREATE TABLE t0 (c0 int64 PRIMARY KEY, c1 int64, c2 string)");
+        await RunOn(local, StatementRoute.NonQuery, "INSERT INTO t0 (c0, c1, c2) VALUES (1, 1, 'a'), (2, 2, 'b')");
+        FuzzArm arm = await engine.CreateArmAsync(db.DatabaseName, ResultCacheCheck.CacheArm.Name, ResultCacheCheck.CacheArm.Configure);
+        SqlRunner cached = new(arm);
+
+        SelectStmt query = new([new SelectItem(C0, "o0")], T0,
+            new ExistsExpr(new SelectStmt([new SelectItem(new ColumnExpr("s0", "c0", FuzzType.Int64))], new TableRef("t0", "s0")), Negated: false),
+            SetOp: new SetOperation(SetOpKind.UnionAll, new SelectStmt([new SelectItem(new ColumnExpr("b0", "c1", FuzzType.Int64), "o0")], new TableRef("t0", "b0"))));
+        Assert.That(CacheHintPlacer.CountPlaces(query), Is.EqualTo(3));
+
+        async Task<(CheckResult Result, int Applied)> Check(long key, Func<string, StatementOutcome, StatementOutcome?> fault)
+        {
+            InsertStmt insert = new("t0", ["c0", "c1", "c2"], [[new LiteralExpr(FuzzValue.Of(key)), new LiteralExpr(FuzzValue.Of(key)), new LiteralExpr(FuzzValue.String("x"))]]);
+            FaultyExecutor faulty = new(cached, fault);
+            ResultCacheCheck check = new([new CachedQuery(query, place)], [insert], strict: otherEngine, otherEngine);
+            return (await check.RunAsync(new CheckContext(local, _ => Task.FromResult<IStatementExecutor>(faulty))), faulty.Applied);
+        }
+
+        string variant = otherEngine ? "cache:other-engine:strict" : "cache:plain";
+        (CheckResult clean, _) = await Check(10, (_, _) => null);
+        Assert.That(clean.Status, Is.EqualTo(CheckStatus.Pass), clean.Detail);
+
+        (CheckResult lost, int applied) = await Check(20, (_, o) => o.Cache?.Status == QueryCacheStatus.Hit ? FaultyExecutor.DropLastRow(o)!.WithCache(o.Cache) : null);
+        Assert.That((lost.Signature, applied), Is.EqualTo((variant + ":mismatch", 1)));
+
+        StatementOutcome? kept = null;
+        (CheckResult stale, _) = await Check(30, (sql, o) => sql.Contains("{cache=", StringComparison.Ordinal) ? kept ??= o : null);
+        Assert.That(stale.Signature, Is.EqualTo(variant + ":mismatch"));
+        Assert.That(stale.Detail, Does.Contain("after 1 write(s)"));
+
+        (CheckResult never, _) = await Check(40, (_, o) => o.Cache is null ? null : o.WithCache(new CacheOutcome(QueryCacheStatus.Bypass, QueryCacheBypassReason.Join)));
+        Assert.That(never.Signature, Is.EqualTo(variant + ":no-hit"));
+
+        await FuzzEngine.ReleaseArmAsync(arm);
+        await engine.DropDatabaseAsync(db.DatabaseName);
+    }
+
+    private static async Task RunOn(SqlRunner target, StatementRoute route, string sql)
+    {
+        StatementOutcome outcome = await target.ExecuteAsync(route, sql);
+        Assert.That(outcome.IsSuccess, Is.True, $"{sql}: {outcome}");
     }
 
     // -- TLP ------------------------------------------------------------------------------------

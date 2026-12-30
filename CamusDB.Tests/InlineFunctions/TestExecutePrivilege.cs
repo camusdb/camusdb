@@ -487,7 +487,7 @@ internal sealed class TestExecutePrivilege : ExecutePrivilegeTestBase
         Principal reader = await Login(ex, "reader");
 
         await CachedQuery(ex, db, cached, reader);
-        Assert.AreEqual(QueryCacheStatus.Bypass, await CachedQuery(ex, db, cached, reader), "a view is read again each time");
+        Assert.AreEqual(QueryCacheStatus.Hit, await CachedQuery(ex, db, cached, reader), "the result is in the cache before the REVOKE");
 
         await Ddl(ex, db, "REVOKE EXECUTE ON FUNCTION plus_one FROM PUBLIC", author);
         StringAssert.Contains("for user 'app'", Refused(() => CachedQuery(ex, db, cached, reader)));

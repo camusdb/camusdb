@@ -6,6 +6,7 @@
  */
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 
@@ -36,6 +37,12 @@ internal enum OutcomeKind
 
 /// <summary>One output column of a result set: its name and the type the engine reported for it.</summary>
 internal readonly record struct OutcomeColumn(string Name, ColumnType Type);
+
+/// <summary>The status and the reason that the result cache reports for one hinted read.</summary>
+internal readonly record struct CacheOutcome(QueryCacheStatus Status, QueryCacheBypassReason Reason)
+{
+    public override string ToString() => Reason == QueryCacheBypassReason.None ? Status.ToString() : $"{Status} ({Reason})";
+}
 
 /// <summary>
 /// The full outcome of one statement, kept the same for every oracle. An expected error is still an
@@ -80,6 +87,23 @@ internal sealed class StatementOutcome
     /// </summary>
     public string? WireError { get; private init; }
 
+    /// <summary>What the query result cache did with a read that has a cache hint; null for any other statement.</summary>
+    public CacheOutcome? Cache { get; private init; }
+
+    /// <summary>A copy of this outcome with <paramref name="cache"/>.</summary>
+    public StatementOutcome WithCache(CacheOutcome? cache) => new(Kind, Sql)
+    {
+        Columns = Columns,
+        Rows = Rows,
+        AffectedRows = AffectedRows,
+        ErrorCode = ErrorCode,
+        ErrorMessage = ErrorMessage,
+        Exception = Exception,
+        WireError = WireError,
+        Elapsed = Elapsed,
+        Cache = cache,
+    };
+
     /// <summary>A copy of this outcome with the time the statement took.</summary>
     public StatementOutcome WithElapsed(TimeSpan elapsed) => new(Kind, Sql)
     {
@@ -91,6 +115,7 @@ internal sealed class StatementOutcome
         Exception = Exception,
         WireError = WireError,
         Elapsed = elapsed,
+        Cache = Cache,
     };
 
     public bool IsSuccess => Kind is OutcomeKind.Rows or OutcomeKind.Affected;

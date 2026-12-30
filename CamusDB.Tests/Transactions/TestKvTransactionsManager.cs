@@ -603,7 +603,7 @@ public sealed class TestKvTransactionsManager
 
         // Because invalidation was sourced from the frozen server set, the keyspace generation moved, so a
         // publish under the pre-commit token is now fenced out — no stale entry survives the write.
-        string fp = ResultFingerprintBuilder.Build("testdb", "c", "s", null, null, new CacheHintOptions("c"));
+        string fp = ResultFingerprintBuilder.Build("testdb", "c", 1, null, [], new CacheHintOptions("c"));
         CachedQueryResult result = new(
             CacheName: "c",
             DatabaseId: "testdb",

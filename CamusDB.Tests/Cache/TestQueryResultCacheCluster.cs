@@ -146,7 +146,11 @@ public sealed class TestQueryResultCacheCluster
     {
         foreach (Member member in members)
         {
-            try { await member.Executor.CloseDatabase(new CloseDatabaseTicket(dbname)).WaitAsync(TimeSpan.FromSeconds(5)); }
+            try
+            {
+                await member.Executor.CloseDatabase(new CloseDatabaseTicket(dbname)).WaitAsync(TimeSpan.FromSeconds(5));
+                await member.Executor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
             catch (Exception ex) { TestContext.Progress.WriteLine($"cleanup skipped: {ex.GetType().Name}"); }
         }
 
@@ -248,7 +252,8 @@ public sealed class TestQueryResultCacheCluster
             foreach (Member other in members.Where(other => other != member))
                 SnapshotAheadOfTheClock(other);
 
-            KvTransaction early = member.Database.Transactions.BeginReadOnly();
+            // A snapshot that the statement cannot move.
+            KvTransaction early = KvTransaction.CreateSnapshotReadOnly(member.Database.Transactions.BeginReadOnly().ReadTimestamp);
             HLCTimestamp commit = await WriteAsync(member, $"UPDATE orders SET amount = {value} WHERE id = 'a'");
             Assert.That(commit, Is.GreaterThan(early.ReadTimestamp));
 

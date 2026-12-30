@@ -5,6 +5,7 @@
  * file that was distributed with this source code.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -94,7 +95,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
         SingleFlightSlot slot = cache.EnterSingleFlight("fp-1");
         Assert.IsTrue(slot.IsOwner, "First caller for a fingerprint must be the owner");
-        cache.ExitSingleFlight("fp-1", published: false);  // cleanup
+        cache.ExitSingleFlight(slot, published: false);  // cleanup
     }
 
     [Test]
@@ -107,7 +108,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         Assert.IsTrue(owner.IsOwner);
         Assert.IsFalse(waiter.IsOwner, "Second concurrent caller must be a waiter");
 
-        cache.ExitSingleFlight("fp-2", published: false);  // cleanup
+        cache.ExitSingleFlight(owner, published: false);  // cleanup
     }
 
     [Test]
@@ -116,12 +117,12 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
         SingleFlightSlot first = cache.EnterSingleFlight("fp-3");
         Assert.IsTrue(first.IsOwner);
-        cache.ExitSingleFlight("fp-3", published: false);
+        cache.ExitSingleFlight(first, published: false);
 
         // After exit the in-flight entry is removed; next caller is the owner.
         SingleFlightSlot second = cache.EnterSingleFlight("fp-3");
         Assert.IsTrue(second.IsOwner, "After ExitSingleFlight, next caller must be the owner again");
-        cache.ExitSingleFlight("fp-3", published: false);
+        cache.ExitSingleFlight(second, published: false);
     }
 
     [Test]
@@ -135,7 +136,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
 
         Task<bool> waitTask = waiter.WaitAsync(5_000, CancellationToken.None);
 
-        cache.ExitSingleFlight(fp, published: true);
+        cache.ExitSingleFlight(owner, published: true);
 
         bool published = await waitTask;
         Assert.IsTrue(published, "Waiter must be told the owner published so it re-probes the cache");
@@ -152,7 +153,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
 
         Task<bool> waitTask = waiter.WaitAsync(5_000, CancellationToken.None);
 
-        cache.ExitSingleFlight(fp, published: false);
+        cache.ExitSingleFlight(owner, published: false);
 
         bool published = await waitTask;
         Assert.IsFalse(published, "An owner failure must leave the waiter to execute independently");
@@ -173,7 +174,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         Assert.IsFalse(published, "A waiter that times out before the owner signals must execute independently");
 
         // Cleanup: signal owner so in-flight state is properly cleared.
-        cache.ExitSingleFlight(fp, published: false);
+        cache.ExitSingleFlight(owner, published: false);
     }
 
     [Test]
@@ -193,10 +194,44 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
             w3.WaitAsync(5_000, CancellationToken.None),
         ];
 
-        cache.ExitSingleFlight(fp, published: true);
+        cache.ExitSingleFlight(owner, published: true);
 
         bool[] received = await Task.WhenAll(waitTasks);
         Assert.That(received, Has.All.True, "All waiters must receive the owner's published signal");
+    }
+
+    /// <summary>
+    /// An owner that never ends its flight, for example the cursor of a client that went away before its first row,
+    /// must not make every later caller wait. The first waiter that gives up owns a new flight, and the exit of the old
+    /// owner, if it comes, changes nothing in it.
+    /// </summary>
+    [Test]
+    public async Task TakeOverSingleFlight_ReplacesALostOwner()
+    {
+        using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
+        const string fp = "fp-lost-owner";
+
+        SingleFlightSlot lost = cache.EnterSingleFlight(fp);
+        SingleFlightSlot waiter = cache.EnterSingleFlight(fp);
+        SingleFlightSlot secondWaiter = cache.EnterSingleFlight(fp);
+        Assert.That(await waiter.WaitAsync(20, CancellationToken.None), Is.False);
+
+        SingleFlightSlot owner = cache.TakeOverSingleFlight(waiter);
+        Assert.That(owner.IsOwner, Is.True);
+
+        SingleFlightSlot next = cache.EnterSingleFlight(fp);
+        Assert.That(next.IsOwner, Is.False, "a caller that comes later waits for the new owner");
+        Task<bool> nextWait = next.WaitAsync(5_000, CancellationToken.None);
+
+        cache.ExitSingleFlight(lost, published: false);
+        Assert.That(nextWait.IsCompleted, Is.False, "the exit of the lost owner does not end the new flight");
+        Assert.That(cache.EnterSingleFlight(fp).IsOwner, Is.False);
+
+        Assert.That(cache.TakeOverSingleFlight(secondWaiter).IsOwner, Is.False, "only one waiter replaces the lost owner");
+
+        cache.ExitSingleFlight(owner, published: true);
+        Assert.That(await nextWait, Is.True);
+        Assert.That(cache.EnterSingleFlight(fp).IsOwner, Is.True, "the flight is gone");
     }
 
     // ── Integration tests: single-flight through the full query path ───────────
@@ -293,7 +328,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         // receiving rows through the slot, so a signal with nothing stored would make it execute
         // the plan instead.
         _cache.InjectEntryForTest(injectedResult, QueryDependencySet.Empty);
-        _cache.ExitSingleFlight(fp!, published: true);
+        _cache.ExitSingleFlight(fakeOwnerSlot, published: true);
 
         // ── Step 6: assert the query returned the injected rows ───────────────
         CacheMetadataHolder queryMeta = await queryTask;
@@ -387,7 +422,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
             "Timed out waiting for the query to register as a waiter");
 
         // Step 4: the owner reports success — but its entry no longer exists.
-        _cache.ExitSingleFlight(fp!, published: true);
+        _cache.ExitSingleFlight(ownerSlot, published: true);
 
         await queryTask;
 
@@ -442,7 +477,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         _cache.InvalidateEntry(db.Id, cacheName, fp!);
 
         // Pre-occupy as fake owner.
-        _cache.EnterSingleFlight(fp!);
+        SingleFlightSlot failedOwner = _cache.EnterSingleFlight(fp!);
 
         // Launch real query as waiter.
         Task<CacheMetadataHolder> queryTask = RunHintedQuery(dbname, exec, cacheName);
@@ -459,11 +494,63 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
             "Timed out waiting for the background query to register as a waiter");
 
         // Owner fails: signal that nothing was published.
-        _cache.ExitSingleFlight(fp!, published: false);
+        _cache.ExitSingleFlight(failedOwner, published: false);
 
         // The waiter should have fallen through to independent execution and produced a Miss.
         CacheMetadataHolder result = await queryTask;
         Assert.That(result.Status, Is.EqualTo(QueryCacheStatus.Miss),
             "After owner failure, the waiter must compute independently and produce a Miss");
+    }
+
+    /// <summary>
+    /// A client asks for the rows and then goes away: nobody reads the cursor and nobody closes it. The next caller
+    /// waits for the time of one wait, runs the statement and stores the rows. The one after it gets a hit.
+    /// </summary>
+    [Test]
+    public async Task ACursorThatNobodyReads_DelaysOneCallerOnly()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor exec) = await CreateDatabase(Options with { QueryResultCacheSingleFlightWaitMs = 1_000 });
+        await SetupRobotsTable(dbname, db, exec);
+
+        await exec.ExecuteSQLQuery(new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), dbname, "SELECT * FROM robots{cache=lost}", null), new CacheMetadataHolder());
+
+        long started = Environment.TickCount64;
+        Assert.That((await RunHintedQuery(dbname, exec, "lost")).Status, Is.EqualTo(QueryCacheStatus.Miss));
+        Assert.That(Environment.TickCount64 - started, Is.GreaterThanOrEqualTo(900));
+
+        Assert.That((await RunHintedQuery(dbname, exec, "lost")).Status, Is.EqualTo(QueryCacheStatus.Hit));
+
+        KvTransaction ins = await db.Transactions.BeginAsync();
+        await exec.ExecuteNonSQLQuery(new ExecuteSQLTicket(ins, dbname, "INSERT INTO robots (id, name) VALUES (\"r3\", \"gamma\")", null));
+        await db.Transactions.CommitAsync(ins);
+
+        started = Environment.TickCount64;
+        Assert.That((await RunHintedQuery(dbname, exec, "lost")).Status, Is.EqualTo(QueryCacheStatus.Miss));
+        Assert.That(Environment.TickCount64 - started, Is.LessThan(900), "the lost flight is gone");
+    }
+
+    /// <summary>A statement that fails while it is planned ends its flight, so the next caller does not wait for it.</summary>
+    [Test]
+    public async Task AStatementThatFails_EndsItsFlight()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor exec) = await CreateDatabase(Options with { QueryResultCacheSingleFlightWaitMs = 30_000 });
+        await SetupRobotsTable(dbname, db, exec);
+
+        long started = Environment.TickCount64;
+
+        for (int run = 0; run < 3; run++)
+        {
+            CamusDBException? ex = Assert.ThrowsAsync<CamusDBException>(async () =>
+            {
+                (_, IAsyncEnumerable<QueryResultRow> cursor) = await exec.ExecuteSQLQuery(new ExecuteSQLTicket(
+                    KvTransaction.CreateReadOnly(), dbname, "SELECT (SELECT id FROM robots) AS one FROM robots{cache=fails}", null), new CacheMetadataHolder());
+                await cursor.ToListAsync();
+            });
+
+            Assert.That(ex, Is.Not.Null);
+        }
+
+        Assert.That(Environment.TickCount64 - started, Is.LessThan(20_000));
+        Assert.That(_cache!.EntryCount, Is.Zero);
     }
 }

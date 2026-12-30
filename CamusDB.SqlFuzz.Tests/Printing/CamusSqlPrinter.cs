@@ -343,6 +343,8 @@ internal sealed class CamusSqlPrinter : ISqlPrinter
                 sb.Append(viaCte ? CteName(table.Table) : table.Table).Append(" AS ").Append(table.Alias);
                 if (table.IndexHint is { } hint)
                     sb.Append("@{FORCE_INDEX=").Append(hint).Append('}');
+                else if (table.CacheHint is { } cache)
+                    sb.Append(" {cache=").Append(cache).Append('}');
                 break;
 
             case ValuesRef values:

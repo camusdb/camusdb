@@ -438,17 +438,17 @@ operators — `estimated_rows` / `estimated_cost` are `NULL` — but they surfac
 The `cache` row shows **whether this result will be cached**, as a static plan property. It does
 **not** probe the cache or reveal whether a live entry currently exists (that is inherently racy;
 the authoritative run-time outcome is in the query response's `cacheStatus`). `eligible=true` means
-the query is a cacheable shape and the feature is on. With `eligible=false`, the `reason` says why
+the statement can be cached and the feature is on. With `eligible=false`, the `reason` says why
 the hint will be ignored.
 
 - `reason=non-deterministic` — the statement calls a volatile function, at any depth.
 - `reason=as-of-system-time` — the statement reads the past.
-- `reason=join` — the query is a join. Only single-table results are cached, and the hint is inert.
-- `reason=cache-disabled` — the result cache is off (`query_result_cache_enabled: false`).
+- `reason=cache-disabled` — the result cache is off (`query_result_cache_enabled: false`), or the query
+  reads a derived catalog of a [schema edition](schema-editions.md).
 
 `ttl` and `strict` echo the hint's options (`ttl=default` when no `ttl=` was given). Eligibility
-here is the plan-level view; at run time the cache additionally applies only to autocommit reads —
-an explicit transaction always reads live storage. The `cache` row is emitted only for a query that
+here is a property of the statement. At run time the cache applies only to autocommit reads: an
+explicit transaction always reads live storage. The hint can stand on any relation of the statement, also in a subquery. The `cache` row is emitted only for a query that
 carries a `{cache=…}` hint. See [`docs/query-result-cache.md`](./query-result-cache.md) for the full feature.
 
 ---

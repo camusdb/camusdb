@@ -133,7 +133,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         [ValueSource(nameof(Accesses))] Access access, [ValueSource(nameof(Writes))] string write)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateNotes();
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         List<string> queries = Queries(access);
 
@@ -165,7 +165,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateNotes();
         await Write(dbname, database, executor, "DELETE FROM notes WHERE id = 'c'");
 
-        CommandExecutor other = BuildCommandExecutor(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
         const string sql = "SELECT id, EXISTS (SELECT orders.amount FROM notes) AS e FROM orders";
 

@@ -63,6 +63,7 @@ internal sealed class FuzzCampaign
         OracleKind.NoRec => new NoRecOracle(),
         OracleKind.PlanEquivalence => new PlanEquivalenceOracle(),
         OracleKind.ErrorClassification => new ErrorOracle(),
+        OracleKind.ResultCache => new ResultCacheOracle(),
         _ => new DmlIntegrityOracle(),
     };
 
@@ -72,6 +73,7 @@ internal sealed class FuzzCampaign
         OracleKind.ErrorClassification => 60,
         OracleKind.PlanEquivalence => 4,
         OracleKind.DmlIntegrity => 8,
+        OracleKind.ResultCache => 10,
         _ => 25,
     };
 
@@ -273,6 +275,11 @@ internal sealed class FuzzCampaign
         {
             sb.AppendLine($"  passed checks compared with EXPLAIN: {plan.PlansCompared}; the second plan had another access path in {plan.PlansDifferent}");
             sb.AppendLine("  operators of the second plans: " + string.Join(", ", plan.SecondPlanOperators.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value}")));
+        }
+        if (oracle is ResultCacheOracle cache)
+        {
+            sb.AppendLine($"  arm: {ResultCacheCheck.CacheArm.Name} ({ResultCacheCheck.CacheArm.OptionsText})");
+            sb.AppendLine("  hinted reads: " + string.Join(", ", cache.Statuses.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value}")));
         }
         if (signatures.Count > 0)
         {

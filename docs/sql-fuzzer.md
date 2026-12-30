@@ -22,6 +22,7 @@ It is a separate CI job, `.github/workflows/sql-fuzz-nightly.yml`.
 | NoREC | `SELECT COUNT(*) FROM … WHERE p` equals `SELECT SUM(CASE WHEN p THEN 1 ELSE 0 END) FROM …`. The first form lets the planner use indexes and pushdown. The second form evaluates `p` on each row of a full scan. A variant compares the rows too. | A seek with wrong bounds, a probe that loses a key, a predicate pushed to the wrong side of a join. |
 | Plan equivalence | One query returns the same rows, with the same output shape, under each plan. The plans are each `@{FORCE_INDEX=…}` choice of each source, each engine configuration and forced join operator (see below), for a one-table query a full scan of the primary rows, and for a join the form with bare column names (see below). | An index or a join operator that returns other rows than a scan. A bare column name that the join planner does not use as a key. |
 | DML integrity | After each write, the table is exactly the table the rule expects. The affected-row count and each proposed and assigned value are checked cell by cell. No other row is added, changed or lost, and a failure changes nothing at all. An UPDATE, a DELETE or a DO UPDATE does not refuse a column name that a SELECT with the same WHERE and values reads. The full scan, each index (its keys and its INCLUDE payload) and the large-value cells agree. In an explicit transaction, each write has its effect in the transaction. A failed statement aborts the transaction: later statements and COMMIT fail with `CADB0824`, and the committed rows are as they were before. A transaction that has no failure commits exactly the state it saw at its end. | Twin rows, orphan index entries, rows missing from an index, stale covering payloads, orphan or lost large-value cells, a wrong value or affected-row count, an UPSERT that skipped its insert or its update, an `UPDATE … FROM` that changed a row its list matched twice, a failed statement that changed data, a column name that a SELECT reads and a write refuses. |
+| Result cache | A SELECT with a `{cache=…}` hint returns the rows, the output shape or the error code of the same SELECT with no hint, also after a write. The second of two equal hinted reads is a hit. | A cache key that lacks a part of the statement, an entry that a write did not evict, a hit with other columns, a SELECT that does not use the cache. |
 
 ### FLOAT64 sums
 
@@ -33,6 +34,24 @@ of up to 1e-9 times that value. A lost row of ordinary size is a finding. A sum 
 overflow range is not compared. For such a sum, the order also decides if a partial sum overflows.
 Such a check counts as a skipped check and does not count as a pass. All other values, MIN and MAX of
 FLOAT64 included, compare exactly.
+
+### The result-cache checks
+
+A check has one to four queries and up to three writes. It sends each query without the hint, then two times
+with it. It repeats all reads after each write. The queries of a check use one cache name. Most of them are
+variants of one query that differ in one part, such as a literal, the limit or a sort direction. Two
+statements that share a cache key therefore give a wrong row.
+
+The hint goes on one table of the statement: in the FROM, in a branch of a set operation or in a subquery.
+The oracle picks the place at random, because the hint applies to the whole statement at any place.
+
+The reads run on an arm that has the cache, `result-cache`. In about 70 % of the rounds the writes run there
+too. In the other rounds they run on the engine under test, which cannot evict an entry of the arm. It
+stands for another node, and each hint of such a round is `strict`.
+
+The report counts the hinted reads by status. A statement with `age` never gives a hit, because `age(x)`
+reads the clock and the engine sees `age` as a volatile function
+(see [Query result cache](query-result-cache.md#what-is-and-isnt-cache-eligible)).
 
 ### The plan-equivalence configurations
 
@@ -109,7 +128,7 @@ or bugs that need a fault. Other harnesses own them.
 
 The row oracles compare only queries whose rows do not depend on order. This excludes LIMIT, window
 functions and set operations. The error-classification oracle executes those forms, but their rows
-are not checked. The generator does not make FLOAT32, BYTES, UUID or array columns. It also does not
+are not checked. The result-cache oracle does check them, because its two reads have the same plan. The generator does not make FLOAT32, BYTES, UUID or array columns. It also does not
 make CHECK constraints or composite primary keys, and it pairs only comparable types.
 
 INTERVAL is an expression type only. No CamusDB table stores an interval. The generator writes
@@ -130,7 +149,7 @@ are one value. This means that a DISTINCT or a UNION can return either one.
 # The fuzzer's own tests: the generator, each oracle against a planted fault, the shrinker.
 dotnet test CamusDB.SqlFuzz.Tests/CamusDB.SqlFuzz.Tests.csproj --filter "FullyQualifiedName~CamusDB.SqlFuzz.Tests.Unit."
 
-# All five campaigns, 30 s each, with a seed from the clock.
+# All six campaigns, 30 s each, with a seed from the clock.
 dotnet test CamusDB.SqlFuzz.Tests/CamusDB.SqlFuzz.Tests.csproj --filter "FullyQualifiedName~.FuzzCampaignTests."
 
 # One oracle for 5 minutes with a fixed seed.
@@ -172,7 +191,7 @@ The test output names the seed and the round. The output folder contains three k
 |---|---|---|
 | `SQLFUZZ_SEED` | The base seed. | `GITHUB_RUN_NUMBER` in CI, else the clock |
 | `SQLFUZZ_ROUND` | Replay mode: run only this round of the seed. | none |
-| `SQLFUZZ_ORACLE` | Run one oracle only: `tlp`, `norec`, `plan`, `error`, `dml`. | all |
+| `SQLFUZZ_ORACLE` | Run one oracle only: `tlp`, `norec`, `plan`, `error`, `dml`, `cache`. | all |
 | `SQLFUZZ_BUDGET_SECONDS` | The time budget of each oracle. | 30 |
 | `SQLFUZZ_SHRINK_SECONDS` | The time to shrink one finding. | 60 |
 | `SQLFUZZ_MAX_FINDINGS` | The distinct findings to shrink and print for each oracle. | 3 |

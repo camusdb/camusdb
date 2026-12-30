@@ -180,9 +180,8 @@ A view over a series survives a restart. `SHOW CREATE VIEW` prints the call as i
   join, the node ships the generated rows to the other nodes.
 - **Order.** The rows come in series order. After a join, the order is not defined unless the query
   has an `ORDER BY`.
-- **Result cache.** A `{cache=...}` hint cannot go on the function. A hinted query that also reads a
-  function is a join or a view read. This means that it bypasses the cache with the reason `join`
-  or `derived-source`. See [`query-result-cache.md`](./query-result-cache.md).
+- **Result cache.** A `{cache=...}` hint cannot go on the function. Put it on a table of the statement. The
+  result is then stored as for any other query. See [`query-result-cache.md`](./query-result-cache.md).
 
 ## Not supported
 

@@ -8,6 +8,7 @@
 
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
+using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.Storage.Kv;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
@@ -91,12 +92,19 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
 
     private readonly DependencyIndex _depIndex = new();
 
-    // Single-flight: fingerprint → (TCS, waiterCount). The TCS carries only "did the owner publish?"
-    // — never the result object, so waiters must re-probe — and is what owners signal and waiters
-    // await. waiterCount is incremented each time a non-owner caller picks up the slot; it lets
-    // tests poll until at least one waiter is blocking in WaitAsync. Protected by _lock.
-    private readonly Dictionary<string, (TaskCompletionSource<bool> Tcs, int WaiterCount)> _inFlight =
-        new(StringComparer.Ordinal);
+    /// <summary>
+    /// One execution that is in progress. The completion carries only whether the owner published, never the
+    /// result object, so a waiter must probe again. The count of waiters lets a test poll until one waits.
+    /// </summary>
+    private sealed class Flight
+    {
+        internal TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal int Waiters { get; set; }
+    }
+
+    // The flight of each fingerprint that a statement computes now. Protected by _lock.
+    private readonly Dictionary<string, Flight> _inFlight = new(StringComparer.Ordinal);
 
     private readonly Timer _sweepTimer;
 
@@ -269,7 +277,7 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         if (result.Rows.Count > options.QueryResultCacheMaxEntryRows)
             return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult));
 
-        long estimatedBytes = EstimateBytes(result.Rows);
+        long estimatedBytes = EstimateBytes(result);
         if (estimatedBytes > options.QueryResultCacheMaxEntryBytes)
             return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult));
 
@@ -542,11 +550,18 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         return total;
     }
 
-    private static long EstimateBytes(IReadOnlyList<QueryResultRow> rows)
+    private static long EstimateBytes(CachedQueryResult result)
     {
+        const int ColumnOverhead = 96;  // the record and its references
+
         long total = 0;
-        foreach (QueryResultRow row in rows)
+
+        foreach (DerivedColumnSchema column in result.Columns ?? [])
+            total += ColumnOverhead + (column.Name.Length + column.RowKey.Length) * 2;
+
+        foreach (QueryResultRow row in result.Rows)
             total += EstimateRowBytes(row);
+
         return total;
     }
 
@@ -656,7 +671,7 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     internal int WaiterCount(string fingerprint)
     {
         lock (_lock)
-            return _inFlight.TryGetValue(fingerprint, out var e) ? e.WaiterCount : 0;
+            return _inFlight.TryGetValue(fingerprint, out Flight? flight) ? flight.Waiters : 0;
     }
 
     /// <summary>
@@ -689,7 +704,7 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// </summary>
     internal void InjectEntryForTest(CachedQueryResult result, QueryDependencySet deps, int ttlMs = 60_000)
     {
-        long byteSize = EstimateBytes(result.Rows);
+        long byteSize = EstimateBytes(result);
         long expiresAtMs = Environment.TickCount64 + ttlMs;
 
         var entry = new CacheEntry(
@@ -730,40 +745,47 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     {
         lock (_lock)
         {
-            if (_inFlight.TryGetValue(fingerprint, out (TaskCompletionSource<bool> Tcs, int WaiterCount) existing))
-            {
-                // Another request is already computing this fingerprint. Return a distinct waiter
-                // slot backed by the owner's Task so WaitAsync will unblock when ExitSingleFlight
-                // signals. IsOwner=false so the caller does NOT call ExitSingleFlight.
-                _inFlight[fingerprint] = (existing.Tcs, existing.WaiterCount + 1);
-                return new SingleFlightSlot(isOwner: false, existing.Tcs.Task);
-            }
+            if (!_inFlight.TryGetValue(fingerprint, out Flight? flight))
+                return BeginFlightLocked(fingerprint);
 
-            // First caller: become the owner. The TCS stays in _inFlight; ExitSingleFlight
-            // removes it and calls TrySetResult to wake all waiters.
-            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _inFlight[fingerprint] = (tcs, 0);
-            return new SingleFlightSlot(isOwner: true, tcs.Task);
+            flight.Waiters++;
+            return new SingleFlightSlot(fingerprint, isOwner: false, flight.Completion);
         }
     }
 
     /// <inheritdoc />
-    public void ExitSingleFlight(string fingerprint, bool published)
+    public SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter)
     {
-        TaskCompletionSource<bool>? tcs;
+        lock (_lock)
+            return IsCurrentLocked(waiter) ? BeginFlightLocked(waiter.Fingerprint) : waiter;
+    }
+
+    /// <inheritdoc />
+    public void ExitSingleFlight(SingleFlightSlot slot, bool published)
+    {
+        if (!slot.IsOwner)
+            return;
+
         lock (_lock)
         {
-            if (!_inFlight.Remove(fingerprint, out (TaskCompletionSource<bool> Tcs, int) entry))
-                return;
-            tcs = entry.Tcs;
+            if (IsCurrentLocked(slot))
+                _inFlight.Remove(slot.Fingerprint);
         }
 
-        // Signal outside the lock: continuations run asynchronously (RunContinuationsAsynchronously)
-        // so they cannot re-enter _lock on this thread. Only the flag crosses the boundary — waiters
-        // re-probe the cache themselves, so an entry evicted between publish and this signal cannot
-        // be served to them.
-        tcs.TrySetResult(published);
+        // Signalled outside the lock. The continuations run asynchronously, so they cannot enter _lock
+        // on this thread.
+        slot.Completion.TrySetResult(published);
     }
+
+    private SingleFlightSlot BeginFlightLocked(string fingerprint)
+    {
+        Flight flight = new();
+        _inFlight[fingerprint] = flight;
+        return new SingleFlightSlot(fingerprint, isOwner: true, flight.Completion);
+    }
+
+    private bool IsCurrentLocked(SingleFlightSlot slot) =>
+        _inFlight.TryGetValue(slot.Fingerprint, out Flight? flight) && ReferenceEquals(flight.Completion, slot.Completion);
 
     // ──────────────────────────────────────────────────────────────────────────
     // Dispose

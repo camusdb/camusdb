@@ -270,8 +270,7 @@ internal static class WindowQueryRewriter
                 OrderBy: null,
                 Limit: null,
                 Offset: null,
-                IsDistinct: false,
-                CacheHint: null);
+                IsDistinct: false);
 
             DerivedTableSource derived = new(inner, DerivedTableSource.WindowDerivedAlias)
             {
@@ -287,8 +286,7 @@ internal static class WindowQueryRewriter
                 OrderBy: outerOrderBy,
                 Limit: query.Limit,
                 Offset: query.Offset,
-                IsDistinct: query.IsDistinct,
-                CacheHint: query.CacheHint);
+                IsDistinct: query.IsDistinct);
         }
 
         /// <summary>

@@ -656,10 +656,8 @@ public sealed class QueryPlanner
 
         // The plan-cache dependency descriptors feed nothing but the plan cache, so a deployment with
         // the cache off builds neither the list nor a descriptor per table. The shape id and the schema
-        // deps above are NOT gated: the query result cache builds its fingerprint from them
-        // (QueryExecutor.QueryWithCache) and EXPLAIN renders them, both independently of this flag.
-        // They carry the version the statement was bound with, because its rows are decoded with that one: a
-        // result filed under a newer version would lack the columns of it.
+        // deps above are NOT gated: EXPLAIN renders them independently of this flag. They carry the version
+        // the statement was bound with, because its rows are decoded with that one.
         List<(string, int)> schemaDeps = [(table.Id, plan.TableSchemaVersion)];
         List<PlanCacheDep>? cacheDeps = planCacheEnabled ? [MakeCacheDep(database, table)] : null;
 

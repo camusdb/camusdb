@@ -47,8 +47,9 @@ internal sealed class TestWriter
             return name;
         name = "arm" + string.Concat(spec.Name.Split('-').Select(p => p.Length == 0 ? p : char.ToUpperInvariant(p[0]) + p[1..]));
         arms[spec.Name] = name;
-        string options = spec.OptionsText.Length == 0 ? BaseOptions : BaseOptions + ", " + spec.OptionsText;
-        Line($"SqlFuzzReplay {name} = await db.On(CreateCommandExecutor(Options with {{ {options} }}));");
+        // A `with` of its own for the arm, because one `with` cannot assign an option two times.
+        string options = $"Options with {{ {BaseOptions} }}" + (spec.OptionsText.Length == 0 ? "" : $" with {{ {spec.OptionsText} }}");
+        Line($"SqlFuzzReplay {name} = await db.On(CreateCommandExecutor({options}));");
         if (spec.PrepareText is not null)
             Line(string.Format(System.Globalization.CultureInfo.InvariantCulture, spec.PrepareText, name + ".Executor") + ";");
         return name;

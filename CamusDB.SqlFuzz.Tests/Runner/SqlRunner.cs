@@ -7,6 +7,7 @@
 
 using System.Diagnostics;
 
+using CamusDB.Core.Cache;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Results;
@@ -218,7 +219,7 @@ internal sealed class SqlRunner : IStatementExecutor
 
             StatementOutcome outcome = route switch
             {
-                StatementRoute.Query or StatementRoute.Analyze => await QueryCoreAsync(sql, tx ?? KvTransaction.CreateReadOnly(), token).ConfigureAwait(false),
+                StatementRoute.Query or StatementRoute.Analyze => await QueryCoreAsync(sql, tx ?? BeginRead(), token).ConfigureAwait(false),
                 StatementRoute.NonQuery => await NonQueryCoreAsync(sql, tx!, token).ConfigureAwait(false),
                 StatementRoute.Ddl => await DdlCoreAsync(sql, tx!, token).ConfigureAwait(false),
                 _ => throw new ArgumentOutOfRangeException(nameof(route)),
@@ -246,11 +247,19 @@ internal sealed class SqlRunner : IStatementExecutor
         }
     }
 
+    /// <summary>
+    /// The transaction of a read on its own. An engine with a result cache gets a read at a snapshot, as a client does:
+    /// the validation of a strict entry needs the time of its snapshot.
+    /// </summary>
+    private KvTransaction BeginRead() =>
+        arm.Database.Cache is null ? KvTransaction.CreateReadOnly() : arm.Database.Transactions.BeginReadOnly();
+
     private async Task<StatementOutcome> QueryCoreAsync(string sql, KvTransaction tx, CancellationToken token)
     {
         QuerySchemaHolder schema = new();
+        CacheMetadataHolder cache = new();
         (_, IAsyncEnumerable<QueryResultRow> cursor) = await arm.Executor.ExecuteSQLQuery(
-            new ExecuteSQLTicket(tx, arm.DatabaseName, sql, null, cancellationToken: token), schemaOut: schema).ConfigureAwait(false);
+            new ExecuteSQLTicket(tx, arm.DatabaseName, sql, null, cancellationToken: token), cache, schema).ConfigureAwait(false);
 
         List<ColumnValue[]> rows = new();
         OutcomeColumn[]? columns = null;
@@ -275,7 +284,8 @@ internal sealed class SqlRunner : IStatementExecutor
         if (columns is null)
             (columns, _) = ResolveColumns(schema.Schema, null);
 
-        return StatementOutcome.FromRows(sql, columns, rows, wireError);
+        return StatementOutcome.FromRows(sql, columns, rows, wireError)
+            .WithCache(cache.CacheName is null ? null : new CacheOutcome(cache.Status, cache.BypassReason));
     }
 
     /// <summary>

@@ -44,14 +44,8 @@ public enum QueryCacheStatus
 
     /// <summary>
     /// The query executed successfully and rows were materialized, but the entry could not be
-    /// published. Three distinct conditions map to this single value: (1) the result exceeded
-    /// the per-entry row or byte cap, (2) the global byte cap was still exceeded after LRU
-    /// eviction, or (3) a write committed into an overlapping keyspace between query-start and
-    /// publish time (generation-fence rejection). The live rows were returned to the caller.
-    ///
-    /// <para>A future observability pass will split these into distinct sub-reasons surfaced in the
-    /// <c>cacheReason</c> response field. For now callers cannot distinguish the three cases from
-    /// the status value alone.</para>
+    /// published. The <see cref="QueryCacheBypassReason"/> says why: a size cap, a write, a schema
+    /// change or an incomplete set of dependencies. The live rows were returned to the caller.
     /// </summary>
     EvictedBeforePublish,
 }
@@ -107,33 +101,21 @@ public enum QueryCacheBypassReason
     /// <summary>The statement type is not eligible for result caching (e.g. DML, DDL, EXPLAIN).</summary>
     UnsupportedStatementType,
 
-    /// <summary>
-    /// The query is a multi-source JOIN. The key of an entry is built from the shape and the values of a
-    /// single-table plan, so it cannot tell two joins apart. All hinted join queries bypass the cache.
-    /// </summary>
+    /// <summary>A join. No statement gives this reason now, because a join can be cached. Kept for clients that know it.</summary>
     Join,
 
-    /// <summary>
-    /// The query reads through a view. A view is expanded into a derived table before binding, and
-    /// the key of an entry is built from a single-table plan, which does not hold the body of a derived
-    /// table. Reported separately from <see cref="Join"/> so a
-    /// caller is not sent looking for a join they did not write.
-    /// </summary>
+    /// <summary>A read through a view or a derived table. No statement gives this reason now. Kept for clients that know it.</summary>
     DerivedSource,
 
     /// <summary>
-    /// A <c>{cache=name}</c> hint appeared inside a WHERE-clause subquery but not on the outer
-    /// SELECT. SubqueryRewriter executes inner subqueries live and discards inner cache hints;
-    /// the outer response carries this bypass reason so the hint is visible rather than silent.
+    /// A hint that stood in a subquery only. No statement gives this reason now, because a hint applies to the whole
+    /// statement wherever it stands. Kept for clients that know it.
     /// </summary>
     InnerHint,
 
     /// <summary>
-    /// The query has a correlated subquery that runs for each outer row: one under <c>OR</c>,
-    /// <c>NOT</c> or <c>CASE</c>, one in the select list, or an <c>EXISTS</c> with no equality key.
-    /// The bind puts a marker in the place of such a subquery, and the key of an entry is built from the
-    /// bound statement, so the key would not tell two different subqueries apart. The condition of a
-    /// subquery that runs as a semi or anti join is part of the key, so it does not bypass.
+    /// A correlated subquery that runs for each outer row. No statement gives this reason now. Kept for clients that
+    /// know it.
     /// </summary>
     CorrelatedSubquery,
 

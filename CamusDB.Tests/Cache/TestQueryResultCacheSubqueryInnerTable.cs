@@ -90,12 +90,7 @@ public sealed class TestQueryResultCacheSubqueryInnerTable : CommandsExecutor.Ba
         CacheMetadataHolder second = new();
         Assert.That(string.Join(",", await Ids(dbname, executor, sql, second)), Is.EqualTo(before), "the second read, which the cache can serve");
 
-        // A subquery that runs as a semi or anti join, or as a materialized list, keeps the statement
-        // cacheable; one that runs for each row bypasses the cache.
-        string status = second.Status == QueryCacheStatus.Bypass
-            ? CacheMetadataHolder.ToBypassReasonString(second.BypassReason)!
-            : CacheMetadataHolder.ToStatusString(second.Status);
-        Assert.That(status, Is.EqualTo(sql.Contains(" OR ") ? "correlated-subquery" : "hit"), "the cache status of the second read");
+        Assert.That(second.Status, Is.EqualTo(QueryCacheStatus.Hit), "the cache status of the second read");
 
         await Run(dbname, database, executor, "INSERT INTO refunds (id, order_id) VALUES ('r2', 'a')");
 

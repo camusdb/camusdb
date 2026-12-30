@@ -9,7 +9,6 @@
 using System.Runtime.CompilerServices;
 
 using CamusDB.Core;
-using CamusDB.Core.Cache;
 using CamusDB.Core.CommandsExecutor.Controllers.Functions;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -78,7 +77,6 @@ internal sealed class SelectQueryCreator
             : CreateOrderBy(ast.extendedTwo, projections);
         IReadOnlyList<NodeAst>? groupBy = CreateGroupBy(ast.extendedFive, projections);
         BoundPredicate? having = CreateHaving(ast.extendedSix);
-        CacheHintOptions? cacheHint = ExtractQueryCacheHint(source);
 
         // A window call in the select list or ORDER BY turns the query into an ordinary query over a
         // derived table that runs the windows (see WindowQueryRewriter). Last, so the rewrite sees the
@@ -92,8 +90,7 @@ internal sealed class SelectQueryCreator
             OrderBy: orderBy,
             Limit: ast.extendedThree,
             Offset: ast.extendedFour,
-            IsDistinct: ast.yytext is not null,
-            CacheHint: cacheHint);
+            IsDistinct: ast.yytext is not null);
 
         return rewriteWindows ? WindowQueryRewriter.Rewrite(query) : query;
     }
@@ -248,9 +245,8 @@ internal sealed class SelectQueryCreator
             string? alias = tableAst.rightAst?.yytext;
             NodeAst? hintAst = tableAst.extendedOne;
             string? forcedIndex = hintAst is not null ? GetForcedIndex(hintAst) : null;
-            CacheHintOptions? cacheHint = hintAst is not null ? ExtractCacheHint(hintAst) : null;
 
-            return new TableSource(tableName, alias, forcedIndex, cacheHint);
+            return new TableSource(tableName, alias, forcedIndex);
         }
 
         return tableAst.nodeType switch
@@ -275,17 +271,11 @@ internal sealed class SelectQueryCreator
 
         SelectQuery innerQuery = new SelectQueryCreator().CreateSelectQuery(derivedAst.leftAst);
 
-        // Only view expansion puts a hint here — there is no syntax for one on a hand-written derived
-        // table — and only a cache hint survives that far; an index hint on a view is refused outright.
-        CacheHintOptions? cacheHint = derivedAst.extendedOne is not null
-            ? ExtractCacheHint(derivedAst.extendedOne)
-            : null;
-
         // Set only by view expansion; a hand-written derived table has no owner and runs as the caller.
         string? ownerId = derivedAst.extendedTwo?.yytext;
         string? ownerName = derivedAst.extendedTwo?.leftAst?.yytext;
 
-        return new DerivedTableSource(innerQuery, derivedAst.rightAst.yytext, cacheHint, ownerName, ownerId)
+        return new DerivedTableSource(innerQuery, derivedAst.rightAst.yytext, ownerName, ownerId)
         {
             ViewId = derivedAst.extendedTwo?.rightAst?.yytext,
             ViewName = derivedAst.extendedTwo?.rightAst?.leftAst?.yytext,
@@ -727,7 +717,11 @@ internal sealed class SelectQueryCreator
             pending.Push(child);
     }
 
-    private static string? GetForcedIndex(NodeAst rightAst)
+    /// <summary>
+    /// The index name of a <c>FORCE_INDEX</c> hint, with <c>pk</c> as the internal name of the primary key; or null
+    /// when the node holds no index hint.
+    /// </summary>
+    internal static string? GetForcedIndex(NodeAst rightAst)
     {
         if (rightAst.nodeType != NodeType.IdentifierWithOpts)
             return null;
@@ -969,107 +963,5 @@ internal sealed class SelectQueryCreator
         }
 
         return projection;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Cache hint extraction
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Scans the <paramref name="source"/> tree for <see cref="TableSource"/> nodes that carry
-    /// a cache hint. Returns null when none are found, the single hint when exactly one is present,
-    /// and throws when multiple distinct table sources carry hints (only one hint per SELECT is
-    /// allowed for v1).
-    /// </summary>
-    private static CacheHintOptions? ExtractQueryCacheHint(QuerySource source)
-    {
-        List<CacheHintOptions> found = new();
-        CollectCacheHints(source, found);
-
-        if (found.Count == 0)
-            return null;
-
-        if (found.Count > 1)
-            throw new CamusDBException(
-                CamusDBErrorCodes.InvalidInput,
-                "A SELECT may carry at most one {cache=...} hint.");
-
-        return found[0];
-    }
-
-    private static void CollectCacheHints(QuerySource source, List<CacheHintOptions> found)
-    {
-        switch (source)
-        {
-            case TableSource { CacheHint: { } hint }:
-                found.Add(hint);
-                break;
-
-            case JoinSource js:
-                CollectCacheHints(js.Left, found);
-                CollectCacheHints(js.Right, found);
-                break;
-
-            case DerivedTableSource dts:
-                if (dts.CacheHint is { } derivedHint)
-                    found.Add(derivedHint);
-                CollectCacheHints(dts.Query.Source, found);
-                break;
-        }
-    }
-
-    /// <summary>
-    /// Extracts a <see cref="CacheHintOptions"/> from a <see cref="NodeType.CacheHint"/> AST node.
-    /// Returns null for any other node type (including <see cref="NodeType.IdentifierWithOpts"/>
-    /// which belongs to FORCE_INDEX hints).
-    /// </summary>
-    private static CacheHintOptions? ExtractCacheHint(NodeAst hintAst)
-    {
-        if (hintAst.nodeType != NodeType.CacheHint)
-            return null;
-
-        // Cache-family names are case-insensitive: fold to lower-case here so a name is matched
-        // and evicted case-insensitively regardless of the case written in the hint. (The parser no
-        // longer folds identifiers; this hint is a cache label, not a schema identifier, so it is
-        // normalized at its own boundary — the eviction path lower-cases the name to match.)
-        string cacheName = hintAst.yytext!.ToLowerInvariant();
-        int? ttlMs = null;
-        bool isStrict = false;
-
-        if (hintAst.leftAst is not null)
-            CollectCacheHintOptions(hintAst.leftAst, ref ttlMs, ref isStrict);
-
-        return new CacheHintOptions(cacheName, ttlMs, isStrict);
-    }
-
-    private static void CollectCacheHintOptions(NodeAst node, ref int? ttlMs, ref bool isStrict)
-    {
-        if (node.nodeType == NodeType.ExprList)
-        {
-            if (node.leftAst is not null)
-                CollectCacheHintOptions(node.leftAst, ref ttlMs, ref isStrict);
-
-            if (node.rightAst is not null)
-                CollectCacheHintOptions(node.rightAst, ref ttlMs, ref isStrict);
-
-            return;
-        }
-
-        if (node.nodeType == NodeType.String && node.yytext == "strict")
-        {
-            isStrict = true;
-        }
-        else if (node.nodeType == NodeType.Integer && node.yytext is not null)
-        {
-            // The grammar already validates and normalises the TTL to milliseconds in [1, int.MaxValue],
-            // so int.TryParse should always succeed here. We keep the failure branch as a safeguard
-            // against internal misuse (e.g. a CacheHint node constructed in tests without going through
-            // the grammar).
-            if (!int.TryParse(node.yytext, out int ms) || ms <= 0)
-                throw new CamusDBException(
-                    CamusDBErrorCodes.InvalidInput,
-                    "ttl value must be between 1 and " + int.MaxValue + " (ms); got: " + node.yytext);
-            ttlMs = ms;
-        }
     }
 }

@@ -118,33 +118,69 @@ internal abstract partial class SchemaEditionScenarios
     }
 
     /// <summary>
-    /// A statement of the new edition reads the shared schema and can put its result in the result cache. A rename does
-    /// not change the version of the table, so the cached entry stays valid after the rollback. The statement resolves
-    /// its hint before the cache answers, so after the rollback the same text gets the unknown-index error, and not the
-    /// cached rows. Nothing has to evict the entry, so this holds on each node.
+    /// A statement of the new edition reads the shared schema and can put its result in the result cache. A rename of
+    /// an index does not change the version of the table, and the rollback evicts no entry. The key of the entry holds
+    /// the index that the hint finds, so after the rollback the same text does not get the cached rows. It gets what a
+    /// run gives: the unknown-index error, or the rows when the shape of the statement ignores an unknown hint.
     /// </summary>
-    [Test]
-    public async Task RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName()
+    [TestCase("SELECT id FROM orders {cache=hint} WHERE id IN (SELECT id FROM prices@{FORCE_INDEX=prices_by_amount} WHERE amount = 10)", true, TestName = "RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName(subquery)")]
+    [TestCase("SELECT id FROM prices {cache=hint} WHERE id IN (SELECT id FROM prices@{FORCE_INDEX=prices_by_amount} WHERE amount = 10)", true, TestName = "RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName(table read two times)")]
+    [TestCase("SELECT p.id FROM orders o {cache=hint} JOIN (SELECT id FROM prices@{FORCE_INDEX=prices_by_amount} WHERE amount = 10) AS p ON p.id = o.id", true, TestName = "RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName(derived table)")]
+    [TestCase("SELECT p.id FROM orders o {cache=hint} JOIN prices p @{FORCE_INDEX=prices_by_amount} ON p.amount = o.total", false, TestName = "RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName(join)")]
+    public async Task RenameIndex_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerAHintOnTheNewName(string cached, bool unknownHintFails)
     {
         nextEngineResultCache = new CamusDB.Core.Cache.QueryResultCache(Options, sweepIntervalMs: -1);
         (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreatePricesAsync();
 
-        // A table takes one hint, and a join does not use the result cache, so the hint on the index is in a subquery.
-        const string Cached = "SELECT id FROM orders {cache=hint} WHERE id IN (SELECT id FROM prices@{FORCE_INDEX=prices_by_amount} WHERE amount = 10)";
-
         await Block(executor, database, "v1", RenameAmountIndex);
-
-        // Warm, then confirm that the cache serves the statement, so the check after the rollback cannot pass because
-        // nothing was cached.
-        await CachedIdsAs(executor, db + "@v1", Cached);
-        (long[] ids, CamusDB.Core.Cache.CacheMetadataHolder hit) = await CachedIdsAs(executor, db + "@v1", Cached);
-        Assert.AreEqual(CamusDB.Core.Cache.QueryCacheStatus.Hit, hit.Status, $"{hit.Status}/{hit.BypassReason}");
-        CollectionAssert.AreEqual(new long[] { 1 }, ids);
-
+        await WarmAsync(executor, db + "@v1", cached);
         await Lifecycle(executor, database, $"ALTER DATABASE {db} ROLLBACK EDITION 'v1'");
 
-        await RequireUnknownKey(() => CachedIdsAs(executor, db, Cached), "prices_by_amount");
+        if (unknownHintFails)
+        {
+            await RequireUnknownKey(() => CachedIdsAs(executor, db, cached), "prices_by_amount");
+        }
+        else
+        {
+            (long[] ids, CamusDB.Core.Cache.CacheMetadataHolder outcome) = await CachedIdsAs(executor, db, cached);
+            Assert.AreEqual(CamusDB.Core.Cache.QueryCacheStatus.Miss, outcome.Status, $"{outcome.Status}/{outcome.BypassReason}");
+            CollectionAssert.AreEqual(new long[] { 1 }, ids);
+        }
+
         CollectionAssert.AreEqual(new long[] { 1 }, await IdsAs(executor, database, db, HintOld));
+    }
+
+    /// <summary>
+    /// The rollback gives a column its previous name back, and that changes the version of the table. A cached result of
+    /// a statement that names the column by its new name is therefore not found, and the run refuses the name.
+    /// </summary>
+    [Test]
+    public async Task RenameColumn_InABlock_AfterTheRollback_ACachedResultDoesNotAnswerTheNewName()
+    {
+        nextEngineResultCache = new CamusDB.Core.Cache.QueryResultCache(Options, sweepIntervalMs: -1);
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreatePricesAsync();
+
+        const string Cached = "SELECT id FROM orders {cache=hint} WHERE id IN (SELECT p.id FROM prices p WHERE p.price = 10)";
+
+        await Block(executor, database, "v1", "ALTER TABLE prices RENAME COLUMN amount TO price");
+        await WarmAsync(executor, db + "@v1", Cached);
+        await Lifecycle(executor, database, $"ALTER DATABASE {db} ROLLBACK EDITION 'v1'");
+
+        CamusDBException e = await Refused(() => CachedIdsAs(executor, db, Cached));
+        Assert.AreEqual(CamusDBErrorCodes.UnknownColumn, e.Code, e.Message);
+    }
+
+    /// <summary>
+    /// Reads <paramref name="sql"/> until the cache serves it, so a check after a schema change cannot pass because
+    /// nothing was cached. The statement returns the row 1.
+    /// </summary>
+    private static async Task WarmAsync(CommandExecutor executor, string name, string sql)
+    {
+        await CachedIdsAs(executor, name, sql);
+        (long[] ids, CamusDB.Core.Cache.CacheMetadataHolder hit) = await CachedIdsAs(executor, name, sql);
+
+        Assert.AreEqual(CamusDB.Core.Cache.QueryCacheStatus.Hit, hit.Status, $"{hit.Status}/{hit.BypassReason}");
+        CollectionAssert.AreEqual(new long[] { 1 }, ids);
     }
 
     /// <summary>Runs an autocommit read that can use the result cache, and gives its ids and its cache outcome.</summary>

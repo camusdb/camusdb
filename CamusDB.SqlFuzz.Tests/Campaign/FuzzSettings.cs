@@ -20,7 +20,7 @@ namespace CamusDB.SqlFuzz.Tests.Campaign;
 /// (a rotating seed in CI), else from the clock. The seed is always printed.</item>
 /// <item><c>SQLFUZZ_ROUND</c>: replay mode. Run only this round of the base seed, then stop.</item>
 /// <item><c>SQLFUZZ_ORACLE</c>: in replay mode, the oracle to run (<c>tlp</c>, <c>norec</c>,
-/// <c>plan</c>, <c>error</c>, <c>dml</c>); the campaign tests of the other oracles do nothing.</item>
+/// <c>plan</c>, <c>error</c>, <c>dml</c>, <c>cache</c>); the campaign tests of the other oracles do nothing.</item>
 /// <item><c>SQLFUZZ_BUDGET_SECONDS</c>: the time budget of each oracle campaign. Default 30.</item>
 /// <item><c>SQLFUZZ_SHRINK_SECONDS</c>: the time to shrink one finding. Default 60.</item>
 /// <item><c>SQLFUZZ_MAX_FINDINGS</c>: the distinct findings to shrink and print for each oracle. Default 3.</item>
@@ -90,6 +90,7 @@ internal sealed record FuzzSettings
         "plan" or "plan-equivalence" or "planequivalence" => OracleKind.PlanEquivalence,
         "error" or "errors" or "error-classification" => OracleKind.ErrorClassification,
         "dml" or "dml-integrity" or "integrity" => OracleKind.DmlIntegrity,
+        "cache" or "result-cache" => OracleKind.ResultCache,
         _ => null,
     };
 
@@ -100,6 +101,7 @@ internal sealed record FuzzSettings
         OracleKind.NoRec => "norec",
         OracleKind.PlanEquivalence => "plan",
         OracleKind.ErrorClassification => "error",
+        OracleKind.ResultCache => "cache",
         _ => "dml",
     };
 

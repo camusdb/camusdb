@@ -187,9 +187,9 @@ public sealed class TestQueryResultCacheEviction : CommandsExecutor.BaseTest
         // so we can verify isolation by database id.
         QueryResultCache sharedCache = new(Options, sweepIntervalMs: -1);
 
-        CommandExecutor execForA = new(new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
+        await using CommandExecutor execForA = new(new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
             sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false, cache: sharedCache);
-        CommandExecutor execForB = new(new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
+        await using CommandExecutor execForB = new(new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
             sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false, cache: sharedCache);
 
         await CreateOrdersTable(dbnameA, dbA, execForA);
@@ -231,7 +231,7 @@ public sealed class TestQueryResultCacheEviction : CommandsExecutor.BaseTest
     public async Task EvictCache_WhenCacheDisabled_IsNoOp()
     {
         // Build an executor with cache: null (disabled).
-        CommandExecutor disabledExecutor = new(
+        await using CommandExecutor disabledExecutor = new(
             new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
             sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false,
             cache: null);

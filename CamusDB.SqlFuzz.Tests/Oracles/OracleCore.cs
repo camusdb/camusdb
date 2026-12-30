@@ -14,7 +14,7 @@ using CamusDB.SqlFuzz.Tests.Shrinking;
 
 namespace CamusDB.SqlFuzz.Tests.Oracles;
 
-/// <summary>The five oracles of the fuzzer.</summary>
+/// <summary>The oracles of the fuzzer.</summary>
 internal enum OracleKind
 {
     /// <summary>Every error is a <see cref="CamusDBException"/> with a specific code, and every statement finishes in time.</summary>
@@ -31,6 +31,9 @@ internal enum OracleKind
 
     /// <summary>After each write batch the full scan and every index agree, and a failed statement aborts its transaction.</summary>
     DmlIntegrity,
+
+    /// <summary>A SELECT with a result-cache hint gives the rows of the SELECT with no hint, also after a write.</summary>
+    ResultCache,
 }
 
 internal enum CheckStatus
@@ -141,10 +144,19 @@ internal sealed class CheckContext
     public Task<StatementOutcome> QueryAsync(IStatementExecutor executor, SelectStmt query)
     {
         QueriesSent++;
-        string? armName = ReferenceEquals(executor, Engine) ? null : arms.FirstOrDefault(kv => ReferenceEquals(kv.Value, executor)).Key;
-        history.Add(new SetupStatement(query, StatementRoute.Query) { Arm = armName });
+        history.Add(new SetupStatement(query, StatementRoute.Query) { Arm = ArmNameOf(executor) });
         return executor.ExecuteAsync(StatementRoute.Query, Printer.Print(query));
     }
+
+    /// <summary>Runs a write on its own on <paramref name="executor"/>, and records it in the history with its place among the reads.</summary>
+    public Task<StatementOutcome> WriteAsync(IStatementExecutor executor, Statement write)
+    {
+        history.Add(new SetupStatement(write, StatementRoute.NonQuery) { Arm = ArmNameOf(executor) });
+        return executor.ExecuteAsync(StatementRoute.NonQuery, Printer.Print(write));
+    }
+
+    private string? ArmNameOf(IStatementExecutor executor) =>
+        ReferenceEquals(executor, Engine) ? null : arms.FirstOrDefault(kv => ReferenceEquals(kv.Value, executor)).Key;
 
     /// <summary>The plan of <paramref name="query"/> on <paramref name="executor"/>, one line per EXPLAIN row, or the error text.</summary>
     public async Task<string> ExplainAsync(IStatementExecutor executor, SelectStmt query)
@@ -201,7 +213,7 @@ internal abstract class OracleCheck
 
 /// <summary>
 /// One statement of the setup that a check runs after: the tree and the entry point it goes through.
-/// <see cref="Arm"/> names the plan-equivalence arm a recorded read ran on; null is the engine under test.
+/// <see cref="Arm"/> names the arm a recorded read or write ran on; null is the engine under test.
 /// </summary>
 internal sealed record SetupStatement(Statement Statement, StatementRoute Route)
 {

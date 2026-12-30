@@ -6,7 +6,6 @@
  * file that was distributed with this source code.
  */
 
-using CamusDB.Core.Cache;
 using CamusDB.Core.CommandsExecutor.Controllers.Queries;
 using CamusDB.Core.CommandsExecutor.Models.Predicates;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
@@ -108,14 +107,6 @@ public sealed class QueryTicket
     internal bool ExclusivePredicateLocks { get; }
 
     /// <summary>
-    /// Query-result cache hint from a <c>{cache=name}</c> table-reference hint. Null when the
-    /// query carries no cache hint and must follow the uncached execution path.
-    /// Derived from <see cref="SelectQuery.CacheHint"/>; stored here for convenient access
-    /// without an extra null-check on the SelectQuery reference.
-    /// </summary>
-    public CacheHintOptions? CacheHint { get; }
-
-    /// <summary>
     /// Cross-execution memo for <see cref="RequiredColumnAnalyzer.ComputeSingleTable"/>, attached by
     /// the bound-query cache. Only attach it for a statement with no API filters, no semi-join specs,
     /// and no prepared EXISTS subqueries: those are the ticket inputs that can change the analysis
@@ -204,7 +195,6 @@ public sealed class QueryTicket
         IReadOnlySet<string>? locateColumns = null,
         bool exclusivePredicateLocks = false,
         IReadOnlyDictionary<NodeAst, PreparedInSet>? preparedInSets = null,
-        CacheHintOptions? cacheHint = null,
         Queries.SingleTableRequiredColumnsMemo? requiredColumnsMemo = null,
         CancellationToken cancellationToken = default,
         Diagnostics.StatementProbe? probe = null,
@@ -232,7 +222,6 @@ public sealed class QueryTicket
         LocateColumns = locateColumns;
         ExclusivePredicateLocks = exclusivePredicateLocks;
         PreparedInSets = preparedInSets;
-        CacheHint = cacheHint;
         RequiredColumnsMemo = requiredColumnsMemo;
         CancellationToken = cancellationToken;
         Probe = probe;
@@ -246,7 +235,7 @@ public sealed class QueryTicket
     internal QueryTicket WithDatabaseName(string databaseName) => new(
         TxnState, databaseName, TableName, IndexName, Projection, Filters, Where, OrderBy, Limit, Offset, Parameters,
         GroupBy, Having, RowNameResolver, AnalyzedWhere, ExistsSubqueries, IsDistinct, SelectQuery, SemiJoinSpecs,
-        LocateColumns, ExclusivePredicateLocks, PreparedInSets, CacheHint, RequiredColumnsMemo, CancellationToken, Probe,
+        LocateColumns, ExclusivePredicateLocks, PreparedInSets, RequiredColumnsMemo, CancellationToken, Probe,
         RetryableAborts)
     {
         RowLocking = RowLocking,

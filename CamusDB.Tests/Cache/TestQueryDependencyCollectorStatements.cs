@@ -22,73 +22,18 @@ namespace CamusDB.Tests.Cache;
 
 /// <summary>
 /// One <see cref="QueryDependencyCollector"/> sees every table that a statement reads, whichever query of
-/// the statement reads it. Each test puts a collector on the transaction and runs a statement with no hint,
-/// so that a shape that the result cache does not serve is covered too.
+/// the statement reads it. Each test puts a collector on the transaction and runs a statement with no hint.
 /// </summary>
 [TestFixture]
 [NonParallelizable]
 public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatementTest
 {
-    /// <summary>A statement that reads <c>orders</c> and <c>refunds</c>, by the part of it that reads the second table.</summary>
-    private static readonly TestCaseData[] Shapes = new (string Name, string Sql)[]
-    {
-        ("join", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r ON r.order_id = o.id"),
-        ("left join", "SELECT o.id, r.id AS r FROM orders o LEFT JOIN refunds r ON r.order_id = o.id"),
-        ("cross join", "SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r"),
-        ("join with an index probe", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r @{FORCE_INDEX=refunds_order} ON r.order_id = o.id"),
-        ("join with an IN list on a key", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r ON r.order_id = o.id WHERE r.id IN ('r1', 'r2')"),
-        ("join with an IN list on an index", "SELECT o.id, r.id AS r FROM orders o JOIN refunds r @{FORCE_INDEX=refunds_order} ON r.order_id = o.id WHERE r.order_id IN ('a', 'b')"),
-        ("join with a range on an index", "SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r @{FORCE_INDEX=refunds_order} WHERE r.order_id >= 'a'"),
-        ("join on the primary key", "SELECT r.id AS r, o.amount FROM refunds r JOIN orders o ON o.id = r.order_id WHERE r.id = 'r1'"),
-        ("derived table", "SELECT d.order_id FROM (SELECT order_id FROM refunds) AS d JOIN orders o ON o.id = d.order_id"),
-        ("derived table that keeps its rows", "SELECT d.order_id FROM (SELECT DISTINCT order_id FROM refunds LIMIT 5) AS d JOIN orders o ON o.id = d.order_id"),
-        ("view", "SELECT v.order_id FROM refunded v JOIN orders o ON o.id = v.order_id"),
-        ("CTE", "WITH c AS (SELECT order_id FROM refunds) SELECT o.id FROM orders o JOIN c ON c.order_id = o.id"),
-        ("CTE that is read two times", "WITH c AS (SELECT order_id FROM refunds) SELECT o.id FROM orders o JOIN c ON c.order_id = o.id JOIN c AS d ON d.order_id = o.id"),
-        ("recursive CTE", "WITH RECURSIVE c (id) AS (SELECT id FROM orders WHERE id = 'b' UNION ALL SELECT r.id FROM refunds r JOIN c ON r.order_id = c.id) SELECT id FROM c"),
-        ("LATERAL", "SELECT o.id, l.id AS r FROM orders o, LATERAL (SELECT r.id FROM refunds r WHERE r.order_id = o.id LIMIT 1) AS l"),
-        ("UNION ALL", "SELECT id FROM orders UNION ALL SELECT order_id FROM refunds"),
-        ("UNION", "SELECT id FROM orders UNION SELECT order_id FROM refunds"),
-        ("INTERSECT", "SELECT id FROM orders INTERSECT SELECT order_id FROM refunds"),
-        ("EXCEPT", "SELECT id FROM orders EXCEPT SELECT order_id FROM refunds"),
-        ("scalar subquery", "SELECT id FROM orders WHERE id = (SELECT MAX(order_id) FROM refunds)"),
-        ("scalar subquery in the select list", "SELECT id, (SELECT COUNT(*) FROM refunds) AS n FROM orders"),
-        ("scalar subquery in HAVING", "SELECT id, COUNT(*) AS n FROM orders GROUP BY id HAVING COUNT(*) = (SELECT COUNT(*) FROM refunds)"),
-        ("IN", "SELECT id FROM orders WHERE id IN (SELECT order_id FROM refunds)"),
-        ("NOT IN", "SELECT id FROM orders WHERE id NOT IN (SELECT order_id FROM refunds)"),
-        ("IN under OR", "SELECT id FROM orders WHERE amount = 1 OR id IN (SELECT order_id FROM refunds)"),
-        ("EXISTS", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
-        ("NOT EXISTS", "SELECT id FROM orders WHERE NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
-        ("EXISTS under OR, with an index seek", "SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)"),
-        ("EXISTS under OR, with a table scan", "SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)"),
-        ("EXISTS with no equality", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)"),
-        ("NOT EXISTS in the select list", "SELECT id, NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id) AS e FROM orders"),
-        ("ANY", "SELECT id FROM orders WHERE id = ANY (SELECT order_id FROM refunds)"),
-        ("ALL", "SELECT id FROM orders WHERE id >= ALL (SELECT order_id FROM refunds)"),
-        ("correlated scalar subquery", "SELECT id, (SELECT COUNT(*) FROM refunds r WHERE r.order_id = orders.id) AS n FROM orders"),
-        ("correlated scalar subquery in WHERE", "SELECT id FROM orders WHERE amount > (SELECT COUNT(*) FROM refunds r WHERE r.order_id = orders.id)"),
-        ("correlated EXISTS of a grouped query", "SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT r.order_id FROM refunds r WHERE r.order_id = orders.id GROUP BY r.order_id HAVING COUNT(*) = 1)"),
-        ("subquery in a subquery", "SELECT id FROM orders WHERE id = (SELECT MAX(d.order_id) FROM (SELECT order_id FROM refunds) AS d)"),
-        ("window over a derived table", "SELECT d.order_id, ROW_NUMBER() OVER (ORDER BY d.order_id) AS n FROM (SELECT order_id FROM refunds UNION ALL SELECT id FROM orders) AS d"),
-        ("aggregate of a join", "SELECT o.id, COUNT(*) AS n FROM orders o JOIN refunds r ON r.order_id = o.id GROUP BY o.id ORDER BY n DESC LIMIT 1"),
-        ("join with a function in FROM", "SELECT o.id, r.id AS r, s AS n FROM orders o JOIN refunds r ON r.order_id = o.id JOIN generate_series(1, 2) AS s ON s = o.amount"),
-    }.Select(shape => new TestCaseData(shape.Sql).SetArgDisplayNames(shape.Name)).ToArray();
-
-    private async Task<(string DbName, DatabaseDescriptor Database, CommandExecutor Executor)> CreateOrdersViewAndIndex(CamusDBOptions options)
-    {
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders(options);
-        await Ddl(dbname, database, executor, "CREATE INDEX refunds_order ON refunds (order_id)");
-        await Ddl(dbname, database, executor, "CREATE VIEW refunded AS SELECT order_id FROM refunds");
-
-        return (dbname, database, executor);
-    }
-
-    [TestCaseSource(nameof(Shapes))]
+    [TestCaseSource(nameof(TwoTableShapes))]
     public async Task EveryTableOfTheStatement_IsTouched(string sql)
     {
         // The rows of a scan are decoded by several tasks, as on a server with this setting.
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
-            await CreateOrdersViewAndIndex(Options with { MaxQueryParallelism = 4 });
+            await CreateOrdersViewsAndIndex(Options with { MaxQueryParallelism = 4 });
 
         KvTransaction tx = database.Transactions.BeginReadOnly();
         QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options);
@@ -256,8 +201,8 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
     [TestCase("SELECT id FROM refunds {cache=c, strict} ORDER BY id")]
     public async Task ADeleteOfAnotherNode_MakesAStrictEntryOfACoveringScanStale(string sql)
     {
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersViewAndIndex(Options);
-        CommandExecutor other = BuildCommandExecutor(Options);
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersViewsAndIndex(Options);
+        CommandExecutor other = CreateCommandExecutor(Options);
         DatabaseDescriptor otherDatabase = await other.OpenDatabase(dbname);
 
         Read plan = await Select(dbname, database, executor, "EXPLAIN " + sql.Replace("{cache=c, strict}", ""));

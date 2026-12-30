@@ -258,7 +258,7 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
         // the real configuration produced when QueryResultCacheEnabled is false.
         // database.Cache will be null, exercising the dispatch branch in Query() that
         // fires when a hint is present but no cache is wired up.
-        CommandExecutor disabledExecutor = new(
+        await using CommandExecutor disabledExecutor = new(
             new CommandValidator(Options), new CatalogsManager(logger), logger, Options,
             sharedNode: TestNode!, registry: sharedRegistry!, isClusterMode: false,
             cache: null);
@@ -336,24 +336,8 @@ public sealed class TestQueryResultCacheResponseMetadata : CommandsExecutor.Base
     //    status reflects that revalidation happened, not a plain miss.
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Computes the result-cache fingerprint that QueryWithCache will use for
-    /// "SELECT * FROM orders{cache=<paramref name="cacheName"/>, strict}".
-    /// Requires InternalsVisibleTo access to QueryShapeComputer and ResultFingerprintBuilder.
-    /// </summary>
-    private static string ComputeStrictFingerprint(DatabaseDescriptor database, string cacheName)
-    {
-        NodeAst ast = SQLParserProcessor.Parse(
-            $"SELECT * FROM orders{{cache={cacheName}, strict}}");
-        SelectQuery selectQuery = new SelectQueryCreator().CreateSelectQuery(ast);
-        string? shapeId = QueryShapeComputer.Compute(selectQuery);
-        TableSchema ordersSchema = database.Schema.Tables["orders"];
-        List<(string, int)> schemaDeps = [(ordersSchema.Id!, ordersSchema.Version)];
-        CacheHintOptions strictHint = new(cacheName, null, IsStrict: true);
-        UInt128 values = StatementValueHash.Compute(QueryTicketAdapter.ToQueryTicket(
-            selectQuery, new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), database.Name, "", null)));
-        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, strictHint, statementValues: values);
-    }
+    private static string ComputeStrictFingerprint(DatabaseDescriptor database, string cacheName) =>
+        ResultCacheStatementTest.KeyOf(database, $"SELECT * FROM orders{{cache={cacheName}, strict}}", "orders");
 
     [Test]
     public async Task StaleRevalidated_StrictEntryStale_StatusIsStaleRevalidated()

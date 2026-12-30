@@ -11,16 +11,16 @@ using Kommander.Time;
 namespace CamusDB.Core.Cache;
 
 /// <summary>
-/// Mutable side-channel that <c>QueryExecutor.QueryWithCache</c> populates with cache resolution
-/// metadata once the row cursor has been fully drained. The controller creates one instance per
-/// autocommit SELECT, passes it to <see cref="CamusDB.Core.CommandsExecutor.CommandExecutor.ExecuteSQLQuery"/>,
-/// and reads from it after the <c>await foreach</c> completes to set the response envelope fields.
+/// The outcome of the result cache for one statement, for the response. A transport creates one instance for each
+/// autocommit <c>SELECT</c>, passes it to
+/// <see cref="CamusDB.Core.CommandsExecutor.CommandExecutor.ExecuteSQLQuery"/>, and reads it after the last row.
 ///
-/// <para><b>Lifecycle:</b> the holder starts with <see cref="QueryCacheStatus.Bypass"/> / no other
-/// fields set. On the non-cache path (no hint, join query, explicit transaction) it stays in this
-/// default state and callers should omit cache fields from the response. On the cache path the holder
-/// is populated in the iterator's <c>finally</c> block or at each <c>yield break</c> site — the
-/// iterator owns the write side; the controller owns the read side after the cursor is consumed.</para>
+/// <para><b>When it is filled.</b> <see cref="CachedStatementRunner"/> fills it: a hit and a bypass before the first
+/// row, a miss after the last one. A statement with no hint leaves it as created, with no <see cref="CacheName"/>,
+/// and the transport then leaves the cache fields out of the response.</para>
+///
+/// <para><b>More than one write.</b> A statement can run again, after a schema change or a serialization failure, and
+/// each run reports. <see cref="Set"/> therefore writes every field, so nothing of a dropped run is left.</para>
 ///
 /// <para><b>Thread safety:</b> not thread-safe; one instance per request.</para>
 /// </summary>
@@ -30,31 +30,41 @@ public sealed class CacheMetadataHolder
     /// How the cache resolved this request. Defaults to <see cref="QueryCacheStatus.Bypass"/>
     /// so un-populated holders are safe to inspect.
     /// </summary>
-    public QueryCacheStatus Status { get; internal set; } = QueryCacheStatus.Bypass;
+    public QueryCacheStatus Status { get; private set; } = QueryCacheStatus.Bypass;
 
     /// <summary>
     /// Why the cache was bypassed or the entry was not stored. Relevant only when
     /// <see cref="Status"/> is <see cref="QueryCacheStatus.Bypass"/> or
     /// <see cref="QueryCacheStatus.EvictedBeforePublish"/>.
     /// </summary>
-    public QueryCacheBypassReason BypassReason { get; internal set; } = QueryCacheBypassReason.None;
+    public QueryCacheBypassReason BypassReason { get; private set; } = QueryCacheBypassReason.None;
 
     /// <summary>
     /// HLC timestamp at which the served cache entry was computed. Non-null only on a cache hit.
     /// </summary>
-    public HLCTimestamp? CachedAtHlc { get; internal set; }
+    public HLCTimestamp? CachedAtHlc { get; private set; }
 
     /// <summary>
     /// Approximate wall-clock age of the cache entry in milliseconds. Non-null only on a cache
     /// hit where <see cref="CachedQueryResult.CreatedAtMs"/> was stamped.
     /// </summary>
-    public long? AgeMs { get; internal set; }
+    public long? AgeMs { get; private set; }
 
     /// <summary>
     /// Logical cache family name from the query hint. Non-null when the cache path was entered
     /// (regardless of whether the result was a hit, miss, or stale revalidation).
     /// </summary>
-    public string? CacheName { get; internal set; }
+    public string? CacheName { get; private set; }
+
+    /// <summary>Writes the outcome of one run over whatever an earlier run left.</summary>
+    internal void Set(string cacheName, QueryCacheStatus status, QueryCacheBypassReason reason, HLCTimestamp? cachedAt = null, long? ageMs = null)
+    {
+        CacheName = cacheName;
+        Status = status;
+        BypassReason = reason;
+        CachedAtHlc = cachedAt;
+        AgeMs = ageMs;
+    }
 
     /// <summary>
     /// Converts <see cref="QueryCacheStatus"/> to the lowercase-kebab string value surfaced in

@@ -348,8 +348,9 @@ internal sealed class PlanEquivalenceOracle : IOracle
         },
     ];
 
-    /// <summary>The arm with this name, for a replay of a recorded read.</summary>
-    public static ArmSpec? ArmByName(string name) => Arms.FirstOrDefault(a => a.Name == name);
+    /// <summary>The arm with this name, for a replay of a recorded statement. The arm of the result-cache oracle is found too.</summary>
+    public static ArmSpec? ArmByName(string name) =>
+        Arms.FirstOrDefault(a => a.Name == name) ?? (name == ResultCacheCheck.CacheArm.Name ? ResultCacheCheck.CacheArm : null);
 
     public OracleKind Kind => OracleKind.PlanEquivalence;
 

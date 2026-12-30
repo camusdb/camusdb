@@ -2,15 +2,15 @@ name: sql-fuzz-nightly
 
 # Nightly + manual dispatch: the metamorphic SQL fuzzer (docs/sql-fuzzer.md).
 #
-# Five oracles run in-process against CommandExecutor: error classification (with the hang oracle and
-# the HTTP JSON wire check), TLP, NoREC, plan equivalence and DML integrity. Each oracle runs for a
+# Six oracles run in-process against CommandExecutor: error classification (with the hang oracle and
+# the HTTP JSON wire check), TLP, NoREC, plan equivalence, DML integrity and result cache. Each oracle runs for a
 # fixed time budget. The scheduled run takes its seed from the run number, so every night tests other
 # statements; the report names the seed, so a finding replays.
 #
 # A red run means a new finding. Download the artifact: for each finding it holds a report (seed,
 # disagreement, plans, shrunk statements) and a ready-to-paste NUnit test for CamusDB.Tests.
 #
-# Long mode: dispatch with budget_seconds (for example 720, which is one hour for the five oracles).
+# Long mode: dispatch with budget_seconds (for example 600, which is one hour for the six oracles).
 # Replay of a CI finding: dispatch with its seed, oracle and round.
 on:
   schedule:
@@ -22,13 +22,13 @@ on:
         description: 'Git ref to test'
         default: 'main'
       budget_seconds:
-        description: 'Time budget of each oracle, in seconds (60 = short mode, 720 = one hour in total)'
+        description: 'Time budget of each oracle, in seconds (60 = short mode, 600 = one hour in total)'
         default: '60'
       seed:
         description: 'Base seed (empty = the run number)'
         default: ''
       oracle:
-        description: 'Run one oracle only: tlp, norec, plan, error or dml (empty = all)'
+        description: 'Run one oracle only: tlp, norec, plan, error, dml or cache (empty = all)'
         default: ''
       round:
         description: 'Replay one round of the seed (empty = run for the budget)'

@@ -253,8 +253,11 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
         && database.SharedSchema.Editions?.Migration is not null
         && (edition is null ? tx.StatementEnteredNoEdition : edition.SelectedWithNoMigration);
 
-    /// <summary>True when the current attempt met a change that can have mixed two schemas in it.</summary>
-    private bool MustStartAgain() => BoundAcrossChangeSet() || EditionIsBehind();
+    /// <summary>
+    /// True when the current attempt met a change that can have mixed two schemas in it. The result cache asks too,
+    /// before it stores the rows of the attempt (<see cref="Cache.CachedStatementRunner.AttemptIsDropped"/>).
+    /// </summary>
+    internal bool MustStartAgain() => BoundAcrossChangeSet() || EditionIsBehind();
 
     /// <summary>
     /// Brings the edition of the statement up to the edition records before an attempt, and returns it. The caller puts
@@ -289,11 +292,9 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
             expandedViews?.Clear();
             expandedStatement = null;
 
-            IAsyncEnumerable<QueryResultRow> rowsOfAttempt;
-
             try
             {
-                rowsOfAttempt = await executor.PlanSelectAttemptAsync(database, attempt, this).ConfigureAwait(false);
+                planned = await executor.PlanSelectAttemptAsync(database, attempt, this).ConfigureAwait(false);
 
                 // The views are known only after the plan started to bind them, and a wait here is rare.
                 if (expandedViews is { Count: > 0 } views && await WaitForChangedViewAsync(views).ConfigureAwait(false))
@@ -309,6 +310,11 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
                 await StartAgainAsync(failure).ConfigureAwait(false);
                 continue;
             }
+            catch
+            {
+                await DropPlannedAsync().ConfigureAwait(false);
+                throw;
+            }
 
             if (MustStartAgain())
             {
@@ -316,7 +322,6 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
                 continue;
             }
 
-            planned = rowsOfAttempt;
             return;
         }
     }
@@ -371,7 +376,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
         if (Interlocked.Exchange(ref statementSnapshot, null) is { } token)
             tx.EndStatementSnapshot(token);
 
-        planned = null;
+        await DropPlannedAsync().ConfigureAwait(false);
 
         // The next attempt can meet a table at another layout version than this one pinned.
         tx.RemoveSchemaPinsSince(pinGroup);
@@ -456,6 +461,19 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
             ? rowsOfAttempt
             : EditionScopedCursor.Bind(rowsOfAttempt, edition);
 
+    /// <summary>
+    /// Drops the rows of an attempt that were not read yet. The rows of a cached statement hold a single flight from
+    /// the moment the statement is planned, so they are closed here; other rows hold nothing before they are read.
+    /// </summary>
+    private async ValueTask DropPlannedAsync()
+    {
+        IAsyncEnumerable<QueryResultRow>? dropped = planned;
+        planned = null;
+
+        if (dropped is IAsyncDisposable unread)
+            await unread.DisposeAsync().ConfigureAwait(false);
+    }
+
     private async ValueTask DropRowsAsync()
     {
         IAsyncEnumerator<QueryResultRow>? dropped = rows;
@@ -468,6 +486,7 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
     public async ValueTask DisposeAsync()
     {
         await DropRowsAsync().ConfigureAwait(false);
+        await DropPlannedAsync().ConfigureAwait(false);
 
         // The statement snapshot of an attempt whose cursor was never read to its end.
         if (Interlocked.Exchange(ref statementSnapshot, null) is { } token)

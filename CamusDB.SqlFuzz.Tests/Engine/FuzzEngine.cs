@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Kahuna;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Controllers;
@@ -39,7 +40,8 @@ namespace CamusDB.SqlFuzz.Tests.Engine;
 ///
 /// <para><b>Background work is off.</b> <see cref="FuzzOptions"/> turns off auto-analyze, row TTL and
 /// the result cache. Each of them can change data, statistics or a cached answer between the two
-/// queries of one oracle check, and the oracle then reports a difference that no plan caused.</para>
+/// queries of one oracle check, and the oracle then reports a difference that no plan caused. The
+/// result-cache oracle turns the cache on for an arm of its own.</para>
 /// </summary>
 internal sealed class FuzzEngine : IAsyncDisposable
 {
@@ -170,7 +172,8 @@ internal sealed class FuzzEngine : IAsyncDisposable
 
     private static CommandExecutor Build(CamusDBOptions options, EmbeddedKahuna node, DatabaseRegistry registry, ILogger<ICamusDB> logger) =>
         new(new CommandValidator(options), new CatalogsManager(logger), logger, options,
-            sharedNode: node, registry: registry, isClusterMode: false);
+            sharedNode: node, registry: registry, isClusterMode: false,
+            cache: options.QueryResultCacheEnabled ? new QueryResultCache(options, sweepIntervalMs: -1) : null);
 
     public async ValueTask DisposeAsync()
     {

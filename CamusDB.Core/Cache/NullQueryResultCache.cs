@@ -65,10 +65,13 @@ public sealed class NullQueryResultCache : IQueryResultCache
     /// behavior for the null object.
     /// </summary>
     public SingleFlightSlot EnterSingleFlight(string fingerprint)
-        => new SingleFlightSlot(isOwner: true, Task.FromResult(false));
+        => new(fingerprint, isOwner: true, new TaskCompletionSource<bool>());
+
+    /// <summary>No-op: the null cache has no waiters.</summary>
+    public SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter) => waiter;
 
     /// <summary>No-op: the null cache never registers an in-flight slot.</summary>
-    public void ExitSingleFlight(string fingerprint, bool published) { }
+    public void ExitSingleFlight(SingleFlightSlot slot, bool published) { }
 
     /// <summary>No-op: the null cache holds no entries and reads no settings.</summary>
     public void ApplyOptions(CamusDBOptions next) { }

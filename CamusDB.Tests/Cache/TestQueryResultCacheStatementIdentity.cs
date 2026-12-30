@@ -52,6 +52,20 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
     [TestCase("SELECT id FROM orders {cache=c} WHERE id IN (SELECT order_id FROM refunds WHERE id = 'r1')", "SELECT id FROM orders {cache=c} WHERE id IN (SELECT order_id FROM refunds WHERE id = 'r2')", TestName = "TwoLiteralsInASemiJoin")]
     [TestCase("SELECT id FROM orders o {cache=c} WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id AND o.amount < 5)", "SELECT id FROM orders o {cache=c} WHERE EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id AND o.amount < 2)", TestName = "TwoLiteralsInTheResidualOfASemiJoin")]
     [TestCase("SELECT id FROM orders {cache=c} WHERE id IN (SELECT order_id FROM refunds)", "SELECT id FROM orders {cache=c} WHERE id NOT IN (SELECT order_id FROM refunds)", TestName = "ASemiJoinAndAnAntiJoin")]
+    [TestCase("SELECT id FROM orders {cache=c} WHERE id = (SELECT MAX(order_id) FROM refunds WHERE id = 'r1')", "SELECT id FROM orders {cache=c} WHERE id = (SELECT MAX(order_id) FROM refunds WHERE id = 'r2')", TestName = "TwoLiteralsInAScalarSubquery")]
+    [TestCase("SELECT id FROM orders o {cache=c} WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id AND r.id = 'r1')", "SELECT id FROM orders o {cache=c} WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id AND r.id = 'r2')", TestName = "TwoLiteralsInASubqueryOfEachRow")]
+    [TestCase("SELECT id, (SELECT COUNT(*) FROM refunds r WHERE r.order_id = o.id AND r.id = 'r1') AS n FROM orders o {cache=c}", "SELECT id, (SELECT COUNT(*) FROM refunds r WHERE r.order_id = o.id AND r.id = 'r2') AS n FROM orders o {cache=c}", TestName = "TwoLiteralsInASubqueryOfTheSelectList")]
+    [TestCase("SELECT d.id FROM (SELECT id FROM orders {cache=c} WHERE amount > 1) d", "SELECT d.id FROM (SELECT id FROM orders {cache=c} WHERE amount > 2) d", TestName = "TwoLiteralsInADerivedTable")]
+    [TestCase("WITH w AS (SELECT id FROM orders {cache=c} WHERE amount > 1) SELECT id FROM w", "WITH w AS (SELECT id FROM orders {cache=c} WHERE amount > 2) SELECT id FROM w", TestName = "TwoLiteralsInACte")]
+    [TestCase("SELECT id FROM orders {cache=c} UNION ALL SELECT id FROM refunds WHERE id = 'r1'", "SELECT id FROM orders {cache=c} UNION ALL SELECT id FROM refunds WHERE id = 'r2'", TestName = "TwoLiteralsInABranchOfAUnion")]
+    [TestCase("SELECT id FROM orders {cache=c} UNION ALL SELECT order_id FROM refunds", "SELECT id FROM orders {cache=c} UNION SELECT order_id FROM refunds", TestName = "UnionAllAndUnion")]
+    [TestCase("SELECT id FROM orders {cache=c} INTERSECT SELECT order_id FROM refunds", "SELECT id FROM orders {cache=c} EXCEPT SELECT order_id FROM refunds", TestName = "IntersectAndExcept")]
+    [TestCase("SELECT o.id, r.id AS r FROM orders o {cache=c} JOIN refunds r ON r.order_id = o.id", "SELECT o.id, r.id AS r FROM orders o {cache=c} LEFT JOIN refunds r ON r.order_id = o.id", TestName = "AnInnerJoinAndALeftJoin")]
+    [TestCase("SELECT o.id FROM orders o {cache=c} JOIN refunds r ON r.order_id = o.id AND o.amount > 1", "SELECT o.id FROM orders o {cache=c} JOIN refunds r ON r.order_id = o.id AND o.amount > 2", TestName = "TwoLiteralsInAJoinCondition")]
+    [TestCase("SELECT o.id, l.n FROM orders o {cache=c}, LATERAL (SELECT o.amount + 1 AS n) AS l", "SELECT o.id, l.n FROM orders o {cache=c}, LATERAL (SELECT o.amount + 2 AS n) AS l", TestName = "TwoLiteralsInALateralTable")]
+    [TestCase("SELECT o.id, v.n FROM orders o {cache=c} JOIN (VALUES ('a', 1)) AS v (k, n) ON v.k = o.id", "SELECT o.id, v.n FROM orders o {cache=c} JOIN (VALUES ('a', 2)) AS v (k, n) ON v.k = o.id", TestName = "TwoLiteralsInAValuesList")]
+    [TestCase("SELECT o.id FROM orders o {cache=c} JOIN generate_series(1, 2) AS s ON s = o.amount", "SELECT o.id FROM orders o {cache=c} JOIN generate_series(1, 3) AS s ON s = o.amount", TestName = "TwoLiteralsInAFunctionInFrom")]
+    [TestCase("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM orders {cache=c}", "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS n FROM orders {cache=c}", TestName = "TwoSortDirectionsOfAWindow")]
     public async Task TwoStatements_DoNotShareAnEntry(string first, string second)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
@@ -82,8 +96,8 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
         Assert.That(await Select(dbname, database, executor, sql, Id("b")), Is.EqualTo(new Read("id='b'", QueryCacheStatus.Miss, null)));
     }
 
-    // The engine runs each of these subqueries once and puts its value in the statement. The entry holds no
-    // dependency on the inner table, so the value itself must be in the key.
+    // The engine runs each of these subqueries once and puts its value in the plan. The read of the inner table is
+    // a dependency of the entry.
     [TestCase("SELECT id FROM orders {cache=c} WHERE id IN (SELECT order_id FROM refunds GROUP BY order_id)", TestName = "AMaterializedList")]
     [TestCase("SELECT id FROM orders {cache=c} WHERE id = (SELECT MAX(order_id) FROM refunds)", TestName = "AScalarInTheWhere")]
     [TestCase("SELECT id FROM orders {cache=c, strict} WHERE id = (SELECT MAX(order_id) FROM refunds)", TestName = "AScalarInTheWhereOfAStrictRead")]
@@ -105,12 +119,11 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
     }
 
     /// <summary>
-    /// A subquery with no value leaves a NULL in the statement, and the type of its column stays beside the
-    /// tree. That type decides the type of the COALESCE, so it decides between an integer and a float
-    /// division: two statements with one tree can return different rows.
+    /// The type of a column can change the rows of a statement whose text and data stay the same: here it decides
+    /// between an integer and a float division. The new table has another id, so the key differs.
     /// </summary>
     [Test]
-    public async Task TheColumnTypeOfAnEmptySubquery_IsInTheKey()
+    public async Task TheColumnTypeOfAnEmptySubquery_ChangesTheAnswer()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
         const string sql = "SELECT id, COALESCE((SELECT x FROM limits), amount) / 4 AS q FROM orders {cache=c}";
@@ -171,8 +184,7 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
         Assert.That(await Select(dbname, database, executor, current), Is.EqualTo(new Read("amount=10/id='a'", QueryCacheStatus.Hit, null)));
     }
 
-    // Only the outer query of a statement knows the snapshot and the volatile calls of the whole statement,
-    // so a hint on a query inside it stores nothing.
+    // One hint covers the statement at any place, and the entry holds the rows of the whole statement.
     [TestCase("SELECT id FROM (SELECT id FROM orders {cache=c} WHERE id = 'a') d", TestName = "OnADerivedTable")]
     [TestCase("SELECT id FROM orders {cache=c} WHERE id = 'a' UNION ALL SELECT id FROM orders WHERE id = 'b'", TestName = "OnAnOperandOfAUnion")]
     [TestCase("SELECT id FROM orders WHERE id = (SELECT MAX(order_id) FROM refunds {cache=c})", TestName = "OnAScalarSubquery")]
@@ -181,15 +193,14 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
     [TestCase("WITH d AS (SELECT id FROM orders {cache=c} WHERE id = 'a') SELECT id FROM d", TestName = "OnACommonTableExpression")]
     [TestCase("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM orders {cache=c}", TestName = "OnAWindowedQuery")]
     [TestCase("SELECT o.id, d.n FROM orders o CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM refunds {cache=c} WHERE order_id = o.id) d", TestName = "OnALateralTable")]
-    public async Task AHintInsideTheStatement_StoresNothing(string sql)
+    public async Task AHintInsideTheStatement_CachesTheWholeStatement(string sql)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
         string expected = await LiveRows(dbname, database, executor, sql);
 
-        for (int run = 0; run < 2; run++)
-            Assert.That((await Select(dbname, database, executor, sql)).Rows, Is.EqualTo(expected));
-
-        Assert.That(Cache.EntryCount, Is.Zero);
+        Assert.That(await Select(dbname, database, executor, sql), Is.EqualTo(new Read(expected, QueryCacheStatus.Miss, null)));
+        Assert.That(await Select(dbname, database, executor, sql), Is.EqualTo(new Read(expected, QueryCacheStatus.Hit, null)));
+        Assert.That(Cache.EntryCount, Is.EqualTo(1), "no part of the statement has an entry of its own");
     }
 
     [Test]
@@ -230,11 +241,7 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
             for (int i = 0; i < length; i++)
                 list = new NodeAst(NodeType.ExprList, list, Leaf("7"), null, null, null, null, null, null);
 
-            SelectQuery query = new(new TableSource("orders"), [new ProjectionItem(list, "x")]);
-
-            return StatementValueHash.Compute(new QueryTicket(
-                KvTransaction.CreateReadOnly(), "db", "orders", index: null, projection: null, filters: null,
-                where: null, orderBy: null, limit: null, offset: null, parameters: null, selectQuery: query));
+            return StatementValueHash.Compute(list);
         }
 
         static NodeAst Leaf(string text) => new(NodeType.Integer, null, null, null, null, null, null, null, text);

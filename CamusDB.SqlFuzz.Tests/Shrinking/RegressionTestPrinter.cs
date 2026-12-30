@@ -74,7 +74,7 @@ internal static class RegressionTestPrinter
                 StatementRoute.Ddl => $"await db.Ddl({TestWriter.Literal(sql)});",
                 StatementRoute.Analyze => $"await db.Analyze({TestWriter.Literal(((AnalyzeStmt)statement.Statement).Table)});",
                 StatementRoute.Query => $"await {target}.Read({TestWriter.Literal(sql)});",
-                _ => $"await db.Write({TestWriter.Literal(sql)});",
+                _ => $"await {target}.Write({TestWriter.Literal(sql)});",
             });
         }
 
@@ -88,7 +88,7 @@ internal static class RegressionTestPrinter
         StringBuilder sb = new();
         sb.Append("/**\n * This file is part of CamusDB\n *\n * For the full copyright and license information, please view the LICENSE.txt\n * file that was distributed with this source code.\n */\n\n");
         sb.Append("using System.Threading.Tasks;\n\nusing NUnit.Framework;\n\n");
-        sb.Append("using CamusDB.Core.CommandsExecutor;\nusing CamusDB.Core.CommandsExecutor.Models;\nusing CamusDB.Tests.CommandsExecutor;\nusing CamusDB.Tests.SqlFuzz;\n\n");
+        sb.Append("using CamusDB.Core.CommandsExecutor;\nusing CamusDB.Core.CommandsExecutor.Models;\nusing CamusDB.Tests.Cache;\nusing CamusDB.Tests.CommandsExecutor;\nusing CamusDB.Tests.SqlFuzz;\n\n");
         sb.Append("namespace CamusDB.Tests.SqlFuzz;\n\n");
         sb.Append("/// <summary>\n");
         sb.Append(CultureInfo.InvariantCulture, $"/// Regression test printed by the SQL fuzzer. The {finding.Oracle} oracle found <c>{Xml(finding.Signature)}</c>:\n");
@@ -98,7 +98,7 @@ internal static class RegressionTestPrinter
         sb.Append("/// Replace this summary with the cause once it is known.\n");
         sb.Append("/// </summary>\n");
         sb.Append("[TestFixture]\n");
-        sb.Append(CultureInfo.InvariantCulture, $"internal sealed class {className} : BaseTest\n{{\n");
+        sb.Append(CultureInfo.InvariantCulture, $"internal sealed class {className} : {BaseClass(finding.Oracle)}\n{{\n");
         sb.Append(CultureInfo.InvariantCulture, $"    // Seed {finding.BaseSeed}, round {finding.Round} (round seed {finding.RoundSeed}), profile {finding.ProfileName}.\n");
         sb.Append(CultureInfo.InvariantCulture, $"    // Shrunk from {finding.OriginalSetupCount} setup statements to {finding.Setup.Count}. Replay in the fuzzer:\n");
         sb.Append(CultureInfo.InvariantCulture, $"    //   SQLFUZZ_SEED={finding.BaseSeed} SQLFUZZ_ROUND={finding.Round} SQLFUZZ_ORACLE={FuzzSettings.OracleName(finding.Oracle)} \\\n");
@@ -109,6 +109,9 @@ internal static class RegressionTestPrinter
         sb.Append("    }\n}\n");
         return sb.ToString();
     }
+
+    /// <summary>The base class of the printed test. Only the base of the result-cache fixtures gives an engine a cache.</summary>
+    private static string BaseClass(OracleKind oracle) => oracle == OracleKind.ResultCache ? "ResultCacheStatementTest" : "BaseTest";
 
     private static string Pascal(string text) => char.ToUpperInvariant(text[0]) + text[1..];
 

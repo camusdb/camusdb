@@ -12,8 +12,8 @@ namespace CamusDB.Core.Cache;
 /// Parsed options extracted from a <c>{cache=name}</c> table-reference hint.
 ///
 /// <para>The hint is placed immediately after the table name (and optional alias) in a
-/// <c>FROM</c> clause: <c>FROM orders {cache=recent_orders}</c>. It opts the enclosing
-/// autocommit SELECT into the query-result cache under the given family name.</para>
+/// <c>FROM</c> clause: <c>FROM orders {cache=recent_orders}</c>. It applies to the result of the complete
+/// statement, also when the table is in a subquery (<see cref="HintedStatement"/>).</para>
 ///
 /// <para><b>CacheName</b> is the logical cache family name. All queries that share the same
 /// name, database, and result fingerprint compete for the same cached entry. Names are
@@ -24,9 +24,10 @@ namespace CamusDB.Core.Cache;
 /// <para><b>TtlMs</b> overrides the server-default TTL for this specific entry. When null,
 /// <see cref="CamusDB.Core.CamusDBOptions.QueryResultCacheDefaultTtlMs"/> applies.</para>
 ///
-/// <para><b>IsStrict</b>: when true, a cache hit is only served if the entry's
-/// <c>CachedAt</c> HLC timestamp is causally after the current session's most-recent
-/// committed write. Cross-node staleness is bounded by TTL when strict is false.</para>
+/// <para><b>IsStrict</b>: when true, each hit first compares the entry with the stored keys
+/// (<see cref="StrictValidator"/>), so it shows every write that ended before it, on any node. When false, a write
+/// of another node stays invisible until the TTL ends, also for a client that sent the causal token of that
+/// write.</para>
 /// </summary>
 public sealed record CacheHintOptions(
     string CacheName,

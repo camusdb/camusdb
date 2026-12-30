@@ -712,7 +712,7 @@ public sealed class CommandExecutor : IAsyncDisposable
         rowUpdater = new(logger, tableOpener, statisticsManager, triggerRuntime);
         tableDropper = new(catalogs, statisticsManager, logger, deferredPurges);
         rowDeleter = new(logger, tableOpener, statisticsManager, triggerRuntime);
-        queryExecutor = new(logger, options, statisticsManager, sharedNode?.Kahuna, fragmentTransport);
+        queryExecutor = new(logger, options, statisticsManager, fragmentTransport);
         // Reserves a statement's sequence values through the allocator before the statement runs. Built
         // here, ahead of every component that captures it.
         sequenceBinder = new Controllers.Functions.SequenceStatementBinder(sequenceAllocator);

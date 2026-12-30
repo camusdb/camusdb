@@ -73,8 +73,9 @@ public class TestQueryResultCacheBoundaries
         public void InvalidateByTableId(string databaseId, string tableId) { }
         public void InvalidateDatabase(string databaseId) { }
         public void InvalidateCacheName(string databaseId, string cacheName) { }
-        public SingleFlightSlot EnterSingleFlight(string fingerprint) => new(isOwner: true, Task.FromResult(false));
-        public void ExitSingleFlight(string fingerprint, bool published) { }
+        public SingleFlightSlot EnterSingleFlight(string fingerprint) => new(fingerprint, isOwner: true, new());
+        public SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter) => new(waiter.Fingerprint, isOwner: true, new());
+        public void ExitSingleFlight(SingleFlightSlot slot, bool published) { }
         public void ApplyOptions(CamusDBOptions next) { }
     }
 

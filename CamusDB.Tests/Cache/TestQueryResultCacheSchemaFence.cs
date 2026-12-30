@@ -108,24 +108,6 @@ public sealed class TestQueryResultCacheSchemaFence : CommandsExecutor.BaseTest
         return meta;
     }
 
-    /// <summary>
-    /// Computes the fingerprint that <c>QueryExecutor.QueryWithCache</c> will compute for
-    /// <c>SELECT * FROM items{{cache=<paramref name="cacheName"/>}}</c> against the
-    /// <em>current</em> schema version of the <c>items</c> table.
-    /// </summary>
-    private static string ComputeItemsFingerprint(
-        DatabaseDescriptor database, TableSchema itemsSchema, string cacheName)
-    {
-        NodeAst ast = SQLParserProcessor.Parse($"SELECT * FROM items{{cache={cacheName}}}");
-        SelectQuery selectQuery = new SelectQueryCreator().CreateSelectQuery(ast);
-        string? shapeId = QueryShapeComputer.Compute(selectQuery);
-        List<(string, int)> schemaDeps = [(itemsSchema.Id!, itemsSchema.Version)];
-        CacheHintOptions hint = new(cacheName, null, IsStrict: false);
-        UInt128 values = StatementValueHash.Compute(QueryTicketAdapter.ToQueryTicket(
-            selectQuery, new ExecuteSQLTicket(KvTransaction.CreateReadOnly(), database.Name, "", null)));
-        return ResultFingerprintBuilder.Build(database.Id, cacheName, shapeId, null, schemaDeps, hint, statementValues: values);
-    }
-
     // ── 1. Drop+recreate same name at same version → miss (different table id) ──
 
     [Test]
@@ -190,7 +172,7 @@ public sealed class TestQueryResultCacheSchemaFence : CommandsExecutor.BaseTest
         Assert.That(newVersion, Is.GreaterThan(oldVersion), "DDL must bump schema version");
 
         // Compute the fingerprint the next probe will use (current schema version N+1).
-        string freshFingerprint = ComputeItemsFingerprint(database, currentSchema, cacheName);
+        string freshFingerprint = ResultCacheStatementTest.KeyOf(database, $"SELECT * FROM items{{cache={cacheName}}}", "items");
 
         // Inject an entry at that fingerprint but with the OLD schema dep version.
         // This simulates a stale publish that somehow bypassed the dependency index
@@ -307,28 +289,14 @@ public sealed class TestQueryResultCacheSchemaFence : CommandsExecutor.BaseTest
     // ── 6. Fingerprint fence (deterministic): table id + schema version are folded
     //      into the digest ────────────────────────────────────────────────────────
     //
-    // These isolate the mechanism that actually makes a stale entry unhittable in
-    // single-threaded flow. The result fingerprint includes both the immutable table
-    // id and the schema version (ResultFingerprintBuilder.Build), and QueryPlanner
-    // always stamps the fingerprint from the CURRENT live schema version. So any
-    // schema change produces a different fingerprint — a natural miss — before the
-    // on-hit SchemaDepsCurrent re-check is ever consulted. (That re-check cannot fire on
-    // the normal publish path — an entry's fingerprint and its stored deps always share the
-    // same version — so it is defense-in-depth for a concurrent DDL race or a dep-index-
-    // bypassing entry; its eviction logic is covered by SchemaDepsCurrent_StaleDepVersion_
-    // EvictsEntryOnHit via a test injection seam.) Unlike the DROP/ALTER end-to-end tests
-    // above — where InvalidateByTableId also evicts the entry and masks which guard
-    // fires — these assert the fingerprint fence in isolation.
+    // The key of an entry holds the immutable table id and the schema version, and each run builds it from the
+    // present schema. A schema change therefore gives another key, which is a miss, before the check of the
+    // schema of a found entry. That check covers an entry that was stored after a DDL statement removed the older
+    // ones; see SchemaDepsCurrent_StaleDepVersion_EvictsEntryOnHit. The end-to-end tests above cannot tell the two
+    // apart, because the DDL statement also removes the entry. These tests check the key alone.
 
-    private static string BuildFingerprint(string tableId, int schemaVersion)
-    {
-        NodeAst ast = SQLParserProcessor.Parse("SELECT * FROM items{cache=items_cache}");
-        SelectQuery select = new SelectQueryCreator().CreateSelectQuery(ast);
-        string? shape = QueryShapeComputer.Compute(select);
-        CacheHintOptions hint = new("items_cache", null, IsStrict: false);
-        List<(string, int)> deps = [(tableId, schemaVersion)];
-        return ResultFingerprintBuilder.Build("db1", "items_cache", shape, null, deps, hint);
-    }
+    private static string BuildFingerprint(string tableId, int schemaVersion) => ResultFingerprintBuilder.Build(
+        "db1", "items_cache", 1, null, [(tableId, schemaVersion, 0)], new CacheHintOptions("items_cache"));
 
     [Test]
     public void Fingerprint_SchemaVersionBump_ChangesDigest()

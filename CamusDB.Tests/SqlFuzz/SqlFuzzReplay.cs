@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 
 using CamusDB.Core;
+using CamusDB.Core.Cache;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
@@ -38,6 +39,42 @@ internal sealed record SqlFuzzRows(IReadOnlyList<string> Columns, IReadOnlyList<
     /// <summary>The output shape for <see cref="SqlFuzzValues.ShapeDifference"/>.</summary>
     public IReadOnlyList<(string Name, ColumnType Type)> Shape =>
         Columns.Select((c, i) => (c, i < Types.Count ? Types[i] : ColumnType.Null)).ToList();
+}
+
+/// <summary>
+/// The rule for a read with a <c>{cache=…}</c> hint: it gives the columns and the rows of the same read with no hint, or
+/// the same error code. The campaign and the tests that it prints share this rule.
+/// </summary>
+internal static class CachedReadRule
+{
+    /// <summary>
+    /// True when a read that was sent directly after an equal one had to be a hit and was not. A statement with a
+    /// volatile function never uses the cache. <c>age</c> counts as one, because <c>age(x)</c> reads the clock.
+    /// </summary>
+    public static bool LacksHit(QueryCacheStatus status, QueryCacheBypassReason reason) =>
+        status != QueryCacheStatus.Hit && reason != QueryCacheBypassReason.NonDeterministic;
+
+    /// <param name="cacheOutcome">What the cache reported for the hinted read, for the text.</param>
+    /// <param name="lacksHit">See <see cref="LacksHit"/>. It counts only for a read that gave rows, because an error is not stored.</param>
+    /// <returns>The kind of the difference and its text, or null when the rule holds.</returns>
+    public static (string Kind, string Detail)? Problem(
+        SqlFuzzRows? plain, string? plainError, SqlFuzzRows? hinted, string? hintedError, string cacheOutcome, bool lacksHit)
+    {
+        if (plain is null || hinted is null)
+        {
+            return plain is null == hinted is null && plainError == hintedError
+                ? null
+                : ("error", $"with no hint: {plainError ?? "rows"}; with the hint: {hintedError ?? "rows"}, {cacheOutcome}");
+        }
+
+        if (SqlFuzzValues.ShapeDifference(plain.Shape, hinted.Shape, "no hint", "hint") is { } shape)
+            return ("shape", $"{shape} ({cacheOutcome})");
+
+        if (SqlFuzzValues.Difference(SqlFuzzValues.Multiset(plain.Rows), SqlFuzzValues.Multiset(hinted.Rows), "no hint", "hint") is { } rows)
+            return ("mismatch", $"{rows} ({cacheOutcome})");
+
+        return lacksHit ? ("no-hit", $"the same read was sent two times, and the second one was not a hit: {cacheOutcome}") : null;
+    }
 }
 
 /// <summary>
@@ -680,16 +717,18 @@ internal sealed class SqlFuzzReplay
     /// Runs a read and returns its rows. Exceptions propagate. With <paramref name="readWrite"/> the read
     /// runs in its own read-write transaction (ANALYZE writes statistics); with
     /// <paramref name="transaction"/> it joins that one; else it runs in a read-only snapshot. With
-    /// <paramref name="wireCheck"/> every row is also written in the HTTP JSON row format.
+    /// <paramref name="wireCheck"/> every row is also written in the HTTP JSON row format. An engine with a result
+    /// cache reads at a snapshot, as a client does.
     /// </summary>
-    public async Task<SqlFuzzRows> Query(string sql, bool readWrite = false, KvTransaction? transaction = null, bool wireCheck = false)
+    public async Task<SqlFuzzRows> Query(string sql, bool readWrite = false, KvTransaction? transaction = null, bool wireCheck = false, CacheMetadataHolder? cache = null)
     {
         bool own = transaction is null && readWrite;
-        KvTransaction tx = transaction ?? (readWrite ? await database.Transactions.BeginAsync() : KvTransaction.CreateReadOnly());
+        KvTransaction tx = transaction ?? (readWrite ? await database.Transactions.BeginAsync()
+            : database.Cache is null ? KvTransaction.CreateReadOnly() : database.Transactions.BeginReadOnly());
         try
         {
             QuerySchemaHolder schema = new();
-            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null), schemaOut: schema);
+            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(new ExecuteSQLTicket(tx, dbname, sql, null), cache, schema);
             List<IReadOnlyList<ColumnValue>> rows = new();
             List<string>? keys = null;
             SqlFuzzWire? wire = wireCheck ? new SqlFuzzWire() : null;
@@ -817,6 +856,30 @@ internal sealed class SqlFuzzReplay
         SqlFuzzRows rowsB = await b.Query(sqlB);
         Assert.That(SqlFuzzValues.ShapeDifference(rowsA.Shape, rowsB.Shape, "first plan", "second plan"), Is.Null);
         Assert.That(SqlFuzzValues.Difference(SqlFuzzValues.Multiset(rowsA.Rows), SqlFuzzValues.Multiset(rowsB.Rows), "first plan", "second plan"), Is.Null);
+    }
+
+    /// <summary>
+    /// A read with a result-cache hint, sent two times, gives what the read with no hint gives, and the second one is a
+    /// hit (<see cref="CachedReadRule"/>). The engine of this replay must have a cache.
+    /// </summary>
+    public async Task AssertCachedRead(string plainSql, string hintedSql)
+    {
+        CacheMetadataHolder cache = new();
+        (SqlFuzzRows? plain, string? plainError) = await Attempt(plainSql, null);
+
+        for (int run = 0; run < 2; run++)
+        {
+            (SqlFuzzRows? hinted, string? hintedError) = await Attempt(hintedSql, cache);
+            (string Kind, string Detail)? problem = CachedReadRule.Problem(
+                plain, plainError, hinted, hintedError, $"{cache.Status} ({cache.BypassReason})", lacksHit: run == 1 && CachedReadRule.LacksHit(cache.Status, cache.BypassReason));
+            Assert.That(problem?.Detail, Is.Null, $"hinted read {run + 1}: {hintedSql}");
+        }
+
+        async Task<(SqlFuzzRows?, string?)> Attempt(string sql, CacheMetadataHolder? holder)
+        {
+            try { return (await Query(sql, cache: holder), null); }
+            catch (CamusDBException ex) { return (null, ex.Code); }
+        }
     }
 
     /// <summary>
