@@ -276,10 +276,14 @@ public sealed class CachePublishGate
     /// <see cref="TryPublishUnderGeneration"/> will re-check the generation inside the lock
     /// and be rejected.</para>
     ///
-    /// <para><b>Important:</b> the <paramref name="invalidate"/> callback must not acquire
-    /// any lock that is also held by the cache's read path — doing so could deadlock if a
-    /// read-path lock is held while <see cref="TryPublishUnderGeneration"/> waits for
-    /// <c>_writeLock</c>. Keep the callback short.</para>
+    /// <para><b>Lock order.</b> The <paramref name="invalidate"/> callback takes the lock of
+    /// <see cref="QueryResultCache"/>, and so does the store action of <see cref="TryPublishUnderGeneration"/>. The
+    /// order is always the lock of the gate first and the lock of the cache second. Code that holds the lock of the
+    /// cache must not call a method of the gate that takes its lock. A watch calls the gate under its own lock
+    /// (<see cref="Cluster.CacheWatch"/>), so a callback must not call a watch.</para>
+    ///
+    /// <para>Every commit and every publish of the node waits for the callback. Do the work that needs no lock
+    /// before this call.</para>
     /// </summary>
     /// <param name="commitTimestamp">
     /// The commit time of the write: a result read at an older snapshot does not hold the write and is

@@ -613,9 +613,6 @@ public sealed class TestQueryResultCacheCommitGate
     //   Index: {dbId}:{tableId}|i:{indexId}/{encodedKey}
     //
     // The index format has a colon (not a slash) between :i and the indexId.
-    // This is tested directly via InvalidateByModifiedKeys, which calls the
-    // private helper through the public API, and also via a dep-index round-trip
-    // where an entry carrying a range dep is invalidated by a matching key.
     // ─────────────────────────────────────────────────────────────────────────
 
     [Test]
@@ -645,73 +642,8 @@ public sealed class TestQueryResultCacheCommitGate
     }
 
     [Test]
-    public void KeyspaceBucket_RowKey_ExtractedCorrectly()
-    {
-        // Verify the extraction logic via the public invalidation path by checking that a
-        // key whose bucket matches a registered dep causes removal, while a key whose bucket
-        // does not match leaves the entry intact.
-        //
-        // We test the extraction logic directly through InvalidateByModifiedKeys + a manually
-        // constructed dep. Since QueryDependencySet is public we can build a non-empty dep set.
-        using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-
-        // Real row key: "mydb:orders|r/000000000000000000000001"
-        // Expected bucket: "mydb:orders|r"
-        string rowKey = "mydb:orders|r/000000000000000000000001";
-
-        // The cache exposes no private method directly; we verify through the dep-index path
-        // by exercising that a dep-registered entry gets invalidated when the matching key
-        // is committed.
-        //
-        // With empty deps this only asserts the extraction path does not panic and the API
-        // contract holds. Real dependency capture is exercised by the invalidation integration
-        // tests, which drive eviction end-to-end through a committed write.
-        Assert.DoesNotThrow(() =>
-            cache.InvalidateByModifiedKeys([
-                (rowKey, KeyValueDurability.Persistent),
-            ]));
-    }
-
-    [Test]
-    public void KeyspaceBucket_IndexKey_ExtractedCorrectly()
-    {
-        // Real index key format: "{dbId}:{tableId}|i:{indexId}/{encodedKey}"
-        // Example: "mydb:orders|i:idx-name/0031003200330034"
-        // Expected bucket: "mydb:orders|i:idx-name"
-        using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-
-        string indexKey = "mydb:orders|i:idx-name/0031003200330034";
-
-        // Must not throw or corrupt state; the dep-matching assertion is covered by the
-        // invalidation integration tests that drive eviction through a committed write.
-        Assert.DoesNotThrow(() =>
-            cache.InvalidateByModifiedKeys([
-                (indexKey, KeyValueDurability.Persistent),
-            ]));
-    }
-
-    [Test]
-    public void KeyspaceBucket_OldIncorrectFormat_DoesNotMatch()
-    {
-        // The old (incorrect) format assumed "{dbId}:{tableId}:i/{indexId}/..." (slash after :i).
-        // That format does not exist in production — the real format has a colon.
-        // Passing a key in the old format should return an empty bucket (no match),
-        // not silently extract a wrong bucket.
-        using var cache = new QueryResultCache(CacheOptions, sweepIntervalMs: -1);
-
-        // Old format (never actually written by KvTableStore): "db:tbl:i/idx/key"
-        // The new code requires key[colonAfterI] == ':', so this should produce no bucket.
-        Assert.DoesNotThrow(() =>
-            cache.InvalidateByModifiedKeys([
-                ("db:tbl:i/idx/key", KeyValueDurability.Persistent),
-            ]));
-        // No crash and no spurious invalidation — cache not affected.
-    }
-
-    [Test]
     public void ExtractKeyspaceBucket_MapsRealKeyFormatsToBuckets()
     {
-        // Direct assertions on the mapping — the DoesNotThrow tests above only prove no crash.
         // Row key → row bucket (slash is not part of the bucket).
         Assert.That(QueryResultCache.ExtractKeyspaceBucket("mydb:orders|r/0031003200330034"),
             Is.EqualTo("mydb:orders|r"));

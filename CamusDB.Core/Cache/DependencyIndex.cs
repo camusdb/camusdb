@@ -166,6 +166,9 @@ internal sealed class DependencyIndex
         }
     }
 
+    /// <summary>True when an entry depends on a single key. If not, <see cref="FindByPoint"/> finds nothing.</summary>
+    public bool HasPoints => _pointIndex.Count > 0;
+
     /// <summary>
     /// Returns all entry IDs whose point dep set contains <paramref name="kvKey"/>.
     /// Empty if nothing matches.

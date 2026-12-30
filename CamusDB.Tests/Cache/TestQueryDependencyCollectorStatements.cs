@@ -236,4 +236,34 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
         Assert.That(after.Status, Is.EqualTo(QueryCacheStatus.Miss));
         Assert.That(after.Rows, Is.EqualTo("amount=3"));
     }
+
+    /// <summary>
+    /// The statement finds its row through an index and then reads the row, so its entry depends on the index and on
+    /// the key of that row. A change outside the index evicts it when it is on that row, and not on another one.
+    /// </summary>
+    [Test]
+    public async Task ARowThatAnIndexFinds_IsADependencyOfAPlainEntry()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
+        await Ddl(dbname, database, executor, "CREATE INDEX orders_amount ON orders (amount)");
+        await Ddl(dbname, database, executor, "ALTER TABLE orders ADD COLUMN note STRING");
+        await Write(dbname, database, executor, "UPDATE orders SET note = 'old' WHERE id = 'b'");
+        const string sql = "SELECT id, note FROM orders {cache=c} WHERE amount = 2";
+
+        Read plan = await Select(dbname, database, executor, "EXPLAIN " + sql.Replace("{cache=c}", ""));
+        Assert.That(plan.Rows, Does.Contain("orders_amount").And.Not.Contain("index-only=true"), "the case is about a scan that reads the row too");
+
+        Assert.That(await Select(dbname, database, executor, sql), Is.EqualTo(new Read("id='b'/note='old'", QueryCacheStatus.Miss, null)));
+
+        await Write(dbname, database, executor, "UPDATE orders SET note = 'x' WHERE id = 'c'");
+        Assert.That((await Select(dbname, database, executor, sql)).Status, Is.EqualTo(QueryCacheStatus.Hit), "a write to another row");
+
+        await Write(dbname, database, executor, "UPDATE orders SET note = 'new' WHERE id = 'b'");
+        Assert.That(await Select(dbname, database, executor, sql), Is.EqualTo(new Read("id='b'/note='new'", QueryCacheStatus.Miss, null)), "a write to the row");
+
+        await Write(dbname, database, executor, "UPDATE orders SET amount = 2 WHERE id = 'c'");
+        Read after = await Select(dbname, database, executor, sql);
+        Assert.That(after.Status, Is.EqualTo(QueryCacheStatus.Miss), "a write that puts another row in the range of the index");
+        Assert.That(after.Rows, Is.EqualTo("id='b'/note='new',id='c'/note='x'"));
+    }
 }

@@ -190,6 +190,89 @@ public sealed class TestQueryResultCacheInvalidation
         Assert.That(hit, Is.Not.Null, "Schema meta keys must not match row/index bucket patterns");
     }
 
+    /// <summary>
+    /// The entries of the next test. "by-index" found its row through an index, so a change of a column outside that
+    /// index reaches it only through the key of the row.
+    /// </summary>
+    private static readonly (string Name, string Range, string? Point)[] DependentEntries =
+    [
+        ("rows", "db1:t1|r", null),
+        ("index", "db1:t1|i:ix", null),
+        ("by-index", "db1:t1|i:code", "db1:t1|r/01"),
+        ("other-rows", "db1:t2|r", null),
+        ("other-by-index", "db1:t2|i:code", "db1:t2|r/01"),
+    ];
+
+    [TestCase("db1:t1|r/01", "rows by-index")]
+    [TestCase("db1:t1|r/02", "rows")]
+    [TestCase("db1:t1|i:ix/k01", "index")]
+    [TestCase("db1:t1|i:code/k01", "by-index")]
+    [TestCase("db1:t2|r/01", "other-rows other-by-index")]
+    [TestCase("db1:t3|r/01 db1:t3|i:ix/k01", "")]
+    [TestCase("db1:t1|v/010001 db1/meta/version", "")]
+    [TestCase("db1:t1|r/02 db1:t1|i:ix/k02 db1:t1|r/03 db1:t1|i:ix/k03", "rows index")]
+    [TestCase("db1:t1|r/02 db1:t2|r/01 db1:t1|i:ix/k02 db1:t1|r/01", "rows index by-index other-rows other-by-index")]
+    public async Task InvalidateByModifiedKeys_RemovesTheEntriesThatDependOnAKey(string keys, string removed)
+    {
+        using var cache = new QueryResultCache(CamusDBOptions.Default, sweepIntervalMs: -1);
+
+        foreach ((string name, string range, string? point) in DependentEntries)
+            await cache.TryPublishAsync(MakeResult("db1", name), SnapshotToken(cache, range), new QueryDependencySet([range], point is null ? [] : [point], []));
+
+        cache.InvalidateByModifiedKeys([.. keys.Split(' ').Select(key => (key, KeyValueDurability.Persistent))]);
+
+        List<string> missing = [];
+
+        foreach ((string name, _, _) in DependentEntries)
+        {
+            if (await cache.TryGetAsync("db1", "test", name) is null)
+                missing.Add(name);
+        }
+
+        Assert.That(string.Join(" ", missing), Is.EqualTo(removed));
+    }
+
+    /// <summary>A list of keys that counts how many times it is read.</summary>
+    private sealed class CountedKeys(params string[] keys) : IReadOnlyCollection<(string key, KeyValueDurability durability)>
+    {
+        public int Reads { get; private set; }
+
+        public int Count => keys.Length;
+
+        public IEnumerator<(string key, KeyValueDurability durability)> GetEnumerator()
+        {
+            Reads++;
+            return keys.Select(key => (key, KeyValueDurability.Persistent)).GetEnumerator();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    /// <summary>
+    /// The keys of a large write are many, and each commit and each cached read of the node waits for the loop over
+    /// them. The keyspaces are enough until an entry depends on a single key, and nothing is needed for an empty cache.
+    /// </summary>
+    [Test]
+    public async Task InvalidateByModifiedKeys_ReadsTheKeys_OnlyWhenAnEntryDependsOnASingleKey()
+    {
+        using var cache = new QueryResultCache(CamusDBOptions.Default, sweepIntervalMs: -1);
+        CountedKeys keys = new("db1:t1|r/01", "db1:t1|r/02");
+
+        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        Assert.That(keys.Reads, Is.Zero, "an empty cache");
+
+        string ranged = await PublishEntry(cache, "db1", "ranged", ["db1:t1|r"]);
+        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        Assert.That(keys.Reads, Is.Zero, "an entry with a range only");
+        Assert.That(await cache.TryGetAsync("db1", "test", ranged), Is.Null);
+
+        await cache.TryPublishAsync(
+            MakeResult("db1", "pointed"), SnapshotToken(cache, "db1:t1|r"), new QueryDependencySet(["db1:t1|i:code"], ["db1:t1|r/02"], []));
+        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        Assert.That(keys.Reads, Is.EqualTo(1), "an entry with a key");
+        Assert.That(await cache.TryGetAsync("db1", "test", "pointed"), Is.Null);
+    }
+
     // ─────────���─────────────────────────────���──────────────────────���──────────
     // 3. InvalidateByTableId — schema dep eviction
     // ───────────────────���──────────────────────────────��──────────────────────

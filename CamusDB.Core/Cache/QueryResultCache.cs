@@ -393,36 +393,40 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
 
     /// <inheritdoc />
     public void InvalidateByModifiedKeys(
-        IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys)
+        IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys)
     {
-        if (modifiedKeys.Count == 0)
-            return;
-
         lock (_lock)
         {
-            HashSet<string> toRemove = new(StringComparer.Ordinal);
+            // A node that caches nothing commits writes too. No entry can appear after this check: a publish needs
+            // the lock of the gate, and the caller holds it.
+            if (_entries.Count == 0)
+                return;
 
-            foreach ((string key, _) in modifiedKeys)
+            HashSet<string>? stale = null;
+
+            foreach (string keyspace in keyspaces)
+                AddAll(_depIndex.FindByKeyspace(keyspace));
+
+            if (_depIndex.HasPoints)
             {
-                // Derive the keyspace bucket prefix from the full KV key.
-                // Key format: "{dbId}:{tableId}|r/{rowId}" or "{dbId}:{tableId}|i:{indexId}/..."
-                // Bucket prefix: everything up to and including "|r" or "|i:{indexId}"
-                string keyspace = ExtractKeyspaceBucket(key);
-                if (keyspace.Length > 0)
-                {
-                    foreach (string id in _depIndex.FindByKeyspace(keyspace))
-                        toRemove.Add(id);
-                }
-
-                // Also check exact point deps
-                foreach (string id in _depIndex.FindByPoint(key))
-                    toRemove.Add(id);
+                foreach ((string key, _) in modifiedKeys)
+                    AddAll(_depIndex.FindByPoint(key));
             }
 
-            foreach (string fp in toRemove)
+            if (stale is null)
+                return;
+
+            // After the lookups, because a removal changes the sets that they read.
+            foreach (string id in stale)
             {
-                if (_entries.TryGetValue(fp, out CacheEntry? entry))
+                if (_entries.TryGetValue(id, out CacheEntry? entry))
                     RemoveEntryLocked(entry);
+            }
+
+            void AddAll(IEnumerable<string> entryIds)
+            {
+                foreach (string id in entryIds)
+                    (stale ??= new(StringComparer.Ordinal)).Add(id);
             }
         }
     }

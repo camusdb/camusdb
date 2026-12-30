@@ -275,6 +275,32 @@ public sealed class TestCommitWithoutCloseAnswer
     }
 
     /// <summary>
+    /// A commit has no entry to remove from an empty cache. It must still raise the fence and take its mark off: a
+    /// statement that read before the commit stores nothing, and one that starts after it does.
+    /// </summary>
+    [Test]
+    [NonParallelizable]
+    public async Task ACommitBesideAnEmptyCache_RefusesTheStatementThatRuns([Values] bool closeAnswers)
+    {
+        await using Engine engine = await StartAsync("empty-cache");
+        engine.Kahuna.CloseAnswers = closeAnswers;
+
+        KvTableStore table = engine.Table("empty");
+        CacheGenerationToken before = engine.Cache.PublishGate.SnapshotGenerations([table.RowKeySpace]);
+
+        KvTransaction tx = await engine.BeginAsync();
+        await table.InsertRow(tx, new ObjectIdValue(12, 0, 0), SomeRow);
+        await engine.Transactions.CommitAsync(tx);
+
+        Assert.That(engine.Cache.EntryCount, Is.Zero);
+        Assert.That(engine.Cache.PublishGate.HasInFlightWrite([table.RowKeySpace]), Is.False);
+        Assert.That(await engine.PublishAsync("during", before, table.RowKeySpace), Is.EqualTo(QueryCacheStatus.EvictedBeforePublish));
+
+        await engine.PublishAsync("after", table, table.RowKeySpace);
+        Assert.That(await engine.IsCachedAsync("after"), Is.True);
+    }
+
+    /// <summary>
     /// The close takes the whole budget and the commit gets no outcome. The commit is sent once, because the
     /// client waits for both together.
     /// </summary>

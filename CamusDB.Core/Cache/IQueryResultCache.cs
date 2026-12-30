@@ -178,16 +178,23 @@ public interface IQueryResultCache
     void InvalidateEntry(string databaseId, string cacheName, string fingerprint);
 
     /// <summary>
-    /// Invalidates all entries whose dependency sets overlap any key in
-    /// <paramref name="modifiedKeys"/>. Called by the write path after a successful commit
-    /// (typically from <see cref="CachedQueryRunner"/> or directly from
-    /// <c>KvTransactionsManager.CommitAsync</c> via the injected cache hook).
+    /// Removes every entry that depends on one of <paramref name="modifiedKeys"/>: through a range on the keyspace of
+    /// the key, or through the key itself. <see cref="CommitCacheFence"/> calls it for a write of this node.
     ///
-    /// <para>This is distinct from the generation-fence in <see cref="CachePublishGate"/>:
-    /// the gate blocks <em>new</em> publishes; this method removes <em>existing</em> entries
-    /// that are now stale. Both must be called on every commit.</para>
+    /// <para>It removes the entries that exist. The fence of <see cref="CachePublishGate"/> refuses the ones that a
+    /// running statement would still store. A commit needs both, also when the cache is empty.</para>
+    ///
+    /// <para>It runs inside the lock of the gate, where it holds up every other commit of the node, and inside the
+    /// lock of the cache, where it holds up every cached read. So the caller derives the keyspaces before it takes a
+    /// lock, and the keys are read only when an entry depends on a single key.</para>
     /// </summary>
-    void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys);
+    /// <param name="keyspaces">
+    /// The keyspace of each modified key, each one once (<see cref="CommitCacheFence.UniqueKeyspacesOf"/>). A keyspace
+    /// that is missing leaves a stale entry in the cache.
+    /// </param>
+    /// <param name="modifiedKeys">The full keys of the write.</param>
+    void InvalidateByModifiedKeys(
+        IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys);
 
     /// <summary>
     /// Invalidates all entries that read rows or an index of a table in <paramref name="rowKeySpaces"/>

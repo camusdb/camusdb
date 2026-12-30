@@ -54,7 +54,8 @@ public sealed class NullQueryResultCache : IQueryResultCache
         CancellationToken cancellationToken = default)
         => Task.FromResult((QueryCacheStatus.Bypass, QueryCacheBypassReason.None));
 
-    public void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys) { }
+    public void InvalidateByModifiedKeys(
+        IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys) { }
 
     public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
 

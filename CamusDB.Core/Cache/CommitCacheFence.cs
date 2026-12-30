@@ -134,13 +134,14 @@ internal sealed class CommitCacheFence
         marked.AddRange(late);
     }
 
-    // Runs inside the lock of the gate.
+    // Runs inside the lock of the gate. The key spaces are the marked ones, so with exact keys they are the key
+    // spaces of those keys.
     private void Evict(IReadOnlyCollection<string> keyspaces)
     {
         if (modifiedKeys is null)
             cache.InvalidateByTables(keyspaces);
         else
-            cache.InvalidateByModifiedKeys(modifiedKeys);
+            cache.InvalidateByModifiedKeys(keyspaces, modifiedKeys);
     }
 
     /// <summary>
@@ -150,7 +151,7 @@ internal sealed class CommitCacheFence
     /// paths evict by table id. <see cref="QueryResultCache.ExtractKeyspaceBucket"/> defines the buckets for
     /// the dependency collector and the dependency index too, so all of them agree.
     /// </summary>
-    private static List<string> UniqueKeyspacesOf(List<(string key, KeyValueDurability durability)> keys)
+    internal static List<string> UniqueKeyspacesOf(IReadOnlyCollection<(string key, KeyValueDurability durability)> keys)
     {
         HashSet<string> seen = new(StringComparer.Ordinal);
         List<string> keyspaces = [];

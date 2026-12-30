@@ -69,7 +69,7 @@ public class TestQueryResultCacheBoundaries
             => Task.FromResult(Stored.TryGetValue(fingerprint, out CachedQueryResult? r) ? ((CachedQueryResult, QueryDependencySet)?)(r, QueryDependencySet.Empty) : null);
 
         public void InvalidateEntry(string databaseId, string cacheName, string fingerprint) { Stored.Remove(fingerprint); }
-        public void InvalidateByModifiedKeys(IReadOnlyCollection<(string key, Kahuna.Shared.KeyValue.KeyValueDurability durability)> modifiedKeys) { }
+        public void InvalidateByModifiedKeys(IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, Kahuna.Shared.KeyValue.KeyValueDurability durability)> modifiedKeys) { }
         public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
         public void InvalidateByTableId(string databaseId, string tableId) { }
         public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken) => ValueTask.CompletedTask;
