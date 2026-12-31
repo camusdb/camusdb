@@ -163,6 +163,9 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Warning, Message = "Backfill of {Element} failed {Losses} consecutive attempts to list its next rows and keeps retrying: {Reason}")]
     public static partial void LogBackfillScanWaiting(ILogger logger, string element, int losses, string reason);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Storage rewrite of table {TableName}: the scan of the next batch was refused ({Retries} in a row); scanning again in {DelayMs} ms: {Reason}")]
+    public static partial void LogStorageRewriteScanRefused(ILogger logger, string tableName, int retries, int delayMs, string reason);
+
     [LoggerMessage(Level = LogLevel.Information, Message = "DDL on table {TableName} of database {DbName} waits for the staged change to {Element} in progress on that table")]
     public static partial void LogDdlWaitsForStagedChange(ILogger logger, string tableName, string element, string dbName);
 

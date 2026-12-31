@@ -211,9 +211,10 @@ internal static class BackfillBatchRunner
 
     /// <summary>
     /// <c>min(BaseDelay × 2^(losses-1), MaxDelay)</c> with ±25 % jitter, so two backfills that lost
-    /// to the same writer do not collide again at the same instant.
+    /// to the same writer do not collide again at the same instant. <see cref="StorageRewriter"/> waits the
+    /// same time before it scans a refused batch again.
     /// </summary>
-    private static int DelayFor(int consecutiveLosses)
+    internal static int DelayFor(int consecutiveLosses)
     {
         int shift = Math.Min(consecutiveLosses - 1, 10);
         int delayMs = Math.Min(BaseDelayMs << shift, MaxDelayMs);
