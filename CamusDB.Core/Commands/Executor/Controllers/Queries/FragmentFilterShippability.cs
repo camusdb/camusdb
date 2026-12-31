@@ -35,15 +35,21 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// </summary>
 internal static class FragmentFilterShippability
 {
-    public static bool IsShippable(NodeAst filter)
-    {
-        if (ScalarFunctionEvaluator.ContainsVolatileFunction(filter))
-            return false;
+    public static bool IsShippable(NodeAst filter) => IsPure(filter, allowsPlaceholders: false);
 
-        return WalkIsPure(filter);
-    }
+    /// <summary>
+    /// True when several threads of this node can evaluate <paramref name="filter"/> at the same time, each
+    /// for its own row: the result depends on the row and on the bound parameters only. It accepts what
+    /// <see cref="IsShippable"/> accepts, and placeholders too, because every thread reads the parameters of
+    /// the same ticket. An extension function stays refused: nothing requires its author to make it
+    /// thread-safe.
+    /// </summary>
+    internal static bool IsFunctionOfRow(NodeAst filter) => IsPure(filter, allowsPlaceholders: true);
 
-    private static bool WalkIsPure(NodeAst? node)
+    private static bool IsPure(NodeAst filter, bool allowsPlaceholders) =>
+        !ScalarFunctionEvaluator.ContainsVolatileFunction(filter) && WalkIsPure(filter, allowsPlaceholders);
+
+    private static bool WalkIsPure(NodeAst? node, bool allowsPlaceholders)
     {
         if (node is null)
             return true;
@@ -55,6 +61,8 @@ internal static class FragmentFilterShippability
                 return false;
 
             case NodeType.Placeholder:
+                return allowsPlaceholders;
+
             case NodeType.ExprScalarSubquery:
             case NodeType.ExprInSubquery:
             case NodeType.ExprNotInSubquery:
@@ -64,14 +72,14 @@ internal static class FragmentFilterShippability
                 return false;
         }
 
-        return WalkIsPure(node.leftAst)
-            && WalkIsPure(node.rightAst)
-            && WalkIsPure(node.extendedOne)
-            && WalkIsPure(node.extendedTwo)
-            && WalkIsPure(node.extendedThree)
-            && WalkIsPure(node.extendedFour)
-            && WalkIsPure(node.extendedFive)
-            && WalkIsPure(node.extendedSix)
-            && WalkIsPure(node.extendedSeven);
+        return WalkIsPure(node.leftAst, allowsPlaceholders)
+            && WalkIsPure(node.rightAst, allowsPlaceholders)
+            && WalkIsPure(node.extendedOne, allowsPlaceholders)
+            && WalkIsPure(node.extendedTwo, allowsPlaceholders)
+            && WalkIsPure(node.extendedThree, allowsPlaceholders)
+            && WalkIsPure(node.extendedFour, allowsPlaceholders)
+            && WalkIsPure(node.extendedFive, allowsPlaceholders)
+            && WalkIsPure(node.extendedSix, allowsPlaceholders)
+            && WalkIsPure(node.extendedSeven, allowsPlaceholders);
     }
 }

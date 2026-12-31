@@ -1221,10 +1221,10 @@ public class ConfigDefinition
     public int IndexScanFetchBatchSize { get; set; } = 64;
 
     /// <summary>
-    /// Concurrent span workers per full primary-row table scan. Must be &gt;= 1; 1 disables
-    /// parallel scanning. Default 1. Maps to <c>CamusDBOptions.MaxQueryParallelism</c>.
+    /// Largest number of ranges one full table scan reads at the same time. Must be &gt;= 1; 1 reads
+    /// the table with one reader. Default 4. Maps to <c>CamusDBOptions.MaxQueryParallelism</c>.
     /// </summary>
-    public int MaxQueryParallelism { get; set; } = 1;
+    public int MaxQueryParallelism { get; set; } = 4;
 
     /// <summary>
     /// Largest hash-join build side (rows) eligible for broadcast to remote probe fragments.

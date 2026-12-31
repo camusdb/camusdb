@@ -59,7 +59,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// the one the equivalent single-table scan leaves.</para>
 ///
 /// <para>Nothing in this class is thread-safe. A scan builds its layouts and its decode state
-/// lazily and reuses them across rows, so one scan belongs to one consumer.</para>
+/// lazily and reuses them across rows, so one scan belongs to one consumer. A full table scan goes
+/// through <see cref="TableRowScanner"/>, which can read ranges of the table on several threads and
+/// still returns the rows to the one consumer.</para>
 /// </summary>
 internal sealed class JoinLeafScanner
 {
@@ -123,68 +125,45 @@ internal sealed class JoinLeafScanner
         LateralExpressionBody.ParameterBuffer parameterBuffer) =>
         derivedTableExecutor.EvaluateLateralExpressionsAsync(plan.Database, source, plan.Ticket, executionFilter, leftRow, output, parameterBuffer);
 
-    internal async IAsyncEnumerable<QueryResultRow> ScanBoundTable(
+    /// <summary>
+    /// Reads every row of a base table and returns the rows <paramref name="executionFilter"/> keeps, under
+    /// their bare column names. The scan takes the same lock and records the same dependencies as a
+    /// single-table scan. See <see cref="TableRowScanner"/>.
+    /// </summary>
+    internal IAsyncEnumerable<QueryResultRow> ScanBoundTable(
         BoundTableSource source,
         NodeAst? executionFilter,
         QueryPlan plan,
         IReadOnlySet<string>? requiredColumns = null,
-        PlanNodeStats? stats = null)
+        PlanNodeStats? stats = null) =>
+        services.TableScanner.ScanAsync(new TableScanSpec
+        {
+            Table = source.Table,
+            Ticket = plan.Ticket,
+            Options = services.Options,
+            TxId = plan.Ticket.TxnState.TransactionId,
+            SchemaVersion = JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias),
+            RequiredColumns = requiredColumns ?? JoinAliasMetadata.GetRequiredColumnsForAlias(plan, source.Alias),
+            Filter = executionFilter,
+            KeepsRow = executionFilter is null ? null : QualifiedFilter(executionFilter, source.Alias, plan),
+            Dependencies = plan.DepCollector,
+            Stats = stats,
+        });
+
+    /// <summary>
+    /// Evaluates <paramref name="filter"/> for a bare row of <paramref name="alias"/>. The filter of a join leaf
+    /// names its columns with the alias, so the row is read under qualified names. Several threads can call the
+    /// result: they build the same layout, and the last one built stays.
+    /// </summary>
+    private Func<QueryRow, ValueTask<bool>> QualifiedFilter(NodeAst filter, string alias, QueryPlan plan)
     {
-        TableDescriptor table = source.Table;
-        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
-        IReadOnlySet<string>? required = requiredColumns ?? JoinAliasMetadata.GetRequiredColumnsForAlias(plan, source.Alias);
-        QueryDependencyCollector? deps = plan.DepCollector;
-        CamusDB.Core.Diagnostics.StatementProbe? probe = plan.Ticket.Probe;
-        RowEncoder.RowDecodeState rowDecodeState = new();
         RowLayout? qualifiedLayout = null;
 
-        // The phantom fence of a Serializable read-write transaction: a shared lock over the whole row
-        // range, taken before the scan exactly as the single-table scan takes it. A row of this table
-        // another transaction inserts, changes or deletes is then held back until this one ends. Every
-        // other isolation level and mode takes nothing here.
-        await table.Store.AcquireRowRangeLockAsync(plan.Ticket.TxnState,
-            exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: plan.Ticket.CancellationToken).ConfigureAwait(false);
-
-        deps?.RecordRows(table.Store);
-        deps?.RecordSchema(table, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias));
-
-        await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
-            plan.Ticket.TxnState, cancellationToken: plan.Ticket.CancellationToken,
-            largeValues: LargeValueFetch.Columns(table.Schema, required, JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias))).ConfigureAwait(false))
+        return row =>
         {
-            if (data.Length == 0)
-                continue;
-
-            deps?.RecordPoint(table.Store.RowPointKey(rowId));
-
-            QueryRow row = await RowEncoder.DecodeToQueryRowAsync(
-                table.Schema,
-                txId,
-                rowId,
-                data,
-            services.Options,
-                required,
-                JoinAliasMetadata.GetTableSchemaVersionForAlias(plan, source.Alias),
-                rowDecodeState).ConfigureAwait(false);
-
-            probe?.AddRowRead();
-            if (stats is not null)
-            {
-                stats.KvScanEntries++;
-                stats.RowsRead++;
-            }
-
-            if (executionFilter is not null)
-            {
-                qualifiedLayout ??= QueryRowMerger.BuildQualifiedLayout(row.Layout, source.Alias);
-                IReadOnlyDictionary<string, ColumnValue> qualified = QueryRowMerger.QualifyRowAsQueryRow(row, qualifiedLayout);
-
-                if (!await services.Filterer.MeetWhereAsync(executionFilter, qualified, plan.Ticket, plan.Database).ConfigureAwait(false))
-                    continue;
-            }
-
-            yield return new QueryResultRow(rowId, row);
-        }
+            RowLayout layout = qualifiedLayout ??= QueryRowMerger.BuildQualifiedLayout(row.Layout, alias);
+            return services.Filterer.MeetWhereAsync(filter, QueryRowMerger.QualifyRowAsQueryRow(row, layout), plan.Ticket, plan.Database);
+        };
     }
 
     /// <summary>

@@ -24,9 +24,13 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// </summary>
 internal sealed class JoinExecutionServices
 {
-    /// <summary>Evaluates ON predicates and residual WHERE filters. Not thread-safe: a caller that
-    /// fans work out to workers must keep every call to it on one thread.</summary>
+    /// <summary>Evaluates ON predicates and residual WHERE filters. Several threads can evaluate a
+    /// predicate at the same time only when <see cref="FragmentFilterShippability.IsFunctionOfRow"/>
+    /// accepts it; every other call must stay on one thread.</summary>
     public required QueryFilterer Filterer { get; init; }
+
+    /// <summary>Reads every row of a base table; shared with the single-table queries of the engine.</summary>
+    public required TableRowScanner TableScanner { get; init; }
 
     /// <summary>Applies an ORDER BY that the plan placed inside the join tree.</summary>
     public required QuerySorter Sorter { get; init; }

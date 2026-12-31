@@ -244,6 +244,14 @@ public static class RowEncoder
         /// never overlap a <see cref="Steps"/> read ordinal, so they are written unconditionally.
         /// </summary>
         public required (int Ordinal, ColumnValue Value)[] InjectedDefaults { get; init; }
+
+        /// <summary>
+        /// A row with no column, shared by every decode of a scan that sets
+        /// <see cref="RowDecodeState.SharesEmptyRow"/>; null when the layout has a column. Its
+        /// <see cref="QueryRow.RowId"/> is not set. It has no cell to materialize, so concurrent readers
+        /// can share it.
+        /// </summary>
+        public QueryRow? EmptyRow { get; init; }
     }
 
     /// <summary>
@@ -279,6 +287,14 @@ public static class RowEncoder
         /// (guaranteed on the scan path — Kahuna hands out a fresh, stable array per entry).
         /// </summary>
         public bool? BorrowedDecode { get; init; }
+
+        /// <summary>
+        /// Lets a scan that reads no column, as for <c>COUNT(*)</c>, get one shared row instead of a new
+        /// one per stored row (<see cref="RowDecodePlan.EmptyRow"/>). Set it only when nothing above the
+        /// scan reads <see cref="QueryRow.RowId"/>: a sort that spills to disk writes that id, an
+        /// aggregate reads none.
+        /// </summary>
+        public bool SharesEmptyRow { get; init; }
     }
 
     /// <summary>
@@ -800,6 +816,13 @@ public static class RowEncoder
             decodeState?.Plans.Add(schemaVersion, plan);
         }
 
+        // The frame is checked although no cell is read, as for any other row.
+        if (decodeState is { SharesEmptyRow: true } && plan.EmptyRow is { } emptyRow)
+        {
+            plan.Codec.ValidateFrame(data.Span);
+            return emptyRow;
+        }
+
         // Borrowed (zero-copy) decode is chosen per scan and takes precedence over slot-backed: the row
         // is backed by a RowView over the KV bytes with no per-row ValueSlot[]. The frame is validated
         // once here, up front, so later lazy per-cell reads are safe.
@@ -909,6 +932,7 @@ public static class RowEncoder
             Steps = steps,
             OutputToStored = outputToStored,
             InjectedDefaults = injected,
+            EmptyRow = layout.Count == 0 ? new QueryRow(default, layout, []) : null,
         };
     }
 

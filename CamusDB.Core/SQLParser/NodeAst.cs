@@ -58,10 +58,10 @@ public sealed class NodeAst
     public string? yytext;
 
     /// <summary>
-    /// A flat view of this node's own subtree that the row evaluator builds at the first evaluation
-    /// and reuses for each later row: the argument array and lower-case name of a function call, or
-    /// the WHEN clause array of a CASE. <see cref="NodeShapes"/> owns it; read it only through that
-    /// class.
+    /// What the row evaluator learned about this node's own subtree at the first evaluation and reuses
+    /// for each later row: the argument array and lower-case name of a function call, the WHEN clause
+    /// array of a CASE, or the value of a cast or arithmetic expression over literals.
+    /// <see cref="NodeShapes"/> owns it; read it only through that class.
     ///
     /// <para>The value depends only on the subtree, which is immutable once the parser returns it.
     /// Two statements that share a cached tree can build it at the same time; each builds an equal

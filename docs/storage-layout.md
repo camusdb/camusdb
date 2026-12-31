@@ -143,8 +143,9 @@ the filter reads and applies the filter. Then it fetches `payload` for the rows 
 windows of 16 rows that double up to 512 and close at `large_value_resolve_batch_bytes`. The payload
 of a row that fails the filter is not fetched. The scan uses this method if the filter calls no
 subquery and no volatile function, and if each name in the filter is a column of the table. Under
-read committed, the filter is evaluated again on the final row, because the second fetch can find the
-row changed. A row that no longer passes is not returned.
+read committed, the filter is evaluated again on a row whose value was fetched, because the second
+fetch can find the row changed. A row that no longer passes is not returned. A row with no out-of-line
+and no compressed value needs no second step: it is decoded once and filtered once.
 
 A setting change does not alter existing rows. It decides the form of rows written after the change.
 

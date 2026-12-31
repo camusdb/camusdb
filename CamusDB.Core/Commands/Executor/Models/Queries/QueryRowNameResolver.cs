@@ -241,10 +241,11 @@ public sealed class QueryRowNameResolver : IExpressionTypeRecorder
     }
 
     /// <summary>
-    /// Marks this resolver as shared: from now on the lookup memo is read-only. Call exactly once,
-    /// after binding has resolved every identifier the statement references and before the resolver
-    /// is published to the bound-query cache. Publication through the cache's internal lock makes the
-    /// memo contents visible to every later reader.
+    /// Marks this resolver as shared: from now on the lookup memo is read-only. Call it after binding
+    /// has resolved every identifier the statement references, and before another thread gets the
+    /// resolver: the bound-query cache, whose internal lock makes the memo contents visible to every
+    /// later reader, or the range readers of a table scan, which start after the call. A second call
+    /// does nothing.
     /// </summary>
     internal void FreezeForSharedReuse() => frozen = true;
 

@@ -117,6 +117,13 @@ public sealed partial class KvTableStore
     private readonly (KvTableStore store, HLCTimestamp forkTimestamp)[] ancestorStores;
 
     /// <summary>
+    /// Row ids that cut the table into ranges of about equal row count, from the last scan that read the
+    /// whole table (<see cref="RowRangeMarks"/>). Empty until then. The array is never changed after it is
+    /// published, so a reader takes the reference once.
+    /// </summary>
+    private ObjectIdValue[] rowRangeCuts = [];
+
+    /// <summary>
     /// Creates a table store for the given <paramref name="dbId"/> and <paramref name="tableId"/>.
     /// Pass <paramref name="ancestorStores"/> (nearest parent first) when the database is a branch;
     /// read methods will walk the lineage on a miss so inherited rows and index entries are visible
@@ -582,6 +589,9 @@ public sealed partial class KvTableStore
     ///
     /// <para>Pass <paramref name="forEstimate"/> only when the rows set the price of a plan and never a row of
     /// the result. The scan is then no dependency of a cached statement.</para>
+    ///
+    /// <para>A scan of the whole table that runs to its end also records where to cut the table into ranges,
+    /// for <see cref="TrySplitRowScanAsync"/>. <paramref name="rangeView"/> reads one of those ranges.</para>
     /// </summary>
     public async IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> ScanRows(
         KvTransaction tx,
@@ -591,13 +601,14 @@ public sealed partial class KvTableStore
         ObjectIdValue? untilRowId = null,
         ObjectIdValue? fromRowId = null,
         LargeValueFetch? largeValues = null,
-        bool forEstimate = false)
+        bool forEstimate = false,
+        KvReadView? rangeView = null)
     {
         if (!forEstimate)
             tx.DependencyCollector?.CheckRead(RowKeySpace, RowKeySpace);
 
         IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> source =
-            rows.ScanRows(tx, maxRows, afterRowId, cancellationToken, untilRowId, fromRowId);
+            rows.ScanRows(tx, maxRows, afterRowId, cancellationToken, untilRowId, fromRowId, rangeView);
 
         if (largeValues is { IsRaw: true })
         {
@@ -605,6 +616,9 @@ public sealed partial class KvTableStore
                 yield return raw;
             yield break;
         }
+
+        bool wholeTable = maxRows is null && afterRowId is null && untilRowId is null && fromRowId is null;
+        RowRangeMarks? marks = wholeTable && !branch.IsBranch ? new() : null;
 
         List<ObjectIdValue>? windowIds = null;
         List<ReadOnlyMemory<byte>?>? windowRows = null;
@@ -614,6 +628,8 @@ public sealed partial class KvTableStore
 
         await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in source.ConfigureAwait(false))
         {
+            marks?.Add(rowId, 1);
+
             if (windowIds is null or { Count: 0 } && !RowStorageForms.HasTrailer(data.Span))
             {
                 yield return (rowId, data);
@@ -678,6 +694,53 @@ public sealed partial class KvTableStore
                     yield return (windowIds[i], row);
             }
         }
+
+        if (marks is not null)
+            PublishRowRanges(marks);
+    }
+
+    /// <summary>
+    /// Replaces the cuts of the table with the ones <paramref name="marks"/> collected. Call it only after a
+    /// scan read the whole table. Concurrent scans can publish at the same time; the last one wins.
+    /// </summary>
+    internal void PublishRowRanges(RowRangeMarks marks) => Volatile.Write(ref rowRangeCuts, marks.ToCuts());
+
+    /// <summary>
+    /// The ranges a scan of the whole table by <paramref name="tx"/> can read at the same time, and the view all
+    /// of them must read at; null when the table has to be read by one scan. Take the row range lock of the
+    /// scan (<see cref="AcquireRowRangeLockAsync"/>) before this call.
+    ///
+    /// <para><b>One state for all ranges.</b> One scan reads its later pages at the snapshot of its first page.
+    /// Separate scans have separate first pages, so they agree only when something else fixes the state: a
+    /// read timestamp, or this transaction's lock on the whole row range, which holds back every other writer.
+    /// With neither there is no split.</para>
+    ///
+    /// <para><b>No transaction identity.</b> A scan carries the identity to register its reads for the commit
+    /// check, or to see the transaction's own writes (<see cref="KvTransaction.RangeScanIdentityFor"/>). Such a
+    /// scan stays whole.</para>
+    ///
+    /// <para>No split either before a full scan has read the table through this instance, for a table of one
+    /// range, and on a branch, whose rows come from a merge of several stores.</para>
+    /// </summary>
+    internal async ValueTask<RowRangeSplit?> TrySplitRowScanAsync(KvTransaction tx, CancellationToken cancellationToken)
+    {
+        ObjectIdValue[] cuts = Volatile.Read(ref rowRangeCuts);
+
+        if (cuts.Length == 0 || branch.IsBranch || tx.ValidatesReads)
+            return null;
+
+        // The workers read the transaction id at the same time, so the session must be open before they start.
+        await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
+
+        if (!tx.RangeScanIdentityFor(keys.RowBucketPrefix).IsNull())
+            return null;
+
+        KvReadView view = tx.QueryReadView;
+
+        if (view.Timestamp.IsNull() && !tx.HasWholeBucketLock(keys.RowBucketPrefix))
+            return null;
+
+        return new RowRangeSplit(cuts, view);
     }
 
     /// <summary>

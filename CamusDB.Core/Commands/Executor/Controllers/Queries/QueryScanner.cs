@@ -35,9 +35,13 @@ internal sealed class QueryScanner
     /// <summary>Coordinator-side distributed counters; null only in tests that build the scanner bare.</summary>
     private readonly DistributedQueryMetrics? distributedMetrics;
 
-    public QueryScanner(ILogger<ICamusDB> logger, IQueryFragmentTransport? fragmentTransport = null, DistributedQueryMetrics? distributedMetrics = null)
+    /// <summary>Reads every row of a table; shared with the join leaves, so all scans use one worker budget.</summary>
+    private readonly TableRowScanner tableScanner;
+
+    public QueryScanner(ILogger<ICamusDB> logger, TableRowScanner tableScanner, IQueryFragmentTransport? fragmentTransport = null, DistributedQueryMetrics? distributedMetrics = null)
     {
         this.logger = logger;
+        this.tableScanner = tableScanner;
         this.fragmentTransport = fragmentTransport;
         this.distributedMetrics = distributedMetrics;
     }
@@ -87,245 +91,36 @@ internal sealed class QueryScanner
         return true;
     }
 
-    internal async IAsyncEnumerable<QueryResultRow> ScanUsingTableIndex(
-        QueryPlan plan,
-        QueryFilterer queryFilterer
-    )
-    {
-        TableDescriptor table = plan.Table;
-        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
-        int visibilityVersion = plan.TableSchemaVersion;
-        PlanNodeStats? scanStats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null;
-        CamusDB.Core.Diagnostics.StatementProbe? probe = plan.Ticket.Probe;
-        QueryDependencyCollector? deps = plan.DepCollector;
-
-        // The client's disconnect signal, carried on the ticket rather than on this iterator's
-        // enumerator, because the intermediate stages between here and the transport do not all
-        // forward an enumerator token.
-        CancellationToken cancellationToken = plan.Ticket.CancellationToken;
-        // A write never observes the token at its deadline; it stops here instead (statement_timeout_ms).
-        StatementDeadline? statementDeadline = StatementDeadline.Current;
-
-        // Acquire a phantom-protection range lock on the row key space before the scan.
-        // Shared for SELECT; Exclusive for UPDATE/DELETE (blocks concurrent readers from
-        // seeing the range while the mutation is in flight). Same-tx re-acquisition is
-        // idempotent. Read-only transactions skip this. The wait is interruptible: a lock held by a
-        // long-running writer, and the storage read below, are where a cancelled query blocks.
-        await table.Store.AcquireRowRangeLockAsync(plan.Ticket.TxnState,
-            exclusive: plan.Ticket.ExclusivePredicateLocks, cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        // Full table scan: the entire row-bucket range is a dependency (catches phantom inserts).
-        deps?.RecordRows(table.Store);
-        deps?.RecordSchema(table, plan.TableSchemaVersion);
-
-        // One RowLayout per stored schema version. Most scans touch only one version so this
-        // holds one entry; mixed-version scans hold a handful. The layout is identical for all
-        // rows at the same stored version (requiredColumns and visibilityVersion are constant
-        // for the life of a scan), so building it once and reusing it is safe.
-        // Slot-backed decode is the default (the response sinks serialize straight from ValueSlots, so
-        // even an unfiltered SELECT * no longer materializes ColumnValues — see
-        // CamusDBOptions.SlotBackedDecode). With the flag off (eager A/B baseline), a scan with a
-        // residual filter still opts in adaptively: a rejected row decodes to slots but never
-        // materializes its projection cells.
-        RowEncoder.RowDecodeState decodeState =
-            new()
-            {
-                SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.FiltersRows,
-                BorrowedDecode = ShouldUseBorrowedDecode(plan),
-            };
-
-        // Focused scan instrumentation: a full primary-table scan is the "storage-heavy read" shape.
-        // Counters track rows scanned vs returned; the span+duration isolate storage read time from the
-        // downstream CPU stages. Recorded on completion of the iterator (including early break) via finally.
-        using System.Diagnostics.Activity? storageSpan =
-            Diagnostics.ServerDiagnostics.StartSpan(Diagnostics.ServerDiagnostics.Spans.StorageRead);
-        storageSpan?.SetTag("scan", Diagnostics.ServerDiagnostics.Tags.Scan.Full);
-        long scanStart = System.Diagnostics.Stopwatch.GetTimestamp();
-        long rowsScanned = 0, rowsReturned = 0;
-
-        int parallelism = plan.Database.Options.MaxQueryParallelism;
-
-        try
+    /// <summary>
+    /// Reads every row of the table of <paramref name="plan"/> in row-id order and returns the rows its filter
+    /// keeps. See <see cref="TableRowScanner"/>.
+    /// </summary>
+    internal IAsyncEnumerable<QueryResultRow> ScanUsingTableIndex(QueryPlan plan, QueryFilterer queryFilterer) =>
+        tableScanner.ScanAsync(new TableScanSpec
         {
-            if (DeferredLargeValueSurvivalColumns(plan) is { } survivalColumns)
-            {
-                // A large value only the projection reads is fetched for the rows the filter keeps,
-                // not for every scanned row (see DeferredLargeValueSurvivalColumns).
-                RowEncoder.RowDecodeState survivalDecode = new() { SlotBackedDecode = true, BorrowedDecode = false };
-                LargeValueFetch? projectionFetch = LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns, visibilityVersion);
-                List<ObjectIdValue> windowIds = new(DeferredWindowInitial);
-                List<ReadOnlyMemory<byte>?> windowRows = new(DeferredWindowInitial);
-                int window = DeferredWindowInitial;
-                long budget = plan.Database.Options.LargeValueResolveBatchBytes;
-                long windowBytes = 0;
-
-                await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
-                    plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cancellationToken,
-                    largeValues: LargeValueFetch.Columns(table.Schema, survivalColumns, visibilityVersion)))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    statementDeadline?.ThrowIfExpired();
-
-                    if (data.Length == 0)
-                        continue;
-
-                    rowsScanned++;
-                    if (scanStats is not null)
-                        scanStats.KvScanEntries++;
-
-                    deps?.RecordPoint(table.Store.RowPointKey(rowId));
-
-                    // Decode only the columns the filter reads: the projection-only cells may still
-                    // be pointers, and a decoder that read one would throw.
-                    QueryRow survivalRow = await RowEncoder.DecodeToQueryRowAsync(
-                        table.Schema, txId, rowId, data, plan.Database.Options,
-                        survivalColumns, visibilityVersion, survivalDecode).ConfigureAwait(false);
-
-                    probe?.AddRowRead();
-                    if (scanStats is not null)
-                        scanStats.RowsRead++;
-
-                    if (!await queryFilterer.MeetPlanFilterAsync(plan, survivalRow).ConfigureAwait(false))
-                        continue;
-
-                    // Survivors wait in a window so their deferred values cost one fetch; the window
-                    // keeps scan order, and it doubles like the scan's own window, so a LIMIT that
-                    // stops early holds few extra rows. Like the scan's window it also closes before a
-                    // row that would take the values it will expand past LargeValueResolveBatchBytes.
-                    long rowBytes = RowStorageForms.MarkedRawBytes(data.Span);
-
-                    if (budget > 0 && windowIds.Count > 0 && windowBytes + rowBytes > budget)
-                    {
-                        await foreach (QueryResultRow row in DecodeDeferredWindowAsync(plan, table, queryFilterer, windowIds, windowRows, projectionFetch, decodeState, cancellationToken).ConfigureAwait(false))
-                        {
-                            rowsReturned++;
-                            yield return row;
-                        }
-
-                        windowBytes = 0;
-                    }
-
-                    windowIds.Add(rowId);
-                    windowRows.Add(data);
-                    windowBytes += rowBytes;
-
-                    if (windowIds.Count < window)
-                        continue;
-
-                    window = Math.Min(window * 2, DeferredWindowMax);
-                    windowBytes = 0;
-
-                    await foreach (QueryResultRow row in DecodeDeferredWindowAsync(plan, table, queryFilterer, windowIds, windowRows, projectionFetch, decodeState, cancellationToken).ConfigureAwait(false))
-                    {
-                        rowsReturned++;
-                        yield return row;
-                    }
-                }
-
-                await foreach (QueryResultRow row in DecodeDeferredWindowAsync(plan, table, queryFilterer, windowIds, windowRows, projectionFetch, decodeState, cancellationToken).ConfigureAwait(false))
-                {
-                    rowsReturned++;
-                    yield return row;
-                }
-
-                yield break;
-            }
-
-            if (parallelism > 1)
-            {
-                // Parallel decode pipeline: one producer streams the scan (identical fetch to the
-                // sequential path below), fixed-size chunks decode concurrently, and chunks are
-                // consumed in dispatch order — so rows arrive here in exactly the sequential
-                // scan's order. Filtering and all bookkeeping stay on this single consumer
-                // thread: expression evaluation and the dependency collector are not thread-safe.
-                await foreach ((ObjectIdValue rowId, QueryRow queryRow) in ScanAndDecodeInParallel(plan, parallelism).ConfigureAwait(false))
-                {
-                    // A KV read served from an already-fetched batch never observes the token, so
-                    // the loop checks for itself. Without this the scan stops per batch, not per row.
-                    cancellationToken.ThrowIfCancellationRequested();
-                    statementDeadline?.ThrowIfExpired();
-
-                    rowsScanned++;
-                    probe?.AddRowRead();
-                    if (scanStats is not null)
-                    {
-                        scanStats.KvScanEntries++;
-                        scanStats.RowsRead++;
-                    }
-
-                    // Record the point dep for every fetched row — catches updates to non-indexed columns.
-                    deps?.RecordPoint(table.Store.RowPointKey(rowId));
-
-                    if (await queryFilterer.MeetPlanFilterAsync(plan, queryRow).ConfigureAwait(false))
-                    {
-                        rowsReturned++;
-                        yield return new QueryResultRow(rowId, queryRow);
-                    }
-                }
-
-                yield break;
-            }
-
-            // Read-set folding follows the transaction (KvTransaction.FoldReads), not the plan shape:
-            // an optimistic transaction folds this scan's rows so its commit validates them, exactly
-            // as a point read would — isolation must not depend on which plan answered the predicate.
-            // Only the cells the decode below reads are resolved: a large column the query does not
-            // name is never fetched. ScanRequiredColumns == null means every column, and so every cell.
-            await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
-                plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cancellationToken,
-                largeValues: LargeValueFetch.Columns(table.Schema, plan.ScanRequiredColumns, visibilityVersion)))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                statementDeadline?.ThrowIfExpired();
-
-                if (data.Length == 0)
-                    continue;
-
-                rowsScanned++;
-                if (scanStats is not null)
-                    scanStats.KvScanEntries++;
-
-                // Record the point dep for every fetched row — catches updates to non-indexed columns.
-                deps?.RecordPoint(table.Store.RowPointKey(rowId));
-
-                QueryRow queryRow = await RowEncoder.DecodeToQueryRowAsync(
-                    table.Schema,
-                    txId,
-                    rowId,
-                    data,
-            plan.Database.Options,
-                    plan.ScanRequiredColumns,
-                    visibilityVersion,
-                    decodeState).ConfigureAwait(false);
-
-                probe?.AddRowRead();
-                if (scanStats is not null)
-                    scanStats.RowsRead++;
-
-                if (await queryFilterer.MeetPlanFilterAsync(plan, queryRow).ConfigureAwait(false))
-                {
-                    rowsReturned++;
-                    yield return new QueryResultRow(rowId, queryRow);
-                }
-            }
-        }
-        finally
-        {
-            Diagnostics.ServerDiagnostics.RecordScanDuration(
-                Diagnostics.ServerDiagnostics.Tags.Scan.Full,
-                System.Diagnostics.Stopwatch.GetElapsedTime(scanStart).TotalMilliseconds);
-            Diagnostics.ServerDiagnostics.RecordQueryRows(
-                Diagnostics.ServerDiagnostics.Tags.Scan.Full, Diagnostics.ServerDiagnostics.Tags.Stage.Scanned, rowsScanned);
-            Diagnostics.ServerDiagnostics.RecordQueryRows(
-                Diagnostics.ServerDiagnostics.Tags.Scan.Full, Diagnostics.ServerDiagnostics.Tags.Stage.Returned, rowsReturned);
-        }
-    }
-
-    /// <summary>First window of filter survivors whose deferred large values are fetched together.</summary>
-    private const int DeferredWindowInitial = 16;
-
-    /// <summary>Largest survivor window: one Kahuna scan page, as for the scan's own large-value window.</summary>
-    private const int DeferredWindowMax = KvStoreConstants.DefaultPageSize;
+            Table = plan.Table,
+            Ticket = plan.Ticket,
+            Options = plan.Database.Options,
+            TxId = plan.Ticket.TxnState.TransactionId,
+            SchemaVersion = plan.TableSchemaVersion,
+            RequiredColumns = plan.ScanRequiredColumns,
+            FilterColumns = DeferredLargeValueSurvivalColumns(plan),
+            Filter = plan.ExecutionFilter,
+            KeepsRow = plan.ExecutionFilter is null ? null : row => queryFilterer.MeetPlanFilterAsync(plan, row),
+            RowLimit = plan.ScanRowLimit,
+            // Slot-backed decode is the default (the response sinks serialize straight from ValueSlots, so
+            // even an unfiltered SELECT * no longer materializes ColumnValues — see
+            // CamusDBOptions.SlotBackedDecode). With the flag off (eager A/B baseline), a scan with a
+            // residual filter still opts in adaptively: a rejected row decodes to slots but never
+            // materializes its projection cells.
+            SlotBackedDecode = plan.Database.Options.SlotBackedDecode || plan.FiltersRows,
+            BorrowedDecode = ShouldUseBorrowedDecode(plan),
+            // Only an aggregate directly above the scan is known to read no row id from the row itself.
+            SharesEmptyRow = plan.Steps.Count > 1 && plan.Steps[1].Type == QueryPlanStepType.Aggregate,
+            Dependencies = plan.DepCollector,
+            ReportsMetrics = true,
+            Stats = plan.CollectRuntimeStats && plan.StepNodes.Count > 0 ? plan.StepNodes[0].Stats : null,
+        });
 
     /// <summary>
     /// The columns a full scan must resolve before its residual filter, when the scan can fetch the
@@ -454,229 +249,6 @@ internal sealed class QueryScanner
             if (node.extendedFive is not null) pending.Push(node.extendedFive);
             if (node.extendedSix is not null) pending.Push(node.extendedSix);
             if (node.extendedSeven is not null) pending.Push(node.extendedSeven);
-        }
-    }
-
-    /// <summary>
-    /// Fetches the deferred large values of a window of filter survivors in one call, decodes each
-    /// row with every column the query needs, and yields them in window order; then empties the
-    /// window. Without a fixed snapshot the fetch may have re-read a changed row, so the filter runs
-    /// again on the decoded row and a row that no longer passes is not returned (see
-    /// <see cref="DeferredLargeValueSurvivalColumns"/>).
-    /// </summary>
-    private static async IAsyncEnumerable<QueryResultRow> DecodeDeferredWindowAsync(
-        QueryPlan plan,
-        TableDescriptor table,
-        QueryFilterer queryFilterer,
-        List<ObjectIdValue> windowIds,
-        List<ReadOnlyMemory<byte>?> windowRows,
-        LargeValueFetch? projectionFetch,
-        RowEncoder.RowDecodeState decodeState,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        if (windowIds.Count == 0)
-            yield break;
-
-        ReadOnlyMemory<byte>?[] resolved = [.. windowRows];
-        ObjectIdValue[] ids = [.. windowIds];
-        windowIds.Clear();
-        windowRows.Clear();
-
-        await table.Store.ResolveLargeValuesAsync(plan.Ticket.TxnState, ids, resolved, projectionFetch, cancellationToken).ConfigureAwait(false);
-
-        bool refilter = plan.Ticket.TxnState.ReadTimestamp.IsNull();
-
-        for (int i = 0; i < ids.Length; i++)
-        {
-            if (resolved[i] is not { } data)
-                continue;
-
-            QueryRow row = await RowEncoder.DecodeToQueryRowAsync(
-                table.Schema, plan.Ticket.TxnState.TransactionId, ids[i], data, plan.Database.Options,
-                plan.ScanRequiredColumns, plan.TableSchemaVersion, decodeState).ConfigureAwait(false);
-
-            if (refilter && !await queryFilterer.MeetPlanFilterAsync(plan, row).ConfigureAwait(false))
-                continue;
-
-            yield return new QueryResultRow(ids[i], row);
-        }
-    }
-
-    /// <summary>
-    /// Rows per decode chunk in the parallel scan pipeline. Large enough to amortize task
-    /// dispatch and per-chunk decode-plan construction, small enough that read-ahead memory
-    /// (at most ~3× parallelism chunks in flight) stays modest.
-    /// </summary>
-    private const int ParallelDecodeChunkSize = 64;
-
-    /// <summary>
-    /// Fetch-and-decode pipeline for a full primary-row scan when
-    /// <see cref="CamusDBOptions.MaxQueryParallelism"/> &gt; 1. One producer enumerates
-    /// <c>ScanRows</c> exactly like the sequential path (single transaction use, identical
-    /// bounds and row limit), groups rows into chunks, and dispatches each chunk to the thread
-    /// pool for decoding; the consumer awaits chunk tasks in dispatch order, so the emitted row
-    /// order is byte-identical to the sequential scan for every plan shape. Parallelism is
-    /// capped by a semaphore; the bounded channel caps read-ahead so a stalled consumer stalls
-    /// the producer instead of buffering the table.
-    ///
-    /// Two deliberate constraints: each chunk decodes with its own
-    /// <see cref="RowEncoder.RowDecodeState"/> (the per-scan decode-plan cache is not
-    /// thread-safe), and borrowed (KV-byte-pinning) decode is never used because rows outlive
-    /// the scan iteration inside chunk buffers — the same reason retaining operators disable it
-    /// in <see cref="ShouldUseBorrowedDecode"/>. Residual-filter evaluation stays on the
-    /// consumer thread; expression evaluation is not thread-safe.
-    /// </summary>
-    private static async IAsyncEnumerable<(ObjectIdValue rowId, QueryRow row)> ScanAndDecodeInParallel(
-        QueryPlan plan,
-        int parallelism)
-    {
-        TableDescriptor table = plan.Table;
-        HLCTimestamp txId = plan.Ticket.TxnState.TransactionId;
-        int visibilityVersion = plan.TableSchemaVersion;
-        CamusDBOptions options = plan.Database.Options;
-        IReadOnlySet<string>? requiredColumns = plan.ScanRequiredColumns;
-        bool slotBackedDecode = options.SlotBackedDecode || plan.FiltersRows;
-
-        // Linked, not standalone: the finally below cancels this source to stop straggler decode
-        // tasks on an early break, and the link adds the client's disconnect as a second reason to
-        // stop. Both reach the producer's scan through the one token.
-        using CancellationTokenSource cts =
-            CancellationTokenSource.CreateLinkedTokenSource(plan.Ticket.CancellationToken);
-
-        // Deliberately not disposed with `using`: a straggler decode task releases its slot in
-        // a finally that can run after this iterator has exited on an early break.
-        SemaphoreSlim decodeSlots = new(parallelism, parallelism);
-
-        // In-order queue of chunk decode tasks. Order of insertion is scan order, and the
-        // consumer awaits strictly in that order — this is what preserves sequential output
-        // order without a reorder buffer.
-        Channel<Task<(ObjectIdValue rowId, QueryRow row)[]>> chunks =
-            Channel.CreateBounded<Task<(ObjectIdValue rowId, QueryRow row)[]>>(
-                new BoundedChannelOptions(parallelism * 2) { SingleReader = true, SingleWriter = true });
-
-        Task producer = ProduceAsync();
-
-        try
-        {
-            await foreach (Task<(ObjectIdValue rowId, QueryRow row)[]> chunkTask in
-                chunks.Reader.ReadAllAsync(plan.Ticket.CancellationToken).ConfigureAwait(false))
-            {
-                (ObjectIdValue rowId, QueryRow row)[] decoded = await chunkTask.ConfigureAwait(false);
-
-                foreach ((ObjectIdValue rowId, QueryRow row) item in decoded)
-                    yield return item;
-            }
-
-            // The channel completing with an exception already rethrows above; this await
-            // surfaces a producer fault that raced channel completion.
-            await producer.ConfigureAwait(false);
-        }
-        finally
-        {
-            cts.Cancel();
-
-            // Early exit: observe abandoned chunk tasks so a decode fault after the consumer
-            // stopped never surfaces as an unobserved task exception.
-            while (chunks.Reader.TryRead(out Task<(ObjectIdValue rowId, QueryRow row)[]>? pending))
-                _ = pending.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
-
-            try
-            {
-                await producer.ConfigureAwait(false);
-            }
-            catch
-            {
-                // The consumer is exiting; the fault (if any) was already thrown from the
-                // channel read or is being discarded with the abandoned scan.
-            }
-        }
-
-        async Task ProduceAsync()
-        {
-            try
-            {
-                List<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> chunk = new(ParallelDecodeChunkSize);
-
-                await foreach ((ObjectIdValue rowId, ReadOnlyMemory<byte> data) in table.Store.ScanRows(
-                    plan.Ticket.TxnState, maxRows: plan.ScanRowLimit, cancellationToken: cts.Token,
-                    largeValues: LargeValueFetch.Columns(table.Schema, requiredColumns, visibilityVersion)).ConfigureAwait(false))
-                {
-                    if (data.Length == 0)
-                        continue;
-
-                    chunk.Add((rowId, data));
-
-                    if (chunk.Count >= ParallelDecodeChunkSize)
-                    {
-                        await DispatchAsync(chunk).ConfigureAwait(false);
-                        chunk = new(ParallelDecodeChunkSize);
-                    }
-                }
-
-                if (chunk.Count > 0)
-                    await DispatchAsync(chunk).ConfigureAwait(false);
-
-                chunks.Writer.Complete();
-            }
-            catch (OperationCanceledException)
-            {
-                chunks.Writer.TryComplete();
-            }
-            catch (Exception ex)
-            {
-                chunks.Writer.TryComplete(ex);
-            }
-        }
-
-        async Task DispatchAsync(List<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> chunk)
-        {
-            // The slot is released by the decode task itself, so at most `parallelism` chunks
-            // decode concurrently while the producer keeps fetching the next page.
-            await decodeSlots.WaitAsync(cts.Token).ConfigureAwait(false);
-
-            // No cancellation token on purpose: once dispatched, the task always runs and always
-            // releases its slot; cancellation is handled by the producer stopping dispatch.
-            Task<(ObjectIdValue rowId, QueryRow row)[]> task = Task.Run(() => DecodeChunkAsync(chunk));
-
-            await chunks.Writer.WriteAsync(task, cts.Token).ConfigureAwait(false);
-        }
-
-        async Task<(ObjectIdValue rowId, QueryRow row)[]> DecodeChunkAsync(
-            List<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> chunk)
-        {
-            try
-            {
-                RowEncoder.RowDecodeState decodeState = new()
-                {
-                    SlotBackedDecode = slotBackedDecode,
-                    BorrowedDecode = false,
-                };
-
-                var decoded = new (ObjectIdValue rowId, QueryRow row)[chunk.Count];
-
-                for (int i = 0; i < chunk.Count; i++)
-                {
-                    (ObjectIdValue rowId, ReadOnlyMemory<byte> data) = chunk[i];
-
-                    QueryRow row = await RowEncoder.DecodeToQueryRowAsync(
-                        table.Schema,
-                        txId,
-                        rowId,
-                        data,
-                        options,
-                        requiredColumns,
-                        visibilityVersion,
-                        decodeState).ConfigureAwait(false);
-
-                    decoded[i] = (rowId, row);
-                }
-
-                return decoded;
-            }
-            finally
-            {
-                decodeSlots.Release();
-            }
         }
     }
 

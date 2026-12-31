@@ -914,10 +914,15 @@ internal abstract class SQLExecutorBaseCreator
         QueryRowNameResolver? rowNameResolver,
         QueryRow? queryRow)
     {
+        if (NodeShapes.ConstantOf(expr) is { } constant)
+            return constant;
+
         ColumnValue leftValue = EvalExpr(expr.leftAst!, row, parameters, rowNameResolver, queryRow);
         ColumnValue rightValue = EvalExpr(expr.rightAst!, row, parameters, rowNameResolver, queryRow);
 
-        return EvalArithmetic(expr.nodeType, leftValue, rightValue);
+        ColumnValue result = EvalArithmetic(expr.nodeType, leftValue, rightValue);
+        NodeShapes.RememberConstant(expr, result);
+        return result;
     }
 
     private static ColumnValue EvalCastNode(
@@ -927,8 +932,13 @@ internal abstract class SQLExecutorBaseCreator
         QueryRowNameResolver? rowNameResolver,
         QueryRow? queryRow)
     {
+        if (NodeShapes.ConstantOf(expr) is { } constant)
+            return constant;
+
         ColumnValue input = EvalExpr(expr.leftAst!, row, parameters, rowNameResolver, queryRow);
-        return CastScalarFunctions.CastExpression("cast", input, expr.rightAst!);
+        ColumnValue result = CastScalarFunctions.CastExpression("cast", input, expr.rightAst!);
+        NodeShapes.RememberConstant(expr, result);
+        return result;
     }
 
     /// <summary>

@@ -884,6 +884,39 @@ as `kv_lookups`, and inner rows read from storage as `rows_read`. Those rows als
 - **`Distinct`** → `QueryDistincter` — dedups output tuples; NULLs compare equal.
 - **`Limit`** → `QueryLimiter` — skips OFFSET, stops after LIMIT.
 
+#### Full table scans: reading ranges at the same time
+
+**File:** `Controllers/Queries/TableRowScanner.cs`. A full scan of the primary rows, of a single-table
+query or of a join leaf, can read several row-id ranges of the table at the same time. A reader fetches,
+decodes and filters one range on the thread pool. The consumer takes the ranges in row-id order, so the
+rows and their order are those of a scan with one reader.
+
+`max_query_parallelism` is the largest number of ranges one scan reads at the same time. The default is
+`4`, and `1` turns this off. The setting has node scope, and a change applies to the next statement.
+
+- **Where the table is cut.** A scan that reads the whole table records the row id of every 4096th row
+  (`RowRangeMarks`), and the next full scan on that node uses these ids. The first full scan of a table
+  after a start therefore has one reader. The ids stay in memory and are not stored. Rows added or
+  deleted later make the ranges uneven, and the next full scan records new ids.
+- **When a scan is divided.** All ranges must read one state of the table. This is so when the statement
+  has a read timestamp (a Read Committed `SELECT`, a read-only transaction, `AS OF SYSTEM TIME`), and when
+  a Serializable read-write transaction holds its shared lock on the whole row range.
+- **When a scan has one reader.** The table has no recorded ids or only one range; the planner pushed a
+  `LIMIT` into the scan; the database is a branch; the transaction has written, holds an exclusive lock
+  in the table, or is optimistic. The scan that locates the rows of an `UPDATE` or a `DELETE` in a
+  Serializable transaction takes an exclusive lock, so it has one reader too.
+- **Filters.** A filter that depends only on the row and the parameters runs in the readers. A filter
+  with a subquery, a volatile function or an extension function runs in the consumer.
+- **Work ahead.** A scan starts with one range, then reads two, and doubles up to the setting. A `LIMIT`
+  above a filter that stops early reads little past the row it stopped at.
+- **Limits.** A reader holds at most 16 batches of 256 rows or 256 KiB. All scans of a node share one
+  reader slot for every two cores the process can use. The first reader of a scan runs without a slot
+  when none is free, so concurrent scans get about one reader each.
+- **Cost for other statements.** A scan with more readers ends sooner and uses more cores while it runs.
+  A statement that makes many short storage calls, such as an index nested-loop join, then waits longer
+  for each call. Nodes that share one machine do not share their slots, so together they can use more
+  than half of its cores. Lower the setting if that matters more than the time of a scan.
+
 ### 5b. Join — `QueryJoinExecutor`
 
 **File:** `Controllers/Queries/QueryJoinExecutor.cs`. `ExecuteJoinQuery` drives `ExecuteJoinTree` over the join tree,
@@ -1860,6 +1893,7 @@ current query.
 | `key_range_sharding` | `KeyRangeShardingEnabled` | `false` | Enables `Partitioned` distributions + non-zero `NetworkFactor` |
 | `distributed_query_execution` | `DistributedQueryExecutionEnabled` | `false` | Fragments eligible key-range scans across span leaders; can push filters, partial aggregates, and bounded inner-join probes |
 | `broadcast_join_max_build_rows` | `BroadcastJoinMaxBuildRows` | `10000` | Maximum broadcast hash-join build-side rows; 0 disables this path |
+| `max_query_parallelism` | `MaxQueryParallelism` | `4` | Largest number of ranges one full table scan reads at the same time; 1 = one reader |
 | `initial_partitions` | `ClusterPartitionCount` | `1` standalone, `3` cluster | `N` in the `(N−1)/N` remote-fraction estimate |
 
 The two cost-based switches are **on by default**; the plan cache is off. The flags are additive.
@@ -2018,7 +2052,7 @@ broadcast probes for inner hash joins; see Part IV for their eligibility.
 | Post-scan pipeline | `Commands/Executor/Controllers/Queries/QueryPostScanPipeline.cs` |
 | Single-table executor | `Commands/Executor/Controllers/QueryExecutor.cs` |
 | Join / derived executor | `QueryJoinExecutor.cs`, `DerivedTableExecutor.cs` |
-| Scan / filter / sort / aggregate / project / distinct / having / limit | `QueryScanner.cs`, `QueryFilterer.cs`, `QuerySorter.cs`, `QueryAggregator.cs`, `QueryProjector.cs`, `QueryDistincter.cs`, `QueryHavingEvaluator.cs`, `QueryLimiter.cs` |
+| Scan / filter / sort / aggregate / project / distinct / having / limit | `QueryScanner.cs`, `TableRowScanner.cs`, `ScanRowStage.cs`, `QueryFilterer.cs`, `QuerySorter.cs`, `QueryAggregator.cs`, `QueryProjector.cs`, `QueryDistincter.cs`, `QueryHavingEvaluator.cs`, `QueryLimiter.cs` |
 | Row merge for joins | `Commands/Executor/Controllers/Queries/QueryRowMerger.cs` |
 | Expression evaluator | `Commands/Executor/Controllers/SqlExecutor.cs` |
 | Table statistics (row counts, index counts, min/max, histograms, NDV) | `Statistics/StatisticsManager.cs`, `Statistics/Models/TableStatistics.cs`, `ColumnMinMax.cs`, `ScalarBound.cs`, `ColumnHistogram.cs`, `ColumnHistogramBucket.cs`; flush cadence `CamusDBOptions.StatsFlushIntervalMs` / `stats_flush_interval_ms`; refresh `CamusDBOptions.StatsRefreshIntervalMs` / `stats_refresh_interval_ms` |

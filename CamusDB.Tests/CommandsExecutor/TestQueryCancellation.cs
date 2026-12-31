@@ -42,11 +42,9 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     /// <summary>Rows seeded per table. Large enough that "stopped early" is unambiguous.</summary>
     internal const int SeededRows = 300;
 
-    private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)>
-        SetupSeededTable(CamusDBOptions? options = null)
+    private async Task<(string dbname, DatabaseDescriptor database, CommandExecutor executor)> SetupSeededTable()
     {
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
-            options is null ? await CreateDatabase() : await CreateDatabase(options);
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
 
         await SeedItemsTableAsync(dbname, database, executor);
         return (dbname, database, executor);
@@ -193,34 +191,7 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
-    // 3. The parallel decode path stops too
-    // -----------------------------------------------------------------------
-
-    [Test]
-    public async Task FullScan_ParallelDecode_CancelledMidStream_Stops()
-    {
-        // Parallelism is fixed when the engine is constructed, so it must be set on the options the
-        // executor is built with. Setting it afterwards would be a no-op the test could not detect.
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
-            await SetupSeededTable(Options with { MaxQueryParallelism = 4 });
-
-        using CancellationTokenSource cts = new();
-        KvTransaction tx = await database.Transactions.BeginAsync();
-
-        (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) =
-            await executor.Query(BuildTicket(dbname, tx, cts.Token));
-
-        (int delivered, Exception? fault) = await DrainAndCancelAsync(cursor, cts, cancelAfter: 1);
-
-        Assert.IsInstanceOf<OperationCanceledException>(fault,
-            "The parallel decode pipeline must observe the request token");
-        Assert.Less(delivered, SeededRows, "The parallel scan kept reading after the cancel");
-
-        await database.Transactions.RollbackAsync(tx);
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. An index-driven scan stops
+    // 3. An index-driven scan stops
     // -----------------------------------------------------------------------
 
     [Test]
@@ -246,7 +217,7 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
-    // 5. A join stops — it never reaches the single-table plan path
+    // 4. A join stops — it never reaches the single-table plan path
     // -----------------------------------------------------------------------
 
     [Test]
@@ -316,7 +287,7 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
-    // 6. A cancelled scan leaks no range lock
+    // 5. A cancelled scan leaks no range lock
     // -----------------------------------------------------------------------
 
     [Test]
@@ -362,7 +333,7 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
-    // 7. A cancel does not abort a commit
+    // 6. A cancel does not abort a commit
     // -----------------------------------------------------------------------
 
     [Test]
@@ -411,7 +382,7 @@ public sealed class TestQueryCancellation : SharedNodeBaseTest
     }
 
     // -----------------------------------------------------------------------
-    // 8. An uncancellable token leaves behavior unchanged
+    // 7. An uncancellable token leaves behavior unchanged
     // -----------------------------------------------------------------------
 
     [Test]

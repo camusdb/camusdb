@@ -67,13 +67,14 @@ internal sealed class QueryJoinExecutor : IJoinNodeExecutor
     /// </summary>
     internal void ApplyOptions(CamusDBOptions next) => services.Options = next;
 
-    public QueryJoinExecutor(QueryExecutor queryExecutor, CamusDBOptions options, StatisticsManager? stats = null, PlanCache? planCache = null,
+    public QueryJoinExecutor(QueryExecutor queryExecutor, CamusDBOptions options, TableRowScanner tableScanner, StatisticsManager? stats = null, PlanCache? planCache = null,
         ILogger<ICamusDB>? logger = null, IQueryFragmentTransport? fragmentTransport = null, DistributedQueryMetrics? distributedMetrics = null,
         JoinFallbackMetrics? joinFallbacks = null)
     {
         services = new JoinExecutionServices(options)
         {
             Filterer = new QueryFilterer(),
+            TableScanner = tableScanner,
             Sorter = new QuerySorter(),
             Statistics = stats,
             Logger = logger,

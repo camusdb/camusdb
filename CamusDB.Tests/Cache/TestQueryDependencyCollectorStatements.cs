@@ -15,6 +15,7 @@ using CamusDB.Core.Cache;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using NUnit.Framework;
 
@@ -31,9 +32,7 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
     [TestCaseSource(nameof(TwoTableShapes))]
     public async Task EveryTableOfTheStatement_IsTouched(string sql)
     {
-        // The rows of a scan are decoded by several tasks, as on a server with this setting.
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
-            await CreateOrdersViewsAndIndex(Options with { MaxQueryParallelism = 4 });
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrdersViewsAndIndex();
 
         KvTransaction tx = database.Transactions.BeginReadOnly();
         QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options);
@@ -54,6 +53,45 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
 
         await Write(dbname, database, executor, "INSERT INTO refunds (id, order_id) VALUES ('r9', 'a')");
         Assert.That(Cache.PublishGate.CanPublish(token!), Is.False, "a write to the second table");
+    }
+
+    /// <summary>
+    /// A scan that reads several ranges of a table at the same time records every row it reads, also the rows
+    /// its filter drops, exactly as a scan with one reader does.
+    /// </summary>
+    [Test]
+    public async Task AScanOfSeveralRanges_RecordsEveryRow()
+    {
+        const int rows = 2 * RowRangeMarks.RowsPerRange + 100;
+        const string sql = "SELECT id FROM readings WHERE num < 20";
+
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase(
+            Options with { MaxQueryParallelism = 4, QueryResultCacheMaxPointDeps = 2 * rows, QueryResultCacheMaxDeps = 4 * rows });
+
+        await Write(dbname, database, executor, "CREATE TABLE readings (id INT64 PRIMARY KEY, num INT64)");
+        await Write(dbname, database, executor, $"INSERT INTO readings (id, num) SELECT g, g % 100 FROM generate_series(1, {rows}) g");
+
+        List<IEnumerable<string>> recorded = [];
+        long ranges = 0;
+
+        // The first full scan has one reader and learns where to divide the table for the second one.
+        for (int scan = 0; scan < 2; scan++)
+        {
+            long before = executor.QueryExecutorForTests.TableScanner.RangesRead;
+            KvTransaction tx = database.Transactions.BeginReadOnly();
+            QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options);
+            tx.BeginDependencyCapture(collector);
+
+            await Select(dbname, database, executor, sql, tx: tx);
+
+            recorded.Add(collector.Build().PointDeps.OrderBy(key => key, StringComparer.Ordinal).ToList());
+            Assert.That(collector.Seal(out _, out _), Is.EqualTo(QueryCacheBypassReason.None), collector.UnrecordedRead);
+            ranges = executor.QueryExecutorForTests.TableScanner.RangesRead - before;
+        }
+
+        Assert.That(ranges, Is.EqualTo(3));
+        Assert.That(recorded[0].Count(), Is.EqualTo(rows));
+        Assert.That(recorded[1], Is.EqualTo(recorded[0]));
     }
 
     /// <summary>

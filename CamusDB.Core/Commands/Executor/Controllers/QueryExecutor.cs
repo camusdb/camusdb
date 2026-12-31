@@ -92,6 +92,12 @@ internal sealed class QueryExecutor
     /// </summary>
     internal JoinFallbackMetrics JoinFallbacks { get; } = new();
 
+    /// <summary>
+    /// Reads every row of a table, for single-table queries and join leaves. Owned here so that all scans of
+    /// the engine share one <see cref="ScanWorkerBudget"/>, of one slot for every two cores.
+    /// </summary>
+    internal TableRowScanner TableScanner { get; } = new(new ScanWorkerBudget(Math.Max(1, Environment.ProcessorCount / 2)));
+
     public QueryExecutor(ILogger<ICamusDB> logger, CamusDBOptions options, StatisticsManager? stats = null, IQueryFragmentTransport? fragmentTransport = null)
     {
         this.logger = logger;
@@ -100,8 +106,8 @@ internal sealed class QueryExecutor
         PlanCache = new PlanCache(options.PlanCacheMaxEntries);
         queryPlanner = new QueryPlanner(stats, PlanCache, options);
         queryAggregator = new QueryAggregator(stats);
-        queryJoinExecutor = new QueryJoinExecutor(this, options, stats, PlanCache, logger, fragmentTransport, DistributedMetrics, JoinFallbacks);
-        this.queryScanner = new(logger, fragmentTransport, DistributedMetrics);
+        queryJoinExecutor = new QueryJoinExecutor(this, options, TableScanner, stats, PlanCache, logger, fragmentTransport, DistributedMetrics, JoinFallbacks);
+        this.queryScanner = new(logger, TableScanner, fragmentTransport, DistributedMetrics);
     }
 
     /// <summary>

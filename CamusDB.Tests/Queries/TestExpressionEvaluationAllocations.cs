@@ -119,6 +119,65 @@ internal sealed class TestExpressionEvaluationAllocations
         Assert.That(BytesPerEvaluation(expression, row), Is.LessThanOrEqualTo(40));
     }
 
+    /// <summary>
+    /// A cast or arithmetic expression over literals is evaluated one time and its value is kept on the
+    /// node, so a filter such as <c>shipped &lt; date '1995-01-01' + 30</c> converts nothing for each row.
+    /// </summary>
+    [TestCase("CAST('1995-01-01' AS DATE)", "1995-01-01")]
+    [TestCase("CAST('0.05' AS NUMERIC)", "0.05")]
+    [TestCase("CAST('0.06' AS NUMERIC) - CAST('0.01' AS NUMERIC)", "0.05")]
+    [TestCase("CAST(CAST('12' AS INT64) + 3 * 4 AS STRING)", "24")]
+    public void ConstantCastOrArithmeticAllocatesNothing(string sql, string expected)
+    {
+        NodeAst expression = Expression(sql);
+        Dictionary<string, ColumnValue> row = Row();
+
+        ColumnValue first = Eval(expression, row);
+        Assert.That(first.ToString(), Does.Contain(expected));
+        Assert.That(Eval(expression, row), Is.SameAs(first));
+        Assert.That(BytesPerEvaluation(expression, row), Is.EqualTo(0));
+    }
+
+    [Test]
+    public void ExpressionThatReadsTheRowIsNotKept()
+    {
+        foreach (string sql in new[] { "x + 1", "1 + CAST(x AS INT64)", "CAST(x AS INT64) * 1", "CAST(x + 0 AS INT64) + 0 + 1 - 1" })
+        {
+            NodeAst expression = Expression(sql);
+
+            long atOne = Eval(expression, new Dictionary<string, ColumnValue> { ["x"] = L(1) }).LongValue;
+            long atSeven = Eval(expression, new Dictionary<string, ColumnValue> { ["x"] = L(7) }).LongValue;
+
+            Assert.That(atSeven - atOne, Is.EqualTo(6), sql);
+        }
+    }
+
+    /// <summary>Executions with other parameters share the tree, so a placeholder is no constant.</summary>
+    [Test]
+    public void ExpressionThatReadsAParameterIsNotKept()
+    {
+        NodeAst expression = Expression("CAST(@p AS INT64) + 1");
+
+        foreach (long value in new[] { 1L, 7L, 3L })
+        {
+            Dictionary<string, ColumnValue> parameters = new() { ["@p"] = L(value) };
+            Assert.That(SQLExecutorBaseCreator.EvalExpr(expression, Row(), parameters, null).LongValue, Is.EqualTo(value + 1));
+        }
+    }
+
+    [Test]
+    public void ConstantThatFailsRaisesItsErrorForEachRow()
+    {
+        foreach (string sql in new[] { "CAST('abc' AS INT64)", "1 / 0", "CAST('abc' AS INT64) + 1" })
+        {
+            NodeAst expression = Expression(sql);
+            string? first = Assert.Throws<CamusDB.Core.CamusDBException>(() => Eval(expression, Row()))!.Message;
+
+            for (int i = 0; i < 3; i++)
+                Assert.That(Assert.Throws<CamusDB.Core.CamusDBException>(() => Eval(expression, Row()))!.Message, Is.EqualTo(first), sql);
+        }
+    }
+
     [Test]
     public void ManyWhenClausesKeepFirstMatchOrder()
     {

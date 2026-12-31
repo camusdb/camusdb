@@ -428,6 +428,11 @@ internal sealed class KvRowAccessor
     /// read-write transactions or under key-range sharding (see
     /// <see cref="KvRangeLockManager.AcquireRowRangeLockAsync"/>), so a Read Committed optimistic scan
     /// would otherwise carry no read protection at all.</para>
+    ///
+    /// <para><paramref name="rangeView"/> is set for one range of a scan that
+    /// <see cref="KvTableStore.TrySplitRowScanAsync"/> divided. The range then reads at that view, with no
+    /// transaction identity and no registration, so ranges that start at different times still read one
+    /// state, whatever the transaction does meanwhile.</para>
     /// </summary>
     internal async IAsyncEnumerable<(ObjectIdValue rowId, ReadOnlyMemory<byte> data)> ScanRows(
         KvTransaction tx,
@@ -435,7 +440,8 @@ internal sealed class KvRowAccessor
         ObjectIdValue? afterRowId = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default,
         ObjectIdValue? untilRowId = null,
-        ObjectIdValue? fromRowId = null)
+        ObjectIdValue? fromRowId = null,
+        KvReadView? rangeView = null)
     {
         if (maxRows is <= 0)
             yield break;
@@ -489,7 +495,7 @@ internal sealed class KvRowAccessor
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
         // Read once: every page of the scan reads at the timestamp the scan started with.
-        KvReadView view = tx.QueryReadView;
+        KvReadView view = rangeView ?? tx.QueryReadView;
 
         if (!branch.IsBranch)
         {
@@ -500,7 +506,7 @@ internal sealed class KvRowAccessor
             // Register the scan for read-set folding whenever the transaction folds reads at all
             // (optimistic / TrackAndValidate); the empty coordinatorKey leaves every scanned row
             // out of the commit-time read set for transactions guarded by locks instead.
-            string scanCoordinatorKey = tx.ScanRegistrationKey();
+            string scanCoordinatorKey = rangeView is null ? tx.ScanRegistrationKey() : "";
             TransactionOperationId scanOperationId = scanCoordinatorKey.Length == 0 ? default : TransactionOperationId.NewRandom();
 
             // The identity the scan carries is a transaction property (KvTransaction.RangeScanIdentityFor):
@@ -516,7 +522,7 @@ internal sealed class KvRowAccessor
             try
             {
                 ConfiguredCancelableAsyncEnumerable<(string Key, ReadOnlyKeyValueEntry Entry)> cursor = KvScanFailure.Translate(kahuna.LocateAndScanRange(
-                        tx.RangeScanIdentityFor(keys.RowBucketPrefix),
+                        rangeView is null ? tx.RangeScanIdentityFor(keys.RowBucketPrefix) : HLCTimestamp.Zero,
                         keys.RowBucketPrefix,
                         scanStartKey, startInclusive,
                         // The upper bound is exclusive when there is one; with no end key the flag carries no
