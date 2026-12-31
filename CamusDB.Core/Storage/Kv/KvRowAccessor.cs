@@ -105,8 +105,11 @@ internal sealed class KvRowAccessor
     /// <para><paramref name="forWrite"/> is for the read of an UPDATE or a DELETE that finds its row by a unique
     /// key. A transaction that locks its reads then takes the exclusive point lock before the read
     /// (<see cref="KvRangeLockManager.AcquireExclusiveRowLockAsync"/>).</para>
+    ///
+    /// <para>With <paramref name="noWait"/>, a shared point lock that another transaction's lock refuses fails
+    /// the read at once with <see cref="CamusDBErrorCodes.LockNotAvailable"/>.</para>
     /// </summary>
-    internal async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null, bool forWrite = false)
+    internal async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, RetryableAbortSink? aborts = null, bool forWrite = false, bool noWait = false)
     {
         Interlocked.Increment(ref pointReadCalls);
 
@@ -125,7 +128,7 @@ internal sealed class KvRowAccessor
                 await locks.AcquireExclusiveRowLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);
 
             // Takes nothing when the exclusive lock covers the row.
-            await locks.AcquireSharedPointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);
+            await locks.AcquireSharedPointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken, noWait).ConfigureAwait(false);
         }
 
         KvReadView view = tx.QueryReadView;
@@ -286,11 +289,14 @@ internal sealed class KvRowAccessor
     ///
     /// <para>Every id is locked, also a row that the caller's filter will drop after the read: the
     /// read examined it, and a change to it could change the result.</para>
+    ///
+    /// <para><paramref name="noWait"/> has the meaning it has in <see cref="GetRow"/>.</para>
     /// </summary>
     internal async Task<ReadOnlyMemory<byte>?[]> GetRowsBatchForRead(
         KvTransaction tx,
         IReadOnlyList<ObjectIdValue> rowIds,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool noWait = false)
     {
         if (rowIds.Count == 0)
             return [];
@@ -299,7 +305,7 @@ internal sealed class KvRowAccessor
         {
             await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
-            await locks.AcquireSharedPointLocksAsync(tx, keys.RowBucketPrefix, BuildRowKeys(rowIds), cancellationToken).ConfigureAwait(false);
+            await locks.AcquireSharedPointLocksAsync(tx, keys.RowBucketPrefix, BuildRowKeys(rowIds), cancellationToken, noWait).ConfigureAwait(false);
         }
 
         return await GetRowsBatch(tx, rowIds, cancellationToken).ConfigureAwait(false);

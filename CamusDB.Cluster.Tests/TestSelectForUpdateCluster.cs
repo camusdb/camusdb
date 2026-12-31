@@ -156,6 +156,123 @@ public sealed class TestSelectForUpdateCluster
         await follower.Database.Transactions.CommitAsync(sweep);
     }
 
+    private const string AccountByKey = "SELECT * FROM accounts WHERE id = 5 FOR UPDATE NOWAIT";
+    private const string AccountByCode = "SELECT * FROM accounts WHERE code = 'c5' FOR UPDATE NOWAIT";
+
+    /// <summary>
+    /// Starts three nodes with a long lock wait deadline, and the tables <c>accounts</c> and
+    /// <c>audit</c>, each with the rows 1 to 6.
+    /// </summary>
+    private static async Task<(InProcessSchemaCluster cluster, string db)> SetupAccountsAsync(int lockWaitDeadlineMs)
+    {
+        InProcessSchemaCluster cluster = await InProcessSchemaCluster.StartAsync(
+            nodeCount: 3, wireLeaderForwarder: true, loggerFactory: sharedLoggerFactory, logger: logger,
+            options: CamusDBOptions.Default with { LockWaitDeadlineMs = lockWaitDeadlineMs });
+        string db = cluster.NextSchemaLogDatabaseName();
+        await cluster.OpenDatabaseOnAllNodesAsync(db);
+
+        InProcessSchemaCluster.Node node = cluster.Nodes[0];
+        await ClusterStatements.AutocommitAsync(node, db, "CREATE TABLE accounts (id INT64 PRIMARY KEY, code STRING, balance INT64)", ddl: true);
+        await ClusterStatements.AutocommitAsync(node, db, "CREATE UNIQUE INDEX accounts_code ON accounts (code)", ddl: true);
+        await ClusterStatements.AutocommitAsync(node, db, "CREATE TABLE audit (id INT64 PRIMARY KEY, note STRING)", ddl: true);
+        await cluster.WaitForSchemaConvergenceAsync(db, node.Database!.Schema.SchemaVersion);
+
+        await ClusterStatements.AutocommitAsync(node, db,
+            "INSERT INTO accounts (id, code, balance) VALUES " + string.Join(", ", Enumerable.Range(1, 6).Select(i => $"({i}, 'c{i}', 0)")), ddl: false);
+        await ClusterStatements.AutocommitAsync(node, db,
+            "INSERT INTO audit (id, note) VALUES " + string.Join(", ", Enumerable.Range(1, 6).Select(i => $"({i}, '')")), ddl: false);
+
+        return (cluster, db);
+    }
+
+    private static Task<KvTransaction> BeginSerializableAsync(InProcessSchemaCluster.Node on) =>
+        on.Database!.Transactions.BeginAsync(CamusIsolationLevel.Serializable, CamusTransactionMode.ReadWrite);
+
+    private static async Task<List<QueryResultRow>> RowsAsync(InProcessSchemaCluster.Node on, string db, KvTransaction tx, string sql)
+    {
+        (_, IAsyncEnumerable<QueryResultRow> cursor) = await on.Executor.ExecuteSQLQuery(
+            new ExecuteSQLTicket(txnState: tx, database: db, sql: sql, parameters: null));
+        return await cursor.ToListAsync();
+    }
+
+    private static Task WriteAsync(InProcessSchemaCluster.Node on, string db, KvTransaction tx, string sql) =>
+        on.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(txnState: tx, database: db, sql: sql, parameters: null));
+
+    /// <summary>
+    /// At Serializable a held row is met at the shared locks of the lookup, before the lock step. NOWAIT
+    /// fails there at once from every node, whichever node leads the row, and for a holder that has
+    /// only read the row too.
+    /// </summary>
+    [TestCase("SELECT * FROM accounts WHERE id = 5 FOR UPDATE")]
+    [TestCase("UPDATE accounts SET balance = 1 WHERE id = 5")]
+    [TestCase("DELETE FROM accounts WHERE id = 5")]
+    [TestCase("SELECT * FROM accounts WHERE id = 5")]
+    public async Task Cluster_ASerializableNoWait_FailsAtOnceFromEveryNode(string holderSql)
+    {
+        const int deadlineMs = 10_000;
+
+        (InProcessSchemaCluster cluster, string db) = await SetupAccountsAsync(deadlineMs);
+        await using InProcessSchemaCluster clusterScope = cluster;
+
+        InProcessSchemaCluster.Node home = cluster.Nodes[0];
+        KvTransaction holder = await BeginSerializableAsync(home);
+        if (holderSql.StartsWith("SELECT", StringComparison.Ordinal))
+            Assert.AreEqual(1, (await RowsAsync(home, db, holder, holderSql)).Count);
+        else
+            await WriteAsync(home, db, holder, holderSql);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            foreach (string sql in new[] { AccountByKey, AccountByCode })
+            {
+                KvTransaction tx = await BeginSerializableAsync(node);
+                System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.AreEqual(CamusDBErrorCodes.LockNotAvailable, await FailureCodeAsync(() => RowsAsync(node, db, tx, sql)), $"node {node.Index}: {sql}");
+                Assert.Less(clock.ElapsedMilliseconds, deadlineMs / 2, $"node {node.Index} waited for the holder: {sql}");
+                await node.Database!.Transactions.RollbackIfNotCompletedAsync(tx);
+            }
+        }
+
+        await home.Database!.Transactions.RollbackAsync(holder);
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+        {
+            KvTransaction tx = await BeginSerializableAsync(node);
+            Assert.AreEqual(1, (await RowsAsync(node, db, tx, AccountByKey)).Count);
+            await node.Database!.Transactions.CommitAsync(tx);
+        }
+    }
+
+    /// <summary>
+    /// A transaction on one node commits rows of two tables, and a NOWAIT on the next node asks for one
+    /// of them right after the commit returned. The writes may still settle and their locks may have a
+    /// leader on a third node, but the transaction holds nothing any more, so NOWAIT gets the row and
+    /// its committed value every time.
+    /// </summary>
+    [Test]
+    public async Task Cluster_ASerializableNoWait_AfterACommitOnAnotherNode_GetsTheRow()
+    {
+        (InProcessSchemaCluster cluster, string db) = await SetupAccountsAsync(lockWaitDeadlineMs: 500);
+        await using InProcessSchemaCluster clusterScope = cluster;
+
+        for (int i = 1; i <= 60; i++)
+        {
+            InProcessSchemaCluster.Node writer = cluster.Nodes[i % 3];
+            InProcessSchemaCluster.Node next = cluster.Nodes[(i + 1) % 3];
+
+            KvTransaction holder = await BeginSerializableAsync(writer);
+            Assert.AreEqual(1, (await RowsAsync(writer, db, holder, AccountByKey)).Count);
+            await WriteAsync(writer, db, holder, $"UPDATE accounts SET balance = {i} WHERE id = 5");
+            await WriteAsync(writer, db, holder, $"UPDATE audit SET note = 'n{i}' WHERE id = 5");
+            await writer.Database!.Transactions.CommitAsync(holder);
+
+            KvTransaction tx = await BeginSerializableAsync(next);
+            QueryResultRow row = (await RowsAsync(next, db, tx, i % 2 == 0 ? AccountByKey : AccountByCode)).Single();
+            Assert.AreEqual(i, row.Row["balance"].LongValue);
+            await next.Database!.Transactions.CommitAsync(tx);
+        }
+    }
+
     private const int SplitRows = 8;
 
     /// <summary>

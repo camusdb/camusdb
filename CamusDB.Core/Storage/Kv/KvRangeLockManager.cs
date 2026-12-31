@@ -457,6 +457,12 @@ internal sealed class KvRangeLockManager
     /// entry to Exclusive in-place if no other transaction holds a conflicting overlapping lock;
     /// if one does, <c>AlreadyLocked</c> is returned and the caller receives a
     /// <see cref="CamusDBErrorCodes.TransactionConflict"/> exception.</para>
+    ///
+    /// <para><b><paramref name="noWait"/></b> — the lock belongs to a row or an index entry that a
+    /// <c>SELECT … FOR UPDATE NOWAIT</c> reads. A held lock then fails at once with
+    /// <see cref="CamusDBErrorCodes.LockNotAvailable"/>, in either mode and whatever the ages. The
+    /// transient answers are waited out as always: a holder that has decided its commit and only
+    /// settles is not a held lock.</para>
     /// </summary>
     private async Task AcquireRangeLockAsync(
         KvTransaction tx,
@@ -464,7 +470,8 @@ internal sealed class KvRangeLockManager
         string? startKey, bool startInclusive,
         string? endKey,   bool endInclusive,
         CancellationToken cancellationToken,
-        RangeLockMode mode = RangeLockMode.Shared)
+        RangeLockMode mode = RangeLockMode.Shared,
+        bool noWait = false)
     {
         ArgumentNullException.ThrowIfNull(tx);
 
@@ -602,6 +609,11 @@ internal sealed class KvRangeLockManager
             // in-flight writer instead of failing on its first lock.
             if (type == KeyValueResponseType.AlreadyLocked)
             {
+                if (noWait)
+                    throw new CamusDBException(
+                        CamusDBErrorCodes.LockNotAvailable,
+                        messages.NoWaitRangeLockMessage(tx, mode, bucketPrefix, startKey, startInclusive, endKey, endInclusive));
+
                 bool requesterIsOlder = RequesterIsOlder(tx, holder);
                 bool mayWait = requesterIsOlder || tx.HoldsNoLocksOrWrites;
                 if (mayWait && Stopwatch.GetTimestamp() < deadline)
@@ -646,12 +658,16 @@ internal sealed class KvRangeLockManager
     /// later read is already protected and re-asserting it only spends a round trip. An Exclusive
     /// singleton counts as covering too, since it is strictly stronger than the Shared lock wanted
     /// here.</para>
+    ///
+    /// <para><b><paramref name="noWait"/></b> makes a held lock fail at once (see
+    /// <see cref="AcquireRangeLockAsync"/>), the escalated whole-bucket lock included.</para>
     /// </summary>
     internal Task AcquireSharedPointLockAsync(
         KvTransaction tx,
         string bucketPrefix,
         string key,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool noWait = false)
     {
         if (ValidatesPointReadsAtCommit(tx))
             return Task.CompletedTask;
@@ -674,7 +690,8 @@ internal sealed class KvRangeLockManager
                 true,
                 null,
                 true,
-                cancellationToken
+                cancellationToken,
+                noWait: noWait
             );
 
         return AcquireRangeLockAsync(
@@ -684,7 +701,8 @@ internal sealed class KvRangeLockManager
             true,
             key,
             true,
-            cancellationToken
+            cancellationToken,
+            noWait: noWait
         );
     }
 
@@ -714,19 +732,22 @@ internal sealed class KvRangeLockManager
     /// <para>Unlike <see cref="AcquireForeignKeyLocksAsync"/>, a transaction with no identity is
     /// skipped without an error, as <see cref="AcquireRangeLockAsync"/> skips it: the caller gates on
     /// <see cref="IsSerializableReadWrite"/>, and such a transaction always has an identity.</para>
+    ///
+    /// <para><paramref name="noWait"/> has the meaning it has in <see cref="AcquireSharedPointLockAsync"/>.</para>
     /// </summary>
     internal async Task AcquireSharedPointLocksAsync(
         KvTransaction tx,
         string bucketPrefix,
         IReadOnlyList<string> lockKeys,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool noWait = false)
     {
         if (lockKeys.Count == 0 || tx.HasWholeBucketLock(bucketPrefix) || ValidatesPointReadsAtCommit(tx))
             return;
 
         if (lockKeys.Count == 1)
         {
-            await AcquireSharedPointLockAsync(tx, bucketPrefix, lockKeys[0], cancellationToken).ConfigureAwait(false);
+            await AcquireSharedPointLockAsync(tx, bucketPrefix, lockKeys[0], cancellationToken, noWait).ConfigureAwait(false);
             return;
         }
 
@@ -746,20 +767,20 @@ internal sealed class KvRangeLockManager
 
         if ((long)tx.CountPointLocksForBucket(bucketPrefix) + pending.Count > options.LockEscalationThreshold)
         {
-            await AcquireRangeLockAsync(tx, bucketPrefix, null, true, null, true, cancellationToken).ConfigureAwait(false);
+            await AcquireRangeLockAsync(tx, bucketPrefix, null, true, null, true, cancellationToken, noWait: noWait).ConfigureAwait(false);
             return;
         }
 
         if (pending.Count == 1)
         {
-            await AcquireRangeLockAsync(tx, bucketPrefix, pending[0], true, pending[0], true, cancellationToken).ConfigureAwait(false);
+            await AcquireRangeLockAsync(tx, bucketPrefix, pending[0], true, pending[0], true, cancellationToken, noWait: noWait).ConfigureAwait(false);
             return;
         }
 
         await Parallel.ForEachAsync(
             pending,
             new ParallelOptions { MaxDegreeOfParallelism = KvStoreConstants.PointLockConcurrency, CancellationToken = cancellationToken },
-            (key, ct) => new ValueTask(AcquireRangeLockAsync(tx, bucketPrefix, key, true, key, true, ct))
+            (key, ct) => new ValueTask(AcquireRangeLockAsync(tx, bucketPrefix, key, true, key, true, ct, noWait: noWait))
         ).ConfigureAwait(false);
     }
 
@@ -1033,16 +1054,19 @@ internal sealed class KvRangeLockManager
     /// this key until the upgrading transaction commits or rolls back. Kahuna validates the upgrade
     /// by checking that no other transaction holds a conflicting overlapping lock; if one does,
     /// <c>AlreadyLocked</c> is returned and a <see cref="CamusDBErrorCodes.TransactionConflict"/>
-    /// exception is raised.
+    /// exception is raised. With <paramref name="noWait"/> the exception is
+    /// <see cref="CamusDBErrorCodes.LockNotAvailable"/> and is raised at once, also when the other
+    /// transaction has only read the key.
     /// </summary>
     internal Task UpgradeToExclusivePointLockAsync(
         KvTransaction tx,
         string bucketPrefix,
         string key,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool noWait = false)
         => ValidatesPointReadsAtCommit(tx)
             ? Task.CompletedTask
-            : AcquireRangeLockAsync(tx, bucketPrefix, key, true, key, true, cancellationToken, RangeLockMode.Exclusive);
+            : AcquireRangeLockAsync(tx, bucketPrefix, key, true, key, true, cancellationToken, RangeLockMode.Exclusive, noWait);
 
     /// <summary>
     /// Takes the per-key exclusive write lock that drives the 2PC commit path for a single-key
