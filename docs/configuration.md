@@ -362,11 +362,13 @@ move the clock of the others. When it is not set, Kommander uses 15000 ms.
 - A commit that is already durable is never reported as failed. During a rolling upgrade, a node with an
   older version can still accept a commit timestamp above the limit. The client then gets success, and
   the clock of the node that served it does not move. The causal token of that commit is its commit
-  timestamp. A begin with the token is refused with the retryable `CADB0504` until real time is within 5 s
-  of it. A read on that node with no token can miss the commit until then.
-  A client that keeps the last token and sends it with each request gets this refusal for each begin, also
-  for a write. The gRPC drivers for .NET and TypeScript do this for a whole connection pool, and their retry
-  helpers stop after 5 attempts. A new client process has no token and is not refused.
+  timestamp. An autocommit query or a transaction start that carries the token is refused with the retryable
+  `CADB0504` until real time is within 5 s of it. An autocommit write ignores the token. A read on that node
+  with no token can miss the commit until then.
+  The gRPC drivers for .NET and TypeScript drop a refused token, so one query fails and its retry succeeds.
+  An older version of these drivers keeps the token for the whole connection pool, and then each autocommit
+  query of the client process fails. A new client process has no token and is not refused. For other clients,
+  see [the causal token](grpc-client-protocol.md) (§4.2).
 - After a transaction from a node with a fast clock changed the schema, the new schema is valid from its
   commit timestamp. When that is above the limit, a node refuses each statement that reads the database in
   a snapshot with the retryable `CADB0504`, because the rows it could read are older than the schema. This

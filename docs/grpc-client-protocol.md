@@ -262,6 +262,22 @@ a write of another node shows only after the TTL.
 ahead of its clock with the retryable `CADB0504` (`ABORTED`), before it starts anything. A token whose
 `causal_token_l` is zero or negative, with another component set, gets `CADB0400` (`INVALID_ARGUMENT`).
 
+**Drop a refused token.** A commit with a timestamp far in the future gives a token that nodes refuse until
+real time is within 5 s of it (see [Clock offset limit](configuration.md#clock-offset-limit)). A client that
+keeps the highest token does not replace it, because the tokens of later replies are lower. Each autocommit
+query and each transaction start with that token then fails. Follow these rules:
+
+- When a refusal is about the token that you sent, forget the stored token. Send the next request with an
+  all-zero token. The next reply gives you a new one.
+- `CADB0504` has other causes, and for those you must keep the token. The message of a refused token starts
+  with `The causal token `, and no other message of this code does. Use the message for this decision only.
+  The decision to retry comes from the code alone (§8.2).
+- Keep a stored token that is lower than the one you sent. It is the new token that came after an earlier
+  refusal, and this refusal is for a request that was already in flight.
+
+After you drop a token, and until the next reply, a query can miss a commit that this session made on
+another node.
+
 ### 4.3 Isolation, mode, and locking
 
 `SqlRequest` and `StartTxnRequest` take three optional knobs. Each has an `UNSPECIFIED = 0` value

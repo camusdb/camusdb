@@ -194,6 +194,9 @@ public sealed class KvTransactionsManager : IDisposable
     /// bounds is past the clock offset limit, because a snapshot below it would miss what the statement must
     /// see. Call it before the statement reads and before a Kahuna session starts. The refusal ends without
     /// intervention, when real time is within the limit of the bound.</para>
+    ///
+    /// <para>The message about a causal token starts with "The causal token ", and the message about the
+    /// snapshot floor does not (see <see cref="EnsureCausalTokenWithinBound"/>).</para>
     /// </summary>
     private Kommander.Time.HLCTimestamp MintSnapshot(NodeClock from, Kommander.Time.HLCTimestamp atLeast)
     {
@@ -317,6 +320,10 @@ public sealed class KvTransactionsManager : IDisposable
     /// <para>The bound is smaller than each clock offset limit that a node accepts, so a token that passes here
     /// also passes the merge of <see cref="NodeClock.TryMerge"/>, unless the wall clock steps back between the
     /// two.</para>
+    ///
+    /// <para><b>The message is part of the client protocol.</b> The code has other causes, so the drivers
+    /// recognize a refused token by the first words, "The causal token ", and then drop it. Do not change those
+    /// words, and do not start another message of this code with them.</para>
     /// </summary>
     private void EnsureCausalTokenWithinBound(Kommander.Time.HLCTimestamp? causalToken)
     {

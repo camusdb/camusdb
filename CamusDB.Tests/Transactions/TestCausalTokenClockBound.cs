@@ -102,7 +102,7 @@ public sealed class TestCausalTokenClockBound
             () => BeginAsync(kind, TokenAhead(30L * 24 * 60 * 60 * 1000)))!;
 
         Assert.That(refusal.Code, Is.EqualTo(CamusDBErrorCodes.TransactionMustRetry), refusal.Message);
-        Assert.That(refusal.Message, Does.Contain("causal token"));
+        Assert.That(refusal.Message, Does.StartWith("The causal token "), "the drivers drop a refused token by these words");
         Assert.That(Lead(), Is.LessThan(1_000), "a refused token must not move the clock");
         Assert.That(manager.HasUnfinishedTransactions, Is.False, "a refused begin must leave no transaction");
     }
