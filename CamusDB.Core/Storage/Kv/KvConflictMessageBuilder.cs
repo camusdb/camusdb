@@ -135,18 +135,48 @@ internal sealed class KvConflictMessageBuilder
     {
         StringBuilder message = new();
 
-        message.Append("Range ")
-               .Append(DescribeBounds(bucketPrefix, startKey, startInclusive, endKey, endInclusive))
-               .Append(" of ")
-               .Append(DescribeBucket(bucketPrefix))
-               .Append(" is locked by another transaction (conflict during ")
-               .Append(mode)
-               .Append(" acquire)");
+        AppendHeldRange(message, mode, bucketPrefix, startKey, startInclusive, endKey, endInclusive);
 
         AppendHeldLockOutcome(message, tx, waited);
 
         return message.ToString();
     }
+
+    /// <summary>
+    /// The form of <see cref="HeldRangeLockMessage"/> for a statement that asked not to wait. It gives no
+    /// advice to retry: a retry is a wait, and the caller decides about it.
+    /// </summary>
+    internal string NoWaitRangeLockMessage(
+        KvTransaction? tx,
+        RangeLockMode mode,
+        string bucketPrefix,
+        string? startKey, bool startInclusive,
+        string? endKey, bool endInclusive)
+    {
+        StringBuilder message = new();
+
+        AppendHeldRange(message, mode, bucketPrefix, startKey, startInclusive, endKey, endInclusive);
+
+        message.Append(", and NOWAIT was requested");
+
+        AppendConflictContext(message, tx, null, 0);
+
+        return message.ToString();
+    }
+
+    private void AppendHeldRange(
+        StringBuilder message,
+        RangeLockMode mode,
+        string bucketPrefix,
+        string? startKey, bool startInclusive,
+        string? endKey, bool endInclusive)
+        => message.Append("Range ")
+                  .Append(DescribeBounds(bucketPrefix, startKey, startInclusive, endKey, endInclusive))
+                  .Append(" of ")
+                  .Append(DescribeBucket(bucketPrefix))
+                  .Append(" is locked by another transaction (conflict during ")
+                  .Append(mode)
+                  .Append(" acquire)");
 
     // The tail shared by the held-lock messages: whether the requester waited out the deadline or gave
     // way at once under wait-die, the table and transaction context, and the retry advice.

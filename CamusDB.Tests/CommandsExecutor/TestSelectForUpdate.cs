@@ -424,9 +424,9 @@ internal sealed class TestSelectForUpdate : BaseTest
     /// At Serializable a scan takes a shared predicate lock over the rows it reads before any row is
     /// locked, as every Serializable read-write SELECT does. A full scan whose range covers a row another
     /// transaction holds therefore fails there, under the wait-die rule, with the retryable
-    /// <c>TransactionConflict</c>, even under NOWAIT: the lock step that maps a held row to
-    /// <c>LockNotAvailable</c> is never reached. A point read reaches the lock step (see
-    /// <see cref="Serializable_LocksTheRows_AndRefusesSkipLocked"/>).
+    /// <c>TransactionConflict</c>, even under NOWAIT: a range lock does not follow the wait policy of the
+    /// statement. The locks on single rows and unique index entries do (see
+    /// <see cref="TestSelectForUpdateNoWait"/>).
     /// </summary>
     [Test]
     public async Task Serializable_AFullScanMeetsAHeldRowAtItsPredicateLock()

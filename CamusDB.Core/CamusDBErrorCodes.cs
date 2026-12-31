@@ -704,6 +704,10 @@ public static class CamusDBErrorCodes
     /// caller asked not to wait. Only NOWAIT raises it: the default policy reports the same situation as
     /// <see cref="TransactionConflict"/>, and SKIP LOCKED leaves the row out instead.
     ///
+    /// <para>At Serializable, a row that another Serializable transaction has only read is locked too,
+    /// and so is a unique index entry that another transaction inserts or deletes. A range lock that a
+    /// scan cannot get is still <see cref="TransactionConflict"/>.</para>
+    ///
     /// <para>It is deliberately <b>not</b> in the automatic retry set of
     /// <c>SerializableRetryHelper</c>: a retry is a wait, and the caller asked not to wait. The failure
     /// ends the transaction, because there are no savepoints to roll back to. A transient holder (an

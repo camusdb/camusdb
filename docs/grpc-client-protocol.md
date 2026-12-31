@@ -792,7 +792,8 @@ Make the retry decision from the code alone, and do not parse the message text.
   start a new transaction (`StartTransaction`) and re-run the statements from the beginning. On the
   autocommit path this means re-issuing the request. Use exponential backoff between attempts.
 - **`CADB0555` (lock not available) → do not replay automatically.** Only `SELECT … FOR UPDATE
-  NOWAIT` raises it, when another transaction has locked a row the statement wants. The transaction is
+  NOWAIT` raises it, when another transaction has locked a row the statement wants (at Serializable,
+  also when another Serializable transaction has only read the row). The transaction is
   dead, as for `CADB0502`. However, the caller asked not to wait, and a retry loop must not hide the
   error. Let the application decide (for example, pick other work). See
   [select-for-update.md](select-for-update.md).

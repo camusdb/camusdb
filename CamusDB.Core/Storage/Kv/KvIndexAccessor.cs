@@ -108,13 +108,16 @@ internal sealed class KvIndexAccessor
     ///
     /// In a Serializable read-write transaction a shared point lock is acquired on the index
     /// entry before the read and held until commit, preventing a concurrent writer from
-    /// inserting or deleting the same index key while this transaction is live.
+    /// inserting or deleting the same index key while this transaction is live. With
+    /// <paramref name="noWait"/>, a held entry fails the lookup at once with
+    /// <see cref="CamusDBErrorCodes.LockNotAvailable"/>.
     /// </summary>
     internal async ValueTask<ObjectIdValue?> LookupUnique(
         KvTransaction tx,
         string indexId,
         CompositeColumnValue key,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool noWait = false)
     {
         // Serializable+RW acquires a shared point lock on the index entry before reading.
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
@@ -125,7 +128,7 @@ internal sealed class KvIndexAccessor
             return null;
 
         if (tx.IsolationLevel == CamusIsolationLevel.Serializable && tx.TransactionMode == CamusTransactionMode.ReadWrite)
-            await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken).ConfigureAwait(false);
+            await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken, noWait).ConfigureAwait(false);
 
         KvReadView view = tx.QueryReadView;
         BranchKvValue idx = await branch.ProbeRaw(tx.TransactionId, view.Timestamp, kvKey, cancellationToken, tx.ReadRegistrationKey(kvKey), readMode: view.Mode).ConfigureAwait(false);
@@ -591,7 +594,8 @@ internal sealed class KvIndexAccessor
         KvTransaction tx,
         string indexId,
         CompositeColumnValue key,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool noWait = false)
     {
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
@@ -599,7 +603,7 @@ internal sealed class KvIndexAccessor
             return null;
 
         if (tx.IsolationLevel == CamusIsolationLevel.Serializable && tx.TransactionMode == CamusTransactionMode.ReadWrite)
-            await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken).ConfigureAwait(false);
+            await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken, noWait).ConfigureAwait(false);
 
         KvReadView view = tx.QueryReadView;
         BranchKvValue idx = await branch.ProbeRaw(tx.TransactionId, view.Timestamp, kvKey, cancellationToken, tx.ReadRegistrationKey(kvKey), readMode: view.Mode).ConfigureAwait(false);

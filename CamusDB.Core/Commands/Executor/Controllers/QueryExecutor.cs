@@ -945,7 +945,7 @@ internal sealed class QueryExecutor
             // Covering path: fetch the rowId together with the entry's stored/payload (INCLUDE) tuple
             // in one probe. Key columns come from the lookup key; included columns from the tuple.
             (ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple)? covering =
-                await table.Store.LookupUniqueCovering(ticket.TxnState, index.KvId, lookupKey).ConfigureAwait(false);
+                await table.Store.LookupUniqueCovering(ticket.TxnState, index.KvId, lookupKey, noWait: ticket.NoWait).ConfigureAwait(false);
 
             if (scanStats is not null)
                 scanStats.KvPointLookups++;
@@ -993,7 +993,7 @@ internal sealed class QueryExecutor
         if (rowId is null)
         {
             using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.IndexLookup))
-                rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken).ConfigureAwait(false);
+                rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken, ticket.NoWait).ConfigureAwait(false);
 
             if (scanStats is not null)
                 scanStats.KvPointLookups++;
@@ -1009,7 +1009,7 @@ internal sealed class QueryExecutor
         // opted in; the scan then ends, and the consumer reports the abort instead of an empty result.
         ReadOnlyMemory<byte>? data;
         using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.RowGet))
-            data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
+            data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows, noWait: ticket.NoWait).ConfigureAwait(false);
         if (ticket.RetryableAborts is { HasAbort: true })
             yield break;
 
@@ -1023,7 +1023,7 @@ internal sealed class QueryExecutor
                 CamusDB.Core.Diagnostics.ServerDiagnostics.RecordRowIdCache("stale");
 
                 using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.IndexLookup))
-                    rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken).ConfigureAwait(false);
+                    rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken, ticket.NoWait).ConfigureAwait(false);
 
                 if (scanStats is not null)
                     scanStats.KvPointLookups++;
@@ -1032,7 +1032,7 @@ internal sealed class QueryExecutor
                     yield break;
 
                 using (CamusDB.Core.Diagnostics.QueryStageProfile.Measure(CamusDB.Core.Diagnostics.QueryStage.RowGet))
-                    data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
+                    data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, ticket.RetryableAborts, forWrite: ticket.WritesLocatedRows, noWait: ticket.NoWait).ConfigureAwait(false);
                 if (ticket.RetryableAborts is { HasAbort: true })
                     yield break;
             }
@@ -1193,7 +1193,7 @@ internal sealed class QueryExecutor
         async IAsyncEnumerable<QueryResultRow> flushPageAsync(List<ObjectIdValue> page, List<CompositeColumnValue> keys)
         {
             ReadOnlyMemory<byte>?[] batchResult = await table.Store.GetRowsBatchForRead(
-                ticket.TxnState, page, cancellationToken, largeValues).ConfigureAwait(false);
+                ticket.TxnState, page, cancellationToken, largeValues, ticket.NoWait).ConfigureAwait(false);
             for (int i = 0; i < page.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1320,7 +1320,7 @@ internal sealed class QueryExecutor
 
             if (isUnique)
             {
-                ObjectIdValue? rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken).ConfigureAwait(false);
+                ObjectIdValue? rowId = await table.Store.LookupUnique(ticket.TxnState, index.KvId, lookupKey, cancellationToken, ticket.NoWait).ConfigureAwait(false);
 
                 if (scanStats is not null)
                     scanStats.KvPointLookups++;
@@ -1331,7 +1331,7 @@ internal sealed class QueryExecutor
                 if (rowId is null || !seen.Add(rowId.Value))
                     continue;
 
-                ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, forWrite: ticket.WritesLocatedRows).ConfigureAwait(false);
+                ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId.Value, cancellationToken, largeValues, forWrite: ticket.WritesLocatedRows, noWait: ticket.NoWait).ConfigureAwait(false);
                 if (data is null || data.Value.Length == 0)
                     continue;
 
@@ -1378,7 +1378,7 @@ internal sealed class QueryExecutor
                     if (!seen.Add(rowId))
                         continue;
 
-                    ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId, cancellationToken, largeValues).ConfigureAwait(false);
+                    ReadOnlyMemory<byte>? data = await table.Store.GetRow(ticket.TxnState, rowId, cancellationToken, largeValues, noWait: ticket.NoWait).ConfigureAwait(false);
                     if (data is null || data.Value.Length == 0)
                         continue;
 
@@ -1549,7 +1549,7 @@ internal sealed class QueryExecutor
 
             ArraySegment<ObjectIdValue> page = new(rowIds, start, Math.Min(batchSize, rowIds.Length - start));
             ReadOnlyMemory<byte>?[] batchResult = await table.Store.GetRowsBatchForRead(
-                ticket.TxnState, page, cancellationToken, largeValues).ConfigureAwait(false);
+                ticket.TxnState, page, cancellationToken, largeValues, ticket.NoWait).ConfigureAwait(false);
 
             for (int i = 0; i < page.Count; i++)
             {

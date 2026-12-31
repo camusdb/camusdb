@@ -175,6 +175,15 @@ public sealed class QueryTicket
     internal Storage.Kv.RowLockWaitPolicy? RowLocking { get; set; }
 
     /// <summary>
+    /// Whether a lock on a row or on a unique index entry must fail at once when another transaction
+    /// holds it: true for <c>FOR UPDATE NOWAIT</c>. At Serializable the scan takes such locks before the
+    /// lock step runs, so each scan passes this to its row reads and index lookups. The range lock of a
+    /// scan does not follow it: that lock covers rows the statement may never return, and it keeps the
+    /// wait-die rule of every scan.
+    /// </summary>
+    internal bool NoWait => RowLocking == Storage.Kv.RowLockWaitPolicy.NoWait;
+
+    /// <summary>
     /// The layout that the one table of a bound SELECT had when its names were resolved
     /// (<see cref="Queries.BoundTableSource.Layout"/>). The plan decodes with it. Null for a join, whose plan takes the
     /// layout of each source from the bound query, and for a ticket made without the binder, whose plan takes the

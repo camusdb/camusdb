@@ -68,7 +68,7 @@ Note the following two effects of this order.
 | Option | Result |
 | --- | --- |
 | none | The statement waits for the holder, as an `UPDATE` of the same row does (see below). When it may not wait, or the holder keeps the row past `lock_wait_deadline_ms`, it returns `CADB0502` (`TransactionConflict`). The code is retryable. |
-| `NOWAIT` | The statement returns `CADB0555` (`LockNotAvailable`) at once. |
+| `NOWAIT` | The statement returns `CADB0555` (`LockNotAvailable`) at once. At Serializable, a scan can be an exception (see [Isolation levels and locking modes](#isolation-levels-and-locking-modes)). |
 | `SKIP LOCKED` | The row is left out of the result at once. It does not count toward `LIMIT` or `OFFSET`. |
 
 With no option, the wait follows the wait-die rule of every row lock (see
@@ -97,10 +97,26 @@ statement ends its transaction. CamusDB does not support savepoints.
   At Serializable, a scan takes a shared lock over the range it reads. Two workers that scan the same
   queue both get that lock. As a result, the later `UPDATE` that each worker makes to the job it took
   conflicts with the other worker's lock. That defeats `SKIP LOCKED`.
-- **Serializable, full scans.** The shared range lock of the scan comes before the row locks. If the
-  scanned range covers a row that another transaction has locked, the scan meets the holder at that
-  lock and waits by the same rule. If the holder does not end in time, the scan returns `CADB0502`,
-  also with `NOWAIT`. A lookup by key goes directly to the row locks.
+- **Serializable, `NOWAIT`.** At this level, the statement takes a shared lock on each row it reads and
+  on each unique index entry it looks up, before it locks the rows for update. `NOWAIT` applies to all of
+  these locks. The statement returns `CADB0555` at once in these cases:
+  - Another transaction has locked, changed or deleted a row that the statement reads by key or through
+    an index. This includes a row that the `WHERE` clause would drop.
+  - Another Serializable transaction has read a row that the statement locks for update, and has not
+    ended. Its shared lock conflicts with the lock for update. Two `NOWAIT` statements that read the same
+    row at the same time can therefore both return `CADB0555`. A row that the `WHERE` clause drops does
+    not conflict with a transaction that has only read it.
+  - Another transaction inserts or deletes the unique key that the statement looks up.
+  - The statement reads more rows than `lock_escalation_threshold`, and another transaction holds any
+    row of the table. One lock for the full table then replaces the row locks.
+- **Serializable, scans.** A scan also takes a shared lock on the range it reads, and `NOWAIT` does not
+  apply to that lock. The range of a table scan is the full table. The range of an index scan covers
+  index entries only. If another transaction has locked a row in a table scan's range, or changes an
+  index entry in an index scan's range, the scan waits by the rule above. If the holder does not end in
+  time, the scan returns `CADB0502`, also with `NOWAIT`. To get `CADB0555` for a held row, read the
+  rows by key or through an index.
+- **Serializable, subqueries.** `NOWAIT` applies to the table in `FROM`. A subquery in the `WHERE` clause
+  reads as an ordinary `SELECT` does, and can wait.
 - **Optimistic transactions** (`SET TRANSACTION LOCKING OPTIMISTIC`) take no locks. The statement
   returns `CADB0400` with the message "FOR UPDATE requires LOCKING PESSIMISTIC".
 - **Read-only transactions** cannot own a lock. The statement returns `CADB0400`.

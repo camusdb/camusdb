@@ -239,7 +239,7 @@ took counts as held, also before the row is written.
 
 An `UPDATE` or `DELETE` that waited reads the row again at its latest committed value after the lock,
 and checks its `WHERE` clause on that read (§9.2), so it never writes over the value the holder
-committed. `FOR UPDATE NOWAIT` and `FOR UPDATE SKIP LOCKED` never wait for a holder (§6.6), and an
+committed. `FOR UPDATE NOWAIT` and `FOR UPDATE SKIP LOCKED` never wait for the holder of a row (§6.6), and an
 optimistic transaction takes no key lock, so it never waits here (§6.4).
 
 A holder that is only finishing its commit (its intent waits for replication or settlement) is not a
@@ -575,9 +575,15 @@ transaction. The options:
   automatically;
 - `SKIP LOCKED`: a held row is left out at once. Read Committed only.
 
-At Serializable, the shared scan lock of §6.2 comes before the row locks. A full scan that covers a row
-another transaction holds meets the holder at that lock, waits by the same rule, and fails with
-`CADB0502` if the holder does not end in time, also under `NOWAIT`.
+At Serializable, the read that finds the rows takes its §6.3 point locks first: one on each row it reads
+and one on each unique index entry it looks up. A held row is met at these locks, before the row locks.
+`NOWAIT` applies to them, and to the point lock that the statement makes exclusive, so each fails with
+`CADB0555` at once. The holder can also be a Serializable transaction that has only read the row. The
+statement keeps the point lock of a row that its `WHERE` clause drops: no other lock protects that read.
+
+`NOWAIT` does not apply to the shared scan lock of §6.2. A table scan that covers a row another
+transaction holds meets the holder at that lock, waits by the same rule, and fails with `CADB0502` if the
+holder does not end in time.
 
 The user-facing rules, the refused shapes and the autocommit behavior are in
 [select-for-update.md](select-for-update.md).
