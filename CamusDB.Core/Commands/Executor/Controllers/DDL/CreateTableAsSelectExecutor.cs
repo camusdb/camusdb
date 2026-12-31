@@ -214,7 +214,7 @@ internal sealed class CreateTableAsSelectExecutor
                     TableDescriptor createdTable = await context.TableOpener.Open(database, tableName).ConfigureAwait(false);
                     Controllers.Queries.SelectStatementExecutor.PinSchemaVersion(database, createdTable, ticket.TxnState);
 
-                    int loaded = await rowInsertSelector
+                    (int sourceRows, int loaded) = await rowInsertSelector
                         .InsertSelect(
                             rowInserter, context.Statistics, sequenceBinder, database, createdTable,
                             loadTicket, ticket, sourceColumns, source.Cursor)
@@ -230,7 +230,7 @@ internal sealed class CreateTableAsSelectExecutor
                         wrapper.SetAbortCompensation(() => DropUncommittedCopyAsync(database, tableName, createdId));
                     }
 
-                    return (true, loaded, WarnIfTimeTravelCopyReadNothing(source, loaded, tableName));
+                    return (true, loaded, WarnIfTimeTravelCopyReadNothing(source, sourceRows, tableName));
                 }
                 catch (CamusDBException ex) when (ex.Code == CamusDBErrorCodes.SchemaCatchingUp && fenceAttempt < SelectStatementExecutor.MaxFenceRetries)
                 {
@@ -303,25 +303,36 @@ internal sealed class CreateTableAsSelectExecutor
     }
 
     /// <summary>
-    /// Reports a time-travel copy that produced no rows, returning the message so the caller can put
-    /// it in the response as well as the log (null when there is nothing to report).
+    /// Reports a time-travel copy whose source query returned no rows, returning the message so the
+    /// caller can put it in the response as well as the log (null when there is nothing to report).
     ///
-    /// <para>Zero rows is a legitimate outcome — the source may genuinely have been empty at that
-    /// instant, or the WHERE matched nothing — so this cannot be an error. But it is also exactly what
-    /// a copy reading past Kahuna's revision-retention window looks like, and a recovery that quietly
-    /// creates an empty table is the worst way to find that out. It is returned rather than only
-    /// logged because a remote client never sees this node's log: to an HTTP or gRPC caller, a silent
-    /// empty recovery and a successful one look identical.</para>
+    /// <para>Zero rows is a legitimate outcome, so this cannot be an error: the source can hold no
+    /// matching row at that instant. It is also what a snapshot older than the source's current
+    /// contents gives, because a recreated table and a refreshed materialized view keep their rows in a
+    /// new key space. It is returned as well as logged because a remote client never sees this node's
+    /// log: to an HTTP or gRPC caller, a silent empty recovery and a successful one look identical.</para>
+    ///
+    /// <para>The message names only causes that give an empty read. Two others must stay out of it. A row
+    /// deleted after the snapshot is still visible at the snapshot, so the copy returns it. A snapshot
+    /// older than the retained history is refused with <see cref="CamusDBErrorCodes.SnapshotTooOld"/>, so
+    /// it never gets here.</para>
     /// </summary>
-    internal string? WarnIfTimeTravelCopyReadNothing(SelectRowSource source, int rows, string tableName)
+    /// <param name="source">The source query of the copy.</param>
+    /// <param name="sourceRows">
+    /// The rows the source query returned. The rows written are a different count: an
+    /// <c>ON CONFLICT DO NOTHING</c> can skip every row it read, and that copy is not suspicious.
+    /// </param>
+    /// <param name="tableName">The table the statement copies into.</param>
+    internal string? WarnIfTimeTravelCopyReadNothing(SelectRowSource source, int sourceRows, string tableName)
     {
-        if (!source.IsTimeTravel || rows > 0)
+        if (!source.IsTimeTravel || sourceRows > 0)
             return null;
 
         string warning =
-            $"AS OF SYSTEM TIME copy into '{tableName}' inserted no rows. The source may have been empty at that " +
-            "snapshot; the history may be older than the configured revision retention and already reclaimed; or " +
-            "the rows were deleted after the snapshot, which time travel cannot recover.";
+            $"AS OF SYSTEM TIME copy into '{tableName}' inserted no rows. The source query returned no rows at that " +
+            "snapshot. Possible causes: the source had no matching rows at that time; the source table was created, " +
+            "or dropped and created again, after the snapshot; or the source is a materialized view that was " +
+            "refreshed after the snapshot.";
 
         context.Logger.LogWarning("{Warning}", warning);
 
@@ -422,13 +433,13 @@ internal sealed class CreateTableAsSelectExecutor
             // them — so the binder finds nothing to reserve and returns the ticket unchanged.
             ExecuteSQLTicket chunkStatement = new(tx, database.Name, string.Empty, null);
 
-            int inserted = await rowInsertSelector.InsertSelect(
+            (int SourceRows, int Affected) copied = await rowInsertSelector.InsertSelect(
                 rowInserter, context.Statistics, sequenceBinder, database, staging, chunkTicket,
                 chunkStatement, sourceColumns,
                 Queries.QueryResultStream.FromRows(rows)).ConfigureAwait(false);
 
             await database.Transactions.CommitAsync(tx).ConfigureAwait(false);
-            return inserted;
+            return copied.Affected;
         }
         finally
         {

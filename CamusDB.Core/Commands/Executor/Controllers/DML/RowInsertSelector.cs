@@ -104,7 +104,7 @@ internal sealed class RowInsertSelector
     /// </param>
     /// <param name="upsert">
     /// The statement's ON CONFLICT clause and the executor that runs it, or null for a plain
-    /// <c>INSERT … SELECT</c>. The return value is then the inserted plus the updated rows.
+    /// <c>INSERT … SELECT</c>. The affected count is then the inserted plus the updated rows.
     /// </param>
     /// <param name="sourceTimestamp">
     /// The timestamp the drain of <paramref name="cursor"/> reads at, in the statement read mode, or null
@@ -113,7 +113,11 @@ internal sealed class RowInsertSelector
     /// snapshot closes when the drain ends, before the first row is written: the uniqueness and
     /// foreign-key checks of the writes read the latest value.
     /// </param>
-    public async Task<int> InsertSelect(
+    /// <returns>
+    /// The rows the source query returned, and the rows the statement wrote. The counts differ when
+    /// <paramref name="upsert"/> skips rows that conflict.
+    /// </returns>
+    public async Task<(int SourceRows, int Affected)> InsertSelect(
         RowInserter rowInserter,
         StatisticsManager statisticsManager,
         Functions.SequenceStatementBinder sequenceBinder,
@@ -223,7 +227,7 @@ internal sealed class RowInsertSelector
         }
 
         if (sourceRows.Count == 0)
-            return 0;
+            return (0, 0);
 
         // One reservation per sequence for the whole statement, sized to the exact row count, and
         // made before the first row is shaped so a sequence failure cannot fail the transaction
@@ -269,7 +273,7 @@ internal sealed class RowInsertSelector
 
             statisticsManager.TrackInsert(database, table, counts.Inserted, rows);
             statisticsManager.TrackUpdate(database, table, counts.Updated, updatedValues: null);
-            return counts.Affected;
+            return (sourceRows.Count, counts.Affected);
         }
 
         // One foreign-key checker for the whole statement, completed after the last page: a parent
@@ -307,6 +311,6 @@ internal sealed class RowInsertSelector
         if (triggers is not null)
             await triggers.FireAfterAsync().ConfigureAwait(false);
 
-        return inserted;
+        return (sourceRows.Count, inserted);
     }
 }

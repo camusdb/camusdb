@@ -175,8 +175,8 @@ do. Only the source reads at the snapshot, and the writes are made in your trans
 
 ### What time travel can and cannot recover
 
-It reads **the rows that exist now, as they were then.** Before you rely on it in an incident, you
-should know what it can recover.
+It reads **the rows of the current table, as they were at the snapshot.** Before you rely on it in an
+incident, you should know what it can recover.
 
 - **Modified rows recover well.** A bad `UPDATE` is undone by copying the pre-update values.
 - **Deleted rows recover too.** A `DELETE` writes its tombstone as a separate revision. The last live
@@ -185,11 +185,18 @@ should know what it can recover.
 - **A dropped column cannot be recovered.** Historical values are read through the *current* schema.
   A column that no longer exists cannot be projected.
 - **A dropped and recreated table is unreachable.** It has a different internal id. Its old rows are
-  not part of the new table's history.
+  not part of the new table's history. A copy from before the drop reads no rows and returns the
+  warning below. To recover the old rows, see
+  [Recovering Dropped Databases and Tables](recover-dropped-objects.md).
+- **A materialized view has no rows from before its last refresh.** A refresh writes the rows into new
+  storage. A copy from before the refresh reads no rows and returns the warning below. Copy from the
+  tables that the view reads.
+- **A truncated table cannot be read before the `TRUNCATE`.** The copy returns `CADB0537`. For more
+  information, see [`TRUNCATE TABLE`](truncate-table.md#time-travel).
 - **Retention bounds how far back you can go.** Time travel can only reach revisions that Kahuna has
-  not reclaimed. A snapshot older than that reads as *empty* and does not fail. For this reason, a
-  recovery that returns no rows is logged with a warning saying the history may already have been
-  reclaimed.
+  not reclaimed. A copy that needs reclaimed revisions returns `CADB0847` (`SnapshotTooOld`) and writes
+  no rows. For the retention settings, see
+  [Persistent MVCC revision retention](configuration.md#persistent-mvcc-revision-retention).
 
 During a copy, the engine pins the revision floor at the requested snapshot so reclamation cannot
 advance past it mid-copy. That protects the copy from the moment it starts; it cannot bring back
@@ -199,7 +206,8 @@ revisions already gone before it started.
 
 Both statements return the number of rows written. Both also flag a time-travel copy that read no
 rows. The warning is sent to the client as well as to the server log. This means that an empty
-recovery cannot be mistaken for a successful one.
+recovery cannot be mistaken for a successful one. A copy that read rows and skipped them all with
+`ON CONFLICT DO NOTHING` returns `0` rows and no warning.
 
 CTAS responses come from `POST /execute-sql-ddl`, and `INSERT … SELECT` responses come from
 `POST /execute-sql-non-query`.
@@ -210,9 +218,10 @@ CTAS responses come from `POST /execute-sql-ddl`, and `INSERT … SELECT` respon
 
 // CREATE TABLE recovered AS SELECT customer FROM orders AS OF SYSTEM TIME '-1h'
 { "status": "ok", "rows": 0,
-  "warning": "AS OF SYSTEM TIME copy into 'recovered' inserted no rows. The source may have been
-              empty at that snapshot; the history may be older than the configured revision retention
-              and already reclaimed; or the rows were deleted after the snapshot …" }
+  "warning": "AS OF SYSTEM TIME copy into 'recovered' inserted no rows. The source query returned no
+              rows at that snapshot. Possible causes: the source had no matching rows at that time; the
+              source table was created, or dropped and created again, after the snapshot; or the source
+              is a materialized view that was refreshed after the snapshot." }
 ```
 
 `rows` is 0 for a DDL statement that writes no rows, and `warning` is null unless there is

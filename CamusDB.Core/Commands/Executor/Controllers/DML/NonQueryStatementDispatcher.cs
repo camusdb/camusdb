@@ -571,7 +571,7 @@ internal sealed class NonQueryStatementDispatcher
                             await using SelectRowSource source = await BuildInsertSelectSourceAsync(
                                 database, insertSelectTicket.SourceSelect, ticket, statementTimestamp).ConfigureAwait(false);
 
-                            int insertedFromSelect = await rowInsertSelector
+                            (int sourceRows, int insertedFromSelect) = await rowInsertSelector
                                 .InsertSelect(
                                     rowInserter, context.Statistics, sequenceBinder, database, table,
                                     insertSelectTicket, ticket, source.Columns, source.Cursor, insertedRows,
@@ -582,7 +582,7 @@ internal sealed class NonQueryStatementDispatcher
                                 .ConfigureAwait(false);
 
                             string? insertWarning = ctasExecutor.WarnIfTimeTravelCopyReadNothing(
-                                source, insertedFromSelect, insertSelectTicket.TableName);
+                                source, sourceRows, insertSelectTicket.TableName);
 
                             return await CompleteInsertAsync(database, table, insertedFromSelect, insertWarning, returning, insertedRows).ConfigureAwait(false);
                         }

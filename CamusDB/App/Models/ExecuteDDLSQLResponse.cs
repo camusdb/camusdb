@@ -20,7 +20,7 @@ public sealed class ExecuteDDLSQLResponse
 
     /// <summary>
     /// Set when the statement succeeded but the caller should look twice — today, a time-travel copy
-    /// that read no rows, which may mean the requested history had already been reclaimed. Null
+    /// that read no rows, which may mean the snapshot is older than the source's current contents. Null
     /// otherwise. Carried in the response because a client cannot see the server's log.
     /// </summary>
     public string? Warning { get; set; }

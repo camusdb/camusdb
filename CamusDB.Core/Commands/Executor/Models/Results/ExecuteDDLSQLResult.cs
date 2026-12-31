@@ -33,8 +33,8 @@ public readonly struct ExecuteDDLSQLResult
 
     /// <summary>
     /// A human-readable note about an outcome that succeeded but may not be what the caller intended
-    /// — today, a time-travel copy that read no rows, which can mean the requested history was already
-    /// reclaimed. Null when there is nothing to report.
+    /// — today, a time-travel copy that read no rows, which can mean the snapshot is older than the
+    /// source's current contents. Null when there is nothing to report.
     ///
     /// <para>It exists because the engine's log is not visible to a remote client: a warning that only
     /// reaches the server log leaves an HTTP or gRPC caller staring at a successful response for an

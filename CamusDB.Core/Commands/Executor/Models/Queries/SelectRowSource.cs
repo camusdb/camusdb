@@ -55,7 +55,7 @@ internal sealed class SelectRowSource : IAsyncDisposable
     /// <summary>
     /// True when the source reads at a historical snapshot (<c>AS OF SYSTEM TIME</c>) rather than at
     /// the statement's own transaction. Callers use it to report a copy that read nothing, which for
-    /// a time-travel source may mean the requested history has already been reclaimed.
+    /// a time-travel source may mean that the snapshot is older than the source's current contents.
     /// </summary>
     public bool IsTimeTravel => lease is not null;
 

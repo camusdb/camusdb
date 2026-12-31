@@ -95,9 +95,11 @@ at an earlier point.
   `SHOW ANCESTORS FROM <branch>` lists the source and the fork timestamp. For more information,
   see [Database branching](database-branching.md#4-reads).
 - **Retention bounds how far back you can look.** The snapshot can only resolve against revisions
-  that are retained by the storage layer. A timestamp older than the retained history returns an
-  empty result (there is no error for "too old"). By default, all persisted revisions are kept in
-  Kahuna. This means that in practice the window is wide; tightening revision retention narrows it.
+  that are retained by the storage layer. A read that needs history that was already removed is refused
+  with `CADB0847` (`SnapshotTooOld`, HTTP 409). It does not return an empty result. By default, the
+  storage layer keeps the revisions of the PITR window (`kahuna.pitr_window_seconds`, one hour). To
+  change the window, see
+  [Persistent MVCC revision retention](configuration.md#persistent-mvcc-revision-retention).
 
 A rejection surfaces as a `CamusDBException` with code `CADB0409` (`InvalidAsOfSystemTime`,
 HTTP 400), unless the restriction names a different code.

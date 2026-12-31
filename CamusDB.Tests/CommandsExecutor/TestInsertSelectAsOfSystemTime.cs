@@ -310,8 +310,7 @@ public sealed class TestInsertSelectAsOfSystemTime : SharedNodeBaseTest
 
         Assert.AreEqual(0, ddl.ModifiedRows);
         Assert.IsNotNull(ddl.Warning, "an empty time-travel recovery must say so");
-        StringAssert.Contains("reclaimed", ddl.Warning!);
-        StringAssert.Contains("nothing_recovered", ddl.Warning!);
+        Assert.AreEqual(EmptyCopyWarning("nothing_recovered"), ddl.Warning);
 
         // INSERT ... SELECT reports it the same way.
         KvTransaction tx2 = await db.Transactions.BeginAsync();
@@ -322,7 +321,126 @@ public sealed class TestInsertSelectAsOfSystemTime : SharedNodeBaseTest
         await db.Transactions.CommitAsync(tx2);
 
         Assert.AreEqual(0, dml.ModifiedRows);
-        Assert.IsNotNull(dml.Warning);
+        Assert.AreEqual(EmptyCopyWarning("orders"), dml.Warning);
+    }
+
+    /// <summary>
+    /// The exact text of the warning. An operator reads it during a recovery, so it must name only
+    /// causes that give an empty copy. Deleted rows and reclaimed history are not in it: a copy from
+    /// before a delete returns the rows, and a read of reclaimed history is refused with an error.
+    /// </summary>
+    private static string EmptyCopyWarning(string tableName) =>
+        $"AS OF SYSTEM TIME copy into '{tableName}' inserted no rows. The source query returned no rows at that " +
+        "snapshot. Possible causes: the source had no matching rows at that time; the source table was created, " +
+        "or dropped and created again, after the snapshot; or the source is a materialized view that was " +
+        "refreshed after the snapshot.";
+
+    private static async Task<ExecuteDDLSQLResult> RunCopy(
+        string dbName, DatabaseDescriptor db, CommandExecutor executor, string sql)
+    {
+        KvTransaction tx = await db.Transactions.BeginAsync();
+        ExecuteDDLSQLResult result = await executor.ExecuteDDLSQL(new ExecuteSQLTicket(tx, dbName, sql, null));
+        await db.Transactions.CommitAsync(tx);
+        return result;
+    }
+
+    /// <summary>
+    /// A copy from before a DELETE of every row returns those rows and carries no warning. The live
+    /// table is empty at that point, so only the history can supply them.
+    /// </summary>
+    [Test]
+    public async Task CopyFromBeforeADeleteOfEveryRowReturnsTheRowsWithoutAWarning()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupOrders();
+
+        long snapshotMs = await SeedAndCaptureSnapshot(dbName, db, executor);
+
+        await RunNonQuery(dbName, db, executor, "DELETE FROM orders WHERE total > 0");
+        Assert.IsEmpty(await RunSelect(dbName, executor, "SELECT * FROM orders"));
+
+        ExecuteDDLSQLResult copy = await RunCopy(dbName, db, executor,
+            $"CREATE TABLE undeleted AS SELECT customer, total FROM orders AS OF SYSTEM TIME {snapshotMs}");
+
+        Assert.AreEqual(3, copy.ModifiedRows);
+        Assert.IsNull(copy.Warning);
+        CollectionAssert.AreEquivalent(
+            new long[] { 10, 20, 30 },
+            (await RunSelect(dbName, executor, "SELECT * FROM undeleted")).Select(r => r.Row["total"].LongValue));
+    }
+
+    /// <summary>
+    /// Each cause the warning names, other than a source with no matching rows, gives an empty copy
+    /// while the source held rows under its name at the snapshot, or did not exist yet.
+    /// </summary>
+    [Test]
+    public async Task SourceNewerThanTheSnapshotGivesAnEmptyCopyWithTheWarning()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupOrders();
+
+        await RunNonQuery(dbName, db, executor,
+            "INSERT INTO orders (id, customer, total) VALUES (gen_id(), \"acme\", 10)");
+        await RunDdl(dbName, db, executor, "CREATE MATERIALIZED VIEW totals AS SELECT customer, total FROM orders");
+
+        await Task.Delay(60);
+        long snapshotMs = NowMillis();
+        await Task.Delay(60);
+
+        // Control: before the changes below, both sources hold their row at this snapshot.
+        Assert.AreEqual(1, (await RunCopy(dbName, db, executor,
+            $"CREATE TABLE control_table AS SELECT customer FROM orders AS OF SYSTEM TIME {snapshotMs}")).ModifiedRows);
+        Assert.AreEqual(1, (await RunCopy(dbName, db, executor,
+            $"CREATE TABLE control_view AS SELECT customer FROM totals AS OF SYSTEM TIME {snapshotMs}")).ModifiedRows);
+
+        await RunNonQuery(dbName, db, executor, "REFRESH MATERIALIZED VIEW totals");
+
+        ExecuteDDLSQLResult refreshed = await RunCopy(dbName, db, executor,
+            $"CREATE TABLE from_refreshed AS SELECT customer FROM totals AS OF SYSTEM TIME {snapshotMs}");
+        Assert.AreEqual(0, refreshed.ModifiedRows);
+        Assert.AreEqual(EmptyCopyWarning("from_refreshed"), refreshed.Warning);
+
+        await RunDdl(dbName, db, executor, "DROP MATERIALIZED VIEW totals");
+        await RunDdl(dbName, db, executor, "DROP TABLE orders");
+        await RunDdl(dbName, db, executor,
+            "CREATE TABLE orders (id OBJECT_ID PRIMARY KEY, customer STRING, total INT64)");
+        await RunNonQuery(dbName, db, executor,
+            "INSERT INTO orders (id, customer, total) VALUES (gen_id(), \"new\", 1)");
+
+        ExecuteDDLSQLResult recreated = await RunCopy(dbName, db, executor,
+            $"CREATE TABLE from_recreated AS SELECT customer FROM orders AS OF SYSTEM TIME {snapshotMs}");
+        Assert.AreEqual(0, recreated.ModifiedRows);
+        Assert.AreEqual(EmptyCopyWarning("from_recreated"), recreated.Warning);
+    }
+
+    /// <summary>
+    /// A restore that is run twice reads its rows again and skips each one with ON CONFLICT DO NOTHING.
+    /// It writes nothing, but the source was not empty, so the warning would be false.
+    /// </summary>
+    [Test]
+    public async Task CopyThatSkipsEveryConflictingRowCarriesNoWarning()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupOrders();
+
+        long snapshotMs = await SeedAndCaptureSnapshot(dbName, db, executor);
+
+        await RunNonQuery(dbName, db, executor, "DELETE FROM orders WHERE customer = \"globex\"");
+
+        string restore =
+            "INSERT INTO orders (id, customer, total) " +
+            $"SELECT id, customer, total FROM orders AS OF SYSTEM TIME {snapshotMs} ON CONFLICT DO NOTHING";
+
+        int[] expectedRows = [1, 0];
+
+        foreach (int expected in expectedRows)
+        {
+            KvTransaction tx = await db.Transactions.BeginAsync();
+            ExecuteNonSQLResult result = await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(tx, dbName, restore, null));
+            await db.Transactions.CommitAsync(tx);
+
+            Assert.AreEqual(expected, result.ModifiedRows);
+            Assert.IsNull(result.Warning, "the source returned rows, so the copy did not read nothing");
+        }
+
+        Assert.AreEqual(3, (await RunSelect(dbName, executor, "SELECT * FROM orders")).Count);
     }
 
     /// <summary>A copy that did read rows carries no warning — the signal must stay meaningful.</summary>
