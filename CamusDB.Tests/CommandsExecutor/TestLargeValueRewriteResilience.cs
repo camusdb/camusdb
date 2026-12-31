@@ -11,11 +11,14 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Kahuna;
 using Kahuna.Server.KeyValues;
+using Kahuna.Server.KeyValues.Transactions.Data;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
 using Microsoft.Extensions.Logging;
@@ -29,13 +32,14 @@ using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using CamusDB.Core.Util.ObjectIds;
+using CamusDB.Tests.Storage;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
 /// <summary>
 /// <c>ALTER TABLE ... REWRITE STORAGE</c> under the conditions its rules exist for: a run that stops
 /// between batches, a run continued by another engine from the persisted cursor, live update traffic on
-/// the same rows, and batches that do not fit the mutation limit.
+/// the same rows, a scan that the store refuses, and batches that do not fit the mutation limit.
 /// </summary>
 [NonParallelizable]
 internal sealed class TestLargeValueRewriteResilience : SharedNodeBaseTest
@@ -93,6 +97,55 @@ internal sealed class TestLargeValueRewriteResilience : SharedNodeBaseTest
             if (message.StartsWith("Storage rewrite of table", StringComparison.Ordinal) && !message.Contains("finished", StringComparison.Ordinal))
                 Interlocked.Increment(ref batches);
         }
+    }
+
+    /// <summary>
+    /// Runs a hook before each range scan. The hook gets the scan and can refuse it by an answer other than null.
+    /// </summary>
+    private sealed class HookedScanKahuna(IKahuna inner) : DelegatingKahuna(inner)
+    {
+        internal readonly record struct Scan(int Number, HLCTimestamp TransactionId, string? StartKey, Func<Task> ReadAsync);
+
+        private int scans;
+
+        public Func<Scan, Task<KeyValueResponseType?>> BeforeScan { get; set; } = _ => Task.FromResult<KeyValueResponseType?>(null);
+
+        public List<(HLCTimestamp transactionId, string? startKey)> Scans { get; } = [];
+
+        public override async IAsyncEnumerable<(string Key, ReadOnlyKeyValueEntry Entry)> LocateAndScanRange(
+            HLCTimestamp txId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive,
+            int pageSize, HLCTimestamp readTimestamp, KeyValueDurability durability, [EnumeratorCancellation] CancellationToken ct,
+            string coordinatorKey = "", TransactionOperationId operationId = default, KeyValueScanObservationSink? observations = null, KeyValueReadMode readMode = KeyValueReadMode.Default)
+        {
+            Scans.Add((txId, startKey));
+
+            // The same scan in the same transaction, with no registration, so only the scan below joins the read set.
+            async Task ReadAsync()
+            {
+                await foreach ((string, ReadOnlyKeyValueEntry) _ in inner.LocateAndScanRange(
+                    txId, prefix, startKey, startInclusive, endKey, endInclusive, pageSize, readTimestamp, durability, ct, readMode: readMode))
+                {
+                }
+            }
+
+            if (await BeforeScan(new Scan(++scans, txId, startKey, ReadAsync)) is { } refusal)
+                throw new KahunaServerException($"Range scan page 0 over '{prefix}' failed with {refusal}", refusal);
+
+            await foreach ((string, ReadOnlyKeyValueEntry) item in inner.LocateAndScanRange(
+                txId, prefix, startKey, startInclusive, endKey, endInclusive, pageSize, readTimestamp, durability, ct, coordinatorKey, operationId, observations, readMode))
+            {
+                yield return item;
+            }
+        }
+    }
+
+    /// <summary>The table "docs" of <paramref name="db"/>, with its rows read and written through <paramref name="kahuna"/>.</summary>
+    private static async Task<(DatabaseDescriptor database, TableDescriptor table)> OpenThroughAsync(CommandExecutor engine, string db, IKahuna kahuna)
+    {
+        DatabaseDescriptor database = await engine.OpenDatabase(db);
+        TableDescriptor table = await engine.OpenTable(new OpenTableTicket(db, "docs"));
+        KvTableStore store = new(kahuna, database.Options, database.Id, table.Schema.EffectiveStorageId, table.Name);
+        return (database, new TableDescriptor(table.Id, table.Name, table.Schema, store));
     }
 
     private static async Task Ddl(CommandExecutor executor, string db, string sql)
@@ -420,6 +473,114 @@ internal sealed class TestLargeValueRewriteResilience : SharedNodeBaseTest
         int large = rows.Count(r => Text(r, "body")!.Length >= 3000);
         Assert.AreEqual(large, (await RowStatesAsync(database)).Count(r => r.converted),
             "every row with a large value is converted once the traffic stops");
+    }
+
+    [Test]
+    public async Task UserWriteBetweenTwoReadsOfTheFirstPage_IsKept_AndTheBatchRunsAgain()
+    {
+        (string db, Dictionary<string, string> bodies) = await SeedInlineAsync(6);
+        CommandExecutor engine = CreateCommandExecutor(Options with { LargeValueRewriteBatchRows = 3 });
+        HookedScanKahuna kahuna = new(SharedKahuna);
+        (DatabaseDescriptor database, TableDescriptor table) = await OpenThroughAsync(engine, db, kahuna);
+
+        // The first scan of each batch meets the write that Kahuna refuses: the transaction read the page, a user
+        // write committed to a row of it, and the transaction reads the page again. A page that waits for a
+        // replica is read again in this way.
+        HashSet<string> disturbed = [];
+        string newBody = Incompressible(3000);
+        kahuna.BeforeScan = async scan =>
+        {
+            if (disturbed.Add(scan.StartKey ?? ""))
+            {
+                await scan.ReadAsync();
+                await Dml(engine, db, "UPDATE docs SET body = @body WHERE title = 't5'",
+                    new() { { "@body", new ColumnValue(ColumnType.String, newBody) } });
+            }
+
+            return null;
+        };
+
+        StorageRewriteReport report = await new StorageRewriter(logger).RewriteAsync(database, table, inline: false);
+        bodies["t5"] = newBody;
+
+        Assert.Greater(kahuna.Scans.Count, disturbed.Count, "sanity: the store refused a scan, so the run scanned again");
+        Assert.AreEqual(kahuna.Scans.Count, kahuna.Scans.Select(s => s.transactionId).Distinct().Count(),
+            "a refused transaction gets the same answer again, so each scan needs a new one");
+        Assert.AreEqual(6, report.RowsScanned);
+        Assert.AreEqual(0, report.RowsDeferred);
+        Assert.IsTrue((await RowStatesAsync(database)).All(r => r.converted));
+        Assert.IsNull(await CursorAsync(database), "a completed run removes its cursor");
+
+        foreach (QueryResultRow row in await Select(engine, db, "SELECT title, body FROM docs"))
+            Assert.AreEqual(bodies[Text(row, "title")!], Text(row, "body"));
+    }
+
+    [Test]
+    public async Task ScanRefusedAtEachBatch_NeverStopsTheRun()
+    {
+        (string db, _) = await SeedInlineAsync(12);
+        CommandExecutor engine = CreateCommandExecutor(Options with { LargeValueRewriteBatchRows = 1 });
+        HookedScanKahuna kahuna = new(SharedKahuna);
+        (DatabaseDescriptor database, TableDescriptor table) = await OpenThroughAsync(engine, db, kahuna);
+
+        Dictionary<string, int> refusals = [];
+        kahuna.BeforeScan = scan =>
+        {
+            string position = scan.StartKey ?? "";
+            refusals[position] = refusals.GetValueOrDefault(position) + 1;
+            return Task.FromResult<KeyValueResponseType?>(refusals[position] <= 2 ? KeyValueResponseType.Aborted : null);
+        };
+
+        StorageRewriteReport report = await new StorageRewriter(logger).RewriteAsync(database, table, inline: false);
+
+        Assert.Greater(kahuna.Scans.Count - refusals.Count, StorageRewriter.MaxScanRetries,
+            "sanity: the whole run has more refusals than one batch may have");
+        Assert.AreEqual(12, report.RowsConverted);
+        Assert.AreEqual(0, report.RowsDeferred);
+        Assert.IsTrue((await RowStatesAsync(database)).All(r => r.converted));
+    }
+
+    [Test]
+    public async Task ScanRefusedEveryTime_FailsTheRunAsRetryable_AndALaterRunContinues()
+    {
+        (string db, Dictionary<string, string> bodies) = await SeedInlineAsync(6);
+        CommandExecutor engine = CreateCommandExecutor(Options with { LargeValueRewriteBatchRows = 2 });
+        HookedScanKahuna kahuna = new(SharedKahuna);
+        (DatabaseDescriptor database, TableDescriptor table) = await OpenThroughAsync(engine, db, kahuna);
+        List<(string key, long revision, bool converted)> before = await RowStatesAsync(database);
+
+        kahuna.BeforeScan = scan => Task.FromResult<KeyValueResponseType?>(scan.Number == 1 ? null : KeyValueResponseType.Aborted);
+
+        CamusDBException refused = Assert.ThrowsAsync<CamusDBException>(
+            () => new StorageRewriter(logger).RewriteAsync(database, table, inline: false))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.TransactionMustRetry, refused.Code);
+        Assert.AreEqual(1 + 1 + StorageRewriter.MaxScanRetries, kahuna.Scans.Count, "the first batch, then the second one and its retries");
+        CollectionAssert.AreEqual(new[] { true, true, false, false, false, false }, (await RowStatesAsync(database)).Select(r => r.converted));
+        StringAssert.EndsWith(before[1].key[^24..], (await CursorAsync(database))!, "the cursor names the last row of the committed batch");
+
+        kahuna.BeforeScan = _ => Task.FromResult<KeyValueResponseType?>(null);
+        StorageRewriteReport report = await new StorageRewriter(logger).RewriteAsync(database, table, inline: false);
+
+        Assert.AreEqual(4, report.RowsScanned, "the later run continues after the committed batch");
+        Assert.IsTrue((await RowStatesAsync(database)).All(r => r.converted));
+        foreach (QueryResultRow row in await Select(engine, db, "SELECT title, body FROM docs"))
+            Assert.AreEqual(bodies[Text(row, "title")!], Text(row, "body"));
+    }
+
+    [Test]
+    public async Task ScanOverADamagedStore_FailsTheRunAtOnce()
+    {
+        (string db, _) = await SeedInlineAsync(2);
+        CommandExecutor engine = CreateCommandExecutor(Options);
+        HookedScanKahuna kahuna = new(SharedKahuna) { BeforeScan = _ => Task.FromResult<KeyValueResponseType?>(KeyValueResponseType.StorageCorrupt) };
+        (DatabaseDescriptor database, TableDescriptor table) = await OpenThroughAsync(engine, db, kahuna);
+
+        CamusDBException damaged = Assert.ThrowsAsync<CamusDBException>(
+            () => new StorageRewriter(logger).RewriteAsync(database, table, inline: false))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.StorageCorrupted, damaged.Code);
+        Assert.AreEqual(1, kahuna.Scans.Count);
     }
 
     [Test]

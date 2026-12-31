@@ -74,6 +74,12 @@ public readonly record struct StorageRewriteReport(
 ///   write intents, and a user transaction that asks for a lock on one of them fails at once with a
 ///   retryable conflict. Kahuna has no lock priority that would make the maintenance transaction give way
 ///   instead. Small batches keep that window short.</item>
+///   <item><b>A refused scan runs again.</b> Kahuna refuses the page of a batch scan when a user write
+///   commits to a row that the transaction already read from that page. If no row of the batch arrived
+///   before the refusal, there is no row to defer. The same batch then starts again in a new transaction,
+///   after a pause, because a retry in the old transaction gets the same answer. After
+///   <see cref="MaxScanRetries"/> retries in sequence the statement fails with the last refusal. The
+///   cursor does not move, so a later run continues from it.</item>
 /// </list>
 ///
 /// <para><b>Why this is safe under MVCC, branches and time travel.</b> A rewrite writes a new version
@@ -87,6 +93,13 @@ internal sealed class StorageRewriter
 {
     /// <summary>How many extra passes retry the rows of batches that lost to live traffic.</summary>
     private const int DeferredRetryPasses = 3;
+
+    /// <summary>
+    /// How many times in sequence a batch scan that gave no row runs again. Each try is a new chance
+    /// against live traffic, so a busy table needs more than a few. The limit is for a page that no try can
+    /// read, for example because its partition has no leader: Kahuna waits several seconds in each try.
+    /// </summary>
+    internal const int MaxScanRetries = 15;
 
     private readonly ILogger<ICamusDB> logger;
 
@@ -110,6 +123,7 @@ internal sealed class StorageRewriter
         List<(ObjectIdValue rowId, long bytes)> deferred = [];
         int batchRows = Math.Max(1, target.Options.LargeValueRewriteBatchRows);
         long budget = target.Options.LargeValueResolveBatchBytes;
+        int scanRetries = 0;
 
         while (true)
         {
@@ -134,6 +148,7 @@ internal sealed class StorageRewriter
                     rows.Add((rowId, data));
                     rowBytes.Add(bytes);
                     batchBytes += bytes;
+                    scanRetries = 0;
                 }
 
                 if (rows.Count == 0)
@@ -181,6 +196,17 @@ internal sealed class StorageRewriter
                     deferred.Add((rows[i].rowId, rowBytes[i]));
                 scanned += rows.Count;
                 after = rows[^1].rowId;
+            }
+            catch (CamusDBException ex) when (SerializableRetryHelper.IsRetryable(ex) && scanRetries < MaxScanRetries)
+            {
+                // The scan was refused before its first row. The position does not move, so the next
+                // transaction scans the same batch.
+                await database.Transactions.RollbackIfNotCompletedAsync(tx).ConfigureAwait(false);
+                scanRetries++;
+
+                int delayMs = BackfillBatchRunner.DelayFor(scanRetries);
+                Log.LogStorageRewriteScanRefused(logger, table.Name, scanRetries, delayMs, ex.Message);
+                await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
             }
             catch
             {

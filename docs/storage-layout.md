@@ -187,6 +187,10 @@ Existing data reaches the new form in three ways.
   up to 5 times for you. An explicit transaction must retry from its start, as it must for any write
   conflict. Run the rewrite when writes to the table are few, and keep
   `large_value_rewrite_batch_rows` small on a busy table.
+- It **retries a refused read**. User writes can make the store refuse the read of a batch. The statement
+  then reads the same batch again, up to 15 times in sequence, with a short pause before each retry. If
+  the read is still refused, the statement fails with `CADB0504` (`TransactionMustRetry`). The rows it
+  converted stay converted. Run the statement again to continue.
 - It writes its progress to the server log. The log shows rows scanned, rows converted, rows already
   converted and rows deferred. It also shows bytes moved out of line and bytes saved by compression.
 - It is **refused in an explicit transaction** with `CADB0538` (`StatementNotAllowedInTransaction`),
