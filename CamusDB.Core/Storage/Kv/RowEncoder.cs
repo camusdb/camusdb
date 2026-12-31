@@ -86,7 +86,7 @@ public static class RowEncoder
     /// <summary>
     /// Cap on cached plans per schema and plan kind. Point workloads produce a handful of distinct
     /// required-column sets; the cap only guards against a flood of unique ad-hoc shapes. At the cap,
-    /// new shapes build without caching (same policy as the SQL parser cache's entry cap).
+    /// new shapes build without caching.
     /// </summary>
     private const int SharedPlanCacheCap = 256;
 

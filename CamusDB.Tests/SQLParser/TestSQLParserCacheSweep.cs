@@ -96,18 +96,17 @@ public class TestSQLParserCacheSweep
     }
 
     [Test]
-    public async Task MaxEntries_CapOfOne_FirstEntryStoredSubsequentDropped()
+    public async Task MaxEntries_CapOfOne_TheNewStatementReplacesTheOldOne()
     {
         await using SqlParserCache cache = new(null, ttlSeconds: 300, maxEntries: 1, sweepSeconds: 60);
+        const string first = "SELECT id FROM a WHERE x = 1", second = "SELECT id FROM b WHERE y = 2";
 
-        SQLParserProcessor.Parse("SELECT id FROM a WHERE x = 1", cache);
-        int countAfterFirst = cache.Count;
+        SQLParserProcessor.Parse(first, cache);
+        SQLParserProcessor.Parse(second, cache);
 
-        SQLParserProcessor.Parse("SELECT id FROM b WHERE y = 2", cache);
-        int countAfterSecond = cache.Count;
-
-        Assert.That(countAfterFirst, Is.EqualTo(1));
-        Assert.That(countAfterSecond, Is.EqualTo(1), "Second entry must be dropped when cap = 1");
+        Assert.That(cache.Count, Is.EqualTo(1));
+        Assert.That(cache.TryGet(second, out _), Is.True, "the new statement is cached");
+        Assert.That(cache.TryGet(first, out _), Is.False);
     }
 
     [Test]

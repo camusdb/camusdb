@@ -15,11 +15,17 @@ namespace CamusDB.Core.SQLParser;
 /// A single entry in the SQL parser AST cache.
 /// </summary>
 /// <remarks>
-/// <see cref="ExpirationTicks"/> is mutable so the cache can extend it on each hit (sliding TTL)
-/// without allocating a new entry. All other fields are immutable after construction.
+/// A hit writes <see cref="ExpirationTicks"/> and the flag of <see cref="MarkUsed"/> with no lock. The two links
+/// belong to <see cref="ParsedSqlRing"/> and change under the lock of the cache. The other members do not change.
 /// </remarks>
 internal sealed class ParsedSqlCacheEntry
 {
+    // Set by a hit, cleared by the hand of the ring. A hit that the hand overwrites costs the entry one turn.
+    private bool _used;
+
+    /// <summary>The key of the entry in the dictionary, so that the ring can remove an entry it selects.</summary>
+    public string Sql { get; }
+
     public NodeAst Ast { get; }
 
     /// <summary>
@@ -35,11 +41,31 @@ internal sealed class ParsedSqlCacheEntry
     /// </summary>
     public long ExpirationTicks { get; set; }
 
-    public ParsedSqlCacheEntry(NodeAst ast, long expirationTicks, long estimatedBytes)
+    internal ParsedSqlCacheEntry? Next { get; set; }
+
+    internal ParsedSqlCacheEntry? Previous { get; set; }
+
+    public ParsedSqlCacheEntry(string sql, NodeAst ast, long expirationTicks, long estimatedBytes)
     {
+        Sql = sql;
         Ast = ast;
         ExpirationTicks = expirationTicks;
         EstimatedBytes = estimatedBytes;
+    }
+
+    /// <summary>Tells the hand of the ring to pass this entry one time.</summary>
+    public void MarkUsed()
+    {
+        if (!_used)
+            _used = true;
+    }
+
+    /// <summary>Whether a lookup used the entry since the last call. Clears the flag.</summary>
+    public bool TakeUsed()
+    {
+        bool used = _used;
+        _used = false;
+        return used;
     }
 }
 
@@ -49,11 +75,12 @@ internal sealed class ParsedSqlCacheEntry
 /// </summary>
 /// <remarks>
 /// Entries use a sliding TTL: each cache hit extends <see cref="ParsedSqlCacheEntry.ExpirationTicks"/>
-/// by the configured TTL so a frequently-used statement is never evicted while in use.
+/// by the configured TTL, so a statement in use does not expire. It can still leave a cache that is full.
 /// <para>
-/// Thread safety: <see cref="ConcurrentDictionary{TKey,TValue}"/> provides safe concurrent reads and
-/// writes. A brief double-parse is acceptable when two threads race to insert the same new key (last
-/// writer wins; both trees are structurally equal). No lock is held on the parse path.
+/// Thread safety: a lookup reads the dictionary and takes no lock. Each change of the set of entries runs under
+/// <see cref="_ringLock"/>, so the dictionary and the <see cref="ParsedSqlRing"/> always hold the same entries.
+/// Two threads can parse the same new text at the same time. The first one to store it wins, and both trees
+/// are structurally equal. No lock is held during a parse.
 /// </para>
 /// <para>
 /// Caching is correct because a <see cref="NodeAst"/> returned by
@@ -61,11 +88,13 @@ internal sealed class ParsedSqlCacheEntry
 /// documented on <see cref="NodeAst"/> and <see cref="SQLParserProcessor"/>.
 /// </para>
 /// <para>
-/// <b>Max-entries cap policy:</b> when the dictionary already holds <see cref="_maxEntries"/>
-/// entries, new statements are <em>not</em> cached until the background sweep reclaims expired entries.
-/// This is intentionally the simplest possible policy — allocation-free, contention-free, and sufficient
-/// to bound memory against floods of unique ad-hoc SQL. The TTL, cap, and sweep cadence can be swapped
-/// at runtime via <see cref="Retune"/>, which also trims an over-cap population.
+/// <b>Bounds:</b> the cache has a limit on its entries and a limit on its estimated bytes. A new statement
+/// always gets an entry: the cache evicts others until the new one fits, in the order of
+/// <see cref="ParsedSqlRing"/>. A refusal would cost more than the eviction. One request looks up the same text
+/// two to four times (the transport reads the root node type, then the engine parses the text to run it), and
+/// only a cached entry makes the repeats free. A flood of unique ad-hoc SQL would also keep a new statement
+/// that repeats out of the cache until old entries expire. The one statement that gets no entry is one that is
+/// larger than the whole byte limit. <see cref="Retune"/> changes the limits at runtime.
 /// </para>
 /// <para>
 /// <b>Lifecycle:</b> the background sweep task starts lazily on the first <see cref="Store"/>
@@ -78,16 +107,15 @@ public sealed class SqlParserCache : IAsyncDisposable
     private readonly ConcurrentDictionary<string, ParsedSqlCacheEntry> _cache = new();
 
     // Not readonly: Retune swaps these at runtime. _ttlMs is read/written via Volatile so a torn
-    // read of the 64-bit value is impossible on 32-bit runtimes; the ints are atomic by themselves.
+    // read of the 64-bit value is impossible on 32-bit runtimes. The two limits are guarded by _ringLock.
     private long _ttlMs;
-    private volatile int _maxEntries;
     private volatile int _sweepSeconds;
+    private int _maxEntries;
     private long _maxBytes;
 
-    // Running estimate of what the live entries retain. Approximate by construction: it is updated
-    // outside the dictionary's own atomicity, so a concurrent add and remove can leave it slightly
-    // off. It bounds growth; it is not an invariant, and every Store re-checks it.
-    private long _approxBytes;
+    // The entries of _cache again, in eviction order, with their count and their bytes. Guarded by _ringLock.
+    private readonly ParsedSqlRing _ring = new();
+    private readonly Lock _ringLock = new();
 
     private readonly ILogger? _logger;
 
@@ -113,14 +141,34 @@ public sealed class SqlParserCache : IAsyncDisposable
     public long Misses => Interlocked.Read(ref _misses);
     public long Evictions => Interlocked.Read(ref _evictions);
 
-    /// <summary>Current number of live entries in the cache.</summary>
-    public int Count => _cache.Count;
+    /// <summary>Number of entries in the cache, with the expired ones that no lookup and no sweep removed yet.</summary>
+    public int Count
+    {
+        get
+        {
+            lock (_ringLock)
+                return _ring.Count;
+        }
+    }
 
     /// <summary>
-    /// Estimated bytes the live entries retain. Approximate: see <see cref="EstimateBytes"/> for how
+    /// Estimated bytes the entries retain. Approximate: see <see cref="EstimatedBytesPerSqlChar"/> for how
     /// an entry's cost is derived and why it is an estimate rather than a measurement.
     /// </summary>
-    public long ApproxBytes => Interlocked.Read(ref _approxBytes);
+    public long ApproxBytes
+    {
+        get
+        {
+            lock (_ringLock)
+                return _ring.Bytes;
+        }
+    }
+
+    /// <summary>
+    /// The entries that a lookup can find. Test-only: a test compares them with <see cref="Count"/> and
+    /// <see cref="ApproxBytes"/>, which come from the ring.
+    /// </summary>
+    internal ICollection<ParsedSqlCacheEntry> Entries => _cache.Values;
 
     /// <summary>
     /// Multiplier from SQL text length to retained bytes. A parsed statement retains far more than
@@ -164,12 +212,16 @@ public sealed class SqlParserCache : IAsyncDisposable
     /// re-lexes from scratch). Maps to <see cref="CamusDBOptions.SqlParserCacheTtlSeconds"/>.
     /// </param>
     /// <param name="maxEntries">
-    /// Maximum entries the dictionary may hold. <c>0</c> = unbounded.
+    /// Maximum entries the cache may hold. <c>0</c> = unbounded.
     /// Maps to <see cref="CamusDBOptions.SqlParserCacheMaxEntries"/>.
     /// </param>
     /// <param name="sweepSeconds">
-    /// Interval between background eviction sweeps in seconds; clamped to 1 if &lt;= 0.
+    /// Interval between background eviction sweeps in seconds; 60 if &lt;= 0.
     /// Maps to <see cref="CamusDBOptions.SqlParserCacheSweepSeconds"/>.
+    /// </param>
+    /// <param name="maxBytes">
+    /// Maximum estimated bytes the entries may retain. <c>0</c> = unbounded.
+    /// Maps to <see cref="CamusDBOptions.SqlParserCacheMaxBytes"/>.
     /// </param>
     public SqlParserCache(ILogger? logger, int ttlSeconds, int maxEntries, int sweepSeconds, long maxBytes = 0)
     {
@@ -181,42 +233,22 @@ public sealed class SqlParserCache : IAsyncDisposable
     }
 
     /// <summary>
-    /// Applies a newly published configuration to a live cache: swaps the TTL, entry cap, and sweep
-    /// cadence, then trims to the new cap. The sweep loop reads <c>_sweepSeconds</c> at the top of
-    /// each iteration, so a new cadence takes effect after the currently running delay elapses; a
-    /// disposed cache's sweeper is never resurrected (this method starts nothing).
-    ///
-    /// <para>When the new cap is smaller than the current population, entries are removed in
-    /// ascending <see cref="ParsedSqlCacheEntry.ExpirationTicks"/> order — the entries that would
-    /// die soonest go first. There is no LRU order to honor (the insert policy is
-    /// stop-inserting-when-full), so nearest-expiry is the only defensible eviction order.</para>
+    /// Applies a newly published configuration to a live cache: swaps the TTL, the two limits and the sweep
+    /// cadence, then evicts until the entries fit the new limits, in the order of <see cref="ParsedSqlRing"/>.
+    /// The sweep loop reads <c>_sweepSeconds</c> at the top of each iteration, so a new cadence takes effect
+    /// after the currently running delay elapses. This method starts no sweeper, so a disposed cache stays
+    /// without one.
     /// </summary>
     internal void Retune(int ttlSeconds, int maxEntries, int sweepSeconds, long maxBytes)
     {
         Volatile.Write(ref _ttlMs, (long)ttlSeconds * 1000);
-        _maxEntries = maxEntries;
         _sweepSeconds = sweepSeconds > 0 ? sweepSeconds : 60;
-        Volatile.Write(ref _maxBytes, maxBytes);
 
-        bool overEntries = maxEntries > 0 && _cache.Count > maxEntries;
-        bool overBytes = maxBytes > 0 && Interlocked.Read(ref _approxBytes) > maxBytes;
-
-        if (!overEntries && !overBytes)
-            return;
-
-        // Snapshot, order by nearest expiry, and remove until at/below both caps. Concurrent stores
-        // may race this trim; the caps bound growth, they are not exact invariants, and the next
-        // Store re-checks them anyway.
-        List<KeyValuePair<string, ParsedSqlCacheEntry>> snapshot = new(_cache);
-        snapshot.Sort(static (a, b) => a.Value.ExpirationTicks.CompareTo(b.Value.ExpirationTicks));
-
-        foreach (KeyValuePair<string, ParsedSqlCacheEntry> pair in snapshot)
+        lock (_ringLock)
         {
-            if ((maxEntries <= 0 || _cache.Count <= maxEntries)
-                && (maxBytes <= 0 || Interlocked.Read(ref _approxBytes) <= maxBytes))
-                break;
-
-            RemoveEntry(pair.Key);
+            _maxEntries = maxEntries;
+            _maxBytes = maxBytes;
+            MakeRoomFor(entries: 0, bytes: 0);
         }
     }
 
@@ -243,12 +275,14 @@ public sealed class SqlParserCache : IAsyncDisposable
             if (entry.ExpirationTicks >= now)
             {
                 entry.ExpirationTicks = now + ttlMs;
+                entry.MarkUsed();
                 ast = entry.Ast;
                 Interlocked.Increment(ref _hits);
                 return true;
             }
-            // Expired — remove eagerly so the sweep doesn't have to race with us.
-            RemoveEntry(sql);
+
+            // Expired — remove it now, so that the store after the parse adds a new entry.
+            RemoveExpired(entry);
         }
 
         ast = null;
@@ -259,8 +293,9 @@ public sealed class SqlParserCache : IAsyncDisposable
     // ── Insert ─────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Inserts a successfully-parsed AST into the cache using the configured TTL.
-    /// No-op when the cache is disabled or when the max-entries cap is reached.
+    /// Inserts a successfully-parsed AST into the cache using the configured TTL, and evicts other entries
+    /// when the cache is full. No-op when the cache is disabled, or when the statement alone is larger than
+    /// the byte limit.
     /// </summary>
     public void Store(string sql, NodeAst ast) => Store(sql, ast, TtlMs);
 
@@ -274,88 +309,71 @@ public sealed class SqlParserCache : IAsyncDisposable
         if (ttlMs <= 0)
             return;  // disabled — no-op
 
-        int maxEntries = _maxEntries;
-        if (maxEntries > 0 && _cache.Count >= maxEntries)
-            return;  // cap reached — skip silently; sweep will make room
-
         long cost = EstimateBytes(sql);
-
-        // Byte budget: make room rather than refuse. Refusing would be the cheaper policy, but it
-        // would also make a stream of large unique statements — a logical restore — parse the same
-        // text more than once per request: the transport reads the root node type before the engine
-        // parses it for execution, and the routing collector parses it again afterwards. Those
-        // repeats are cache hits today, and they stay hits only if the statement is cached at all.
-        // Evicting to fit keeps every within-request hit while bounding what the cache retains.
-        if (!MakeRoomForBytes(cost))
-            return;  // one entry alone exceeds the whole budget — leave it uncached
-
         long expiresAt = Environment.TickCount64 + ttlMs;
-        ParsedSqlCacheEntry newEntry = new(ast, expiresAt, cost);
+        ParsedSqlCacheEntry entry = new(sql, ast, expiresAt, cost);
 
-        if (_cache.TryAdd(sql, newEntry))
+        lock (_ringLock)
         {
-            Interlocked.Add(ref _approxBytes, cost);
-        }
-        else
-        {
-            // Another thread inserted first; slide its expiration so it stays hot.
-            if (_cache.TryGetValue(sql, out ParsedSqlCacheEntry? existing))
+            if (_maxBytes > 0 && cost > _maxBytes)
+                return;  // no eviction can make it fit
+
+            if (_cache.TryAdd(sql, entry))
+            {
+                // The entry joins the ring after the evictions, so the hand cannot select it.
+                MakeRoomFor(entries: 1, cost);
+                _ring.Add(entry);
+            }
+            else if (_cache.TryGetValue(sql, out ParsedSqlCacheEntry? existing))
+            {
+                // Another thread stored the same text first. This is a second use of it.
                 existing.ExpirationTicks = expiresAt;
+                existing.MarkUsed();
+            }
         }
 
         EnsureSweepRunning();
     }
 
     /// <summary>
-    /// Evicts nearest-expiry entries until <paramref name="cost"/> more bytes fit inside the budget.
-    /// Returns <see langword="false"/> when the entry could never fit, which leaves it uncached.
-    ///
-    /// <para>Nearest-expiry is the same order <see cref="Retune"/> uses, and for the same reason:
-    /// the insert policy is not an LRU, so there is no recency order to honor, and the entries
-    /// closest to dying anyway are the cheapest to lose.</para>
+    /// Evicts entries until <paramref name="entries"/> more entries with <paramref name="bytes"/> more bytes fit
+    /// inside both limits. The caller holds <see cref="_ringLock"/>.
     /// </summary>
-    private bool MakeRoomForBytes(long cost)
+    private void MakeRoomFor(int entries, long bytes)
     {
-        long maxBytes = Volatile.Read(ref _maxBytes);
-
-        if (maxBytes <= 0)
-            return true;   // unbounded
-
-        if (cost > maxBytes)
-            return false;  // never fits, whatever we evict
-
-        if (Interlocked.Read(ref _approxBytes) + cost <= maxBytes)
-            return true;
-
-        List<KeyValuePair<string, ParsedSqlCacheEntry>> snapshot = new(_cache);
-        snapshot.Sort(static (a, b) => a.Value.ExpirationTicks.CompareTo(b.Value.ExpirationTicks));
-
-        foreach (KeyValuePair<string, ParsedSqlCacheEntry> pair in snapshot)
+        while ((_maxEntries > 0 && _ring.Count + entries > _maxEntries) || (_maxBytes > 0 && _ring.Bytes + bytes > _maxBytes))
         {
-            if (Interlocked.Read(ref _approxBytes) + cost <= maxBytes)
-                break;
+            if (_ring.NextVictim() is not { } victim)
+                return;
 
-            RemoveEntry(pair.Key);
+            RemoveEntry(victim);
         }
-
-        // A concurrent store may have taken the room we just freed. The budget bounds growth rather
-        // than holding exactly, so admit the entry either way and let the next store re-check.
-        return true;
     }
 
     /// <summary>
-    /// Removes one entry and decrements the byte estimate, counting an eviction. The single place
-    /// that removes an entry outside <see cref="TryGet"/>, so the running total cannot drift from
-    /// the dictionary through a path that forgot to decrement it.
+    /// Removes an entry that expired. A thread that found the entry can come here late: another thread can have
+    /// replaced it or extended its life since. The check runs again under the lock, so neither is lost.
     /// </summary>
-    private bool RemoveEntry(string sql)
+    internal void RemoveExpired(ParsedSqlCacheEntry entry)
     {
-        if (!_cache.TryRemove(sql, out ParsedSqlCacheEntry? removed))
-            return false;
+        lock (_ringLock)
+        {
+            if (entry.ExpirationTicks < Environment.TickCount64)
+                RemoveEntry(entry);
+        }
+    }
 
-        Interlocked.Add(ref _approxBytes, -removed.EstimatedBytes);
+    /// <summary>
+    /// Removes an entry from the dictionary and from the ring, and counts an eviction. It does nothing when the
+    /// dictionary holds another entry under the same text, or none. The caller holds <see cref="_ringLock"/>.
+    /// </summary>
+    private void RemoveEntry(ParsedSqlCacheEntry entry)
+    {
+        if (!_cache.TryRemove(KeyValuePair.Create(entry.Sql, entry)))
+            return;
+
+        _ring.Remove(entry);
         Interlocked.Increment(ref _evictions);
-        return true;
     }
 
     // ── Background sweeper ─────────────────────────────────────────────────────
@@ -433,7 +451,7 @@ public sealed class SqlParserCache : IAsyncDisposable
         foreach (KeyValuePair<string, ParsedSqlCacheEntry> pair in _cache)
         {
             if (pair.Value.ExpirationTicks < now)
-                RemoveEntry(pair.Key);
+                RemoveExpired(pair.Value);
         }
     }
 
@@ -476,7 +494,12 @@ public sealed class SqlParserCache : IAsyncDisposable
     /// </summary>
     public void Clear()
     {
-        _cache.Clear();
+        lock (_ringLock)
+        {
+            _cache.Clear();
+            _ring.Clear();
+        }
+
         Interlocked.Exchange(ref _hits, 0);
         Interlocked.Exchange(ref _misses, 0);
         Interlocked.Exchange(ref _evictions, 0);

@@ -399,8 +399,8 @@ public class ConfigDefinition
 
     /// <summary>
     /// Maximum number of distinct SQL texts the parser AST cache may hold.
-    /// When the cap is reached, new statements are silently skipped until the background
-    /// sweep reclaims expired entries. <c>0</c> = unbounded (no cap).
+    /// When the cap is reached, a new statement replaces one that was not used recently.
+    /// <c>0</c> = unbounded (no cap).
     /// Must be <c>&gt;= 0</c>.
     /// Maps to <c>CamusDBOptions.SqlParserCacheMaxEntries</c>.
     /// </summary>

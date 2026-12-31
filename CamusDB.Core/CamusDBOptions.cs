@@ -720,9 +720,8 @@ public sealed record CamusDBOptions
 
     /// <summary>
     /// Maximum number of entries the SQL parser AST cache may hold at any moment.
-    /// When the cache is at capacity new statements are silently dropped until the background
-    /// sweep reclaims expired entries. This is a safety bound against floods of unique ad-hoc
-    /// SQL, not a precise LRU.
+    /// When the cache is at capacity, a new statement replaces one that was not used recently. The
+    /// bound protects the node against floods of unique ad-hoc SQL.
     /// <para>
     ///   <c>0</c> — no cap (unbounded, same risk as Kahuna's pure-TTL cache).
     /// </para>
@@ -749,11 +748,8 @@ public sealed record CamusDBOptions
     /// cache fills to its entry cap and returns no hit at all. Measured on 2026-09-15: 2,048 unique
     /// 500-row INSERT statements retained about 1.3 GiB for the full 300 s TTL, with zero hits.</para>
     ///
-    /// <para>When a new statement would exceed this budget the cache evicts nearest-expiry entries
-    /// to make room rather than refusing to store it. Refusing would be cheaper but would cost a
-    /// re-parse: the transport reads a statement's root node type before the engine parses it to
-    /// execute, so the same text is looked up more than once per request and only a cached entry
-    /// makes the repeats free.</para>
+    /// <para>When a new statement would exceed this budget, the cache evicts statements that were not used
+    /// recently until it fits. A statement that is larger than the whole budget is not cached.</para>
     ///
     /// <para>The accounting is an estimate derived from statement text length, not a measurement of
     /// the objects retained, so treat this as an order-of-magnitude bound.</para>
