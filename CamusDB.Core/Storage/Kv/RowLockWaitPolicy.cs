@@ -27,7 +27,9 @@ internal enum RowLockWaitPolicy
 
     /// <summary>
     /// <c>NOWAIT</c>: the statement fails at once with <see cref="CamusDBErrorCodes.LockNotAvailable"/>,
-    /// which is not retried automatically.
+    /// which is not retried automatically. At Serializable this holds for every lock on a row or on a
+    /// unique index entry that the statement reads, also when the other transaction has only read it.
+    /// The range lock of a scan keeps the rule of <see cref="Wait"/>.
     /// </summary>
     NoWait,
 

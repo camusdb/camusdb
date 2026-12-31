@@ -769,7 +769,7 @@ internal sealed class QueryScanner
         async IAsyncEnumerable<QueryResultRow> flushPageAsync(List<ObjectIdValue> page, List<CompositeColumnValue> keys)
         {
             ReadOnlyMemory<byte>?[] batchResult = await table.Store.GetRowsBatchForRead(
-                ticket.TxnState, page, cancellationToken, largeValues).ConfigureAwait(false);
+                ticket.TxnState, page, cancellationToken, largeValues, ticket.NoWait).ConfigureAwait(false);
             for (int i = 0; i < page.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();

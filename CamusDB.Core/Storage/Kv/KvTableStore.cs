@@ -371,12 +371,14 @@ public sealed partial class KvTableStore
     /// retryable abort is recorded there instead of thrown and the answer is a null the caller must not
     /// use (see <see cref="RetryableAbortSink"/>). An UPDATE or a DELETE that finds its row by a unique key
     /// passes <paramref name="forWrite"/>, which locks the row exclusively before the read.
+    /// A <c>FOR UPDATE NOWAIT</c> passes <paramref name="noWait"/>: a row lock the read cannot get at once
+    /// then fails it with <see cref="CamusDBErrorCodes.LockNotAvailable"/>.
     /// </summary>
-    public async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null, bool forWrite = false)
+    public async ValueTask<ReadOnlyMemory<byte>?> GetRow(KvTransaction tx, ObjectIdValue rowId, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, RetryableAbortSink? aborts = null, bool forWrite = false, bool noWait = false)
     {
         CheckRowRead(tx);
 
-        ReadOnlyMemory<byte>? row = await rows.GetRow(tx, rowId, cancellationToken, aborts, forWrite).ConfigureAwait(false);
+        ReadOnlyMemory<byte>? row = await rows.GetRow(tx, rowId, cancellationToken, aborts, forWrite, noWait).ConfigureAwait(false);
         if (row is not { } data || !RowStorageForms.HasTrailer(data.Span) || largeValues is { IsRaw: true })
             return row;
 
@@ -402,13 +404,14 @@ public sealed partial class KvTableStore
     /// Batch point-read of the rows an index scan found, with the shared row locks a Serializable
     /// read-write transaction must hold. See <see cref="KvRowAccessor.GetRowsBatchForRead"/>. A query
     /// that fetches index matches in batches uses this, not <see cref="GetRowsBatch"/>, so a batched
-    /// read keeps the locks a per-row <see cref="GetRow"/> would take.
+    /// read keeps the locks a per-row <see cref="GetRow"/> would take. <paramref name="noWait"/> has the
+    /// meaning it has there.
     /// </summary>
-    public async Task<ReadOnlyMemory<byte>?[]> GetRowsBatchForRead(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null)
+    public async Task<ReadOnlyMemory<byte>?[]> GetRowsBatchForRead(KvTransaction tx, IReadOnlyList<ObjectIdValue> rowIds, CancellationToken cancellationToken = default, LargeValueFetch? largeValues = null, bool noWait = false)
     {
         CheckRowRead(tx);
 
-        ReadOnlyMemory<byte>?[] result = await rows.GetRowsBatchForRead(tx, rowIds, cancellationToken).ConfigureAwait(false);
+        ReadOnlyMemory<byte>?[] result = await rows.GetRowsBatchForRead(tx, rowIds, cancellationToken, noWait).ConfigureAwait(false);
         await this.largeValues.ResolveAsync(tx, rowIds, result, largeValues, cancellationToken).ConfigureAwait(false);
         return result;
     }
@@ -485,11 +488,17 @@ public sealed partial class KvTableStore
     ///
     /// <para><b>The locks.</b> Every row takes the exclusive row-key lock that an UPDATE of the row
     /// takes (<see cref="KvBatchWriter.AcquireRowLocksForLockingReadAsync"/>). A Serializable read-write
-    /// transaction also turns its point lock on the row key into an exclusive one, with wait-die, so a
+    /// transaction also turns its point lock on the row key into an exclusive one, so a
     /// Serializable reader cannot take a shared lock on the row before this transaction ends, and a
-    /// later UPDATE of the row finds the lock already exclusive. The key lock is taken first, so a row
-    /// another writer holds is met there: <see cref="RowLockWaitPolicy.Wait"/> waits for it under
-    /// wait-die as an UPDATE does, NOWAIT fails at once and SKIP LOCKED skips it at once.</para>
+    /// later UPDATE of the row finds the lock already exclusive. Both locks follow the policy:
+    /// <see cref="RowLockWaitPolicy.Wait"/> waits for a holder under wait-die as an UPDATE does, NOWAIT
+    /// fails at once and SKIP LOCKED, which has only the key lock, skips the row at once.</para>
+    ///
+    /// <para><b>Locks before this step.</b> At Serializable the scan that found the row has already
+    /// taken a shared point lock on it, and on each unique index entry it looked up. The query passes
+    /// NOWAIT to those reads too (<see cref="CommandsExecutor.Models.Tickets.QueryTicket.NoWait"/>),
+    /// because a held row is met there first. A locking read keeps that shared lock: it is the only lock
+    /// on a row that the WHERE clause drops, which never reaches this step.</para>
     ///
     /// <para><b>The result.</b> Aligned with <paramref name="rowIds"/>. A row comes back null when a
     /// concurrent commit deleted it, and also, under <see cref="RowLockWaitPolicy.SkipLocked"/>, when
@@ -532,7 +541,7 @@ public sealed partial class KvTableStore
             {
                 string key = keys.BuildRowKey(rowId);
                 if (!tx.HasPointLock(keys.RowBucketPrefix, key, RangeLockMode.Exclusive))
-                    await locks.UpgradeToExclusivePointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken).ConfigureAwait(false);
+                    await locks.UpgradeToExclusivePointLockAsync(tx, keys.RowBucketPrefix, key, cancellationToken, noWait: policy == RowLockWaitPolicy.NoWait).ConfigureAwait(false);
             }
         }
 
@@ -765,10 +774,10 @@ public sealed partial class KvTableStore
     // -----------------------------------------------------------------------
 
     /// <inheritdoc cref="KvIndexAccessor.LookupUnique"/>
-    public ValueTask<ObjectIdValue?> LookupUnique(KvTransaction tx, string indexId, CompositeColumnValue key, CancellationToken cancellationToken = default)
+    public ValueTask<ObjectIdValue?> LookupUnique(KvTransaction tx, string indexId, CompositeColumnValue key, CancellationToken cancellationToken = default, bool noWait = false)
     {
         CheckIndexRead(tx, indexId);
-        return indexes.LookupUnique(tx, indexId, key, cancellationToken);
+        return indexes.LookupUnique(tx, indexId, key, cancellationToken, noWait);
     }
 
     /// <summary>Whether this store remembers key → row-id mappings for its unique lookups (root database, feature on).</summary>
@@ -838,10 +847,11 @@ public sealed partial class KvTableStore
         KvTransaction tx,
         string indexId,
         CompositeColumnValue key,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool noWait = false)
     {
         CheckIndexRead(tx, indexId);
-        return indexes.LookupUniqueCovering(tx, indexId, key, cancellationToken);
+        return indexes.LookupUniqueCovering(tx, indexId, key, cancellationToken, noWait);
     }
 
     /// <inheritdoc cref="KvIndexAccessor.ScanIndex"/>
