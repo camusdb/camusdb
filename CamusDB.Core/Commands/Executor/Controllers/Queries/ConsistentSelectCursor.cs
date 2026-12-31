@@ -332,17 +332,15 @@ internal sealed class ConsistentSelectCursor : IAsyncEnumerable<QueryResultRow>,
     /// </summary>
     private void TakeSnapshot()
     {
-        HLCTimestamp floor = database.SchemaSnapshotFloor;
-
         if (ownsFixedSnapshot)
         {
-            if (tx.ReadTimestamp < floor)
-                database.Transactions.RefreshStatementLocalSnapshot(tx, floor);
+            if (tx.ReadTimestamp < database.SchemaSnapshotFloor)
+                database.Transactions.RefreshStatementLocalSnapshot(tx);
 
             return;
         }
 
-        if (database.Transactions.TryMintStatementTimestamp(tx, out HLCTimestamp timestamp, floor))
+        if (database.Transactions.TryMintStatementTimestamp(tx, out HLCTimestamp timestamp))
             statementSnapshot = tx.BeginStatementSnapshot(timestamp);
     }
 

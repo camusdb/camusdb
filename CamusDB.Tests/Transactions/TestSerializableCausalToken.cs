@@ -16,6 +16,7 @@ using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
+using CamusDB.Core.Storage.Kv;
 using CamusDB.Core.Transactions;
 using CamusDB.Core.Util.ObjectIds;
 
@@ -199,8 +200,14 @@ public sealed class TestSerializableCausalToken : SharedNodeBaseTest
         (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupDbAsync();
         (string id, HLCTimestamp writeToken) = await InsertAccount(dbname, db, executor, 800);
 
-        // The token of a commit on a node whose clock is two seconds ahead of this one.
-        KvTransaction reader = await db.Transactions.BeginAsync(
+        // The token of a commit on a node whose clock is two seconds ahead. The gateway has a clock of its own, as
+        // when another node leads the partition of the session: the token moves the clock of the gateway and not
+        // the clock that mints the session id.
+        using HybridLogicalClock gatewayClock = new();
+        using KvTransactionsManager gateway = new(
+            db.Kahuna.Kahuna, Options, new NodeClock(gatewayClock, nodeId: 2, db.Kahuna.Raft.Configuration.MaxClockOffset));
+
+        KvTransaction reader = await gateway.BeginAsync(
             CamusIsolationLevel.Serializable, CamusTransactionMode.ReadOnly, causalToken: writeToken + 2_000);
         Assert.That(reader.ReadTimestamp > writeToken + 2_000, Is.True);
         Assert.That(reader.TransactionId < reader.ReadTimestamp, Is.True, "the session id must be behind the token in this test");
@@ -213,7 +220,7 @@ public sealed class TestSerializableCausalToken : SharedNodeBaseTest
         Assert.That(writer.CommitTimestamp > reader.ReadTimestamp, Is.True, "the read must hold later commits above its snapshot");
 
         Assert.That(await BalanceInAsync(reader), Is.EqualTo(800), "the snapshot must not move");
-        await db.Transactions.CommitAsync(reader);
+        await gateway.CommitAsync(reader);
 
         Assert.That((await ReadBalance(dbname, db, executor, id)).balance, Is.EqualTo(801));
 
@@ -226,5 +233,21 @@ public sealed class TestSerializableCausalToken : SharedNodeBaseTest
                 balance = row.Row["balance"].LongValue;
             return balance;
         }
+    }
+
+    /// When this node leads the partition of the session too, the token moves the one clock before the session
+    /// starts, so the session id is above the token and is the snapshot.
+    [Test]
+    public async Task ExplicitSerializableReadOnly_OnTheNodeOfItsSession_ReadsAtItsSessionId()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor executor) = await SetupDbAsync();
+        (_, HLCTimestamp writeToken) = await InsertAccount(dbname, db, executor, 900);
+
+        KvTransaction reader = await db.Transactions.BeginAsync(
+            CamusIsolationLevel.Serializable, CamusTransactionMode.ReadOnly, causalToken: writeToken + 2_000);
+
+        Assert.That(reader.TransactionId > writeToken + 2_000, Is.True);
+        Assert.That(reader.ReadTimestamp, Is.EqualTo(reader.TransactionId));
+        await db.Transactions.CommitAsync(reader);
     }
 }

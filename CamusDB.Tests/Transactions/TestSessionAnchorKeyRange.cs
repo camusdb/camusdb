@@ -170,9 +170,7 @@ public sealed class TestSessionAnchorKeyRange : BaseTest
     public async Task RefusedPin_StartsTheSessionUnpinned()
     {
         StalePartitionKahuna kahuna = new(TestNode!.Kahuna);
-        KvTransactionsManager manager = new(
-            kahuna, Options with { KeyRangeShardingEnabled = true },
-            _ => TestNode.Raft.HybridLogicalClock.SendOrLocalEvent(TestNode.Raft.GetLocalNodeId()));
+        KvTransactionsManager manager = new(kahuna, Options with { KeyRangeShardingEnabled = true }, TestNode.Clock);
 
         KvTransaction tx = await manager.BeginAsync(deferStart: true);
         await tx.EnsureSessionStartedAsync(CancellationToken.None, "db1:t1");

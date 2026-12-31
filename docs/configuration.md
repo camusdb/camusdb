@@ -359,6 +359,23 @@ move the clock of the others. When it is not set, Kommander uses 15000 ms.
   fast cannot lead, and a node whose clock is too slow cannot follow.
 - A read, a write or a commit that carries such a timestamp is refused. The transaction fails with a
   retryable error and commits nothing.
+- A commit that is already durable is never reported as failed. During a rolling upgrade, a node with an
+  older version can still accept a commit timestamp above the limit. The client then gets success, and
+  the clock of the node that served it does not move. The causal token of that commit is its commit
+  timestamp. A begin with the token is refused with the retryable `CADB0504` until real time is within 5 s
+  of it. A read on that node with no token can miss the commit until then.
+  A client that keeps the last token and sends it with each request gets this refusal for each begin, also
+  for a write. The gRPC drivers for .NET and TypeScript do this for a whole connection pool, and their retry
+  helpers stop after 5 attempts. A new client process has no token and is not refused.
+- After a transaction from a node with a fast clock changed the schema, the new schema is valid from its
+  commit timestamp. When that is above the limit, a node refuses each statement that reads the database in
+  a snapshot with the retryable `CADB0504`, because the rows it could read are older than the schema. This
+  covers `SELECT`, `UPDATE`, `DELETE`, `INSERT … SELECT`, `ANALYZE` and `REFRESH MATERIALIZED VIEW`. An
+  `INSERT` of values goes on. The refusal ends without a restart, when real time is within the limit of
+  the commit timestamp.
+- A branch keeps the timestamp of its fork for its whole life. `CREATE DATABASE … BRANCH FROM` is refused
+  with `CADB0504` when that timestamp is above the limit, and nothing is created. A branch that already
+  has such a timestamp opens and can be dropped. Its reads are refused in the same way as above.
 - A limit must be above 10000 ms, because the clock of a healthy node can be that far ahead after a
   restart. A lower value fails the start of the node.
 - Set the same value on all nodes, and restart. With different limits, one node accepts a peer that
@@ -369,8 +386,11 @@ move the clock of the others. When it is not set, Kommander uses 15000 ms.
 
 Keep the clocks of all nodes synchronized with NTP. A node logs a warning when its clock and the clock of
 a peer differ by more than 500 ms. The Prometheus endpoint has the measured values: compare
-`raft.clock.peer_offset_ms` on all nodes to find the wrong clock, and see `raft.clock.refusals_total` and
-`kahuna.clock.refusals_total` for what was refused. After a fast clock is corrected, the node follows, and
+`raft.clock.peer_offset_ms` on all nodes to find the wrong clock, and see `raft.clock.refusals_total`,
+`kahuna.clock.refusals_total` and `camus.clock.refusals` for what was refused. The last one counts the
+timestamps that CamusDB itself did not take into the clock, by `source`: `commit_answer`,
+`schema_publish`, `fork_timestamp`, `snapshot_floor` (a statement refused after a schema change or on a
+branch) and `causal_token`. A node also logs these refusals, at most one line per second. After a fast clock is corrected, the node follows, and
 it leads again when real time is within the limit of the clock it kept.
 
 ### Solarium storage engine

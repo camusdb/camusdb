@@ -161,6 +161,12 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
     public IRaft Raft => node.Raft;
 
     /// <summary>
+    /// The clock of this node with its offset limit. The engine merges a timestamp of another node only through
+    /// this object; <c>Raft.HybridLogicalClock.ReceiveEvent</c> has no limit.
+    /// </summary>
+    public NodeClock Clock { get; }
+
+    /// <summary>
     /// True when this node was built through the cluster constructor (real inter-node
     /// transports and peers); false for the standalone embedded node. Placement and
     /// distributed-execution decisions branch on this — a standalone node never reads the
@@ -421,6 +427,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         logger = loggerFactory?.CreateLogger<EmbeddedKahuna>();
         LogSharedMemoryBudgets();
         node = new EmbeddedKahunaNode(options, loggerFactory);
+        Clock = new NodeClock(node.Raft, logger);
         isClusterMode = false;
         WireWalRestoreBuffer();
         WireSettingsRestoreBuffer();
@@ -448,6 +455,7 @@ public sealed class EmbeddedKahuna : IAsyncDisposable
         logger = loggerFactory?.CreateLogger<EmbeddedKahuna>();
         LogSharedMemoryBudgets();
         node = new EmbeddedKahunaNode(options, interNode, raftComm, discovery, loggerFactory);
+        Clock = new NodeClock(node.Raft, logger);
         isClusterMode = true;
         WireWalRestoreBuffer();
         WireSettingsRestoreBuffer();

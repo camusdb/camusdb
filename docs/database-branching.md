@@ -171,9 +171,16 @@ after `forkT` is allowed. The rule uses the branch's own fork (`Ancestors[0]`), 
 fork of the chain. To read the earlier state, run the statement in the source database
 (`SHOW ANCESTORS FROM <branch>` lists it). The check is
 `SelectStatementExecutor.RequireSnapshotAtOrAfterFork`, on the binding path that every read shape
-uses. `DatabaseOpener` moves the clock of the node past `forkT` when it loads a branch. The
+uses. `DatabaseOpener` makes `forkT` the lowest snapshot of the branch when it loads it
+(`KvTransactionsManager.RaiseSnapshotFloor`), which moves the clock of the node past `forkT`. The
 snapshot that the server picks for an ordinary read is therefore never older than the fork, also on
 a node whose clock was behind the node that created the branch.
+
+A `forkT` above the clock offset limit (`kahuna.raft_max_clock_offset_ms`) comes from a node with a fast
+clock, and it does not move the clock. The creation of such a branch is refused with the retryable
+`CADB0504` before it writes anything, and so is a branch whose `forkT` is older than the schema of the
+source. A branch that already has such a `forkT` opens and can be dropped. A read gets `CADB0504` until
+real time is within the limit of `forkT`.
 
 **Point reads / unique lookups** probe the lineage nearest-first: a `Value` returns the bytes, a
 `Tombstone` stops the walk and returns not-found, a miss descends to the next level.
@@ -354,7 +361,8 @@ a hard error.
    it. The fork enters the source's DDL gate exclusively. A staged change that locks its table
    while its rows are read (distributed-schema-architecture.md §4.1) therefore finishes first, and
    the fork then copies the constraint in `Public`.
-3. **Mint `forkT`** (begin+rollback a source transaction — the causal fence) and **allocate
+3. **Mint `forkT`** (begin+rollback a source transaction — the causal fence), check it against the
+   clock offset limit and the schema of the source (`EnsureForkTimestampIsUsable`), and **allocate
    `branchId`** from the monotonic id sequence.
 4. **Acquire the snapshot hold** on the source at `forkT`; block if not `Set`.
 5. **Write the pending-create marker** (`TrackPendingBranchAsync`) — a *confirmed-durable* write
@@ -662,7 +670,7 @@ Unknown database name → database-not-found error.
 | Ancestry model | `DatabaseRegistryEntry`, `DatabaseBranchAncestor`, `DatabaseRegistry` |
 | Branch-aware reads/writes | `KvTableStore` (`ancestorStores[]`), `BranchKvCodec`, `TableOpener` |
 | Union uniqueness | `KvBranchReader.ResolveBranchUniqueFlagsAsync`, `RowUpdater`, `RowInserter` |
-| Snapshot older than the fork | `SelectStatementExecutor.RequireSnapshotAtOrAfterFork` (the refusal), `DatabaseOpener.LoadDatabase` (the clock step) |
+| Snapshot older than the fork | `SelectStatementExecutor.RequireSnapshotAtOrAfterFork` (the refusal), `DatabaseOpener.LoadDatabase` and `KvTransactionsManager.RaiseSnapshotFloor` (the lowest snapshot), `KvTransactionsManager.EnsureForkTimestampIsUsable` (the check at the creation) |
 | Create / drop / rename | `DatabaseLifecycleService` (`CreateBranchDatabaseAsync`, `DropDatabase`, `RelinkDatabase`), `DatabaseDropper` (keyspace and meta purges). `CommandExecutor` is a facade that delegates to them. |
 | Metadata copy | `BranchMetaCopier.CopyMetaForBranchAsync`, reached through `CatalogsManager.CopyMetaForBranchAsync` |
 | Durability | `SnapshotHoldRenewer`, `EmbeddedKahuna.AmILeaderForKeyAsync`, `IKahuna` snapshot-floor API |

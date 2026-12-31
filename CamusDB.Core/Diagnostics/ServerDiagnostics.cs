@@ -143,6 +143,19 @@ public static class ServerDiagnostics
     private static readonly Counter<long> EditionFillRows =
         Meter.CreateCounter<long>("camus.edition.fill_rows", unit: "{row}", description: "Rows for which the fill of an edition block computed a USING value; a retried batch counts again.");
 
+    // ── Clock offset limit ─────────────────────────────────────────────────────
+    private static readonly Counter<long> ClockRefusals =
+        Meter.CreateCounter<long>("camus.clock.refusals", unit: "{timestamp}", description: "Timestamps of another node that the engine did not merge into the clock of this node, because they lead its wall clock by more than kahuna.raft_max_clock_offset_ms, by source.");
+
+    /// <summary>Counts one timestamp that the clock of this node refused; <paramref name="source"/> is a <see cref="Tags.ClockSource"/> value.</summary>
+    public static void RecordClockRefusal(string source)
+    {
+        if (!Enabled)
+            return;
+
+        ClockRefusals.Add(1, new TagList { { "source", source } });
+    }
+
     /// <summary>Counts one statement of a live migration; <paramref name="role"/> is a <see cref="Tags.EditionRole"/> value.</summary>
     public static void RecordEditionRequest(string role)
     {
@@ -753,6 +766,30 @@ public static class ServerDiagnostics
             public const string NotSelectable = "not_selectable";
 
             public static readonly IReadOnlyList<string> All = new[] { Deadline, NotSelectable };
+        }
+
+        /// <summary>
+        /// What carried a timestamp that the clock of this node refused (<see cref="Storage.Kv.NodeClock"/>), and
+        /// what the refusal means for a client.
+        /// </summary>
+        public static class ClockSource
+        {
+            /// <summary>The commit timestamp of a commit answer. The commit is durable and the client gets success.</summary>
+            public const string CommitAnswer = "commit_answer";
+
+            /// <summary>The commit timestamp of a transaction whose schema changes this node published.</summary>
+            public const string SchemaPublish = "schema_publish";
+
+            /// <summary>The fork timestamp of a branch, at its open or at its creation. A refused creation fails.</summary>
+            public const string ForkTimestamp = "fork_timestamp";
+
+            /// <summary>The lowest snapshot of a database, which a statement needed. The statement fails with a retryable error.</summary>
+            public const string SnapshotFloor = "snapshot_floor";
+
+            /// <summary>The causal token of a client. The statement fails with a retryable error.</summary>
+            public const string CausalToken = "causal_token";
+
+            public static readonly IReadOnlyList<string> All = new[] { CommitAnswer, SchemaPublish, ForkTimestamp, SnapshotFloor, CausalToken };
         }
 
         /// <summary>The direction of a computed column value: <c>USING</c> or <c>DOWN USING</c>.</summary>

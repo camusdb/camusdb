@@ -45,15 +45,7 @@ public sealed class TestTransactionTrackingIdentity
         if (!withLocalMinter)
             return (node, new KvTransactionsManager(node.Kahuna, options ?? CamusDBOptions.Default));
 
-        HLCTimestampMinter mint = new(node);
-        return (node, new KvTransactionsManager(node.Kahuna, options ?? CamusDBOptions.Default, mint.Mint));
-    }
-
-    /// <summary>Supplies the local-HLC minter used for every tracked identity.</summary>
-    private sealed class HLCTimestampMinter(EmbeddedKahuna node)
-    {
-        public Kommander.Time.HLCTimestamp Mint(Kommander.Time.HLCTimestamp? _) =>
-            node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
+        return (node, new KvTransactionsManager(node.Kahuna, options ?? CamusDBOptions.Default, node.Clock));
     }
 
     [Test]

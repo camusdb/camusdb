@@ -896,14 +896,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(sharedNode);
 
-        Func<HLCTimestamp?, HLCTimestamp> mintLocalT = (floor) =>
-        {
-            if (floor.HasValue && !floor.Value.IsNull())
-                return sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), floor.Value);
-            return sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
-        };
-
-        KvTransactionsManager txManager = new(sharedNode.Kahuna, options, mintLocalT);
+        KvTransactionsManager txManager = new(sharedNode.Kahuna, options, sharedNode.Clock);
         DatabaseRegistry registry = new(sharedNode.Kahuna, options, txManager, SystemKeyPrefix, sharedNode.Raft.GetLocalNodeId(), isClusterMode);
 
         // OpenAsync is kicked off eagerly during CommandExecutor construction, which a hosted service
@@ -929,14 +922,7 @@ public sealed class DatabaseRegistry : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(node);
         ArgumentNullException.ThrowIfNull(kvOverride);
 
-        Func<HLCTimestamp?, HLCTimestamp> mintLocalT = (floor) =>
-        {
-            if (floor.HasValue && !floor.Value.IsNull())
-                return node.Raft.HybridLogicalClock.ReceiveEvent(node.Raft.GetLocalNodeId(), floor.Value);
-            return node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
-        };
-
-        KvTransactionsManager txManager = new(kvOverride, options, mintLocalT);
+        KvTransactionsManager txManager = new(kvOverride, options, node.Clock);
         DatabaseRegistry registry = new(kvOverride, options, txManager, SystemKeyPrefix, node.Raft.GetLocalNodeId(), isClusterMode);
 
         await node.WaitUntilStartedAsync().ConfigureAwait(false);

@@ -442,58 +442,31 @@ public sealed record DatabaseDescriptor : IDisposable
         return new PendingWriteFence(drain.Settled, tableIds, drain.Stalled);
     }
 
-    /// <summary>Holds <see cref="SchemaSnapshotFloor"/> as one object, so a reader with no lock never sees half of a timestamp.</summary>
-    private sealed class SnapshotFloor(Kommander.Time.HLCTimestamp value)
-    {
-        public Kommander.Time.HLCTimestamp Value { get; } = value;
-    }
-
-    private SnapshotFloor? schemaSnapshotFloor;
-
     /// <summary>
-    /// The commit timestamp of the last transaction whose schema changes this node published, or Zero
-    /// when it published none since it opened the database. The published schema describes rows that
-    /// are visible from this timestamp on, so a read statement whose snapshot the server picks reads at
-    /// or above it (<c>ConsistentSelectCursor</c>). In memory only: a statement cannot be older than
-    /// the process.
+    /// The commit timestamp of the last transaction whose schema changes this node published, or the fork
+    /// timestamp of a branch when that is later, or Zero when this node published none since it opened the
+    /// database. The published schema describes rows that are visible from this timestamp on, so a read
+    /// statement whose snapshot the server picks reads above it. The transactions manager holds the value and
+    /// applies it to every snapshot it mints (<see cref="KvTransactionsManager.SnapshotFloor"/>).
     /// </summary>
-    internal Kommander.Time.HLCTimestamp SchemaSnapshotFloor =>
-        Volatile.Read(ref schemaSnapshotFloor)?.Value ?? Kommander.Time.HLCTimestamp.Zero;
+    internal Kommander.Time.HLCTimestamp SchemaSnapshotFloor => Transactions.SnapshotFloor;
 
     /// <summary>
-    /// Raises <see cref="SchemaSnapshotFloor"/> for a change set that this node is about to publish, and
-    /// moves the local clock past the commit, so every snapshot this node mints from now on shows the
-    /// transaction's rows. <paramref name="commitTimestamp"/> is the commit timestamp of the transaction;
-    /// when the publish entry does not carry it (Zero), the reading of the local clock stands in, which
-    /// is above the commit unless this node's clock is behind the clock that stamped it.
+    /// Raises <see cref="SchemaSnapshotFloor"/> for a change set that this node is about to publish, so every
+    /// snapshot this node mints from now on shows the transaction's rows. The local clock moves past the
+    /// commit, unless the commit is past the clock offset limit: a statement that needs a snapshot is then
+    /// refused with a retryable error until real time is within the limit
+    /// (<see cref="KvTransactionsManager.RaiseSnapshotFloor"/>). <paramref name="commitTimestamp"/> is the
+    /// commit timestamp of the transaction; when the publish entry does not carry it (Zero), the reading of
+    /// the local clock stands in, which is above the commit unless this node's clock is behind the clock that
+    /// stamped it.
     ///
     /// <para><b>Call it before the published schema is installed.</b> A statement that waited for the
     /// change set wakes when the pending change set is cleared, and takes its new snapshot from this
     /// floor at once.</para>
     /// </summary>
-    internal void RaiseSchemaSnapshotFloor(Kommander.Time.HLCTimestamp commitTimestamp)
-    {
-        Kommander.Time.HybridLogicalClock clock = Kahuna.Raft.HybridLogicalClock;
-        int node = Kahuna.Raft.GetLocalNodeId();
-
-        Kommander.Time.HLCTimestamp floor = commitTimestamp.IsNull()
-            ? clock.SendOrLocalEvent(node)
-            : commitTimestamp;
-
-        if (!commitTimestamp.IsNull())
-            clock.ReceiveEvent(node, commitTimestamp);
-
-        while (true)
-        {
-            SnapshotFloor? current = Volatile.Read(ref schemaSnapshotFloor);
-
-            if (current is not null && current.Value >= floor)
-                return;
-
-            if (ReferenceEquals(Interlocked.CompareExchange(ref schemaSnapshotFloor, new SnapshotFloor(floor), current), current))
-                return;
-        }
-    }
+    internal void RaiseSchemaSnapshotFloor(Kommander.Time.HLCTimestamp commitTimestamp) =>
+        Transactions.RaiseSnapshotFloor(commitTimestamp, Diagnostics.ServerDiagnostics.Tags.ClockSource.SchemaPublish);
 
     private readonly Catalogs.Transactional.ChangeSetActivityLog changeSetActivityLog = new();
 

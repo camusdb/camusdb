@@ -140,15 +140,7 @@ public sealed class AuthCatalog
 
     private static async Task<AuthCatalog> OpenCoreAsync(EmbeddedKahuna sharedNode, IKahuna kahuna, CamusDBOptions options, bool isClusterMode)
     {
-        HLCTimestamp MintLocalT(HLCTimestamp? floor)
-        {
-            if (floor.HasValue && !floor.Value.IsNull()) 
-                return sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), floor.Value);
-            
-            return sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
-        }
-
-        KvTransactionsManager txManager = new(kahuna, options, MintLocalT);
+        KvTransactionsManager txManager = new(kahuna, options, sharedNode.Clock);
         AuthCatalog catalog = new(kahuna, txManager, "_system/", isClusterMode);
 
         await sharedNode.WaitUntilStartedAsync().ConfigureAwait(false);

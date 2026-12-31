@@ -2670,10 +2670,10 @@ internal sealed class SelectStatementExecutor
     ///
     /// <para>Equality passes: at the fork instant the branch equals its source. A transaction with no
     /// fixed snapshot reads the latest state and is not checked. A snapshot that the server picks on
-    /// this node is newer than the fork, because <see cref="DatabaseOpener"/> moves the local clock
-    /// past the fork when it loads the branch. A snapshot can be older only when the statement named
-    /// it (<c>AS OF SYSTEM TIME</c>), or when its transaction began before this node loaded the
-    /// branch. The refusal is correct for the two cases: the branch did not exist at that point.</para>
+    /// this node is newer than the fork, because <see cref="DatabaseOpener"/> makes the fork the lowest
+    /// snapshot of the branch (<see cref="KvTransactionsManager.SnapshotFloor"/>) when it loads the
+    /// branch. A snapshot can be older only when the statement named it (<c>AS OF SYSTEM TIME</c>), or
+    /// when its transaction began before this node loaded the branch. The refusal is correct for the two cases: the branch did not exist at that point.</para>
     ///
     /// <para>Called from <see cref="PinSchemaVersion"/> for the same reason as
     /// <see cref="RequireSnapshotWithinContentsGeneration"/>: every statement shape that reads a

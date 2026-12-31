@@ -209,6 +209,8 @@ public sealed class ServerDiagnosticsTests
             Is.EquivalentTo(new[] { "deadline", "not_selectable" }));
         Assert.That(ServerDiagnostics.Tags.ComputeDirection.All,
             Is.EquivalentTo(new[] { "up", "down" }));
+        Assert.That(ServerDiagnostics.Tags.ClockSource.All,
+            Is.EquivalentTo(new[] { "commit_answer", "schema_publish", "fork_timestamp", "snapshot_floor", "causal_token" }));
     }
 
     [Test]

@@ -20,7 +20,8 @@ public sealed class CommitTransactionResponse
 
     /// <summary>
     /// The causal token of the commit (<c>n</c>, <c>l</c>, <c>c</c>; all three are needed): a reading
-    /// of the server clock after the commit, at or above <see cref="CommitTimestamp"/>. Send it as
+    /// of the server clock after the commit, at or above <see cref="CommitTimestamp"/>. It is the commit
+    /// timestamp itself when that is past the clock offset limit of the server. Send it as
     /// <c>causalToken</c> on a later <c>/start-transaction</c> or autocommit query, so that read sees
     /// this commit even on a node whose clock is behind. Null when the server has no clock reading to
     /// give.

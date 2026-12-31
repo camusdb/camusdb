@@ -67,6 +67,7 @@ Prometheus exporter lowercases names and replaces `.` with `_`. It also appends 
 | `camus.transaction.close.duration` | `camus_transaction_close_duration_milliseconds` | histogram | result (answered/unanswered). The session close before a commit, with the query result cache on. It is not part of the commit duration |
 | `camus.transaction.staged_mutations` | `camus_transaction_staged_mutations` | histogram | — |
 | `camus.kv.update_row_rereads` | `camus_kv_update_row_rereads_total` | counter | — (see [Pessimistic vs optimistic](./transactions-locking-and-isolation.md#64-pessimistic-vs-optimistic-an-advanced-opt-in-choice)) |
+| `camus.clock.refusals` | `camus_clock_refusals_total` | counter | source (commit_answer/schema_publish/fork_timestamp/snapshot_floor/causal_token; see [Clock offset limit](./configuration.md#clock-offset-limit)) |
 | `camus.auto_analyze.scans` | `camus_auto_analyze_scans_total` | counter | outcome (see [Automatic ANALYZE](./automatic-analyze.md#monitoring)) |
 | `camus.auto_analyze.rows` | `camus_auto_analyze_rows_total` | counter | outcome |
 | `camus.auto_analyze.duration` | `camus_auto_analyze_duration_milliseconds` | histogram | outcome |

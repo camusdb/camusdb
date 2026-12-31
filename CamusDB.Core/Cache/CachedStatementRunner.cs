@@ -223,7 +223,7 @@ internal sealed class CachedStatementRunner
         await cache.WatchTablesAsync(database.Id, RowKeySpacesOf(tables), ticket.CancellationToken).ConfigureAwait(false);
 
         if (OwnsSnapshot)
-            database.Transactions.RefreshStatementLocalSnapshot(tx, database.SchemaSnapshotFloor);
+            database.Transactions.RefreshStatementLocalSnapshot(tx);
 
         HLCTimestamp snapshot = tx.QueryReadView.Timestamp;
         QueryDependencyCollector collector = new(cache.PublishGate, snapshot, options, Hint.IsStrict);

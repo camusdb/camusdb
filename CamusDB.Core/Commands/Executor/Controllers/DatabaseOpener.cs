@@ -305,23 +305,20 @@ internal sealed class DatabaseOpener
 
         // Both modes use the single shared node. Opening a database is a pure metadata
         // load — no per-database node is constructed, started, or flushed here.
-        HLCTimestamp mintLocalT(HLCTimestamp? floor)
-        {
-            if (floor.HasValue && !floor.Value.IsNull())
-                return sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), floor.Value);
-
-            return sharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(sharedNode.Raft.GetLocalNodeId());
-        }
+        KvTransactionsManager transactions = new(sharedNode.Kahuna, options, sharedNode.Clock, logger, cache, diskSpace, transactionLogger);
 
         // A branch refuses a read at a snapshot older than its fork
         // (CamusDBErrorCodes.SnapshotPrecedesBranchFork). The fork timestamp can come from the clock
-        // of another node, and the clock of this node can be behind it. Move the local clock past the
-        // fork before any transaction of the branch is minted here, so that a snapshot the server
-        // picks is never older than the fork and only a snapshot a statement named can be refused.
+        // of another node, and the clock of this node can be behind it. As the snapshot floor of the
+        // branch, it moves the local clock past the fork before any transaction of the branch is minted
+        // here, so a snapshot the server picks is never older than the fork and only a snapshot a
+        // statement named can get that error. A fork past the clock offset limit does not move the clock.
+        // The branch still opens, so it can be dropped, and a statement that needs a snapshot gets a
+        // retryable error until real time is within the limit of the fork.
         if (ancestors.Count > 0 && ancestors[0].ForkTimestamp.L > 0)
-            sharedNode.Raft.HybridLogicalClock.ReceiveEvent(sharedNode.Raft.GetLocalNodeId(), ancestors[0].ForkTimestamp);
+            transactions.RaiseSnapshotFloor(
+                ancestors[0].ForkTimestamp, CamusDB.Core.Diagnostics.ServerDiagnostics.Tags.ClockSource.ForkTimestamp);
 
-        KvTransactionsManager transactions = new(sharedNode.Kahuna, options, (Func<HLCTimestamp?, HLCTimestamp>)mintLocalT, logger, cache, diskSpace, transactionLogger);
         ConcurrentDictionary<string, AsyncLazy<TableDescriptor>> tableDescriptors = new(StringComparer.OrdinalIgnoreCase);
 
         BranchSnapshotHoldGuard? snapshotProtection = ancestors.Count > 0

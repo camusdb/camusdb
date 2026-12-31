@@ -54,8 +54,8 @@ public sealed class TestCausalTokenClockBound
     public void CreateManager()
     {
         clock = new HybridLogicalClock();
-        manager = new KvTransactionsManager(node.Kahuna, CamusDBOptions.Default, floor =>
-            floor is { } value && !value.IsNull() ? clock.ReceiveEvent(LocalNode, value) : clock.SendOrLocalEvent(LocalNode));
+        manager = new KvTransactionsManager(
+            node.Kahuna, CamusDBOptions.Default, new NodeClock(clock, LocalNode, node.Raft.Configuration.MaxClockOffset));
     }
 
     [TearDown]

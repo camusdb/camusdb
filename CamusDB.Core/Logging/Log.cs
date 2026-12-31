@@ -298,6 +298,11 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Warning, Message = "Disk free-space probe failed; disk-space admission is inactive until it recovers: {Message}")]
     public static partial void LogDiskSpaceProbeFailed(ILogger logger, string message);
 
+    // Clock offset limit
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The clock of this node did not take the timestamp {Timestamp} ({Source}): it is {LeadMs} ms ahead of the wall clock of this node, and the limit is {LimitMs} ms (kahuna.raft_max_clock_offset_ms). The wall clock of a node in the cluster is wrong. Such timestamps are logged at most once per second, and the counter camus.clock.refusals has all of them")]
+    public static partial void LogClockMergeRefused(ILogger logger, string source, Kommander.Time.HLCTimestamp timestamp, long leadMs, long limitMs);
+
     // Schema editions
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Database {DbName}: edition {Edition} is now {State}")]

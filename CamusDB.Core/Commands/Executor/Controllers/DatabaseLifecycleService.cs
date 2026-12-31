@@ -365,6 +365,10 @@ internal sealed class DatabaseLifecycleService
             HLCTimestamp forkT = forkTx.TransactionId;
             await sourceDescriptor.Transactions.RollbackIfNotCompletedAsync(forkTx).ConfigureAwait(false);
 
+            // Before the first durable step: the leader that minted forkT can have a fast clock, and the
+            // registry keeps the fork for the life of the branch.
+            sourceDescriptor.Transactions.EnsureForkTimestampIsUsable(forkT);
+
             string branchId = await registry.AllocateIdAsync().ConfigureAwait(false);
 
             // Pin the immediate parent's MVCC history at forkT with a Kahuna snapshot-floor hold so

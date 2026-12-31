@@ -46,15 +46,8 @@ public sealed class TestTransactionPriority
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 
-        HLCTimestampMinter mint = new(node);
-        return (node, new KvTransactionsManager(node.Kahuna, options ?? BaseOptions, mint.Mint));
-    }
-
-    /// <summary>Supplies the local-HLC minter <c>BeginAsync</c> needs for the deferred-start path.</summary>
-    private sealed class HLCTimestampMinter(EmbeddedKahuna node)
-    {
-        public Kommander.Time.HLCTimestamp Mint(Kommander.Time.HLCTimestamp? _) =>
-            node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
+        // The clock is what BeginAsync needs for the deferred-start path.
+        return (node, new KvTransactionsManager(node.Kahuna, options ?? BaseOptions, node.Clock));
     }
 
     // ------------------------------------------------------------------

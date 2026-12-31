@@ -113,8 +113,8 @@ public sealed class KvTransaction
     ///
     /// <para>The causal token that <see cref="KvTransactionsManager.CommitAsync"/> returns is a
     /// different value. It is a reading of the local clock after the commit, at or above this value,
-    /// and it gives a floor for later reads. It does not give the position of the commit among other
-    /// commits.</para>
+    /// and it gives a floor for later reads. It is this value itself when this value is past the clock
+    /// offset limit of the node. It does not give the position of the commit among other commits.</para>
     /// </summary>
     public HLCTimestamp CommitTimestamp { get; internal set; }
 
@@ -1781,19 +1781,20 @@ public sealed class KvTransaction
     /// <para><b>Becoming Serializable read-only.</b> A read-only transaction without a fixed snapshot
     /// takes no read lock, so at Serializable each read would see the latest committed value. When the
     /// change leaves the transaction Serializable and read-only, it therefore pins one snapshot, as a
-    /// transaction begun that way has. A transaction whose Kahuna session is open reads at its own
-    /// identity, or at <paramref name="mintSnapshot"/>'s value when its <see cref="CausalFloor"/> is later,
-    /// which is how <see cref="KvTransactionsManager.BeginAsync"/> builds a Serializable
-    /// read-only transaction. A deferred transaction reads at <paramref name="mintSnapshot"/>'s value,
-    /// and never opens a session: it is then the same as the snapshot of an autocommit SELECT, and its
+    /// transaction begun that way has: <paramref name="mintSnapshot"/>'s value. A deferred transaction
+    /// then never opens a session: it is the same as the snapshot of an autocommit SELECT, and its
     /// commit is the zero-identity no-op. With no <paramref name="mintSnapshot"/>, or when it returns
-    /// Zero (a manager with no local clock), the transaction reads the latest committed value, as
+    /// Zero (a manager with no local clock), a transaction whose Kahuna session is open reads at its own
+    /// identity, and a deferred one reads the latest committed value, as
     /// <see cref="KvTransactionsManager.BeginReadOnly"/> does then.</para>
+    ///
+    /// <para><paramref name="mintSnapshot"/> runs before anything changes, so when it refuses the snapshot
+    /// the transaction keeps its level and mode, and the client can send the statement again.</para>
     /// </summary>
     /// <param name="level">The isolation level to apply.</param>
     /// <param name="mode">The access mode to apply, or null to keep the current one.</param>
-    /// <param name="mintSnapshot">Returns a read timestamp at or above <see cref="CausalFloor"/> for a
-    /// transaction that becomes Serializable and read-only; see above.</param>
+    /// <param name="mintSnapshot">Returns the read timestamp of a transaction that becomes Serializable and
+    /// read-only (<see cref="KvTransactionsManager.MintReadSnapshot"/>); see above.</param>
     public void ApplyIsolationLevel(
         CamusIsolationLevel level, CamusTransactionMode? mode, Func<HLCTimestamp>? mintSnapshot = null)
     {
@@ -1819,13 +1820,13 @@ public sealed class KvTransaction
                 !IsReadOnly &&
                 ReadTimestamp.IsNull())
             {
+                HLCTimestamp snapshot = mintSnapshot?.Invoke() ?? HLCTimestamp.Zero;
+
                 if (TransactionId != HLCTimestamp.Zero)
                 {
-                    ReadTimestamp = CausalFloor > TransactionId && mintSnapshot?.Invoke() is { } floored && !floored.IsNull()
-                        ? floored
-                        : TransactionId;
+                    ReadTimestamp = snapshot.IsNull() ? TransactionId : snapshot;
                 }
-                else if (mintSnapshot?.Invoke() is { } snapshot && !snapshot.IsNull())
+                else if (!snapshot.IsNull())
                 {
                     ReadTimestamp = snapshot;
                     SessionStarter = null;

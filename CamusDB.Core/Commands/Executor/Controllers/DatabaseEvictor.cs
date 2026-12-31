@@ -266,6 +266,11 @@ internal sealed class DatabaseEvictor : IAsyncDisposable
         if (descriptor.Transactions.HasUnfinishedTransactions)
             return DatabaseEvictionOutcome.InUse;
 
+        // The schema of this database is valid from a time that the clock of this node did not reach. Only
+        // the open descriptor knows that time, and a reopened database would read rows older than its schema.
+        if (descriptor.Transactions.HasUnreachedSnapshotFloor)
+            return DatabaseEvictionOutcome.InUse;
+
         // DDL in flight. Its proposer released the schema lock while waiting for the replicated apply,
         // so this is the signal that says "a schema change is mid-sequence"; disposing here would tear
         // down the very subscription that is supposed to receive it.

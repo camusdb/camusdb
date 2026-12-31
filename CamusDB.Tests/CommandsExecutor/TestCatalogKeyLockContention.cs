@@ -45,9 +45,7 @@ internal sealed class TestCatalogKeyLockContention : BaseTest
     /// <summary>How long the holder keeps the key after the write starts. Inside every budget under test.</summary>
     private const int HoldMs = 100;
 
-    private KvTransactionsManager NewTransactions() =>
-        new(TestNode!.Kahuna, Options,
-            _ => TestNode!.Raft.HybridLogicalClock.SendOrLocalEvent(TestNode!.Raft.GetLocalNodeId()));
+    private KvTransactionsManager NewTransactions() => new(TestNode!.Kahuna, Options, TestNode!.Clock);
 
     private static string UniqueMetaKey() => $"lockretry{Guid.NewGuid():n}/meta/probe";
 

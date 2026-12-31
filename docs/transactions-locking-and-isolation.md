@@ -729,7 +729,9 @@ This is the lock-free behavior described in §4/§5. What it does **not** promis
   ahead of its wall clock. It refuses any other token with the retryable `CADB0504`, and nothing starts.
   A token of a commit on a node whose clock is more than 5 s fast can get this refusal. A retry succeeds
   when the two nodes exchange a Raft message. If the refusal continues, the token does not come from this
-  cluster, or the clock of a node is wrong.
+  cluster, or the clock of a node is wrong. The token of a commit whose timestamp was above the clock
+  offset limit is refused until real time is within 5 s of it
+  (see [Clock offset limit](./configuration.md#clock-offset-limit)).
 - ✅ **An autocommit `SELECT` reads one snapshot under a Read Committed default too.** It reads at
   one timestamp, which the node takes from its clock when the statement starts, as under the
   Serializable default. Every page, partition and sub-read (a join, a subquery, an index lookup) of
@@ -942,7 +944,8 @@ commits at c2.
   commit timestamps come from clocks that can differ between nodes.
 
 The **causal token** is a different value. It is a reading of the clock of the node that ran the
-commit, taken after the commit, so it is at or above the commit timestamp. Use the token as the floor
+commit, taken after the commit, so it is at or above the commit timestamp. It is the commit timestamp
+itself when that is above the clock offset limit of the node. Use the token as the floor
 for a later read (§9.2). Do not use it to put commits in order: when two commits run through different
 nodes, their tokens can be in the opposite order of their commits.
 

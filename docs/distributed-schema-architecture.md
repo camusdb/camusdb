@@ -2254,7 +2254,12 @@ commit read the new rows through a view body from before it. Three things keep a
   floor of the database to `C` and moves its clock past it
   (`DatabaseDescriptor.RaiseSchemaSnapshotFloor`), so every snapshot the node takes afterwards shows the
   transaction's rows. A publish that the resolver proposes does not know `C`; a node then uses the
-  reading of its own clock.
+  reading of its own clock. The transactions manager of the database holds the floor and applies it to
+  every snapshot it mints (`KvTransactionsManager.MintSnapshot`). A `C` above the clock offset limit
+  (`kahuna.raft_max_clock_offset_ms`) comes from a node with a fast clock. Each node still applies the
+  publish, because it is an entry of the log, but its clock does not move. A statement that needs a
+  snapshot then gets the retryable `CADB0504` until real time is within the limit of `C`, and idle
+  eviction keeps the database open, because the floor is in memory only.
 - A pending change set names the views it changes (`PendingSchemaChangeSet.AffectedViewNames`), since
   no table open meets a view. A SELECT that expanded one of them waits for the change set to end.
 - A SELECT runs as attempts (`ConsistentSelectCursor`). An attempt reads a counter that moves when the

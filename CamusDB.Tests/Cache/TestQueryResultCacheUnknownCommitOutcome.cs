@@ -228,11 +228,7 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
 
         AppliedThenHiddenCommitKahuna hiddenCommit = new(node.Kahuna, hideAs, PersistentHiddenResponses);
 
-        HLCTimestamp MintLocalT(HLCTimestamp? floor) => floor is { } atLeast && !atLeast.IsNull()
-            ? node.Raft.HybridLogicalClock.ReceiveEvent(node.Raft.GetLocalNodeId(), atLeast)
-            : node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
-
-        KvTransactionsManager mgr = new(hiddenCommit, NoFinalizeRetries, MintLocalT, cache: cache);
+        KvTransactionsManager mgr = new(hiddenCommit, NoFinalizeRetries, node.Clock, cache: cache);
         KvTableStore store = new(node.Kahuna, CamusDBOptions.Default, DatabaseId, "unknown-f");
 
         HLCTimestamp before = mgr.BeginReadOnly().ReadTimestamp;

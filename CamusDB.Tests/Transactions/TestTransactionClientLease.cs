@@ -55,7 +55,7 @@ public sealed class TestTransactionClientLease
     }
 
     private static KvTransactionsManager NewManager(EmbeddedKahuna node, CamusDBOptions options) =>
-        new(node.Kahuna, options, _ => node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId()));
+        new(node.Kahuna, options, node.Clock);
 
     /// <summary>Takes the exclusive lock of <paramref name="key"/> in <paramref name="tx"/>'s session.</summary>
     private static async Task<KeyValueResponseType> LockAsync(IKahuna kahuna, KvTransaction tx, string key)

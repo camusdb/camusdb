@@ -115,12 +115,174 @@ public sealed class KvTransactionsManager : IDisposable
     }
 
     /// <summary>
-    /// Mints a local HLC timestamp without opening a Kahuna transaction. Used by the cheap
-    /// serializable read-only snapshot path (<see cref="BeginReadOnly"/> with Serializable
-    /// default) — a purely in-memory clock bump, no Raft or network round-trip.
-    /// <c>null</c> when not wired (legacy test paths); falls back to the zero-snapshot fast path.
+    /// The clock of this node, which mints every snapshot and tracking identity of this manager with no
+    /// Kahuna transaction and no network call. It also takes the commit timestamps of other nodes, within the
+    /// clock offset limit. Null in a test that builds the manager without one: a read then sees the latest
+    /// committed values instead of a snapshot.
     /// </summary>
-    private readonly Func<Kommander.Time.HLCTimestamp?, Kommander.Time.HLCTimestamp>? mintLocalT;
+    private readonly NodeClock? clock;
+
+    /// <summary>Holds <see cref="SnapshotFloor"/> as one object, so a reader with no lock never sees half of a timestamp.</summary>
+    private sealed class FloorHolder(Kommander.Time.HLCTimestamp value)
+    {
+        public Kommander.Time.HLCTimestamp Value { get; } = value;
+    }
+
+    private FloorHolder? snapshotFloor;
+
+    /// <summary>
+    /// The lowest timestamp at which this node may read the database of this manager in a snapshot that the
+    /// server picks, or Zero when there is no such bound: the commit timestamp of the last transaction whose
+    /// schema changes this node published, and the fork timestamp of a branch. The schema that a statement
+    /// binds describes the rows from this timestamp on. In memory only.
+    /// </summary>
+    internal Kommander.Time.HLCTimestamp SnapshotFloor =>
+        Volatile.Read(ref snapshotFloor)?.Value ?? Kommander.Time.HLCTimestamp.Zero;
+
+    /// <summary>
+    /// True while the clock of this node did not reach <see cref="SnapshotFloor"/>, because the floor is past
+    /// the clock offset limit. Idle eviction must keep the database open in this state: the floor of a schema
+    /// publish is lost with this object, and a reopened database would then read rows older than its schema.
+    /// </summary>
+    internal bool HasUnreachedSnapshotFloor => clock is not null && clock.IsBehind(SnapshotFloor);
+
+    /// <summary>
+    /// Raises <see cref="SnapshotFloor"/> to <paramref name="timestamp"/> and merges it into the clock of this
+    /// node, so every snapshot minted afterwards is above it. When <paramref name="timestamp"/> is Zero, the
+    /// reading of the local clock stands in. A lower timestamp than the current floor changes nothing.
+    ///
+    /// <para><b>A timestamp past the clock offset limit</b> stays the floor, and the clock does not move. A
+    /// snapshot below the floor would show rows that are older than the schema, so <see cref="MintSnapshot"/>
+    /// refuses each statement that needs a snapshot, with a retryable error, until real time is within the
+    /// limit of the floor. This method itself never refuses: a schema publish is an entry of the Raft log, and
+    /// each node must apply it.</para>
+    /// </summary>
+    /// <param name="timestamp">The new lowest snapshot.</param>
+    /// <param name="source">What carried it: a <see cref="Diagnostics.ServerDiagnostics.Tags.ClockSource"/> value.</param>
+    internal void RaiseSnapshotFloor(Kommander.Time.HLCTimestamp timestamp, string source)
+    {
+        if (timestamp.IsNull())
+        {
+            if (clock is null)
+                return;
+
+            timestamp = clock.Now();
+        }
+
+        // The floor is stored before the merge. A snapshot minted between the two then meets the floor and
+        // merges it itself.
+        while (true)
+        {
+            FloorHolder? current = Volatile.Read(ref snapshotFloor);
+
+            if (current is not null && current.Value >= timestamp)
+                break;
+
+            if (ReferenceEquals(Interlocked.CompareExchange(ref snapshotFloor, new FloorHolder(timestamp), current), current))
+                break;
+        }
+
+        clock?.TryMerge(timestamp, source, out _);
+    }
+
+    /// <summary>
+    /// Mints a snapshot timestamp from the local clock, above <paramref name="atLeast"/> (the causal token of a
+    /// client, or Zero) and above <see cref="SnapshotFloor"/>. Every snapshot that the server picks for a
+    /// statement or a transaction of this database comes from here. In memory, with no Kahuna call.
+    ///
+    /// <para>Throws the retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/> when one of the two
+    /// bounds is past the clock offset limit, because a snapshot below it would miss what the statement must
+    /// see. Call it before the statement reads and before a Kahuna session starts. The refusal ends without
+    /// intervention, when real time is within the limit of the bound.</para>
+    /// </summary>
+    private Kommander.Time.HLCTimestamp MintSnapshot(NodeClock from, Kommander.Time.HLCTimestamp atLeast)
+    {
+        Kommander.Time.HLCTimestamp floor = SnapshotFloor;
+        bool byFloor = floor >= atLeast;
+        Kommander.Time.HLCTimestamp bound = byFloor ? floor : atLeast;
+
+        if (bound.IsNull())
+            return from.Now();
+
+        string source = byFloor
+            ? Diagnostics.ServerDiagnostics.Tags.ClockSource.SnapshotFloor
+            : Diagnostics.ServerDiagnostics.Tags.ClockSource.CausalToken;
+
+        if (from.TryMerge(bound, source, out Kommander.Time.HLCTimestamp snapshot))
+            return snapshot;
+
+        throw new CamusDBException(
+            CamusDBErrorCodes.TransactionMustRetry,
+            byFloor
+                ? $"This node cannot read the database yet: its schema is valid from {bound}, which is too far ahead of the " +
+                  "clock of this node. The wall clock of the node that made the last schema change or the branch was " +
+                  "probably fast. Nothing was read or written. Retry the operation"
+                : $"The causal token {bound} is too far ahead of the clock of this node, and nothing was started. Retry the operation");
+    }
+
+    /// <summary>
+    /// Mints a snapshot of the database for work that the engine starts, with no causal token (see
+    /// <see cref="MintSnapshot(NodeClock, Kommander.Time.HLCTimestamp)"/>).
+    /// </summary>
+    internal Kommander.Time.HLCTimestamp MintSnapshot() =>
+        clock is null ? Kommander.Time.HLCTimestamp.Zero : MintSnapshot(clock, Kommander.Time.HLCTimestamp.Zero);
+
+    /// <summary>
+    /// Confirms that a branch can fork at <paramref name="forkTimestamp"/>, the id of a Kahuna transaction, and
+    /// throws the retryable <see cref="CamusDBErrorCodes.TransactionMustRetry"/> when it cannot. Call it before
+    /// the creation writes anything, because the registry keeps the fork timestamp for the life of the branch.
+    ///
+    /// <para>Two cases are refused. A timestamp past the clock offset limit comes from a node with a fast clock,
+    /// and no node could read the branch until real time reached it. A timestamp below
+    /// <see cref="SnapshotFloor"/> is older than the schema that the branch copies, so the branch would hold
+    /// rows that do not match its schema.</para>
+    /// </summary>
+    internal void EnsureForkTimestampIsUsable(Kommander.Time.HLCTimestamp forkTimestamp)
+    {
+        if (clock is null)
+            return;
+
+        if (!clock.TryMerge(forkTimestamp, Diagnostics.ServerDiagnostics.Tags.ClockSource.ForkTimestamp, out _))
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The branch was not created: its fork timestamp {forkTimestamp} is too far ahead of the clock of this node. " +
+                "The wall clock of a node in the cluster is probably fast. Nothing was changed; retry the statement");
+
+        if (forkTimestamp < SnapshotFloor)
+            throw new CamusDBException(
+                CamusDBErrorCodes.TransactionMustRetry,
+                $"The branch was not created: its fork timestamp {forkTimestamp} is older than the schema of the source " +
+                $"database, which is valid from {SnapshotFloor}. The clocks of two nodes in the cluster differ. Nothing was " +
+                "changed; retry the statement");
+    }
+
+    /// <summary>
+    /// The causal token that a finished commit returns: a timestamp at which a read sees the commit. It never
+    /// throws, because the commit is already durable and the client must get its success.
+    ///
+    /// <para>The coordinator can run on another node with a faster clock, so the commit timestamp is merged
+    /// into the local clock first, and the token is above it. When the commit timestamp is past the clock offset
+    /// limit, the clock does not move and the token is the commit timestamp itself. A begin with that token is
+    /// refused until real time is within <see cref="MaxCausalTokenLeadMs"/> of it, and a read on this node with
+    /// no token can miss the commit until then.</para>
+    ///
+    /// <para>Kahuna answers zero for a commit that wrote no persistent key. There is nothing for a later read to
+    /// miss then, and a reading of the local clock is the token.</para>
+    /// </summary>
+    private Kommander.Time.HLCTimestamp TokenOfCommit(KvTransaction tx)
+    {
+        Kommander.Time.HLCTimestamp committedAt = tx.CommitTimestamp;
+
+        if (clock is null)
+            return committedAt.IsNull() ? tx.TransactionId : committedAt;
+
+        if (committedAt.IsNull())
+            return clock.Now();
+
+        return clock.TryMerge(committedAt, Diagnostics.ServerDiagnostics.Tags.ClockSource.CommitAnswer, out Kommander.Time.HLCTimestamp token)
+            ? token
+            : committedAt;
+    }
 
     /// <summary>
     /// How far, in milliseconds, a client's causal token may be ahead of the wall clock of this node. See
@@ -132,8 +294,8 @@ public sealed class KvTransactionsManager : IDisposable
 
     /// <summary>
     /// Refuses a causal token that would move the clock of this node too far ahead. Call it on every
-    /// token that a client sends, before the token reaches <see cref="mintLocalT"/> and before a Kahuna
-    /// session starts, so that a refused begin leaves nothing behind.
+    /// token that a client sends, before the token reaches the clock and before a Kahuna session starts, so
+    /// that a refused begin leaves nothing behind.
     ///
     /// <para><b>Why a bound is necessary.</b> The mint folds the token into the node's hybrid logical
     /// clock, which never goes back, and Raft messages carry the new value to every node. The TTL sweep
@@ -147,8 +309,14 @@ public sealed class KvTransactionsManager : IDisposable
     /// move it without limit.</para>
     ///
     /// <para>The refusal is <see cref="CamusDBErrorCodes.TransactionMustRetry"/>. A valid token can be
-    /// past the bound for a short time, when the node that made it has a clock that leads by more than
-    /// the bound and this node did not hear from it yet. A retry then succeeds.</para>
+    /// past the bound in two cases. The node that made it has a clock that leads by more than the bound, and
+    /// this node did not hear from it yet: a retry then succeeds soon. Or the token is the timestamp of a
+    /// commit past the clock offset limit (<see cref="TokenOfCommit"/>): a retry then succeeds when real time
+    /// is within the bound of that commit.</para>
+    ///
+    /// <para>The bound is smaller than each clock offset limit that a node accepts, so a token that passes here
+    /// also passes the merge of <see cref="NodeClock.TryMerge"/>, unless the wall clock steps back between the
+    /// two.</para>
     /// </summary>
     private void EnsureCausalTokenWithinBound(Kommander.Time.HLCTimestamp? causalToken)
     {
@@ -163,7 +331,7 @@ public sealed class KvTransactionsManager : IDisposable
         if (token.L - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() <= MaxCausalTokenLeadMs)
             return;
 
-        Kommander.Time.HLCTimestamp local = mintLocalT?.Invoke(null) ?? Kommander.Time.HLCTimestamp.Zero;
+        Kommander.Time.HLCTimestamp local = clock?.Now() ?? Kommander.Time.HLCTimestamp.Zero;
         if (token <= local)
             return;
 
@@ -196,7 +364,7 @@ public sealed class KvTransactionsManager : IDisposable
     public KvTransactionsManager(
         IKahuna kahuna,
         CamusDBOptions options,
-        Func<Kommander.Time.HLCTimestamp?, Kommander.Time.HLCTimestamp>? mintLocalT = null,
+        NodeClock? clock = null,
         ILogger<ICamusDB>? logger = null,
         IQueryResultCache? cache = null,
         DiskSpaceMonitor? diskSpace = null,
@@ -205,7 +373,7 @@ public sealed class KvTransactionsManager : IDisposable
         ArgumentNullException.ThrowIfNull(kahuna);
         this.kahuna = kahuna;
         this.options = options;
-        this.mintLocalT = mintLocalT;
+        this.clock = clock;
         this.logger = logger ?? NullLogger<ICamusDB>.Instance;
         this.lifecycleLogger = lifecycleLogger ?? this.logger;
         _cache = cache;
@@ -321,7 +489,7 @@ public sealed class KvTransactionsManager : IDisposable
     /// mint was provided (single-clock test fixtures, where the ambiguity cannot arise).
     /// </summary>
     private Kommander.Time.HLCTimestamp MintTrackingId(Kommander.Time.HLCTimestamp sessionId)
-        => mintLocalT?.Invoke(null) ?? sessionId;
+        => clock?.Now() ?? sessionId;
 
     private void Track(KvTransaction tx)
     {
@@ -458,14 +626,14 @@ public sealed class KvTransactionsManager : IDisposable
         // keeps every write/lock path — including those outside KvTableStore — valid without a
         // deferred-session guard. A deferred transaction can only reach KvTableStore and CatalogsManager
         // write/lock paths, which call EnsureSessionStartedAsync.
-        if (deferStart && mintLocalT is not null)
+        if (deferStart && clock is not null)
         {
             // Build a KvTransaction shell with a locally-minted client id but no Kahuna session yet.
             // The session opens lazily on the first write/lock/folded-read operation via SessionStarter,
             // using the locking/isolation/mode values current at that point (after any SET TRANSACTION
             // statements). Kahuna pins the locking mode at session start, so this is the only way
             // SET TRANSACTION LOCKING can take effect.
-            Kommander.Time.HLCTimestamp clientId = mintLocalT(null);
+            Kommander.Time.HLCTimestamp clientId = clock.Now();
             KvTransaction txDeferred = new(
                 Kommander.Time.HLCTimestamp.Zero, uniqueId, isReadOnly: false, level, mode,
                 mutationLimit: mutationLimit, locking: lockingMode, readValidation: readValidationMode,
@@ -550,9 +718,11 @@ public sealed class KvTransactionsManager : IDisposable
     /// to <c>T</c> for the lifetime of the transaction.
     ///
     /// <para>The node that leads the session's partition mints <c>T</c>, and its clock can be behind
-    /// <paramref name="causalToken"/>. The snapshot is then a local HLC reading above the token, so the
-    /// transaction sees the commit that the client passed the token of. The two timestamps can differ:
-    /// Kahuna reads at the snapshot, and uses the transaction id only to track the session.</para>
+    /// <paramref name="causalToken"/> or <see cref="SnapshotFloor"/>. The snapshot is then a local HLC reading
+    /// above the two, so the transaction sees the commit that the client passed the token of, and rows that
+    /// match the schema. The two timestamps can differ: Kahuna reads at the snapshot, and uses the transaction
+    /// id only to track the session. The local reading is taken before the session starts, because it can be
+    /// refused, and a refused begin must leave no session.</para>
     ///
     /// <para>Unlike the old approach (start + immediately rollback → zero-identity), the Kahuna
     /// transaction is kept alive so the caller receives a real, registerable
@@ -574,6 +744,11 @@ public sealed class KvTransactionsManager : IDisposable
     {
         string uniqueId = Guid.NewGuid().ToString("N");
 
+        Kommander.Time.HLCTimestamp floor = SnapshotFloor;
+        Kommander.Time.HLCTimestamp lowest = causalToken is { } token && token > floor ? token : floor;
+        Kommander.Time.HLCTimestamp lowestReading =
+            lowest.IsNull() || clock is null ? lowest : MintSnapshot(clock, lowest);
+
         // A serializable read-only snapshot acquires no locks and writes nothing, so the locking mode
         // is immaterial; pessimistic keeps the start options identical to the read-write default.
         TransactionHandle handle = await StartKahunaTransactionAsync(
@@ -588,14 +763,12 @@ public sealed class KvTransactionsManager : IDisposable
         
         Kommander.Time.HLCTimestamp t = handle.TransactionId;
 
-        Kommander.Time.HLCTimestamp snapshot = t;
-        if (causalToken is { } token && token > t)
-            snapshot = mintLocalT?.Invoke(token) ?? token;
+        Kommander.Time.HLCTimestamp snapshot = lowest > t ? lowestReading : t;
 
         // Keep the Kahuna transaction alive as the tracking handle — its HLC timestamp T is also the
-        // snapshot read timestamp, unless the causal token is later. Reads go out with the snapshot as
-        // readTimestamp (no Kahuna write intents); the empty transaction is finalized (rolled back) by
-        // CommitAsync / RollbackAsync.
+        // snapshot read timestamp, unless the causal token or the snapshot floor is later. Reads go out
+        // with the snapshot as readTimestamp (no Kahuna write intents); the empty transaction is finalized
+        // (rolled back) by CommitAsync / RollbackAsync.
         KvTransaction tx = new(
             transactionId:   t,
             uniqueId:        uniqueId,
@@ -874,6 +1047,9 @@ public sealed class KvTransactionsManager : IDisposable
     /// client that reads its own commit through another node passes that commit's causal token. A token
     /// too far ahead of the clock is refused (<see cref="EnsureCausalTokenWithinBound"/>).</para>
     ///
+    /// <para>The snapshot is also above <see cref="SnapshotFloor"/>. When the floor is past the clock offset
+    /// limit, the begin is refused with a retryable error.</para>
+    ///
     /// <para>A manager built without a local clock returns the latest-value transaction
     /// (<see cref="KvTransaction.CreateReadOnly"/>). Every manager the engine builds has one.</para>
     ///
@@ -893,73 +1069,73 @@ public sealed class KvTransactionsManager : IDisposable
     {
         EnsureCausalTokenWithinBound(causalToken);
 
-        if (mintLocalT is not null)
-            return KvTransaction.CreateSnapshotReadOnly(mintLocalT(causalToken), options.DefaultIsolationLevel, declaredReadOnly)
+        if (clock is not null)
+            return KvTransaction.CreateSnapshotReadOnly(
+                    MintSnapshot(clock, causalToken ?? Kommander.Time.HLCTimestamp.Zero), options.DefaultIsolationLevel, declaredReadOnly)
                 .WithStatementLocalSnapshot();
 
         return KvTransaction.CreateReadOnly(declaredReadOnly);
     }
 
     /// <summary>
-    /// Moves the snapshot of the autocommit read <paramref name="tx"/> to a new local HLC reading at or
-    /// above <paramref name="floor"/>, and returns it. The mint moves the local clock to
-    /// <paramref name="floor"/> first, so the new snapshot shows every commit up to it.
+    /// Moves the snapshot of the autocommit read <paramref name="tx"/> to a new local HLC reading above
+    /// <see cref="SnapshotFloor"/>, and returns it. Throws the retryable error of <see cref="MintSnapshot()"/>
+    /// when the floor is past the clock offset limit; the transaction then keeps its snapshot.
     /// </summary>
-    internal Kommander.Time.HLCTimestamp RefreshStatementLocalSnapshot(KvTransaction tx, Kommander.Time.HLCTimestamp floor)
+    internal Kommander.Time.HLCTimestamp RefreshStatementLocalSnapshot(KvTransaction tx)
     {
-        if (mintLocalT is null)
+        if (clock is null)
             return tx.ReadTimestamp;
 
-        tx.MoveStatementLocalSnapshot(mintLocalT(floor.IsNull() ? null : floor));
+        tx.MoveStatementLocalSnapshot(MintSnapshot());
         return tx.ReadTimestamp;
     }
 
     /// <summary>
-    /// Mints the read timestamp of one statement of <paramref name="tx"/>, from the local HLC and at
-    /// least the transaction's <see cref="KvTransaction.CausalFloor"/>: a SELECT, or the read phase of an
-    /// <c>UPDATE</c>, a <c>DELETE</c> or an <c>INSERT … SELECT</c>. Returns false when the statement
-    /// reads the latest committed value instead: the transaction does not take statement
+    /// Mints the read timestamp of one statement of <paramref name="tx"/>, from the local HLC and above the
+    /// transaction's <see cref="KvTransaction.CausalFloor"/> and <see cref="SnapshotFloor"/>: a SELECT, or
+    /// the read phase of an <c>UPDATE</c>, a <c>DELETE</c> or an <c>INSERT … SELECT</c>. Returns false when
+    /// the statement reads the latest committed value instead: the transaction does not take statement
     /// snapshots (<see cref="KvTransaction.TakesStatementSnapshot"/>), or no local clock is attached.
     ///
-    /// <para>The mint is a local clock event, with no Kahuna round trip.</para>
+    /// <para>The mint is a local clock event, with no Kahuna round trip. It throws a retryable error when a
+    /// bound is past the clock offset limit (<see cref="MintSnapshot(NodeClock, Kommander.Time.HLCTimestamp)"/>),
+    /// so call it before the statement reads or writes.</para>
     /// </summary>
     public bool TryMintStatementTimestamp(KvTransaction tx, out Kommander.Time.HLCTimestamp timestamp)
-        => TryMintStatementTimestamp(tx, out timestamp, Kommander.Time.HLCTimestamp.Zero);
-
-    /// <summary>
-    /// As <see cref="TryMintStatementTimestamp(KvTransaction, out Kommander.Time.HLCTimestamp)"/>, with a
-    /// second lower bound: the timestamp is also at least <paramref name="floor"/>, the commit of the last
-    /// transaction whose schema changes this node published (<c>DatabaseDescriptor.SchemaSnapshotFloor</c>).
-    /// </summary>
-    internal bool TryMintStatementTimestamp(KvTransaction tx, out Kommander.Time.HLCTimestamp timestamp, Kommander.Time.HLCTimestamp floor)
     {
-        if (mintLocalT is null || !tx.TakesStatementSnapshot)
+        if (clock is null || !tx.TakesStatementSnapshot)
         {
             timestamp = Kommander.Time.HLCTimestamp.Zero;
             return false;
         }
 
-        Kommander.Time.HLCTimestamp atLeast = floor > tx.CausalFloor ? floor : tx.CausalFloor;
-
-        timestamp = mintLocalT(atLeast.IsNull() ? null : atLeast);
+        timestamp = MintSnapshot(clock, tx.CausalFloor);
         return true;
     }
 
     /// <summary>
-    /// Mints the snapshot timestamp of a deferred transaction that <c>SET TRANSACTION</c> makes
-    /// Serializable and read-only (see <see cref="KvTransaction.ApplyIsolationLevel"/>): a local HLC
-    /// reading at least the transaction's <see cref="KvTransaction.CausalFloor"/>, as
-    /// <see cref="BeginReadOnly"/> mints for an autocommit SELECT. Returns Zero when no local clock is
-    /// attached. The mint is a local clock event, with no Kahuna round trip.
+    /// The snapshot timestamp of a transaction that <c>SET TRANSACTION</c> makes Serializable and read-only
+    /// (see <see cref="KvTransaction.ApplyIsolationLevel"/>). A transaction whose Kahuna session is open reads
+    /// at its own identity, as <see cref="BeginSerializableReadOnlyAsync"/> does, unless its
+    /// <see cref="KvTransaction.CausalFloor"/> or <see cref="SnapshotFloor"/> is later. Every other one reads
+    /// at a new local HLC reading above the two, as <see cref="BeginReadOnly"/> mints for an autocommit SELECT.
+    /// Returns Zero when no local clock is attached. The mint is a local clock event, with no Kahuna round trip,
+    /// and it throws a retryable error when a bound is past the clock offset limit.
     /// </summary>
     public Kommander.Time.HLCTimestamp MintReadSnapshot(KvTransaction tx)
     {
         ArgumentNullException.ThrowIfNull(tx);
 
-        if (mintLocalT is null)
+        if (clock is null)
             return Kommander.Time.HLCTimestamp.Zero;
 
-        return mintLocalT(tx.CausalFloor.IsNull() ? null : tx.CausalFloor);
+        Kommander.Time.HLCTimestamp identity = tx.TransactionId;
+
+        if (!identity.IsNull() && identity >= tx.CausalFloor && identity >= SnapshotFloor)
+            return identity;
+
+        return MintSnapshot(clock, tx.CausalFloor);
     }
 
     /// <summary>
@@ -976,7 +1152,8 @@ public sealed class KvTransactionsManager : IDisposable
     ///
     /// <para>The return value is the causal token: a reading of the local clock after the commit. A
     /// commit sets <see cref="KvTransaction.CommitTimestamp"/> from the Kahuna answer, and the token is
-    /// above that value. A commit that skips Kahuna (a zero-snapshot transaction, or a Serializable
+    /// above that value, or equal to it when that value is past the clock offset limit
+    /// (<see cref="TokenOfCommit"/>). A commit that skips Kahuna (a zero-snapshot transaction, or a Serializable
     /// read-only one) leaves the commit timestamp at zero.</para>
     ///
     /// <para>A commit that returns <c>CADB0509</c> has no outcome yet. The node then asks for the outcome
@@ -1084,7 +1261,7 @@ public sealed class KvTransactionsManager : IDisposable
             if (!tx.ReadTimestamp.IsNull())
                 return tx.ReadTimestamp;
             
-            return mintLocalT?.Invoke(null) ?? Kommander.Time.HLCTimestamp.Zero;
+            return clock?.Now() ?? Kommander.Time.HLCTimestamp.Zero;
         }
 
         // A COMMIT retried after the rows committed and the publish of the transaction's schema changes
@@ -1093,10 +1270,7 @@ public sealed class KvTransactionsManager : IDisposable
         {
             await outstanding.ResumePublicationAsync(tx, cancellationToken).ConfigureAwait(false);
 
-            if (mintLocalT is not null)
-                return mintLocalT(tx.CommitTimestamp.IsNull() ? null : tx.CommitTimestamp);
-
-            return tx.CommitTimestamp;
+            return TokenOfCommit(tx);
         }
 
         // A transaction that already reached a terminal outcome cannot be finalized again. A
@@ -1126,7 +1300,7 @@ public sealed class KvTransactionsManager : IDisposable
             {
                 // Best-effort: the empty tx expires server-side on its own.
             }
-            return mintLocalT?.Invoke(null) ?? tx.TransactionId;
+            return clock?.Now() ?? tx.TransactionId;
         }
 
         // The wrapper of an autocommit schema statement that committed its work in DDL transactions of its
@@ -1147,7 +1321,7 @@ public sealed class KvTransactionsManager : IDisposable
             {
                 // Best-effort: the empty session expires server-side on its own.
             }
-            return mintLocalT?.Invoke(null) ?? tx.TransactionId;
+            return clock?.Now() ?? tx.TransactionId;
         }
 
         // Pre-finalize checks run only on the first attempt (Active). A resumed commit (Finalizing,
@@ -1480,13 +1654,7 @@ public sealed class KvTransactionsManager : IDisposable
                 if (tx.SchemaChanges is { } committedChanges)
                     await committedChanges.OnCommitOutcomeAsync(tx, SchemaChangesCommitOutcome.Committed).ConfigureAwait(false);
 
-                // The coordinator can run on another node with a faster clock. Fold the commit
-                // timestamp into the local clock first, so the causal token is above it, and a read at
-                // the token sees this commit.
-                if (mintLocalT is not null)
-                    return mintLocalT(commitTimestamp.IsNull() ? null : commitTimestamp);
-
-                return commitTimestamp.IsNull() ? tx.TransactionId : commitTimestamp;
+                return TokenOfCommit(tx);
             }
 
             if (result == KeyValueResponseType.MustRetry)
@@ -1604,7 +1772,7 @@ public sealed class KvTransactionsManager : IDisposable
     /// attached; every read of such a manager is of the latest committed values.
     /// </summary>
     private Kommander.Time.HLCTimestamp FenceTimeOfUnknownCommit() =>
-        mintLocalT?.Invoke(null) ?? Kommander.Time.HLCTimestamp.Zero;
+        clock?.Now() ?? Kommander.Time.HLCTimestamp.Zero;
 
     /// <summary>
     /// The refusal the coordinator reported for a commit answer, as message text: the class and, when
@@ -2565,8 +2733,7 @@ public sealed class KvTransactionsManager : IDisposable
         catch (CamusDBException) when (tx.Status == KvTransactionStatus.Committed)
         {
             // The rollback met a commit that took effect, and finished the transaction as committed.
-            Kommander.Time.HLCTimestamp committedAt = tx.CommitTimestamp.IsNull() ? tx.TransactionId : tx.CommitTimestamp;
-            tx.RecordOutcomeFoundByNode(mintLocalT?.Invoke(committedAt) ?? committedAt, commitRefusal: null);
+            tx.RecordOutcomeFoundByNode(TokenOfCommit(tx), commitRefusal: null);
         }
         catch (CamusDBException refusal) when (tx.Status == KvTransactionStatus.RolledBack)
         {

@@ -390,13 +390,10 @@ public sealed class TestIsolationLevelPlumbing
         await node.WaitForLeaderAsync("locking-apply/warmup", CancellationToken.None);
         await using EmbeddedKahuna __ = node;
 
-        // Wire mintLocalT and request deferStart so BeginAsync uses the deferred-start path, leaving
+        // Pass a clock and request deferStart so BeginAsync uses the deferred-start path, leaving
         // TransactionId==Zero until the first write. This is the precondition under which ApplyLocking
         // is valid (locking can only change before the Kahuna session opens).
-        Kommander.Time.HLCTimestamp mintLocalT(Kommander.Time.HLCTimestamp? _) =>
-            node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());
-
-        KvTransactionsManager mgr = new(node.Kahuna, TransactionOptions, mintLocalT);
+        KvTransactionsManager mgr = new(node.Kahuna, TransactionOptions, node.Clock);
 
         KvTransaction tx = await mgr.BeginAsync(deferStart: true);
         Assert.AreEqual(KeyValueTransactionLocking.Pessimistic, tx.Locking);

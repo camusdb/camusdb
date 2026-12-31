@@ -306,7 +306,9 @@ internal sealed class MaterializedViewRefresher
 
             await InjectAsync(FaultPoint.AfterStaging).ConfigureAwait(false);
 
-            HLCTimestamp snapshot = executor.ClusterNow();
+            // From the manager of the database, which refuses a snapshot older than the schema: a view built
+            // from older rows would keep them until its next refresh.
+            HLCTimestamp snapshot = database.Transactions.MintSnapshot();
             run.Phase = "loading";
             run.Source = snapshot;
 
@@ -534,7 +536,7 @@ internal sealed class MaterializedViewRefresher
 
                 await InjectAsync(FaultPoint.AfterStaging).ConfigureAwait(false);
 
-                HLCTimestamp snapshot = executor.ClusterNow();
+                HLCTimestamp snapshot = database.Transactions.MintSnapshot();
                 int indexCount = database.Schema.Tables.TryGetValue(stagingName, out TableSchema? staging)
                     ? staging.Indexes?.Count ?? 0
                     : 0;

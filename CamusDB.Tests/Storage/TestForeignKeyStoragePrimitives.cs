@@ -55,10 +55,9 @@ public sealed class TestForeignKeyStoragePrimitives
         await node.StartAsync(CancellationToken.None);
         await node.WaitForLeaderAsync($"{tag}/warmup", CancellationToken.None);
 
-        // The minter is what lets an explicit transaction defer its session start, as the server's
+        // The clock is what lets an explicit transaction defer its session start, as the server's
         // explicit-transaction path does; without it every transaction starts eagerly.
-        return (node, new KvTransactionsManager(node.Kahuna, CamusDBOptions.Default,
-            _ => node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId())));
+        return (node, new KvTransactionsManager(node.Kahuna, CamusDBOptions.Default, node.Clock));
     }
 
     private static KvTableStore Store(EmbeddedKahuna node, string tableId, string dbId = Db) =>
