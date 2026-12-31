@@ -232,6 +232,9 @@ the failure. The operator does not switch to unbounded memory. That would risk t
 failure that the feature exists to prevent. CADB0507 is **not retryable**. Retrying cannot make the
 temp store writable, and the underlying storage problem must be fixed.
 
+A spill file that is damaged or cut short also raises CADB0507. The reader checks each stored count and
+length against the bytes of the record before it allocates.
+
 ### CADB0549 and CADB0536
 
 A spill write that would pass `spill_max_total_bytes` raises **CADB0549** (`SpillLimitExceeded`).

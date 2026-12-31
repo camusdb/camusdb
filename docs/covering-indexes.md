@@ -104,6 +104,11 @@ value is byte-identical to the historical rowId-only form — existing indexes n
 Decoding is schema-driven and tolerant of a short/absent tuple (missing trailing columns read as
 `NULL`). This means that a partially-widened index can be read.
 
+A tuple that ends inside a column is damaged. A stored length or array count that the remaining bytes
+cannot hold is damaged too. In both cases the query fails with **CADB0014** (`SystemSpaceCorrupt`),
+even when it only skips the damaged column. A query that does not use the index still reads the row, and
+a rebuild of the index (`DROP INDEX`, then `CREATE INDEX`) writes the entries again from the rows.
+
 ### Keeping the payload fresh on writes
 
 - **INSERT / backfill** materialize the included values into each new entry (included values may be

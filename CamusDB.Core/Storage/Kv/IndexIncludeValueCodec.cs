@@ -25,6 +25,8 @@ namespace CamusDB.Core.Storage.Kv;
 /// the index gained a given include column simply runs out of bytes, and every remaining include
 /// column decodes to <see cref="ColumnValue.Null"/>. This keeps a partially-widened index readable
 /// and makes a zero-include index's payload byte-identical to the historical rowId-only value.
+/// The tolerance applies only at a column boundary. A tuple that ends inside a column, projected or
+/// skipped, is damaged and fails with <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/>.
 /// </summary>
 public static class IndexIncludeValueCodec
 {

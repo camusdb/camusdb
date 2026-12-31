@@ -1362,8 +1362,7 @@ public static class RowEncoder
                 if (t != SerializatorTypes.TypeArray32)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
 
-                int count = Serializator.ReadInt32(data, ref pointer);
-                ColumnType elementType = (ColumnType)Serializator.ReadInt8(data, ref pointer);
+                int count = ReadArrayHeader(data, ref pointer, out ColumnType elementType);
                 List<ColumnValue> elements = new(count);
                 for (int j = 0; j < count; j++)
                     elements.Add(ReadArrayElement(elementType, data, ref pointer));
@@ -1431,7 +1430,7 @@ public static class RowEncoder
             {
                 int t = Serializator.ReadType(data, ref pointer);
                 if (t == SerializatorTypes.TypeFloat)
-                    pointer += SerializatorTypeSizes.TypeFloat32;
+                    Serializator.SkipBytes(data, SerializatorTypeSizes.TypeFloat32, ref pointer);
                 else if (t != SerializatorTypes.TypeNull)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
                 break;
@@ -1441,7 +1440,7 @@ public static class RowEncoder
             {
                 int t = Serializator.ReadType(data, ref pointer);
                 if (t == SerializatorTypes.TypeDate)
-                    pointer += SerializatorTypeSizes.TypeInteger64;
+                    Serializator.SkipBytes(data, SerializatorTypeSizes.TypeInteger64, ref pointer);
                 else if (t != SerializatorTypes.TypeNull)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
                 break;
@@ -1451,7 +1450,7 @@ public static class RowEncoder
             {
                 int t = Serializator.ReadType(data, ref pointer);
                 if (t == SerializatorTypes.TypeDateTime)
-                    pointer += SerializatorTypeSizes.TypeInteger64;
+                    Serializator.SkipBytes(data, SerializatorTypeSizes.TypeInteger64, ref pointer);
                 else if (t != SerializatorTypes.TypeNull)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
                 break;
@@ -1481,7 +1480,7 @@ public static class RowEncoder
             {
                 int t = Serializator.ReadType(data, ref pointer);
                 if (t == SerializatorTypes.TypeUuid)
-                    pointer += SerializatorTypeSizes.TypeUuid;
+                    Serializator.SkipBytes(data, SerializatorTypeSizes.TypeUuid, ref pointer);
                 else if (t != SerializatorTypes.TypeNull)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
                 break;
@@ -1491,7 +1490,7 @@ public static class RowEncoder
             {
                 int t = Serializator.ReadType(data, ref pointer);
                 if (t == SerializatorTypes.TypeNumeric)
-                    pointer += SerializatorTypeSizes.TypeUuid;
+                    Serializator.SkipBytes(data, SerializatorTypeSizes.TypeUuid, ref pointer);
                 else if (t != SerializatorTypes.TypeNull)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
                 break;
@@ -1504,8 +1503,7 @@ public static class RowEncoder
                     break;
                 if (t != SerializatorTypes.TypeArray32)
                     throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, t.ToString());
-                int count = Serializator.ReadInt32(data, ref pointer);
-                Serializator.ReadInt8(data, ref pointer); // element type byte — discard
+                int count = ReadArrayHeader(data, ref pointer, out _);
                 for (int j = 0; j < count; j++)
                     SkipArrayElement(data, ref pointer);
                 break;
@@ -1519,6 +1517,26 @@ public static class RowEncoder
     // -------------------------------------------------------------------------
     // Array element helpers
     // -------------------------------------------------------------------------
+
+    /// <summary>
+    /// Reads the element count and the element type that follow the type marker of an array. The count is
+    /// checked before the caller sizes a list from it: every element, a NULL one included, takes at least
+    /// its one-byte marker, so a count above the bytes that remain is damaged. Without the check, one
+    /// damaged index entry asks for up to 16 GiB, and an <see cref="OutOfMemoryException"/> stops the node.
+    /// </summary>
+    private static int ReadArrayHeader(ReadOnlySpan<byte> data, ref int pointer, out ColumnType elementType)
+    {
+        int count = Serializator.ReadInt32(data, ref pointer);
+        elementType = (ColumnType)Serializator.ReadInt8(data, ref pointer);
+
+        int remaining = data.Length - pointer;
+        if (count < 0 || count > remaining)
+            throw new CamusDBException(
+                CamusDBErrorCodes.SystemSpaceCorrupt,
+                $"Invalid stored array count {count}: {remaining} bytes remain for elements of {elementType}");
+
+        return count;
+    }
 
     private static int ArrayElementsSize(IReadOnlyList<ColumnValue> elements)
     {
@@ -1632,17 +1650,17 @@ public static class RowEncoder
             case SerializatorTypes.TypeBool:
                 break; // value is in the same byte as the type tag — already consumed
             case SerializatorTypes.TypeInteger64:
-                pointer += SerializatorTypeSizes.TypeInteger64;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeInteger64, ref pointer);
                 break;
             case SerializatorTypes.TypeFloat:
-                pointer += SerializatorTypeSizes.TypeFloat32;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeFloat32, ref pointer);
                 break;
             case SerializatorTypes.TypeDouble:
-                pointer += SerializatorTypeSizes.TypeDouble;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeDouble, ref pointer);
                 break;
             case SerializatorTypes.TypeDate:
             case SerializatorTypes.TypeDateTime:
-                pointer += SerializatorTypeSizes.TypeInteger64;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeInteger64, ref pointer);
                 break;
             case SerializatorTypes.TypeString8:
             case SerializatorTypes.TypeString16:
@@ -1653,10 +1671,10 @@ public static class RowEncoder
                 Serializator.SkipLengthPrefixedPayload(data, ref pointer);
                 break;
             case SerializatorTypes.TypeUuid:
-                pointer += SerializatorTypeSizes.TypeUuid;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeUuid, ref pointer);
                 break;
             case SerializatorTypes.TypeId:
-                pointer += SerializatorTypeSizes.TypeObjectId;
+                Serializator.SkipBytes(data, SerializatorTypeSizes.TypeObjectId, ref pointer);
                 break;
             default:
                 throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, "Unknown array element disk type: " + t);

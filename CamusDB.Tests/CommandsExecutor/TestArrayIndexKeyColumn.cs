@@ -6,6 +6,7 @@
  */
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -18,6 +19,7 @@ using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Tickets;
 using CamusDB.Core.Transactions;
+using CamusDB.Core.Util.ObjectIds;
 
 namespace CamusDB.Tests.CommandsExecutor;
 
@@ -137,6 +139,59 @@ internal sealed class TestArrayIndexKeyColumn : BaseTest
         CollectionAssert.AreEqual(new[] { "x", "y" }, Strings(b[0]["tags"]));
         Assert.AreEqual(1, c.Count);
         Assert.AreEqual(ColumnType.Null, c[0]["tags"].Type);
+    }
+
+    /// <summary>
+    /// An index entry whose array count is damaged fails the query with a corruption error, both when the
+    /// query reads the array and when it skips it to reach the next INCLUDE column. A query that does not
+    /// use the index still returns the row, and a rebuild of the index repairs the entry.
+    /// </summary>
+    [Test]
+    public async Task ADamagedArrayIncludeColumn_FailsTheCoveredReadAsCorruption([Values(-1, 0x0200_0000, int.MaxValue)] int storedCount)
+    {
+        (string db, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+        await Ddl(executor, database, db, Table);
+        await Ddl(executor, database, db, "CREATE INDEX k ON t (name) INCLUDE (tags, v)");
+        await Exec(executor, database, db, "INSERT INTO t (id, v, name, tags) VALUES (1, 7, 'a', ARRAY['p', 'q'])");
+
+        const string readArray = "SELECT name, tags FROM t WHERE name = 'a'";
+        const string skipArray = "SELECT name, v FROM t WHERE name = 'a'";
+        CollectionAssert.AreEqual(new[] { "p", "q" }, Strings((await Select(executor, database, db, readArray)).Single()["tags"]));
+        Assert.AreEqual(7, (await Select(executor, database, db, skipArray)).Single()["v"].LongValue);
+
+        TableDescriptor table = await executor.OpenTable(new OpenTableTicket(db, "t"));
+        string indexId = database.Schema.Tables["t"].Indexes!.Single(ix => ix.Name == "k").Id!;
+        CompositeColumnValue key = new(new ColumnValue(ColumnType.String, "a"));
+
+        KvTransaction tx = await database.Transactions.BeginAsync();
+        try
+        {
+            (ObjectIdValue rowId, ReadOnlyMemory<byte> includeTuple) = await table.Store
+                .ScanIndexEquality(tx, indexId, [ColumnType.String], key, 100).SingleAsync();
+
+            // The count is the four bytes after the type marker of the array, the first INCLUDE column.
+            byte[] damaged = includeTuple.ToArray();
+            BinaryPrimitives.WriteInt32LittleEndian(damaged.AsSpan(1), storedCount);
+            await table.Store.PutIndexEntry(tx, indexId, key, rowId, unique: false, includeTuple: damaged);
+            await database.Transactions.CommitAsync(tx);
+        }
+        finally
+        {
+            await database.Transactions.RollbackIfNotCompletedAsync(tx);
+        }
+
+        foreach (string sql in new[] { readArray, skipArray })
+        {
+            CamusDBException? refused = Assert.ThrowsAsync<CamusDBException>(() => Select(executor, database, db, sql), sql);
+            Assert.AreEqual(CamusDBErrorCodes.SystemSpaceCorrupt, refused!.Code, refused.Message);
+        }
+
+        CollectionAssert.AreEqual(new long[] { 1 }, await Ids(executor, database, db, "SELECT id FROM t WHERE id = 1"));
+
+        await Ddl(executor, database, db, "DROP INDEX k ON t");
+        await Ddl(executor, database, db, "CREATE INDEX k ON t (name) INCLUDE (tags, v)");
+        CollectionAssert.AreEqual(new[] { "p", "q" }, Strings((await Select(executor, database, db, readArray)).Single()["tags"]));
+        Assert.AreEqual(7, (await Select(executor, database, db, skipArray)).Single()["v"].LongValue);
     }
 
     [Test]

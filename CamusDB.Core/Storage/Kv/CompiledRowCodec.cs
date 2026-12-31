@@ -1106,7 +1106,8 @@ internal sealed class CompiledRowCodec
         for (int i = 0; i < count; i++)
         {
             int end = (int)BinaryPrimitives.ReadUInt32LittleEndian(blob.Slice(dirStart + i * 4, 4));
-            if (end < prev || areaStart + end > blob.Length)
+            // Subtract from the length: an offset near int.MaxValue overflows when it is added to areaStart.
+            if (end < prev || end > blob.Length - areaStart)
                 throw Corrupt($"array element offset {end} at index {i} is out of bounds");
 
             if (GetBit(nullBitmap, i))

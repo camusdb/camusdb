@@ -9,6 +9,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
 using CamusDB.Core.Serializer.Models;
@@ -20,6 +21,12 @@ namespace CamusDB.Core.Serializer;
 /// Utility class for serializing and deserializing all kinds of data to and from a buffer.
 ///
 /// The goal is for the serialization to be very fast and for most methods should be inlined where they are called.
+///
+/// Every reader checks that the buffer holds the bytes it needs before it reads or allocates, and
+/// refuses with <see cref="CamusDBErrorCodes.SystemSpaceCorrupt"/> when it does not. The bytes come from
+/// storage, so a damaged length must give a corruption error and never a framework exception. An
+/// allocation sized from a damaged length can also stop the node, because an
+/// <see cref="OutOfMemoryException"/> ends the process.
 /// </summary>
 public sealed class Serializator
 {
@@ -173,6 +180,50 @@ public sealed class Serializator
         pointer += length;
     }
 
+    /// <summary>
+    /// Returns the next <paramref name="count"/> bytes and moves <paramref name="pointer"/> past them.
+    /// Every reader takes its bytes here or in <see cref="TakeByte"/>, so a stored length is always checked
+    /// against the bytes that remain. The subtraction cannot overflow, so a length near
+    /// <see cref="int.MaxValue"/> is refused too.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ReadOnlySpan<byte> Take(ReadOnlySpan<byte> buffer, int count, ref int pointer)
+    {
+        if (count < 0 || count > buffer.Length - pointer)
+            ThrowPastEnd(count, buffer.Length - pointer);
+
+        ReadOnlySpan<byte> bytes = buffer.Slice(pointer, count);
+        pointer += count;
+        return bytes;
+    }
+
+    /// <summary>Takes one byte. Separate from <see cref="Take"/> because a type marker is read for every value.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte TakeByte(ReadOnlySpan<byte> buffer, ref int pointer)
+    {
+        if ((uint)pointer >= (uint)buffer.Length)
+            ThrowPastEnd(1, buffer.Length - pointer);
+
+        return buffer[pointer++];
+    }
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowPastEnd(int count, int remaining) =>
+        throw new CamusDBException(
+            CamusDBErrorCodes.SystemSpaceCorrupt,
+            $"Invalid stored length {count}: {remaining} bytes remain");
+
+    /// <summary>
+    /// Moves <paramref name="pointer"/> past a value of <paramref name="count"/> bytes without a decode.
+    /// The check matters as much as in a read: a pointer past the end of an INCLUDE tuple means "the entry
+    /// is older than this column", so an unchecked skip of a truncated value would turn the next column
+    /// into NULL.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void SkipBytes(ReadOnlySpan<byte> buffer, int count, ref int pointer) =>
+        Take(buffer, count, ref pointer);
+
     /// <summary>Reads a 4-byte length prefix and the following byte payload.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static byte[] ReadBytesPayload(ReadOnlySpan<byte> buffer, ref int pointer)
@@ -192,9 +243,7 @@ public sealed class Serializator
     public static void SkipLengthPrefixedPayload(ReadOnlySpan<byte> buffer, ref int pointer)
     {
         int length = ReadInt32(buffer, ref pointer);
-        if (length < 0 || (long)pointer + length > buffer.Length)
-            throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Invalid length-prefixed payload length {length}");
-        pointer += length;
+        SkipBytes(buffer, length, ref pointer);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -232,10 +281,8 @@ public sealed class Serializator
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static (long High, long Low) ReadUuid(ReadOnlySpan<byte> buffer, ref int pointer)
     {
-        long high = (long)BinaryPrimitives.ReadUInt64BigEndian(buffer.Slice(pointer, 8));
-        long low = (long)BinaryPrimitives.ReadUInt64BigEndian(buffer.Slice(pointer + 8, 8));
-        pointer += 16;
-        return (high, low);
+        ReadOnlySpan<byte> bytes = Take(buffer, 16, ref pointer);
+        return (BinaryPrimitives.ReadInt64BigEndian(bytes), BinaryPrimitives.ReadInt64BigEndian(bytes[8..]));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -273,7 +320,7 @@ public sealed class Serializator
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ReadType(ReadOnlySpan<byte> buffer, ref int pointer)
     {
-        int typeByte = buffer[pointer++];
+        int typeByte = TakeByte(buffer, ref pointer);
         int type = (typeByte & 0xf0) >> 4;
         if (type == SerializatorTypes.TypeExtended)
             return (typeByte & 0xf) + 0xf;
@@ -283,98 +330,59 @@ public sealed class Serializator
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ReadInt8(ReadOnlySpan<byte> buffer, ref int pointer)
     {
-        return buffer[pointer++];
+        return TakeByte(buffer, ref pointer);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static short ReadInt16(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        short number = BinaryPrimitives.ReadInt16LittleEndian(buffer.Slice(pointer));
-        pointer += 2;
-        return number;
-    }
+    public static short ReadInt16(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadInt16LittleEndian(Take(buffer, 2, ref pointer));
 
-    public static float ReadFloat(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        float number = BinaryPrimitives.ReadSingleLittleEndian(buffer.Slice(pointer));
-        pointer += 4;
-        return number;
-    }
+    public static float ReadFloat(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadSingleLittleEndian(Take(buffer, 4, ref pointer));
 
-    public static double ReadDouble(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        double number = BinaryPrimitives.ReadDoubleLittleEndian(buffer.Slice(pointer));
-        pointer += 8;
-        return number;
-    }
+    public static double ReadDouble(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadDoubleLittleEndian(Take(buffer, 8, ref pointer));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int ReadInt32(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        int number = buffer[pointer];
-        number += (buffer[pointer + 1] << 8);
-        number += (buffer[pointer + 2] << 16);
-        number += (buffer[pointer + 3] << 24);
-        pointer += 4;
-        return number;
-    }
+    public static int ReadInt32(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadInt32LittleEndian(Take(buffer, 4, ref pointer));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static long ReadInt64(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        long number = BinaryPrimitives.ReadInt64LittleEndian(buffer.Slice(pointer, 8));
-        pointer += 8;
-        return number;
-    }
+    public static long ReadInt64(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadInt64LittleEndian(Take(buffer, 8, ref pointer));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint ReadUInt32(ReadOnlySpan<byte> buffer, ref int pointer)
-    {
-        uint number = buffer[pointer];
-        number += (uint)(buffer[pointer + 1] << 8);
-        number += (uint)(buffer[pointer + 2] << 16);
-        number += (uint)(buffer[pointer + 3] << 24);
-        pointer += 4;
-        return number;
-    }
+    public static uint ReadUInt32(ReadOnlySpan<byte> buffer, ref int pointer) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(Take(buffer, 4, ref pointer));
 
     public static ObjectIdValue ReadObjectId(ReadOnlySpan<byte> buffer, ref int pointer)
     {
-        int a = buffer[pointer++];
-        a += (buffer[pointer++] << 8);
-        a += (buffer[pointer++] << 16);
-        a += (buffer[pointer++] << 24);
-
-        int b = buffer[pointer++];
-        b += (buffer[pointer++] << 8);
-        b += (buffer[pointer++] << 16);
-        b += (buffer[pointer++] << 24);
-
-        int c = buffer[pointer++];
-        c += (buffer[pointer++] << 8);
-        c += (buffer[pointer++] << 16);
-        c += (buffer[pointer++] << 24);
-
-        return new ObjectIdValue(a, b, c);
+        ReadOnlySpan<byte> bytes = Take(buffer, SerializatorTypeSizes.TypeObjectId, ref pointer);
+        return new ObjectIdValue(
+            BinaryPrimitives.ReadInt32LittleEndian(bytes),
+            BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]),
+            BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]));
     }
 
+    /// <summary>
+    /// Reads a 4-byte length prefix and the UTF-16 text after it. An odd length is refused: the decoder
+    /// replaces a half character with U+FFFD, so the text would come back changed with no error.
+    /// </summary>
     public static string ReadString(ReadOnlySpan<byte> buffer, ref int pointer)
     {
         int length = ReadInt32(buffer, ref pointer);
         if (length == 0)
             return "";
 
-        string str = Encoding.Unicode.GetString(buffer.Slice(pointer, length));
-        pointer += length;
-        return str;
+        ReadOnlySpan<byte> text = Take(buffer, length, ref pointer);
+        if ((length & 1) != 0)
+            throw new CamusDBException(CamusDBErrorCodes.SystemSpaceCorrupt, $"Invalid stored length {length}: UTF-16 text has an even number of bytes");
+
+        return Encoding.Unicode.GetString(text);
     }
 
-    public static byte[] ReadByteArray(ReadOnlySpan<byte> buffer, int length, ref int pointer)
-    {
-        byte[] bytes = buffer.Slice(pointer, length).ToArray();
-        pointer += length;
-        return bytes;
-    }
+    public static byte[] ReadByteArray(ReadOnlySpan<byte> buffer, int length, ref int pointer) =>
+        Take(buffer, length, ref pointer).ToArray();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool ReadBool(ReadOnlySpan<byte> buffer, ref int pointer)
@@ -385,6 +393,6 @@ public sealed class Serializator
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool ReadBoolAhead(ReadOnlySpan<byte> buffer, ref int pointer)
     {
-        return (buffer[pointer++] & 0xf) == 1;
+        return (TakeByte(buffer, ref pointer) & 0xf) == 1;
     }
 }

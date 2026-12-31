@@ -409,6 +409,26 @@ public sealed class TestCompiledRowCodec
         Assert.AreEqual(CamusDBErrorCodes.SystemSpaceCorrupt, ex!.Code);
     }
 
+    /// <summary>
+    /// The end offset of an element must lie inside the blob. An offset near <see cref="int.MaxValue"/>
+    /// overflows a check that adds it to the start of the area. A NULL element is refused too: its offset
+    /// is not used for a slice, so only the check can find the damage.
+    /// </summary>
+    [Test]
+    public void DecodeArrayBlob_ElementOffsetPastTheEnd_Rejected(
+        [Values(3u, 0x7FFFFFF6u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu)] uint endOffset,
+        [Values] bool isNull,
+        [Values(ColumnType.String, ColumnType.Bytes)] ColumnType elementType)
+    {
+        // Count 1, null bitmap, end offset, then two payload bytes.
+        byte[] blob = [1, 0, 0, 0, isNull ? (byte)1 : (byte)0, 2, 0, 0, 0, 65, 66];
+        Assert.AreEqual(isNull, CompiledRowCodec.DecodeArrayBlob(blob, elementType).ArrayElements[0].IsNull);
+
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(5), endOffset);
+        CamusDBException? ex = Assert.Throws<CamusDBException>(() => CompiledRowCodec.DecodeArrayBlob(blob, elementType));
+        Assert.AreEqual(CamusDBErrorCodes.SystemSpaceCorrupt, ex!.Code);
+    }
+
     [Test]
     public void ValidateFrame_ShorterThanHeader_RejectedNotFrameworkException([Values(0, 1, 2, 3)] int length)
     {

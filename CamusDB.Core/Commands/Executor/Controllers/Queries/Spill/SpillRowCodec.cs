@@ -9,6 +9,8 @@ using System.Buffers;
 using System.IO;
 using System.Text;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
@@ -54,6 +56,13 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries.Spill;
 /// so steady-state spill writing allocates no per-row frame array. The wire format is byte-identical
 /// to the earlier per-row-<c>new byte[]</c> implementation — spill files remain compatible.
 /// </para>
+///
+/// <para>
+/// <b>Damaged records:</b> a decode checks every stored count and length against the bytes that remain
+/// before it reads or allocates, and refuses with <see cref="InvalidDataException"/>.
+/// <see cref="SpillRunReader"/> turns that into <see cref="CamusDBErrorCodes.SpillStorageUnavailable"/>.
+/// A bounds exception of the framework would reach the client with no error code.
+/// </para>
 /// </summary>
 public static class SpillRowCodec
 {
@@ -63,6 +72,12 @@ public static class SpillRowCodec
     /// never be driven past a safe bound by a wide row — the pool covers everything above it.
     /// </summary>
     private const int StackFrameThreshold = 512;
+
+    /// <summary>The smallest stored column: a name length and a type tag, for an empty name and a NULL.</summary>
+    private const int MinNamedColumnBytes = 5;
+
+    /// <summary>The smallest stored array element: the null flag of a NULL.</summary>
+    private const int MinArrayElementBytes = 1;
 
     // ──────────────────────────────────────────────────────────────────────────
     // Encode
@@ -123,7 +138,7 @@ public static class SpillRowCodec
     public static QueryResultRow Decode(byte[] data, ref int offset)
     {
         int payloadLen = ReadInt32(data, ref offset);
-        if (offset + payloadLen > data.Length)
+        if (payloadLen < 0 || payloadLen > data.Length - offset)
             throw new InvalidDataException(
                 $"SpillRowCodec: truncated record — expected {payloadLen} payload bytes but only {data.Length - offset} available");
 
@@ -302,7 +317,7 @@ public static class SpillRowCodec
     private static QueryResultRow ReadPayload(ReadOnlySpan<byte> data, ref int pos)
     {
         ObjectIdValue rowId = ReadRowId(data, ref pos);
-        int count = ReadInt32(data, ref pos);
+        int count = ReadCount(data, MinNamedColumnBytes, ref pos);
 
         var row = new Dictionary<string, ColumnValue>(count, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < count; i++)
@@ -317,15 +332,16 @@ public static class SpillRowCodec
 
     private static ObjectIdValue ReadRowId(ReadOnlySpan<byte> data, ref int pos)
     {
-        int a = BinaryPrimitives.ReadInt32LittleEndian(data[pos..]); pos += 4;
-        int b = BinaryPrimitives.ReadInt32LittleEndian(data[pos..]); pos += 4;
-        int c = BinaryPrimitives.ReadInt32LittleEndian(data[pos..]); pos += 4;
-        return new ObjectIdValue(a, b, c);
+        ReadOnlySpan<byte> bytes = Take(data, 12, ref pos);
+        return new ObjectIdValue(
+            BinaryPrimitives.ReadInt32LittleEndian(bytes),
+            BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]),
+            BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]));
     }
 
     private static ColumnValue ReadColumnValue(ReadOnlySpan<byte> data, ref int pos)
     {
-        ColumnType type = (ColumnType)data[pos++];
+        ColumnType type = (ColumnType)ReadByte(data, ref pos);
 
         switch (type)
         {
@@ -334,8 +350,8 @@ public static class SpillRowCodec
 
             case ColumnType.Array:
             {
-                ColumnType elementType = (ColumnType)data[pos++];
-                int count = ReadInt32(data, ref pos);
+                ColumnType elementType = (ColumnType)ReadByte(data, ref pos);
+                int count = ReadCount(data, MinArrayElementBytes, ref pos);
                 var elements = new List<ColumnValue>(count);
                 for (int i = 0; i < count; i++)
                     elements.Add(ReadArrayElement(elementType, data, ref pos));
@@ -349,7 +365,7 @@ public static class SpillRowCodec
 
     private static ColumnValue ReadArrayElement(ColumnType elementType, ReadOnlySpan<byte> data, ref int pos)
     {
-        byte isNonNull = data[pos++];
+        byte isNonNull = ReadByte(data, ref pos);
         if (isNonNull == 0)
             return ColumnValue.Null;
 
@@ -371,57 +387,35 @@ public static class SpillRowCodec
             case ColumnType.Integer64:
             case ColumnType.Date:
             case ColumnType.DateTime:
-            {
-                long v = BinaryPrimitives.ReadInt64LittleEndian(data[pos..]); pos += 8;
-                return new ColumnValue(type, v);
-            }
+                return new ColumnValue(type, ReadInt64(data, ref pos));
 
             case ColumnType.Float64:
-            {
-                double v = BinaryPrimitives.ReadDoubleLittleEndian(data[pos..]); pos += 8;
-                return new ColumnValue(ColumnType.Float64, v);
-            }
+                return new ColumnValue(ColumnType.Float64, BinaryPrimitives.ReadDoubleLittleEndian(Take(data, 8, ref pos)));
 
             case ColumnType.Float32:
-            {
-                float v = BinaryPrimitives.ReadSingleLittleEndian(data[pos..]); pos += 4;
-                return new ColumnValue(ColumnType.Float32, (double)v);
-            }
+                return new ColumnValue(ColumnType.Float32, (double)BinaryPrimitives.ReadSingleLittleEndian(Take(data, 4, ref pos)));
 
             case ColumnType.Bool:
-                return ColumnValue.FromBool(data[pos++] != 0);
+                return ColumnValue.FromBool(ReadByte(data, ref pos) != 0);
 
             case ColumnType.Bytes:
-            {
-                int len = ReadInt32(data, ref pos);
-                byte[] bytes = new byte[len];
-                data.Slice(pos, len).CopyTo(bytes);
-                pos += len;
-                return new ColumnValue(bytes);
-            }
+                return new ColumnValue(TakeLengthPrefixed(data, ref pos).ToArray());
 
             case ColumnType.Jsonb:
-            {
-                int len = ReadInt32(data, ref pos);
-                byte[] cell = data.Slice(pos, len).ToArray();
-                pos += len;
-                return ColumnValue.FromJsonbCell(cell);
-            }
+                return ColumnValue.FromJsonbCell(TakeLengthPrefixed(data, ref pos).ToArray());
 
             case ColumnType.Uuid:
             case ColumnType.Numeric:
             {
-                long high = BinaryPrimitives.ReadInt64LittleEndian(data[pos..]);
-                long low = BinaryPrimitives.ReadInt64LittleEndian(data[(pos + 8)..]);
-                pos += 16;
+                long high = ReadInt64(data, ref pos);
+                long low = ReadInt64(data, ref pos);
                 return new ColumnValue(type, high, low);
             }
 
             case ColumnType.Interval:
             {
-                long high = BinaryPrimitives.ReadInt64LittleEndian(data[pos..]);
-                long low = BinaryPrimitives.ReadInt64LittleEndian(data[(pos + 8)..]);
-                pos += 16;
+                long high = ReadInt64(data, ref pos);
+                long low = ReadInt64(data, ref pos);
                 return ColumnValue.FromIntervalHalves(high, low);
             }
 
@@ -430,20 +424,66 @@ public static class SpillRowCodec
         }
     }
 
-    private static string ReadStringUtf8(ReadOnlySpan<byte> data, ref int pos)
+    private static string ReadStringUtf8(ReadOnlySpan<byte> data, ref int pos) =>
+        Encoding.UTF8.GetString(TakeLengthPrefixed(data, ref pos));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte ReadByte(ReadOnlySpan<byte> data, ref int pos)
     {
-        int len = ReadInt32(data, ref pos);
-        string s = Encoding.UTF8.GetString(data.Slice(pos, len));
-        pos += len;
-        return s;
+        if ((uint)pos >= (uint)data.Length)
+            ThrowPastEnd(1, data.Length - pos);
+
+        return data[pos++];
     }
 
-    private static int ReadInt32(ReadOnlySpan<byte> data, ref int pos)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReadInt32(ReadOnlySpan<byte> data, ref int pos) =>
+        BinaryPrimitives.ReadInt32LittleEndian(Take(data, 4, ref pos));
+
+    private static long ReadInt64(ReadOnlySpan<byte> data, ref int pos) =>
+        BinaryPrimitives.ReadInt64LittleEndian(Take(data, 8, ref pos));
+
+    /// <summary>
+    /// Reads the number of items that follow, for a caller that sizes a collection from it. The count is
+    /// refused when the bytes that remain cannot hold that many items of
+    /// <paramref name="minItemBytes"/> each. The division keeps the check free of overflow.
+    /// </summary>
+    private static int ReadCount(ReadOnlySpan<byte> data, int minItemBytes, ref int pos)
     {
-        int v = BinaryPrimitives.ReadInt32LittleEndian(data[pos..]);
-        pos += 4;
-        return v;
+        int count = ReadInt32(data, ref pos);
+        int remaining = data.Length - pos;
+        if (count < 0 || count > remaining / minItemBytes)
+            throw new InvalidDataException($"SpillRowCodec: invalid item count {count}, {remaining} bytes remain");
+
+        return count;
     }
+
+    private static ReadOnlySpan<byte> TakeLengthPrefixed(ReadOnlySpan<byte> data, ref int pos)
+    {
+        int length = ReadInt32(data, ref pos);
+        return Take(data, length, ref pos);
+    }
+
+    /// <summary>
+    /// Returns the next <paramref name="count"/> bytes and moves <paramref name="pos"/> past them. Every
+    /// read of the codec takes its bytes here or in <see cref="ReadByte"/>, so a truncated record or a
+    /// damaged length is always an <see cref="InvalidDataException"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ReadOnlySpan<byte> Take(ReadOnlySpan<byte> data, int count, ref int pos)
+    {
+        if (count < 0 || count > data.Length - pos)
+            ThrowPastEnd(count, data.Length - pos);
+
+        ReadOnlySpan<byte> bytes = data.Slice(pos, count);
+        pos += count;
+        return bytes;
+    }
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowPastEnd(int count, int remaining) =>
+        throw new InvalidDataException($"SpillRowCodec: invalid length {count}, {remaining} bytes remain");
 
     // ──────────────────────────────────────────────────────────────────────────
     // Layout-header (value-only) encode / decode
