@@ -799,6 +799,25 @@ public sealed class TestPlanCache : BaseTest
         Assert.AreEqual(replansBefore + 1, executor.PlanCache.EstimateReplans, "a LIMIT far from the cached one re-plans");
     }
 
+    /// <summary>
+    /// A small LIMIT makes the grouping read the index in order. The cached choice of that index must not
+    /// serve a LIMIT that needs every group, where the table scan is cheaper.
+    /// </summary>
+    [Test]
+    public async Task CachedOrderedGrouping_ForASmallLimit_IsReplannedForALargeOne()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreatePricedProducts();
+
+        string[][] plans = await PlanEach(executor, database, dbname, "priced",
+            "SELECT price, MAX(id) AS m FROM priced GROUP BY price ORDER BY price LIMIT 2",
+            "SELECT price, MAX(id) AS m FROM priced GROUP BY price ORDER BY price LIMIT 3",
+            "SELECT price, MAX(id) AS m FROM priced GROUP BY price ORDER BY price LIMIT 1000");
+
+        Assert.That(string.Join("\n", plans[0]), Does.Contain("priced_price"));
+        Assert.That(string.Join("\n", plans[1]), Does.Contain("priced_price"));
+        Assert.That(string.Join("\n", plans[2]), Does.Not.Contain("priced_price"));
+    }
+
     [Test]
     public async Task UnanalyzedTable_HitsAreNotGuarded()
     {

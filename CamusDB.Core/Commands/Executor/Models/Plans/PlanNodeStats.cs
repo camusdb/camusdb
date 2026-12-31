@@ -96,7 +96,8 @@ public sealed class PlanNodeStats
 
     /// <summary>
     /// Probes of an index nested-loop join that the join answered from its memo of earlier probes
-    /// instead of the store: an outer row whose key an earlier outer row already probed. Each hit
+    /// instead of the store: an outer row whose key an earlier outer row already probed. For a semi or
+    /// anti join by index, an outer row whose key an earlier row of the same page carries. Each hit
     /// is a probe that read nothing, so <see cref="KvPointLookups"/>, <see cref="KvScanEntries"/>
     /// and <see cref="RowsRead"/> count the distinct keys only. EXPLAIN ANALYZE prints it as
     /// <c>probe-memo-hits=</c> when it is above zero.
@@ -104,10 +105,10 @@ public sealed class PlanNodeStats
     public long ProbeMemoHits;
 
     /// <summary>
-    /// Batched probes an index nested-loop join over a unique index issued: each one answers the
-    /// distinct keys of a page of outer rows with one index read and one row read, instead of two reads
-    /// per outer row. <see cref="KvPointLookups"/> still counts the keys, so the ratio of the two is the
-    /// keys per batch. EXPLAIN ANALYZE prints it as <c>probe-batches=</c> when it is above zero.
+    /// Batched probes an index nested-loop join, or a semi or anti join by index, issued: each one answers
+    /// the distinct keys of a page of outer rows with one index read and batched row reads, instead of
+    /// reads for each outer row. For a unique index and for a semi or anti join,
+    /// <see cref="KvPointLookups"/> still counts the keys, so the ratio of the two is the keys per batch. EXPLAIN ANALYZE prints it as <c>probe-batches=</c> when it is above zero.
     /// </summary>
     public long ProbeBatches;
 

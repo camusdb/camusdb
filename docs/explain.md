@@ -168,6 +168,11 @@ This changes what the `EXPLAIN (ANALYZE)` counters of a join row count.
     page. `rows_read` counts the right rows it fetched, before the right-side filter. A key that an
     earlier outer row probed, or that another outer row of the same page probes, is answered from
     the join's memo and does not add to these counters (`probe-memo-hits=`).
+  - `index-semi-join` and the anti joins by index also probe a page of outer rows at a time. The first
+    page holds 8 outer rows, and each later one twice as many, up to `IndexScanFetchBatchSize`. Each
+    distinct key of a page adds one `kv_lookups`, and a probe that scans adds one `kv_scan_entries` for
+    each entry it reads. `rows_read` counts the inner rows read; a probe stops at the first match, and
+    can read as many rows again ahead of it.
   - `hash-join` reads its right side one time, as the build or as the probe.
   - A `hash-join` or `nested-loop-join` whose right table has a pushed filter on an indexed column
     reads that table through the index; the detail shows `right-index=<name>` (or
@@ -198,8 +203,8 @@ The detail of a join row can also show values that are known only after executio
 | `ran=nested-loop-fallback` | The hash build was larger than `HashJoinMaxBuildRows` rows or `HashJoinMaxBuildBytes` estimated bytes with spilling off. The join was executed as a nested-loop join. [`SHOW ENGINE STATS`](engine-stats.md#join-fallbacks) counts these fallbacks, and each one writes a rate-limited warning to the server log. |
 | `ran=nested-loop-rescan` | The nested-loop join read its right side again for each left row (see above). |
 | `ran=broadcast` | The build was small enough to ship. The join probed the other side span by span. One `broadcast-span` row follows for each span. |
-| `probe-memo-hits=<n>` | The index nested-loop join answered `n` probes from its memo of earlier probes: outer rows whose key an earlier outer row had already probed, or whose key another outer row of the same probe page probes. A hit does not read anything. This means that `kv_lookups`, `kv_scan_entries` and `rows_read` count the distinct keys only. The marker is left out when `n` is 0. |
-| `probe-batches=<n>` | The index nested-loop join probed its index in `n` pages of outer rows. Each page costs one batched index read and one batched row read for its distinct keys. An unbatched probe costs one or two reads per outer row. A page whose keys the memo all answered issues no call and is not counted; a non-unique key wider than one probe page is read separately and is not part of the page's batch. The marker is left out when `n` is 0. |
+| `probe-memo-hits=<n>` | The index nested-loop join answered `n` probes from its memo of earlier probes: outer rows whose key an earlier outer row had already probed, or whose key another outer row of the same probe page probes. For a semi or anti join by index, `n` outer rows had the key of another outer row of the same page. A hit does not read anything. This means that `kv_lookups`, `kv_scan_entries` and `rows_read` count the distinct keys only. The marker is left out when `n` is 0. |
+| `probe-batches=<n>` | The index nested-loop join, or the semi or anti join by index, probed its index in `n` pages of outer rows. Each page costs one batched index read and one batched row read for its distinct keys; a semi or anti join reads the rows in several smaller batches, until each key has a match. An unbatched probe costs one or two reads per outer row. A page whose keys the memo all answered issues no call and is not counted; a non-unique key wider than one probe page is read separately and is not part of the page's batch. The marker is left out when `n` is 0. |
 | `join-order-est-rows=<n>` | The join-order search's estimate of the rows of this join. It is shown if the search costed the order (statistics loaded, cost-based join order on), and left out otherwise. |
 | `lateral-runs=<n>` | The left rows for which the `nested-loop-join` executed its `LATERAL` body. A body of expressions (`lateral=expressions(…)`) is evaluated for each left row. It appears on each join with a `LATERAL` right side, also when `n` is 0. |
 | `lateral-kept-reads=<n>` | The left rows that reused the kept rows of an earlier run of the `LATERAL` body with the same left values. This means that `lateral-runs` plus `lateral-kept-reads` is the left rows. The marker is left out when `n` is 0. |
@@ -309,7 +314,7 @@ not show where the subtree of the first child ends. A client that draws the tree
 
 | Node name                | When it appears | Key detail fields |
 |--------------------------|-----------------|-------------------|
-| `table-scan`             | Full table scan or forced-index scan | `table=<name>` (forced-index adds `, forced-index=<name>`) |
+| `table-scan`             | Full table scan or forced-index scan | `table=<name>` (forced-index adds `, forced-index=<name>`, and `, index-only=true` when the index holds every column of the statement) |
 | `index-lookup`           | Equality on a **unique** index | `index=<name>, key=<value>` |
 | `index-range-scan`       | Range predicate (`<`, `>`, `BETWEEN`), or equality on a **non-unique** index | `index=<name>, from>=<val>, to<<val>`, in the key order of the index (see [Range on a descending index column](#range-on-a-descending-index-column)) |
 | `index-in-list`          | `x IN (v1, v2, …)`, or `x = v1 OR x = v2 OR …`, where `x` is the first key column of an index, or the first key column after the columns that `=` conjuncts fix (`studio_id = ? AND id IN (…)`). An OR of full-key equalities that differ in one column is the same list. One index seek per distinct value, results unioned. When the seek key is the whole key of a unique index, each seek is a point lookup. Otherwise each seek reads all entries that start with the seek key | `index=<name>, values=<n>` (count of seek values), and `prefix=<k>` when the seek key starts with `k` key columns that equalities fix (see [IN list after an equality prefix](#in-list-after-an-equality-prefix)) |
@@ -360,7 +365,9 @@ Several of these nodes follow rules that the tables do not show.
   correlated subquery is evaluated for each row that reaches the `subquery-filter`. See
   [query-planner.md §4e](./query-planner.md#4e-semi-and-anti-joins--semijoinnode).
 - A `distinct` row shows `streaming: true` when the input arrives in index order covering
-  all (NOT NULL) DISTINCT columns; otherwise `hash`.
+  all (NOT NULL) DISTINCT columns; otherwise `hash`. The planner reads a whole index for this order only
+  when that costs less than a table scan (see
+  [query-planner.md](./query-planner.md#optimization-passes)).
 - `hash-join` `build=<alias>` names the side materialised into the in-memory hash table; the
   planner picks the smaller estimated side as the build side to minimise memory. For a left outer
   join, the build side is always the right table. This means that the preserved side is the probe.
@@ -628,7 +635,8 @@ physical  index-range-scan  index=code_idx
 
 When the DISTINCT columns form an index set-prefix and are all NOT NULL, the scan emits rows
 in index order and `distinct` deduplicates adjacent rows with O(1) memory. Otherwise the
-`distinct` row shows `hash` and a hash set is used.
+`distinct` row shows `hash` and a hash set is used. An index that lacks a column of the statement,
+such as one in the `WHERE` clause, also gives `hash`, unless a `LIMIT` needs few of the groups.
 
 ---
 

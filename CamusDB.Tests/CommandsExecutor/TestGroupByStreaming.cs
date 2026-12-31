@@ -110,6 +110,13 @@ public sealed class TestGroupByStreaming : BaseTest
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
 
+    private static async Task CreateIndexAsync(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)
+    {
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        await executor.ExecuteDDLSQL(new ExecuteSQLTicket(txnState: txn, database: dbname, sql: sql, parameters: null));
+        await database.Transactions.CommitAsync(txn);
+    }
+
     private static async Task<string> ExplainAsync(
         CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql)
     {
@@ -323,15 +330,17 @@ public sealed class TestGroupByStreaming : BaseTest
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
 
-        // Case 2: GROUP BY status forces status_idx (streaming), while the WHERE predicate is on
-        // `amount` — a NON-indexed column — so it must be applied as a residual filter *on top of*
-        // the forced index scan. If the residual filter were dropped, counts/sums would include the
-        // amount<=150 rows. Per status: amounts are {100,200,300,400} × 2 regions; amount>150 keeps
+        // The query reads status_idx in order, because an index on (status) that includes `amount` holds
+        // every column. The WHERE predicate is on `amount`, which is no key column, so it must be applied
+        // as a residual filter on top of that scan. If the filter were dropped, counts/sums would include
+        // the amount<=150 rows. Per status: amounts are {100,200,300,400} × 2 regions; amount>150 keeps
         // {200,300,400} × 2 = 6 rows summing to 2*(200+300+400)=1800.
+        await CreateIndexAsync(executor, database, dbname, "CREATE INDEX status_amount ON sales (status) INCLUDE (amount)");
+
         string plan = await ExplainAsync(executor, database, dbname,
             "EXPLAIN SELECT status, COUNT(*) AS cnt, SUM(amount) AS total FROM sales WHERE amount > 150 GROUP BY status");
-        Assert.That(plan, Does.Contain("streaming: true"),
-            "Forced status_idx scan with a residual filter on a non-indexed column must still stream");
+        Assert.That(plan, Does.Contain("streaming: true").And.Contain("status_amount"),
+            "An ordered index scan with a residual filter on a non-key column must still stream");
 
         List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname,
             "SELECT status, COUNT(*) AS cnt, SUM(amount) AS total FROM sales WHERE amount > 150 GROUP BY status ORDER BY status");
@@ -499,6 +508,7 @@ public sealed class TestGroupByStreaming : BaseTest
     public async Task OrderByGroupColumnWithHaving_HasNoSort()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+        await CreateIndexAsync(executor, database, dbname, "CREATE INDEX status_score ON sales (status) INCLUDE (score)");
 
         const string sql = "SELECT status, SUM(score) AS total FROM sales GROUP BY status HAVING SUM(score) > 80 ORDER BY status";
 
@@ -507,5 +517,152 @@ public sealed class TestGroupByStreaming : BaseTest
 
         Assert.That(plan, Does.Not.Contain("sort("), plan);
         Assert.AreEqual(new long[] { 2, 3 }, Statuses(rows), "status 1 totals 80 and is removed by HAVING");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // G. The ordered scan against the table scan
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// status_idx does not hold `amount`, so an ordered scan would read each table row through the index:
+    /// twice the work of the table scan. The groups then come from a hash table.
+    /// </summary>
+    [TestCase("SELECT status, SUM(amount) AS total FROM sales GROUP BY status")]
+    [TestCase("SELECT status, SUM(amount) AS total FROM sales GROUP BY status ORDER BY status")]
+    [TestCase("SELECT status FROM sales GROUP BY status HAVING SUM(amount) > 0")]
+    [TestCase("SELECT status, COUNT(*) AS cnt FROM sales WHERE amount > 150 GROUP BY status")]
+    [TestCase("SELECT DISTINCT status FROM sales WHERE amount > 150")]
+    public async Task AnIndexThatLacksAColumn_LosesToTheTableScan(string sql)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Not.Contain("streaming: true").And.Not.Contain("_idx"), plan);
+        Assert.AreEqual(new long[] { 1, 2, 3 }, Statuses(rows).OrderBy(s => s).ToArray());
+    }
+
+    /// <summary>
+    /// Several indexes start with the grouping column. The one that holds every column is used, whichever
+    /// the table lists first, and the scan then reads no table row.
+    /// </summary>
+    [Test]
+    public async Task TheIndexThatHoldsEveryColumn_IsPreferred()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+        await CreateIndexAsync(executor, database, dbname, "CREATE INDEX status_amount ON sales (status) INCLUDE (amount)");
+
+        const string sql = "SELECT status, SUM(amount) AS total FROM sales GROUP BY status ORDER BY status";
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("streaming: true").And.Contain("status_amount").And.Not.Contain("sort("), plan);
+        Assert.AreEqual(new long[] { 1, 2, 3 }, Statuses(rows));
+        Assert.That(rows.Select(r => r.Row["total"].LongValue), Is.All.EqualTo(2000L));
+    }
+
+    /// <summary>
+    /// A LIMIT that needs few of the groups stops the ordered scan early, so it wins although each entry
+    /// costs a table row. A LIMIT that needs most of the groups does not pay for that.
+    /// </summary>
+    [TestCase("GROUP BY id ORDER BY id LIMIT 2", true)]
+    [TestCase("GROUP BY id LIMIT 2", true)]
+    [TestCase("GROUP BY id ORDER BY id LIMIT 1 OFFSET 3", true)]
+    [TestCase("GROUP BY id ORDER BY id LIMIT 20", false)]
+    [TestCase("GROUP BY id ORDER BY id LIMIT 2 OFFSET 18", false)]
+    [TestCase("GROUP BY id ORDER BY total LIMIT 2", false)]
+    public async Task ALimit_DecidesBetweenTheOrderedScanAndTheTableScan(string clauses, bool ordered)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+        string sql = "SELECT id, SUM(amount) AS total FROM sales " + clauses;
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+        List<QueryResultRow> all = await RunSqlAsync(executor, database, dbname, "SELECT id, amount FROM sales");
+
+        Assert.That(plan.Contains("streaming: true"), Is.EqualTo(ordered), plan);
+
+        Dictionary<string, long> amounts = all.ToDictionary(r => r.Row["id"].StrValue!, r => r.Row["amount"].LongValue);
+        Assert.That(rows, Is.Not.Empty);
+        foreach (QueryResultRow row in rows)
+            Assert.AreEqual(amounts[row.Row["id"].StrValue!], row.Row["total"].LongValue);
+
+        if (clauses.Contains("ORDER BY id"))
+        {
+            int offset = clauses.Contains("OFFSET") ? int.Parse(clauses[(clauses.LastIndexOf(' ') + 1)..]) : 0;
+            Assert.AreEqual(
+                amounts.Keys.OrderBy(k => k, System.StringComparer.Ordinal).Skip(offset).Take(rows.Count).ToArray(),
+                rows.Select(r => r.Row["id"].StrValue!).ToArray());
+        }
+    }
+
+    /// <summary>
+    /// The alias of a grouped column or of an aggregate is no table column. An ORDER BY on it leaves the
+    /// scan index-only.
+    /// </summary>
+    [TestCase("SELECT status AS s, COUNT(*) AS cnt FROM sales GROUP BY status ORDER BY s")]
+    [TestCase("SELECT status, COUNT(*) AS cnt FROM sales GROUP BY status ORDER BY cnt DESC, status")]
+    public async Task OrderByAnOutputAlias_ReadsNoTableRow(string sql)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("streaming: true").And.Contain("index-only=true"), plan);
+        Assert.That(rows.Select(r => r.Row["cnt"].LongValue), Is.EqualTo(new[] { 8L, 8L, 8L }));
+    }
+}
+
+/// <summary>
+/// With spill off, a hash table of groups can grow without a limit. The ordered index scan holds one group
+/// at a time, so it stays the plan when the number of groups is large or not known.
+/// </summary>
+[TestFixture]
+public sealed class TestGroupByStreamingWithSpillOff : BaseTest
+{
+    protected override CamusDBOptions ConfigureOptions(CamusDBOptions defaults)
+        => defaults with { SpillEnabled = false, SpillThresholdRows = 10 };
+
+    [TestCase("SELECT k, SUM(v) AS total FROM t GROUP BY k", true)]
+    [TestCase("SELECT g, SUM(v) AS total FROM t GROUP BY g", false)]
+    public async Task TheOrderedScanStays_OnlyWhenTheGroupsAreMany(string sql, bool ordered)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
+
+        await Run(executor, database, dbname, "CREATE TABLE t (k INT64 PRIMARY KEY, g INT64 NOT NULL, v INT64 NOT NULL)", ddl: true);
+        await Run(executor, database, dbname, "CREATE INDEX g_idx ON t (g)", ddl: true);
+        await Run(executor, database, dbname, "INSERT INTO t (k, g, v) VALUES " + string.Join(", ", Enumerable.Range(0, 40).Select(i => $"({i}, {i % 4}, 1)")));
+        await Run(executor, database, dbname, "ANALYZE t");
+
+        List<QueryResultRow> explain = await Run(executor, database, dbname, "EXPLAIN " + sql);
+        string plan = string.Join("\n", explain.Select(r => $"{r.Row["node"].StrValue}({r.Row["detail"].StrValue})"));
+        List<QueryResultRow> rows = await Run(executor, database, dbname, sql);
+
+        Assert.That(plan.Contains("streaming: true"), Is.EqualTo(ordered), plan);
+        Assert.AreEqual(40L, rows.Sum(r => r.Row["total"].LongValue));
+    }
+
+    private static async Task<List<QueryResultRow>> Run(CommandExecutor executor, DatabaseDescriptor database, string dbname, string sql, bool ddl = false)
+    {
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        ExecuteSQLTicket ticket = new(txnState: txn, database: dbname, sql: sql, parameters: null);
+        List<QueryResultRow> rows = [];
+
+        if (ddl)
+            await executor.ExecuteDDLSQL(ticket);
+        else if (sql.StartsWith("INSERT"))
+            await executor.ExecuteNonSQLQuery(ticket);
+        else
+        {
+            (DatabaseDescriptor _, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(ticket);
+            await foreach (QueryResultRow row in cursor)
+                rows.Add(row);
+        }
+
+        await database.Transactions.CommitAsync(txn);
+        return rows;
     }
 }

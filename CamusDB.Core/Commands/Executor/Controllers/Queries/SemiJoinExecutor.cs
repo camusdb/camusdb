@@ -45,8 +45,9 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// Every file lives in one <see cref="SpillScope"/>, which a <c>finally</c> disposes, so a fault, a
 /// cancellation or an abandoned enumeration deletes them.</para>
 ///
-/// <para><b>Index lookup.</b> One lookup in the inner index for each outer row, with the row read when
-/// the filter or the residual condition needs it. The inner key is the first key column of the index.
+/// <para><b>Index lookup.</b> The outer rows are taken a page at a time, and the inner index is probed once
+/// for the distinct keys of the page (<see cref="SemiJoinIndexProbe"/>), with the inner rows read when
+/// the filter or the residual condition needs them. The inner key is the first key column of the index.
 /// A unique index over that one column answers with a point lookup (<see cref="IsPointProbe"/>). Every
 /// other index, a non-unique one or one with more key columns, answers with a scan of the entries that
 /// start with the probe value. <see cref="SemiJoinMode.NullAwareAnti"/> over a column that can hold a
@@ -133,7 +134,7 @@ internal sealed class SemiJoinExecutor
     /// space. The key of the row serves for a probe that read the index alone, because a delete removes
     /// both keys and an update writes a new version of the row.
     /// </summary>
-    private static void RecordInnerRow(TableDescriptor inner, QueryPlan plan, ObjectIdValue rowId)
+    internal static void RecordInnerRow(TableDescriptor inner, QueryPlan plan, ObjectIdValue rowId)
         => plan.DepCollector?.RecordPoint(inner.Store.RowPointKey(rowId));
 
     // ── hash ─────────────────────────────────────────────────────────────
@@ -889,33 +890,45 @@ internal sealed class SemiJoinExecutor
         }
 
         ColumnValue[] probeKey = new ColumnValue[node.OuterKeys.Count];
-
-        // One fetch for the whole run: it caches which out-of-line cells each stored layout needs.
-        LargeValueFetch? largeValues = LargeValueFetch.Columns(node.InnerTable.Schema, node.Spec.InnerRequiredColumns, node.Spec.InnerLayout.Version);
-
-        // The types of every key column of the index, which a scan needs to decode its entries. Fixed
-        // for the run; a point lookup decodes no entry.
-        ColumnType[]? scanKeyTypes = IsPointProbe(node.InnerIndex!)
-            ? null
-            : JoinAliasMetadata.GetIndexColumnTypes(node.InnerTable, node.InnerIndex!, node.Spec.InnerLayout);
+        SemiJoinIndexProbe probe = new(node, plan);
 
         await foreach (QueryResultRow outerRow in outerCursor.WithCancellation(token).ConfigureAwait(false))
         {
-            if (!TryOuterKey(outerRow.Row, node.OuterKeys, probeKey))
+            if (TryOuterKey(outerRow.Row, node.OuterKeys, probeKey))
+            {
+                probe.Add(outerRow, probeKey);
+            }
+            else
             {
                 if (node.Mode != SemiJoinMode.Semi)
                     sawRow ??= await InnerHasRowAsync(node, plan, token).ConfigureAwait(false);
 
-                if (EmitForNullOuterKey(node.Mode, sawRow ?? true))
-                    yield return outerRow;
+                if (!EmitForNullOuterKey(node.Mode, sawRow ?? true))
+                    continue;
 
-                continue;
+                probe.AddDecided(outerRow);
             }
 
-            bool matched = await ProbeIndexAsync(node, plan, probeKey[0], outerRow.Row, largeValues, scanKeyTypes, token).ConfigureAwait(false);
+            if (!probe.IsFull)
+                continue;
 
-            if (Emit(node.Mode, matched))
-                yield return outerRow;
+            await probe.ProbeAsync(token).ConfigureAwait(false);
+
+            for (int i = 0; i < probe.Count; i++)
+            {
+                if (!probe.WasProbed(i) || Emit(node.Mode, probe.Matched(i)))
+                    yield return probe.RowAt(i);
+            }
+
+            probe.Clear();
+        }
+
+        await probe.ProbeAsync(token).ConfigureAwait(false);
+
+        for (int i = 0; i < probe.Count; i++)
+        {
+            if (!probe.WasProbed(i) || Emit(node.Mode, probe.Matched(i)))
+                yield return probe.RowAt(i);
         }
     }
 
@@ -960,140 +973,6 @@ internal sealed class SemiJoinExecutor
             return false;
 
         return !IndexOnlyProbeTypes.Contains(node.InnerTable.IndexKeyType(index, 0, node.Spec.InnerLayout) ?? ColumnType.String);
-    }
-
-    /// <summary>
-    /// Whether the inner index holds a row for <paramref name="probeValue"/> that passes the inner filter
-    /// and the residual. Each row it fetches counts as read on the node and on the statement probe, the
-    /// same as a row of an index nested-loop join; a probe that needs no row (<see cref="ProbeReadsRow"/>)
-    /// reads none.
-    /// </summary>
-    /// <param name="scanKeyTypes">
-    /// The types of every key column of the index, for a probe that scans; null for a point lookup
-    /// (<see cref="IsPointProbe"/>).
-    /// </param>
-    private static async Task<bool> ProbeIndexAsync(
-        SemiJoinNode node,
-        QueryPlan plan,
-        ColumnValue probeValue,
-        IReadOnlyDictionary<string, ColumnValue> outerRow,
-        LargeValueFetch? largeValues,
-        ColumnType[]? scanKeyTypes,
-        CancellationToken token)
-    {
-        TableDescriptor inner = node.InnerTable;
-        TableIndexSchema index = node.InnerIndex!;
-        QueryTicket ticket = plan.Ticket;
-        HLCTimestamp txId = ticket.TxnState.TransactionId;
-        IReadOnlySet<string> required = node.Spec.InnerRequiredColumns;
-        CompositeColumnValue key = new(new[] { probeValue });
-        bool needsRow = ProbeReadsRow(node);
-
-        PlanNodeStats? stats = node.Stats;
-        if (stats is not null)
-            stats.KvPointLookups++;
-
-        if (scanKeyTypes is null)
-        {
-            Diagnostics.IndexUsageCounters? usage = inner.Store.IndexUsage?.BeginRead(index.KvId);
-
-            ObjectIdValue? rowId = await inner.Store.LookupUnique(ticket.TxnState, index.KvId, key, token).ConfigureAwait(false);
-            if (rowId is null)
-                return false;
-
-            usage?.AddEntriesRead(1);
-
-            if (!needsRow)
-            {
-                RecordInnerRow(inner, plan, rowId.Value);
-                return true;
-            }
-
-            ReadOnlyMemory<byte>? data = await inner.Store.GetRow(ticket.TxnState, rowId.Value, token, largeValues).ConfigureAwait(false);
-            if (data is null || data.Value.Length == 0)
-                return false;
-
-            CountRowRead(stats, ticket);
-
-            Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
-                inner.Schema, txId, rowId.Value, data.Value, required, node.Spec.InnerLayout.Version).ConfigureAwait(false);
-
-            if (!InnerRowMatches(node, innerRow, outerRow, ticket.Parameters))
-                return false;
-
-            RecordInnerRow(inner, plan, rowId.Value);
-            return true;
-        }
-
-        // A scan of the entries that start with the probe value, with the same direction-aware bounds as
-        // every other single-value index seek. The value is the first key column, so the entries of an
-        // index with more key columns are one range too. A unique index keeps the row id in the entry
-        // value and a non-unique one in the key, so the scan must know which it reads.
-        bool unique = index.Type == IndexType.Unique;
-        (CompositeColumnValue upperBound, bool toInclusive) = IndexScanSelector.EqualitySeekUpperBound(inner, index, key);
-
-        // The predicate lock of the probed value under Serializable read-write: an entry another
-        // transaction inserts for it is held back until this one ends, so the existence answer holds
-        // for the whole transaction. The point lookup above gets the same from LookupUnique's point lock.
-        await inner.Store.AcquireIndexEqualityLockAsync(
-            ticket.TxnState, index.KvId, key, unique, index.Columns.Length, token).ConfigureAwait(false);
-
-        await foreach ((CompositeColumnValue entryKey, ObjectIdValue rowId, ReadOnlyMemory<byte> _) in Diagnostics.TableIndexUsage.Count(inner.Store.IndexUsage, index.KvId, inner.Store.ScanIndex(
-            ticket.TxnState, index.KvId, scanKeyTypes,
-            key, upperBound,
-            unique, fromInclusive: true, toInclusive: toInclusive,
-            maxRows: null, cancellationToken: token)))
-        {
-            if (stats is not null)
-                stats.KvScanEntries++;
-
-            if (!needsRow)
-            {
-                if (ColumnValuesEqual(entryKey.Values[0], probeValue))
-                {
-                    RecordInnerRow(inner, plan, rowId);
-                    return true;
-                }
-
-                continue;
-            }
-
-            ReadOnlyMemory<byte>? data = await inner.Store.GetRow(ticket.TxnState, rowId, token, largeValues).ConfigureAwait(false);
-            if (data is null || data.Value.Length == 0)
-                continue;
-
-            CountRowRead(stats, ticket);
-
-            Dictionary<string, ColumnValue> innerRow = await RowEncoder.DecodeAsync(
-                inner.Schema, txId, rowId, data.Value, required, node.Spec.InnerLayout.Version).ConfigureAwait(false);
-
-            // The decoded-key filter already trims the scan to the probe value; the comparison here
-            // is a second guard that keeps the existence answer exact.
-            if (!innerRow.TryGetValue(node.InnerKeys[0], out ColumnValue? innerValue) || !ColumnValuesEqual(innerValue, probeValue))
-                continue;
-
-            if (InnerRowMatches(node, innerRow, outerRow, ticket.Parameters))
-            {
-                RecordInnerRow(inner, plan, rowId);
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool InnerRowMatches(
-        SemiJoinNode node,
-        Dictionary<string, ColumnValue> innerRow,
-        IReadOnlyDictionary<string, ColumnValue> outerRow,
-        Dictionary<string, ColumnValue>? parameters)
-    {
-        SemiJoinSpec spec = node.Spec;
-
-        if (spec.InnerFilter is not null && !FilterHolds(spec, innerRow, parameters))
-            return false;
-
-        return spec.Residual is null || ResidualHolds(spec.Residual, innerRow, outerRow, parameters);
     }
 
     // ── inner reads ──────────────────────────────────────────────────────
@@ -1143,7 +1022,7 @@ internal sealed class SemiJoinExecutor
     /// Counts one inner row read from storage on the node and on the statement's probe, which feeds the
     /// statement's <c>rows_read</c> in the slow query log and the statement statistics.
     /// </summary>
-    private static void CountRowRead(PlanNodeStats? stats, QueryTicket ticket)
+    internal static void CountRowRead(PlanNodeStats? stats, QueryTicket ticket)
     {
         if (stats is not null)
             stats.RowsRead++;
@@ -1216,13 +1095,13 @@ internal sealed class SemiJoinExecutor
         _ => throw new CamusDBException(CamusDBErrorCodes.InvalidInternalOperation, $"Unknown semi join kind {mode}"),
     };
 
-    private static bool FilterHolds(SemiJoinSpec spec, IReadOnlyDictionary<string, ColumnValue> innerRow, Dictionary<string, ColumnValue>? parameters)
+    internal static bool FilterHolds(SemiJoinSpec spec, IReadOnlyDictionary<string, ColumnValue> innerRow, Dictionary<string, ColumnValue>? parameters)
     {
         ColumnValue result = SqlExecutor.EvalExpr(spec.InnerFilter!, innerRow, parameters, spec.InnerResolver);
         return QueryFilterer.ToPredicateResult(result, "WHERE");
     }
 
-    private static bool ResidualHolds(
+    internal static bool ResidualHolds(
         SemiJoinResidual residual,
         IReadOnlyDictionary<string, ColumnValue> innerRow,
         IReadOnlyDictionary<string, ColumnValue> outerRow,

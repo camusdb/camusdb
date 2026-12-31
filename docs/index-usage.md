@@ -35,7 +35,7 @@ An index that backs a foreign key shows its use in `constraint_reads`.
 
 | Counted as | When |
 |---|---|
-| `reads` | A statement opens a read through the index: a unique lookup, a range scan, an `IN`-list seek set (one read per list), a semi-join or `EXISTS` probe, an index nested-loop probe batch, or a forced-index scan. |
+| `reads` | A statement opens a read through the index: a unique lookup, a range scan, an `IN`-list seek set (one read per list), a semi-join, `EXISTS` or index nested-loop probe batch, or a forced-index scan. |
 | `constraint_reads` | A write checks a key through the index: a unique key an `INSERT` or `UPDATE` writes, the parent key a foreign-key check looks up, or the child key a parent delete or update probes. |
 | `entries_read` | The index entries that those reads returned. |
 | `writes` | The index entries that an `INSERT`, `UPDATE` or `DELETE` wrote or removed. An `UPDATE` that changes a key counts 2 (the old entry and the new one). An `UPDATE` that does not change the key of an index counts 0 for it. |

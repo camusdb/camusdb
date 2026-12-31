@@ -197,7 +197,7 @@ public static class PlanRenderer
 
         return node.Source switch
         {
-            TableScanSource.ForcedIndex => $"table-scan(table={tableName}, forced-index={node.Index!.Name})",
+            TableScanSource.ForcedIndex => $"table-scan(table={tableName}, forced-index={node.Index!.Name}{(plan.IndexOnly ? ", index-only=true" : "")})",
             _ => $"table-scan(table={tableName})",
         };
     }

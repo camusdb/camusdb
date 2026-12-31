@@ -343,8 +343,32 @@ internal static class RequiredColumnAnalyzer
                 continue;
             }
 
+            if (ticket.GroupBy is { Count: > 0 } && IsOutputAlias(ticket.Projection, clause.ColumnName))
+                continue;
+
             required.Add(GetBareColumnName(clause.ColumnName));
         }
+    }
+
+    /// <summary>
+    /// True when <paramref name="name"/> is the output alias of a select-list item. The sort of a grouped
+    /// query reads the grouped rows, and every table column behind such a name is already collected from the
+    /// select list or from GROUP BY. Counting the alias as a table column would make the scan of an index
+    /// that holds all the columns read each table row too.
+    /// </summary>
+    private static bool IsOutputAlias(List<NodeAst>? projection, string name)
+    {
+        if (projection is null)
+            return false;
+
+        foreach (NodeAst item in projection)
+        {
+            if (item.nodeType == NodeType.ExprAlias
+                && string.Equals(item.rightAst?.yytext, name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
     }
 
     private static void CollectFromOrderByForAlias(

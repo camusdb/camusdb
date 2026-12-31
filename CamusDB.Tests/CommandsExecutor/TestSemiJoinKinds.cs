@@ -390,7 +390,7 @@ internal sealed class TestSemiJoinKinds : BaseTest
     /// its rows, which a probe with no filter would not.
     /// </summary>
     [TestCase("", "hash-semi-join", 8, TestName = "InnerReads_CountOnTheStatement_AndResolveOnlyTheirColumns_Hash")]
-    [TestCase("@{FORCE_INDEX=docs_k}", "index-semi-join", 5, TestName = "InnerReads_CountOnTheStatement_AndResolveOnlyTheirColumns_Index")]
+    [TestCase("@{FORCE_INDEX=docs_k}", "index-semi-join", 4, TestName = "InnerReads_CountOnTheStatement_AndResolveOnlyTheirColumns_Index")]
     public async Task InnerReads_CountOnTheStatement_AndResolveOnlyTheirColumns(string hint, string node, long innerRowsRead)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase(
@@ -412,7 +412,8 @@ internal sealed class TestSemiJoinKinds : BaseTest
 
         TableDescriptor docs = await executor.OpenTable(new OpenTableTicket(dbname, "docs"));
 
-        // Outer keys 1, 2, 4, 5 and 2 each meet one inner row; the NULL key is never probed.
+        // Outer keys 1, 2, 4 and 5 each meet one inner row. The index method probes the repeated key 2 once,
+        // and never the NULL key.
         string sql = $"SELECT o.id FROM o WHERE o.k IN (SELECT docs.k FROM docs{hint} WHERE docs.id > 0)";
 
         Assert.That(await PlanOf(db, sql), Does.Contain(node));

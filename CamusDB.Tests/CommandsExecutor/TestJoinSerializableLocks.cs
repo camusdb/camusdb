@@ -513,6 +513,33 @@ public sealed class TestJoinSerializableLocks : SharedNodeBaseTest
     }
 
     /// <summary>
+    /// An anti join by index locks the inner rows it reads, for every page of outer rows. The filter is on a
+    /// column that the probed index does not hold, so an update of that column writes no index entry and only
+    /// the lock of the row can hold it back.
+    /// </summary>
+    [TestCase(1L, TestName = "NotExistsRead_IndexLookup_LocksTheRowsItRead_FirstPage")]
+    [TestCase(19L, TestName = "NotExistsRead_IndexLookup_LocksTheRowsItRead_LaterPage")]
+    public async Task NotExistsRead_IndexLookup_LocksTheRowsItRead(long target)
+    {
+        Fixture fixture = await Setup();
+        await NonQuery(fixture, "CREATE TABLE marks (id INT64 PRIMARY KEY, target INT64 NOT NULL, flag INT64 NOT NULL)");
+        await NonQuery(fixture, "CREATE INDEX marks_target ON marks (target)");
+        await NonQuery(fixture, "INSERT INTO marks (id, target, flag) VALUES " + string.Join(", ", Enumerable.Range(0, Rows).Select(k => $"({1000 + k}, {k}, 0)")));
+
+        const string sql = "SELECT v FROM elle_rw_i64 r WHERE NOT EXISTS (SELECT 1 FROM marks@{FORCE_INDEX=marks_target} WHERE marks.target = r.k AND marks.flag = 1)";
+
+        KvTransaction txA = await BeginSerializableReadWrite(fixture);
+        Assert.That((await Run(fixture, sql, txA)).Count, Is.EqualTo(Rows));
+
+        await AssertWriteIsFenced(fixture, writer => fixture.Executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(writer, fixture.DbName,
+            $"UPDATE marks SET flag = 1 WHERE id = {1000 + target}", null)),
+            "an update that would give a probed key its match must be held back");
+
+        Assert.That((await Run(fixture, sql, txA)).Count, Is.EqualTo(Rows), "the second read in the same transaction must see the same rows");
+        await fixture.Database.Transactions.CommitAsync(txA);
+    }
+
+    /// <summary>
     /// The anti-join readers: no reference row has <c>k &gt;= 100</c>, so each reads every register row.
     /// A new reference row (105, target = 3) would remove register row 3 from the answer.
     /// </summary>

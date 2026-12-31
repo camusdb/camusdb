@@ -605,7 +605,9 @@ internal static class IndexScanSelector
     /// Finds a readable index whose first <c>distinctColumns.Count</c> columns are exactly the set of
     /// DISTINCT (or GROUP BY) key columns. Such an index guarantees that equal rows are adjacent in
     /// the scan, enabling streaming deduplication or aggregation without a hash table.
-    /// Returns the first matching index, or null if none qualifies.
+    /// Returns the first matching index that supplies every column of <paramref name="requiredColumns"/>
+    /// (<see cref="SuppliesColumns"/>), because its scan reads no table row, or else the first matching
+    /// index, or null if none qualifies.
     /// <para>The caller replaces the primary-row scan with an end-to-end scan of this index, so the
     /// index must hold <b>every</b> row. A non-unique index does (NULL keys are stored with the row
     /// id suffix). A unique index omits any row with a NULL in any of its key columns — including
@@ -616,12 +618,14 @@ internal static class IndexScanSelector
     /// </summary>
     internal static TableIndexSchema? TryFindStreamingDistinctIndex(
         TableDescriptor table,
-        IReadOnlyList<string> distinctColumns)
+        IReadOnlyList<string> distinctColumns,
+        IReadOnlySet<string>? requiredColumns)
     {
         if (distinctColumns.Count == 0)
             return null;
 
         HashSet<string> distinctSet = new(distinctColumns, StringComparer.OrdinalIgnoreCase);
+        TableIndexSchema? first = null;
 
         foreach (TableIndexSchema index in table.Indexes.Values)
         {
@@ -639,11 +643,42 @@ internal static class IndexScanSelector
             for (int i = 0; i < distinctColumns.Count; i++)
                 prefix.Add(index.Columns[i]);
 
-            if (prefix.SetEquals(distinctSet))
+            if (!prefix.SetEquals(distinctSet))
+                continue;
+
+            if (SuppliesColumns(index, requiredColumns))
                 return index;
+
+            first ??= index;
         }
 
-        return null;
+        return first;
+    }
+
+    /// <summary>
+    /// True when the entries of <paramref name="index"/> hold every column of
+    /// <paramref name="requiredColumns"/>, as key columns or as INCLUDE columns, so a scan of the index
+    /// reads no table row. Null stands for every column of the table (<c>SELECT *</c>) and gives false.
+    /// </summary>
+    internal static bool SuppliesColumns(TableIndexSchema index, IReadOnlySet<string>? requiredColumns)
+    {
+        if (requiredColumns is null)
+            return false;
+
+        if (requiredColumns.Count == 0)
+            return true; // only the row id is needed, and every entry holds it
+
+        HashSet<string> available = new(index.Columns, StringComparer.OrdinalIgnoreCase);
+        foreach (string includeColumn in index.IncludeColumns)
+            available.Add(includeColumn);
+
+        foreach (string column in requiredColumns)
+        {
+            if (!available.Contains(column))
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>

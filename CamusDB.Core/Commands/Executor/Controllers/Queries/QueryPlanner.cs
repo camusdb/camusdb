@@ -773,12 +773,19 @@ public sealed class QueryPlanner
                 }
                 else if (scanIsUnfilteredFullRead)
                 {
-                    TableIndexSchema? distinctIndex = IndexScanSelector.TryFindStreamingDistinctIndex(table, distinctCols);
+                    IReadOnlySet<string>? required = RequiredColumnAnalyzer.ComputeSingleTable(ticket);
+                    TableIndexSchema? distinctIndex = IndexScanSelector.TryFindStreamingDistinctIndex(table, distinctCols, required);
                     if (distinctIndex is not null)
                     {
-                        scanNode = WithDistribution(new TableScanNode(TableScanSource.ForcedIndex, distinctIndex), table);
-                        isStreamingDistinct = true;
-                        streamingDistinctOrdering = BuildDistinctOrdering(distinctIndex, distinctCols);
+                        IReadOnlyList<QueryOrderBy> ordering = BuildDistinctOrdering(distinctIndex, distinctCols);
+                        bool ordered = ticket.OrderBy is not { Count: > 0 } || StreamingOrderSatisfiesOrderBy(ordering, ticket.OrderBy);
+
+                        if (OrderedFullScanPaysOff(database, table, ticket, analysis, distinctIndex, distinctCols, required, ordered))
+                        {
+                            scanNode = WithDistribution(new TableScanNode(TableScanSource.ForcedIndex, distinctIndex), table);
+                            isStreamingDistinct = true;
+                            streamingDistinctOrdering = ordering;
+                        }
                     }
                 }
             }
@@ -792,7 +799,8 @@ public sealed class QueryPlanner
         // Two cases, mirroring the streaming DISTINCT detection above:
         //   1. The predicate-driven scan already uses an index that covers all GROUP BY columns.
         //   2. No predicate-driven scan was chosen (full table-index scan), but an index covers all
-        //      GROUP BY columns — force a full ordered index scan the same way streaming DISTINCT does.
+        //      GROUP BY columns — read the whole index in order, the same way streaming DISTINCT does,
+        //      when that costs less than the table scan (OrderedFullScanPaysOff).
         //
         // Only applies to the plan-based path; the join path (QueryPostScanPipeline) always
         // uses the hash path. Nullable GROUP BY columns are excluded because a unique index omits
@@ -821,16 +829,24 @@ public sealed class QueryPlanner
                 }
                 else if (scanIsUnfilteredFullRead)
                 {
-                    // Case 2: no predicate-driven scan; force a full ordered index scan if an
-                    // index covers the GROUP BY columns, exactly as streaming DISTINCT does.
+                    // Case 2: no predicate-driven scan, and an index covers the GROUP BY columns.
+                    IReadOnlySet<string>? required = RequiredColumnAnalyzer.ComputeSingleTable(ticket);
                     TableIndexSchema? groupByIndex =
-                        IndexScanSelector.TryFindStreamingDistinctIndex(table, groupByCols);
+                        IndexScanSelector.TryFindStreamingDistinctIndex(table, groupByCols, required);
                     if (groupByIndex is not null)
                     {
-                        scanNode = WithDistribution(
-                            new TableScanNode(TableScanSource.ForcedIndex, groupByIndex), table);
-                        isStreamingGroupBy = true;
-                        streamingGroupByOrdering = BuildDistinctOrdering(groupByIndex, groupByCols);
+                        IReadOnlyList<QueryOrderBy> ordering = BuildDistinctOrdering(groupByIndex, groupByCols);
+                        bool ordered = ticket.OrderBy is not { Count: > 0 }
+                            || TryResolveGroupedOrderBy(ticket.OrderBy, ticket.Projection, out List<QueryOrderBy>? resolved)
+                                && StreamingOrderSatisfiesOrderBy(ordering, resolved);
+
+                        if (OrderedFullScanPaysOff(database, table, ticket, analysis, groupByIndex, groupByCols, required, ordered))
+                        {
+                            scanNode = WithDistribution(
+                                new TableScanNode(TableScanSource.ForcedIndex, groupByIndex), table);
+                            isStreamingGroupBy = true;
+                            streamingGroupByOrdering = ordering;
+                        }
                     }
                 }
             }
@@ -1040,7 +1056,7 @@ public sealed class QueryPlanner
                         s0.Index?.Name,
                         ClassifyDecision(s0),
                         guarded ? TryEstimateSelectivityForCache(database, table, ticket, analysis) : null,
-                        guarded ? TryComputeRowDemand(ticket) : null,
+                        guarded ? TryComputeCacheGuardDemand(ticket) : null,
                         guarded ? _stats?.GetRowCountEstimate(database, table) : null),
                     JoinAliasOrder: null),
                 extensionStamp);
@@ -1394,11 +1410,12 @@ public sealed class QueryPlanner
             moved = MovedByFactor(cachedSelectivity, currentSelectivity);
         }
 
-        // The demand changes the choice only through ORDER BY: it prices the sort and the index
-        // that delivers the order (PickCheapestIndexOrFullScan).
-        if (!moved && ticket.OrderBy is { Count: > 0 })
+        // The demand changes the choice through ORDER BY, where it prices the sort and the index
+        // that delivers the order (PickCheapestIndexOrFullScan), and through GROUP BY and DISTINCT,
+        // where it prices the ordered index scan (OrderedFullScanPaysOff).
+        if (!moved && (ticket.OrderBy is { Count: > 0 } || ticket.GroupBy is { Count: > 0 } || ticket.IsDistinct))
         {
-            long? currentDemand = TryComputeRowDemand(ticket);
+            long? currentDemand = TryComputeCacheGuardDemand(ticket);
             moved = (decision.RowDemand, currentDemand) switch
             {
                 (null, null) => false,
@@ -1461,6 +1478,63 @@ public sealed class QueryPlanner
     }
 
     /// <summary>
+    /// True when GROUP BY or DISTINCT should read the table through <paramref name="index"/> in key order,
+    /// which puts the rows of a group next to each other, and not with the table scan and a hash table.
+    ///
+    /// <para><b>The price of the order.</b> An index that supplies every required column costs one entry for
+    /// each row, as the table scan does, and saves the hash table. Any other index also reads the table row
+    /// of each entry, one unit more for each, so a scan of the whole index costs twice the table scan. It can
+    /// win only when a LIMIT stops it early.</para>
+    ///
+    /// <para><b>A LIMIT stops it</b> when the statement needs no other order (<paramref name="deliversOrder"/>).
+    /// The scan then reads about <c>demand / groups</c> of the table, where the groups are those that the
+    /// WHERE, the semi joins and the HAVING keep. With no estimate of the number of groups the ordered scan is used: it reads
+    /// at most twice the table, and the table scan always reads all of it.</para>
+    ///
+    /// <para><b>With spill off</b> a hash table of groups has no limit on its memory. The ordered scan holds
+    /// one group, so it is kept unless the estimate shows that the groups are fewer than
+    /// <see cref="CamusDBOptions.SpillThresholdRows"/>.</para>
+    /// </summary>
+    private bool OrderedFullScanPaysOff(
+        DatabaseDescriptor database,
+        TableDescriptor table,
+        QueryTicket ticket,
+        PredicateAnalysis analysis,
+        TableIndexSchema index,
+        IReadOnlyList<string> keyColumns,
+        IReadOnlySet<string>? requiredColumns,
+        bool deliversOrder)
+    {
+        if (IndexScanSelector.SuppliesColumns(index, requiredColumns))
+            return true;
+
+        long? tableRows = _stats?.GetRowCountEstimate(database, table);
+        long? groups = tableRows is { } knownRows
+            ? CardinalityEstimator.EstimateTupleDistinctCount(table, keyColumns, knownRows, database, _stats)
+            : null;
+
+        if (!_options.SpillEnabled && (groups is null || groups > _options.SpillThresholdRows))
+            return true;
+
+        if (!deliversOrder || TryEvalLimitDemand(ticket) is not { } demand)
+            return false;
+
+        if (tableRows is not { } rows || groups is not { } allGroups)
+            return true;
+
+        // A group is left when one of its rows passes the WHERE, so the rows that pass bound the groups.
+        double keptGroups = Math.Min(allGroups, rows * EstimateWhereSelectivity(database, table, ticket, analysis));
+        if (ticket.Having is not null)
+            keptGroups *= CardinalityEstimator.FallbackSelectivity;
+
+        for (int i = 0; i < (ticket.SemiJoinSpecs?.Count ?? 0); i++)
+            keptGroups *= CardinalityEstimator.FallbackSelectivity;
+
+        double entries = Math.Min(rows, rows * (demand / Math.Max(keptGroups, 1.0)));
+        return entries * 2.0 < rows;
+    }
+
+    /// <summary>
     /// The number of scanned rows that survive to the LIMIT, <c>limit + offset</c>, when every
     /// surviving scan row is one result row: no DISTINCT, grouping, HAVING, aggregate or semi-join
     /// sits between them. Null otherwise, or when the values are not integers (the executor
@@ -1475,6 +1549,28 @@ public sealed class QueryPlanner
             return null;
 
         if (ticket.Projection is { Count: > 0 } && QueryPostScanPipeline.HasAggregation(ticket.Projection, ticket))
+            return null;
+
+        return TryEvalLimitDemand(ticket);
+    }
+
+    /// <summary>
+    /// The demand that a cached decision is guarded with (<see cref="EstimateMovedFromCachedDecision"/>):
+    /// the rows of <see cref="TryComputeRowDemand"/>, or the result rows that the LIMIT asks for when the
+    /// statement groups or removes duplicates, because <see cref="OrderedFullScanPaysOff"/> reads them.
+    /// </summary>
+    private static long? TryComputeCacheGuardDemand(QueryTicket ticket)
+        => ticket.IsDistinct || ticket.GroupBy is { Count: > 0 }
+            ? TryEvalLimitDemand(ticket)
+            : TryComputeRowDemand(ticket);
+
+    /// <summary>
+    /// <c>limit + offset</c>, the result rows that the statement asks for, or null with no LIMIT or when
+    /// the values are not integers (the executor reports that error, not the planner).
+    /// </summary>
+    private static long? TryEvalLimitDemand(QueryTicket ticket)
+    {
+        if (ticket.Limit is null)
             return null;
 
         ColumnValue limit = SqlExecutor.EvalExpr(ticket.Limit, new Dictionary<string, ColumnValue>(), ticket.Parameters);
@@ -1684,6 +1780,13 @@ public sealed class QueryPlanner
         }
 
         QueryPlanStep? scanStep = IndexScanSelector.TrySelectScan(table, analysis, ticket.OrderBy);
+
+        // A scan with no bounds was chosen only for the ORDER BY order. Grouping and DISTINCT keep that
+        // order only in their streaming form, and GetPlan chooses the index for it by cost
+        // (OrderedFullScanPaysOff). A hash table loses the order, so here such a scan is a full read.
+        if (scanStep is { Type: QueryPlanStepType.RangeScanFromIndex, FromBound: null, ToBound: null }
+            && (ticket.IsDistinct || ticket.GroupBy is { Count: > 0 }))
+            scanStep = null;
 
         // Cost-model override: if a predicate-driven range scan is selected but the cost model
         // estimates it would touch more rows than the breakeven fraction of the table, prefer a full
@@ -2337,23 +2440,7 @@ public sealed class QueryPlanner
         if (ticket.LocateColumns is not null)
             return false;
 
-        IReadOnlySet<string>? required = RequiredColumnAnalyzer.ComputeSingleTable(ticket);
-        if (required is null)
-            return false;   // SELECT * / no pushdown — not covering
-        if (required.Count == 0)
-            return true;    // row-id only — always available from the index entry
-
-        HashSet<string> available = new(index.Columns, StringComparer.OrdinalIgnoreCase);
-        foreach (string includeColumn in index.IncludeColumns)
-            available.Add(includeColumn);
-
-        foreach (string col in required)
-        {
-            if (!available.Contains(col))
-                return false;
-        }
-
-        return true;
+        return IndexScanSelector.SuppliesColumns(index, RequiredColumnAnalyzer.ComputeSingleTable(ticket));
     }
 
 }

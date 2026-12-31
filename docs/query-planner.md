@@ -300,7 +300,9 @@ outer column. The body goes through the full pipeline for each outer row, with t
 parameters. Each outer name resolves one time to the keys of the outer row that contain it
 (`CorrelatedOuterValues`). This means that a row reads only the cells that the body names. Such a body binds once when no nested subquery reads an outer value, and once per row
 otherwise. It is always checked at prepare time. This means that an error does not depend on the outer
-rows. Each prepared subquery can have a `CorrelatedResultCache`, which stores the result for each distinct set of
+rows. A body that joins tables is planned for each run with the table statistics, and with
+the plan cache when `plan_cache_enabled` is on, as a top-level query is (`SubqueryQueryExecutor` runs it on the engine's `QueryExecutor`). An
+outer value is a parameter, so it can be the bound of an index seek. Each prepared subquery can have a `CorrelatedResultCache`, which stores the result for each distinct set of
 outer values for the rest of the execution: the boolean of an `EXISTS`, the value of a scalar subquery, or
 the membership node of an `IN`, `NOT IN` or quantified subquery. The key is the outer values that the body
 reads, compared field by field. There is no cache for a body with a volatile function, for a body that
@@ -831,7 +833,10 @@ estimate of that join.
   (two levels), and then runs a nested loop over that partition. With spilling off, past
   `HashJoinMaxBuildRows` or `HashJoinMaxBuildBytes`, it uses the index lookup when an index exists, and
   a nested loop over the inner table otherwise.
-- **Index lookup:** a unique index over the one key column through a point lookup
+- **Index lookup** (`SemiJoinIndexProbe`): the outer rows are taken a page at a time, and one batched
+  call reads the index entries of the distinct keys of the page. The first page holds 8 outer rows and
+  each later one twice as many, up to `IndexScanFetchBatchSize`, so a small `LIMIT` reads few outer
+  rows ahead. A unique index over the one key column is read through a point lookup
   (`SemiJoinExecutor.IsPointProbe`). Every other index, a non-unique one or one with more key columns,
   through a scan of the entries that start with the probe value, with the equality lock of that value.
   A NULL outer key is not probed; its answer follows the table above. Without a filter or a residual, a
@@ -839,12 +844,15 @@ estimate of that join.
   decoded key of the first entry. A scan does this only for a key type whose index key decodes to an
   equal value under `=` (`SemiJoinExecutor.IndexOnlyProbeTypes`, which holds every type with a key
   encoding today). Otherwise it reads the rows of the key, resolving only the out-of-line cells of the
-  columns it decodes.
+  columns it decodes. The rows are read in rounds, one batched call for all undecided keys of the page:
+  one row for each key, then as many again as were read before. A probe stops at its first match, so a
+  key reads at most twice the rows that it needs. A key whose first 64 entries hold no match is read to
+  its end with a paged scan.
 
 `EXPLAIN` names the method and the kind, such as `hash-anti-join`, `index-semi-join` or
 `hash-null-aware-anti-join`, with `outer=`, `inner=`, `inner-filter=`, `residual=` and `index=`.
 `EXPLAIN (ANALYZE)` adds `ran=` with the method the node used (`hash`, `grace-hash`,
-`nested-loop-fallback`, `index`), and counts inner entries and scanned rows as `kv_scan_entries`, probes
+`nested-loop-fallback`, `index`), and counts inner entries and scanned rows as `kv_scan_entries`, distinct keys probed
 as `kv_lookups`, and inner rows read from storage as `rows_read`. Those rows also count in the statement's
 `rows_read` in `SHOW SLOW QUERIES`.
 
@@ -1157,7 +1165,7 @@ is used for that choice. This means that the optimizer is strictly additive.
 | **Cost-based access-path selection** | `IndexScanSelector.EnumerateViableSteps` + `QueryPlanner.PickCheapestIndexOrFullScan` | Flag `cost_based_access_path_enabled`: enumerate *all* viable indexes for the predicate plus the full-scan baseline, cost each, pick the cheapest — subsuming the rule-scored "first viable index" pick and the veto above. |
 | **Cost-based join-order enumeration** | `JoinEnumerator` (System-R DP) over `JoinGraph` | Flag `cost_based_join_order_enabled`: bottom-up dynamic program over table subsets that memoizes the cheapest left-deep sub-plan, replacing the scan-selectivity heuristic. Tables connect through `ON` and `WHERE` conjuncts, a step pays for its intermediate input, and each table set has one row estimate. The search visits only the table sets an order can reach, stops at a step budget and then takes a greedy order. Above 30 tables the heuristic (with its cross-product repair) is used, and a tree with an outer join is planned in its declared order under both. |
 | **Semi-/anti-join rewrite** | `SemiJoinAnalyzer` + `ExistsSemiJoinLift` + `SemiJoinExecutor` | Lift eligible uncorrelated `IN`/`NOT IN` and correlated `EXISTS`/`NOT EXISTS` conjuncts into semi / anti / null-aware-anti joins that read the inner table once, by hash, spilled hash or index lookup chosen by cost (§4e). The inner `WHERE` is evaluated in the name scope of the subquery, so it can qualify a column with the inner alias. A name that scope cannot resolve keeps the general path, which returns the error. |
-| **DISTINCT streaming** | `QueryDistincter` + `IndexScanSelector` | When the `DISTINCT` columns form an index set-prefix and are all NOT NULL, and the index contains all rows (any non-unique index, or a unique index whose key columns are *all* NOT NULL), scan in index order and dedup by comparing adjacent rows (O(1) memory). A hash set is not needed. The same condition gates streaming `GROUP BY`. |
+| **DISTINCT streaming** | `QueryDistincter` + `IndexScanSelector` | When the `DISTINCT` columns form an index set-prefix and are all NOT NULL, and the index contains all rows (any non-unique index, or a unique index whose key columns are *all* NOT NULL), scan in index order and dedup by comparing adjacent rows (O(1) memory). A hash set is not needed. The same condition gates streaming `GROUP BY`. When no predicate chose the index, the planner compares this scan of the whole index with the table scan (`OrderedFullScanPaysOff`). An index that holds every column of the statement (key or `INCLUDE`) wins. Any other index also reads the table row of each entry, which costs twice the table scan, so it wins only when a `LIMIT` stops it before half of the table. With `spill_enabled: false` the index scan stays unless the statistics show at most `spill_threshold_rows` groups, because a hash table has no other limit. |
 | **Value-list `IN` → index seeks** | `PredicateAnalyzer` + `QueryPlanner` + `IndexInListScanNode` | Turn `x IN (v1, v2, …)` on an indexed column into one index seek per value (point lookup for a unique index, equality range for a non-unique one), unioned and row-id-deduped. This replaces a full scan + residual membership filter. Cost-gated, and cost-compared against a competing range scan. A selective unique `IN` therefore wins. When the column is unindexed or the list is too large, a residual filter is used. |
 | **UPDATE/DELETE locate partial decode** | `RowUpdater` / `RowDeleter` + `RequiredColumnAnalyzer.ComputeForLocate` | The row-locating scan for `UPDATE`/`DELETE` decodes only the columns the `WHERE` (and SET expressions) reference. The write phase does one full decode per matched row to re-encode it and maintain indexes. |
 | **UPDATE/DELETE by primary key without a locate read** | `RememberedRowLocate` + `UniqueRowIdCache` | When the locate plan is a point lookup on the primary key and the store remembers the key's row id, the statement skips the locate query: the write phase locks that row, reads it at the latest value and re-checks the full predicate there. Applies to optimistic transactions and to Serializable ones, if the predicate contains no subquery and the statement uses no `LIMIT`. A pessimistic Read Committed statement uses its locate read, which reads at the statement timestamp and takes no lock. If the remembered row is gone, the statement drops the id and executes the locate plan, whose index read is authoritative. |

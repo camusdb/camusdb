@@ -37,18 +37,23 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.Queries;
 /// <see cref="AttachBindPipeline"/> right after both exist. A call before that attach is a wiring
 /// bug and fails fast rather than silently binding the inner SELECT without its subquery stages.
 /// </para>
+///
+/// <para>
+/// Every subquery runs on the engine's one <see cref="QueryExecutor"/>, also when it joins tables. That
+/// executor holds the table statistics, the plan cache and the current settings, so a join in a subquery
+/// gets the plan that the same join gets at the top level. A join planned without statistics reads whole
+/// tables, and a correlated body repeats those reads for each distinct set of outer values.
+/// </para>
 /// </summary>
 internal sealed class SubqueryQueryExecutor
 {
     private readonly QueryExecutor queryExecutor;
-    private readonly QueryJoinExecutor queryJoinExecutor;
     private readonly SelectQueryCreator selectQueryCreator = new();
     private SelectBindPipeline? bindPipeline;
 
     public SubqueryQueryExecutor(QueryExecutor queryExecutor)
     {
         this.queryExecutor = queryExecutor;
-        queryJoinExecutor = new QueryJoinExecutor(queryExecutor, queryExecutor.Options);
     }
 
     /// <summary>
@@ -160,7 +165,7 @@ internal sealed class SubqueryQueryExecutor
         SelectStatementExecutor.PinSchemaVersions(database, bound.Bound.Sources, txnState);
 
         return bound.Bound.IsMultiSource
-            ? queryJoinExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
+            ? queryExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
             : queryExecutor.Query(database, bound.Bound.PrimaryTable, queryTicket);
     }
 
@@ -183,7 +188,7 @@ internal sealed class SubqueryQueryExecutor
             yield break;
 
         IAsyncEnumerable<QueryResultRow> cursor = bound.Bound.IsMultiSource
-            ? queryJoinExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
+            ? queryExecutor.ExecuteJoinQuery(database, bound.Bound, queryTicket)
             : queryExecutor.Query(database, bound.Bound.PrimaryTable, queryTicket);
 
         await foreach (QueryResultRow row in cursor.WithCancellation(ct).ConfigureAwait(false))

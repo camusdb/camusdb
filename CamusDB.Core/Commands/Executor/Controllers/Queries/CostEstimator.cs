@@ -487,11 +487,17 @@ internal static class CostEstimator
                     TraceFixed(trace, EstimateRule.TableRows, rows, outputCard);
                 }
 
+                // A scan of a whole index reads the table row of each entry when the index does not
+                // supply the columns of the statement.
+                bool fetchesRows = tsn is { Source: TableScanSource.ForcedIndex, Index: { } orderedIndex }
+                    && !IndexScanSelector.SuppliesColumns(orderedIndex, tsn.RequiredColumns);
+
                 return (outputCard, new PlanCost
                 {
-                    EstimatedRows      = outputCard,
-                    KvRangeScanEntries = rows,
-                    NetworkFactor      = ComputeNetworkFactor(node, rows, resolvedTable, database, options),
+                    EstimatedRows        = outputCard,
+                    KvRangeScanEntries   = rows,
+                    RowFetchesAfterIndex = fetchesRows ? rows : 0,
+                    NetworkFactor        = ComputeNetworkFactor(node, rows, resolvedTable, database, options),
                 });
             }
 
