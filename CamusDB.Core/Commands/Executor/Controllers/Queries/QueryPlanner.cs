@@ -743,9 +743,12 @@ public sealed class QueryPlanner
         // the IN conjunct it took out of the execution filter. Swapping it would leave nothing to
         // apply that conjunct, and the query would return rows outside the list.
         // A GIN scan has no step either, and reads only candidate rows, so it is not a full read.
+        // An index scan with no bounds reads every row and takes no conjunct out of the filter.
         bool scanIsUnfilteredFullRead = absorbedInListConjunct is null
             && scanNode is not GinIndexScanNode
-            && (scanStep is null || scanStep.Value.Type == QueryPlanStepType.FullScanFromTableIndex);
+            && (scanStep is null
+                || scanStep.Value.Type == QueryPlanStepType.FullScanFromTableIndex
+                || IsUnboundedIndexScan(scanStep));
 
         // Streaming distinct detection.
         // When SELECT DISTINCT projects only simple column identifiers that are covered by
@@ -1784,9 +1787,17 @@ public sealed class QueryPlanner
         // A scan with no bounds was chosen only for the ORDER BY order. Grouping and DISTINCT keep that
         // order only in their streaming form, and GetPlan chooses the index for it by cost
         // (OrderedFullScanPaysOff). A hash table loses the order, so here such a scan is a full read.
-        if (scanStep is { Type: QueryPlanStepType.RangeScanFromIndex, FromBound: null, ToBound: null }
-            && (ticket.IsDistinct || ticket.GroupBy is { Count: > 0 }))
+        // An index that holds every column of the statement is still the cheaper full read, because its
+        // scan reads no table row. It takes the place of the table scan below, after the choices that
+        // read a part of the table.
+        QueryPlanStep? indexOnlyFullRead = null;
+        if (IsUnboundedIndexScan(scanStep) && (ticket.IsDistinct || ticket.GroupBy is { Count: > 0 }))
+        {
+            if (ScanCoversProjection(scanStep!.Value, ticket))
+                indexOnlyFullRead = scanStep;
+
             scanStep = null;
+        }
 
         // Cost-model override: if a predicate-driven range scan is selected but the cost model
         // estimates it would touch more rows than the breakeven fraction of the table, prefer a full
@@ -1881,9 +1892,20 @@ public sealed class QueryPlanner
             return (WithDistribution(new TableScanNode(TableScanSource.ForcedIndex, index), table), forcedIndexStep, null);
         }
 
+        if (indexOnlyFullRead is not null)
+            return (WithDistribution(ToScanNode(indexOnlyFullRead.Value), table), indexOnlyFullRead, null);
+
         QueryPlanStep tableScanStep = new(QueryPlanStepType.FullScanFromTableIndex);
         return (WithDistribution(new TableScanNode(TableScanSource.PrimaryRows), table), tableScanStep, null);
     }
+
+    /// <summary>
+    /// True when <paramref name="step"/> scans an index from end to end. Only the ORDER BY order chooses
+    /// such a step (<see cref="IndexScanSelector.TrySelectOrderByScan"/>), and that choice refuses a unique
+    /// index that can omit a row, so the scan reads every row of the table.
+    /// </summary>
+    private static bool IsUnboundedIndexScan(QueryPlanStep? step)
+        => step is { Type: QueryPlanStepType.RangeScanFromIndex, FromBound: null, ToBound: null };
 
     /// <summary>
     /// The index a <c>FORCE_INDEX</c> hint names. A name that is not an index of the table, or an

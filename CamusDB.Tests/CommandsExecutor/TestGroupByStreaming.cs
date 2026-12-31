@@ -614,6 +614,101 @@ public sealed class TestGroupByStreaming : BaseTest
         Assert.That(plan, Does.Contain("streaming: true").And.Contain("index-only=true"), plan);
         Assert.That(rows.Select(r => r.Row["cnt"].LongValue), Is.EqualTo(new[] { 8L, 8L, 8L }));
     }
+
+    /// <summary>
+    /// `score` is nullable, so the groups come from a hash table. score_idx still holds every column of the
+    /// statement, and its scan reads no table row, so it wins over the table scan. The row with a NULL key
+    /// is in the index too and keeps its group.
+    /// </summary>
+    [TestCase("SELECT score, COUNT(*) AS cnt FROM sales GROUP BY score ORDER BY score", new[] { 10L, 20L, 30L }, true)]
+    [TestCase("SELECT score, COUNT(*) AS cnt FROM sales WHERE score IS NOT NULL GROUP BY score ORDER BY score", new[] { 10L, 20L, 30L }, false)]
+    [TestCase("SELECT DISTINCT score FROM sales ORDER BY score", new[] { 10L, 20L, 30L }, true)]
+    public async Task ANullableKey_ReadsTheIndexThatHoldsEveryColumn(string sql, long[] scores, bool withNullGroup)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+        await InsertNullScoreAsync(executor, database, dbname);
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("score_idx").And.Contain("index-only=true").And.Not.Contain("streaming: true"), plan);
+        Assert.AreEqual(scores, rows.Where(r => r.Row["score"].Type != ColumnType.Null).Select(r => r.Row["score"].LongValue).ToArray());
+        Assert.AreEqual(withNullGroup ? 1 : 0, rows.Count(r => r.Row["score"].Type == ColumnType.Null));
+
+        if (rows[0].Row.ContainsKey("cnt"))
+            Assert.AreEqual(withNullGroup ? 25L : 24L, rows.Sum(r => r.Row["cnt"].LongValue));
+    }
+
+    /// <summary>
+    /// score_idx does not hold `amount`, so its scan would read each table row through the index. The table
+    /// scan costs half of that.
+    /// </summary>
+    [Test]
+    public async Task ANullableKey_WithAColumnOutsideTheIndex_ReadsTheTable()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+        await InsertNullScoreAsync(executor, database, dbname);
+
+        const string sql = "SELECT score, SUM(amount) AS total FROM sales GROUP BY score ORDER BY score";
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("table-scan").And.Not.Contain("score_idx"), plan);
+        Assert.AreEqual(6005L, rows.Sum(r => r.Row["total"].LongValue));
+    }
+
+    /// <summary>
+    /// The seeks of an IN list read a part of the index, so the scan of the whole index must not replace
+    /// them, although that index holds every column of the statement.
+    /// </summary>
+    [Test]
+    public async Task ANullableKey_WithAnInList_KeepsTheSeeks()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+
+        const string sql = "SELECT score, COUNT(*) AS cnt FROM sales WHERE score IN (10, 30) GROUP BY score ORDER BY score";
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("index-in-list"), plan);
+        Assert.AreEqual(new long[] { 10, 30 }, rows.Select(r => r.Row["score"].LongValue).ToArray());
+        Assert.That(rows.Select(r => r.Row["cnt"].LongValue), Is.EqualTo(new[] { 8L, 8L }));
+    }
+
+    /// <summary>
+    /// The ORDER BY picks an index that holds every column but does not keep the rows of a group together.
+    /// Another index does, and the groups still come from its ordered scan, with no hash table and no sort.
+    /// </summary>
+    [Test]
+    public async Task AnIndexOnlyScanForTheOrder_DoesNotStopTheStreamingIndex()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupSalesAsync();
+
+        // One key column, as the shortest index for ORDER BY amount.
+        await CreateIndexAsync(executor, database, dbname, "CREATE INDEX amount_region ON sales (amount) INCLUDE (region)");
+        await CreateIndexAsync(executor, database, dbname, "CREATE INDEX amount_region_key ON sales (amount, region)");
+
+        const string sql = "SELECT amount, region, COUNT(*) AS cnt FROM sales GROUP BY amount, region ORDER BY amount";
+
+        string plan = await ExplainAsync(executor, database, dbname, "EXPLAIN " + sql);
+        List<QueryResultRow> rows = await RunSqlAsync(executor, database, dbname, sql);
+
+        Assert.That(plan, Does.Contain("streaming: true").And.Contain("amount_region_key").And.Not.Contain("sort("), plan);
+        Assert.AreEqual(new long[] { 100, 100, 200, 200, 300, 300, 400, 400 }, rows.Select(r => r.Row["amount"].LongValue).ToArray());
+        Assert.That(rows.Select(r => r.Row["cnt"].LongValue), Is.All.EqualTo(3L));
+    }
+
+    private static async Task InsertNullScoreAsync(CommandExecutor executor, DatabaseDescriptor database, string dbname)
+    {
+        KvTransaction txn = await database.Transactions.BeginAsync();
+        await executor.ExecuteNonSQLQuery(new ExecuteSQLTicket(
+            txnState: txn, database: dbname,
+            sql: "INSERT INTO sales (id, status, region, score, amount) VALUES (GEN_ID(), 1, 'east', NULL, 5)",
+            parameters: null));
+        await database.Transactions.CommitAsync(txn);
+    }
 }
 
 /// <summary>
