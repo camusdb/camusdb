@@ -250,14 +250,18 @@ internal static class ForeignKeyAlterScenarios
         int nextId = 1000;
         int refusedDeletes = 0;
 
+        // The burst and the background writer meet on the same cities. A transaction that gives way to the
+        // other one ends with a retryable code, and a client replays it from the start, as here.
+        Task Write(string sql) => SerializableRetryHelper.ExecuteAutocommitAsync(_ => Dml(executor, dbname, sql));
+
         // Only legal writes: cities 10..29 are never deleted and get the children, cities 30..49 never
         // get children and are deleted. A delete of a parent with children before the constraint
         // exists would make a real orphan, and the ALTER would then fail for a good reason.
         async Task WorkloadStep(int round)
         {
             int child = Interlocked.Increment(ref nextId);
-            await Dml(executor, dbname, $"INSERT INTO weather (id, city) VALUES ({child}, 'c{10 + round % 20}')");
-            await Dml(executor, dbname, $"DELETE FROM cities WHERE id = {30 + round % 20}");
+            await Write($"INSERT INTO weather (id, city) VALUES ({child}, 'c{10 + round % 20}')");
+            await Write($"DELETE FROM cities WHERE id = {30 + round % 20}");
         }
 
         // Runs only while the constraint is WriteOnly: city 10 has children, so its delete must be refused.
@@ -267,7 +271,7 @@ internal static class ForeignKeyAlterScenarios
 
             try
             {
-                await Dml(executor, dbname, "DELETE FROM cities WHERE id = 10");
+                await Write("DELETE FROM cities WHERE id = 10");
             }
             catch (CamusDBException ex) when (ex.Code is CamusDBErrorCodes.ForeignKeyRestrictDelete or CamusDBErrorCodes.ForeignKeyViolation)
             {
