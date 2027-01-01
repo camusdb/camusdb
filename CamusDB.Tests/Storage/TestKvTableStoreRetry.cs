@@ -303,13 +303,13 @@ public sealed class TestKvTableStoreRetry
         public override Task<(KeyValueResponseType, HLCTimestamp HolderTransactionId)> LocateAndTryAcquireRangeLock(
             HLCTimestamp transactionId, string prefix, string? startKey, bool startInclusive, string? endKey, bool endInclusive,
             int expiresMs, KeyValueDurability durability, RangeLockMode mode, CancellationToken cancellationToken,
-            string coordinatorKey = "", TransactionOperationId operationId = default)
+            string coordinatorKey = "", TransactionOperationId operationId = default, KeyValueIntentWait intentWait = default)
         {
             RangeLockOpIds.Add(operationId);
             if (InjectRangeLockFaults-- > 0)
                 return Task.FromResult((RangeLockFaultType, HLCTimestamp.Zero));
             return inner.LocateAndTryAcquireRangeLock(transactionId, prefix, startKey, startInclusive, endKey, endInclusive,
-                expiresMs, durability, mode, cancellationToken, coordinatorKey, operationId);
+                expiresMs, durability, mode, cancellationToken, coordinatorKey, operationId, intentWait);
         }
     }
 

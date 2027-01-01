@@ -931,8 +931,9 @@ public sealed class KahunaOptionsConfig
     /// off, the client waits for two rounds: the prepares, then the decision.
     ///
     /// <para>The option needs <see cref="OnePhaseApplyTimeValidation"/>, which every CamusDB baseline
-    /// turns on. A commit with a predicate read, or with a read or a lock on a partition that it does not
-    /// write, keeps the two rounds. A commit on one partition does not change.</para>
+    /// turns on. A commit with a read or a lock on a partition that it does not write keeps the two rounds.
+    /// The range lock of a scan counts as a lock on every partition that holds keys of the range. A commit
+    /// on one partition does not change.</para>
     ///
     /// <para>Three rules:</para>
     /// <list type="bullet">

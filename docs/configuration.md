@@ -93,6 +93,7 @@ Example: YAML `mode: cluster` with `--mode standalone` starts in standalone mode
 | `transaction_read_reuse_enabled` | — | `true`; whether the write phase of an `UPDATE` or `DELETE` takes a row from the transaction's own earlier read by key and does not read it again. It applies to a Serializable read-write transaction with optimistic locking that proves its single-key reads at commit, and to a row the transaction read by key and has not written since. A row that another transaction changed after the read is then refused by the write or by the commit, where the second read would have refused it. `false` reads the row again (see [optimistic conflicts](transactions-locking-and-isolation.md)) |
 | `replication_wait_deadline_ms` | — | `5000`; cap on a lock or write that waits for a value to replicate or for a committed predecessor to settle (Kahuna's `WaitingForReplication`). It is separate from the lock-conflict cap. This means that settlement lag on a loaded node does not fail a statement that has no conflict |
 | `key_range_sharding` | — (`CAMUS_KEY_RANGE_SHARDING` env) | `false`; fixed per cluster when the cluster is created. Unset, a node follows the cluster's recorded mode. If it is set to the other mode, the node does not start (see [key-range sharding](key-range-sharding.md#the-mode-is-fixed-when-the-cluster-is-created)) |
+| `follower_reads_enabled` | — | `false`; whether a node that does not lead the partition of a table answers `AS OF SYSTEM TIME` reads of it from its own copy. In a cluster it requires `kahuna.commit_admission_lag_ms` above `0`. Fixed at startup, per node (see [follower reads](#follower-reads)) |
 | `distributed_query_execution` | — | `false`; fragments eligible key-range scans across cluster nodes (see [query planning](query-planner.md#part-iv--distributed-ready-plan-properties)) |
 | `broadcast_join_max_build_rows` | — | `10000`; maximum build-side rows for a remote inner-join probe; `0` disables broadcast probes |
 | `stats_flush_interval_ms` | — | `5000` |
@@ -460,7 +461,8 @@ carries its on-partition read dependencies, and each replica judges them at appl
 partition's replicated committed-head ledger. With it off, those transactions pay one extra Raft
 proposal plus the replica-fence exchange per commit. The flag does not change which
 transactions are eligible. A transaction is eligible with only one participant partition, the anchor on
-that partition, and a read set the gate can decide there. A cross-partition transaction uses
+that partition, and a read set the gate can decide there. The range lock of a Serializable scan does not
+prevent it when the range is on that partition (Kahuna.Core 1.23.5 or later). A cross-partition transaction uses
 two-phase commit either way. CamusDB's grouped key layout makes it pay. A table row and its index
 entries hash to the same partition. This means that a single-row update is a one-partition transaction. Measured on a three-partition `accounts` workload,
 turning it on is worth about **+24% throughput** at a 99.8% one-phase rate.
@@ -557,8 +559,10 @@ The decision is written after the answer. Measured on three nodes with one drive
 throughput for transfers between two tables with leaders on different nodes, and 1.21x to 1.25x for a load
 over six tables.
 
-- **Some commits keep two rounds**: a Serializable transaction that scanned a range, and a transaction with
-  a read or a lock on a partition that it does not write. Commits on one partition do not change.
+- **Some commits keep two rounds**: a transaction with a read or a lock on a partition that it does not
+  write. This includes a Serializable transaction that scanned a range with keys on such a partition. A scan
+  of a range on the partitions that the transaction writes does not add a round (Kahuna.Core 1.23.5 or later).
+  Commits on one partition do not change.
 - **A read of a written key directly after the answer can wait** until the decision is recorded, normally
   one round. If the coordinator node stops before that, the wait lasts until another node concludes the
   transaction.
@@ -605,6 +609,43 @@ the entry's time minus the limit.
   flight are refused.
 - **A node that restarts under load can take longer to catch up.** With the limit on, the leader more often
   sends it a full snapshot. The node applies no new entries until the snapshot is installed.
+
+### Follower reads
+
+With `follower_reads_enabled: true` (default `false`), a node that does not lead the partition of a table
+answers an `AS OF SYSTEM TIME` read of that table from its own copy. The rows make no trip to the leader.
+This shortens the read for a client near that node and takes read load off the leader. The result is the
+same with the setting on and off.
+
+```yaml
+follower_reads_enabled: true
+kahuna:
+  commit_admission_lag_ms: 5000
+```
+
+- **It needs the commit admission window.** In a cluster, a node with `follower_reads_enabled: true` and
+  `kahuna.commit_admission_lag_ms` at `0` does not start (`InvalidConfig`).
+- **Turn it on in two steps.** First set `kahuna.commit_admission_lag_ms` to the same value on every node
+  and restart them one by one. When all nodes run with it, set `follower_reads_enabled` on the nodes that
+  must serve such reads and restart them. Every node needs Kahuna.Core 1.23.5 or later.
+- **The read time must be old enough.** A follower serves a read when its time is older than the admission
+  limit, plus up to one second, plus the replication delay. With a limit of 5000, `'-10s'` is served by a
+  follower in normal operation. A more recent read goes to the leader.
+- **A `SELECT` without `AS OF SYSTEM TIME` does not change.** The leader answers it.
+- **No effect with `key_range_sharding`.** A table that is routed by key range is always read from its
+  leader. The node writes a warning to its log at startup when both settings are on.
+- **A long commit holds it back.** While a transaction is prepared and not resolved, followers send the reads
+  at or after its commit time to the leader.
+- **The nodes must agree on the limit.** When a commit arrives from a node that has no limit or a larger one,
+  the other nodes send the past reads of that partition to the leader for 60 seconds.
+- **It does not make a node that is cut off usable.** A statement still checks the database catalog and the
+  schema lease with the other nodes.
+- **The followers use more CPU.** They serve reads with the processors that also apply the writes. Measure the
+  write rate of the cluster when readers run without a rate limit.
+
+A standalone node ignores the setting. The counters `kahuna.kv.replica_read.served_total` and
+`kahuna.kv.replica_read.declined_total` show how many reads a node served as a follower, and why it sent the
+others to the leader. The gauge `kahuna.kv.replica_read.closed_lag_ms` shows how old a read must be now.
 
 ### Persistent MVCC revision retention
 
@@ -1006,6 +1047,7 @@ form an invalid combination silently.
 | `kahuna.start_election_timeout_ms` ≥ `kahuna.end_election_timeout_ms` | `InvalidConfig` |
 | `kahuna.staged_base_fence_retention_ms` ≤ 0 | `InvalidConfig` |
 | `kahuna.commit_admission_lag_ms` < 0 or > 3600000 | `InvalidConfig` |
+| `follower_reads_enabled: true` in cluster mode with `kahuna.commit_admission_lag_ms` unset or `0` | `InvalidConfig` |
 | `kahuna.persistent_revision_retention_count` < 0, or `..._age_seconds` < 0 | `InvalidConfig` |
 | `kahuna.persistent_revision_retention_age_seconds` in (0, effective `kahuna.pitr_window_seconds`) | `InvalidConfig` |
 | effective `kahuna.recent_heartbeat_ms` ≥ effective `kahuna.heartbeat_interval_ms` (the window is a quarter of the cadence while unset) | `InvalidConfig` |

@@ -397,6 +397,7 @@ public static class ConfigResolver
         ReplicationWaitDeadlineMs = config.ReplicationWaitDeadlineMs,
 
         KeyRangeShardingEnabled = keyRangeSharding,
+        FollowerReadsEnabled = config.FollowerReadsEnabled,
         DistributedQueryExecutionEnabled = config.DistributedQueryExecution,
         ClusterPartitionCount = config.InitialPartitions,
         GrpcBatchMaxInFlight = config.GrpcBatchMaxInFlight,

@@ -25,7 +25,8 @@ namespace CamusDB.Core.Config;
 public static class KeyRangeSplitStartupChecks
 {
     /// <summary>
-    /// Returns one message per condition that makes key-range routing or load-based auto-split inert.
+    /// Returns one message per condition that makes key-range routing or load-based auto-split inert, or
+    /// that key-range routing makes inert (follower reads).
     /// The list is empty when nothing is wrong, and the caller logs each entry as a warning.
     ///
     /// <para>Several messages can hold at once, and each is emitted, because each names a different
@@ -45,6 +46,11 @@ public static class KeyRangeSplitStartupChecks
                 "key spaces are key-range routed, but with one partition a range cannot move, so write " +
                 "coordination stays on a single leader. Set initial_partitions >= 2 in config.yml to " +
                 "distribute a table across partitions.");
+
+        if (options.KeyRangeShardingEnabled && options.FollowerReadsEnabled && config.IsClusterMode)
+            warnings.Add(
+                "follower_reads_enabled is on but key_range_sharding is on too; a table that is routed by key " +
+                "range is always read from its leader, so the setting has no effect on its reads.");
 
         double loadThreshold = config.Kahuna.RangeSplitLoadThreshold ?? 0;
         if (loadThreshold <= 0)

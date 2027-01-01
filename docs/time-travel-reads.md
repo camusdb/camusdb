@@ -61,6 +61,14 @@ past timestamp. The value is resolved to an HLC, and the query reads from a chea
 snapshot pinned to it. This is the same mechanism used for serializable read-only snapshots, aimed
 at an earlier point.
 
+## Follower reads
+
+By default, the leader of a partition answers every read of it, including a read of the past. With
+`follower_reads_enabled: true`, a node that holds a copy of the partition answers a time-travel read
+itself when the read time is old enough. With the recommended settings, `'-10s'` is old enough in normal
+operation. The result is the same in both cases. For the settings and their limits, see
+[Follower reads](configuration.md#follower-reads).
+
 ## Restrictions
 
 - **Autocommit read-only only.** `AS OF SYSTEM TIME` is rejected in an explicit multi-statement

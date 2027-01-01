@@ -960,6 +960,13 @@ public class ConfigDefinition
     public bool KeyRangeSharding { get; set; }
 
     /// <summary>
+    /// Whether a node that does not lead a partition answers reads at a past timestamp from its own copy.
+    /// Default false. In a cluster it requires <c>kahuna.commit_admission_lag_ms</c> above 0. Maps to
+    /// <see cref="CamusDBOptions.FollowerReadsEnabled"/>.
+    /// </summary>
+    public bool FollowerReadsEnabled { get; set; }
+
+    /// <summary>
     /// Planner fragmentation of eligible read-only scans into per-span Gather fragments.
     /// Default false. Maps to <c>CamusDBOptions.DistributedQueryExecutionEnabled</c>.
     /// </summary>
@@ -2004,6 +2011,14 @@ public class ConfigDefinition
             if (Peers.Count == 0)
                 throw Invalid("'join_existing' requires 'peers' to list at least one seed endpoint of the running cluster");
         }
+
+        // Kahuna computes the closed timestamp of a partition from the commit admission lag, so without the
+        // lag no follower read is possible and Kahuna refuses to start. Refused here to name the keys of this
+        // file. Standalone nodes do not pass the setting on.
+        if (FollowerReadsEnabled && IsClusterMode && (Kahuna.CommitAdmissionLagMs ?? 0) == 0)
+            throw Invalid(
+                "'follower_reads_enabled' requires 'kahuna.commit_admission_lag_ms' above 0, with the same value " +
+                "on every node (5000 is the recommended value)");
 
         // A bootstrap seeds a node so that it can join, so it is meaningless without a join, and it
         // reads the backup chain from the catalog under backup_dir.

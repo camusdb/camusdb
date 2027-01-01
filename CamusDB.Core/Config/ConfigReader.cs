@@ -141,6 +141,7 @@ public class ConfigReader
         "transaction_read_reuse_enabled",
         "replication_wait_deadline_ms",
         "key_range_sharding",
+        "follower_reads_enabled",
         "distributed_query_execution",
         "max_identifier_length",
         "max_columns_per_table",

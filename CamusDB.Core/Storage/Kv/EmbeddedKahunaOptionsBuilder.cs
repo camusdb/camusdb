@@ -122,6 +122,9 @@ public static class EmbeddedKahunaOptionsBuilder
             // node refuses, which forks the state machine. Rolling upgrades must therefore set the
             // override to false until the last old node is gone. See docs/configuration.md.
             OnePhaseApplyTimeValidation = true,
+            // Set only on the cluster baseline: a standalone node leads every partition, and Kahuna refuses
+            // to start with this on and no commit admission lag, which a standalone node has no use for.
+            FollowerReads = options.FollowerReadsEnabled,
             StartElectionTimeout = 2000,
             EndElectionTimeout = 4000,
             // Range auto-split stays off unless an operator asks for it. Kahuna's own default is 1000

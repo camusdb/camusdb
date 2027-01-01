@@ -502,6 +502,12 @@ initial_partitions: 1      # Raft partition count (>= 1). Unset, it is 1 in stan
 #   off. Give every node the same value.
 # distributed_query_execution: false
 #
+# follower_reads_enabled: a node that does not lead the partition of a table answers AS OF SYSTEM TIME
+#   reads of it from its own copy, when the read time is old enough (about 7 s with the value below).
+#   In a cluster it requires kahuna.commit_admission_lag_ms above 0 on every node. No effect on tables
+#   routed by key range, and ignored by a standalone node. See docs/configuration.md.
+# follower_reads_enabled: false
+#
 # Row decoding. Both keys exist as kill switches and A/B baselines; leave them at the default.
 # slot_backed_decode: true               # lazy per-cell decode; false = eager decode
 # borrowed_decode: adaptive              # adaptive | force_eager | force_borrowed

@@ -864,6 +864,27 @@ public sealed record CamusDBOptions
     public bool KeyRangeShardingEnabled { get; init; }
 
     /// <summary>
+    /// Whether this node answers a read at a past timestamp (<c>AS OF SYSTEM TIME</c>) from its own copy of
+    /// the rows when another node leads their partition. The node does so only when the timestamp is at or
+    /// below the closed timestamp of the partition on this node: no later commit can arrive at or below it,
+    /// and every earlier commit is applied here. Any other read goes to the leader, as with the setting off,
+    /// and the answer is the same in both cases.
+    ///
+    /// <para>The closed timestamp exists only with the commit admission window, so a cluster node refuses to
+    /// start with this on and <see cref="Config.Models.KahunaOptionsConfig.CommitAdmissionLagMs"/> at 0
+    /// (<see cref="Config.Models.ConfigDefinition.Validate"/>). A standalone node leads everything it stores
+    /// and ignores the setting. A table that is routed by key range
+    /// (<see cref="KeyRangeShardingEnabled"/>) is always read from its leader.</para>
+    ///
+    /// <para>Restart class: Kahuna reads the value when the node is built. Node scope: the answer of a read
+    /// does not depend on it, so it can be on for only some of the nodes.</para>
+    ///
+    /// Default off. Maps to <see cref="Kahuna.EmbeddedKahunaOptions.FollowerReads"/>.
+    /// </summary>
+    [ConfigSetting(ConfigMutability.Restart, ConfigScope.Node)]
+    public bool FollowerReadsEnabled { get; init; }
+
+    /// <summary>
     /// Enables planner fragmentation of eligible queries into per-span scan fragments executed
     /// through a <c>Gather</c> exchange. Eligible today: snapshot/read-only single-table full
     /// primary-row scans over a key-range-sharded table whose placement reports more than one

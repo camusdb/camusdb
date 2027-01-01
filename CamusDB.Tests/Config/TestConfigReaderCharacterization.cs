@@ -269,6 +269,36 @@ public sealed class TestConfigReaderCharacterization
         }
     }
 
+    /// <summary>
+    /// A cluster node with follower reads and no commit admission lag would be refused by Kahuna at start.
+    /// The configuration check refuses it first and names both keys. A standalone node ignores the setting.
+    /// </summary>
+    [Test]
+    public void ReadsFollowerReads_AndInAClusterRequiresTheCommitAdmissionLag()
+    {
+        Assert.That(new ConfigReader().Read("mode: cluster").FollowerReadsEnabled, Is.False);
+
+        ConfigDefinition accepted = new ConfigReader().Read(
+            "mode: cluster\nfollower_reads_enabled: true\nkahuna:\n  commit_admission_lag_ms: 5000");
+        Assert.That(accepted.FollowerReadsEnabled, Is.True);
+        Assert.That(ConfigResolver.Resolve(accepted).FollowerReadsEnabled, Is.True);
+
+        Assert.DoesNotThrow(() => new ConfigReader().Read("mode: standalone\nfollower_reads_enabled: true"));
+
+        foreach (string refused in new[]
+        {
+            "mode: cluster\nfollower_reads_enabled: true",
+            "mode: cluster\nfollower_reads_enabled: true\nkahuna:\n  commit_admission_lag_ms: 0",
+            "peers: [\"localhost:7072\"]\nfollower_reads_enabled: true",
+        })
+        {
+            CamusDBException ex = Assert.Throws<CamusDBException>(() => new ConfigReader().Read(refused))!;
+
+            Assert.That(ex.Code, Is.EqualTo(CamusDBErrorCodes.InvalidConfig));
+            Assert.That(ex.Message, Does.Contain("follower_reads_enabled").And.Contain("kahuna.commit_admission_lag_ms"));
+        }
+    }
+
     [Test]
     public void ReadsKeyValueWriteLingerAndBatchItems_AndRejectsOutOfRange()
     {

@@ -56,6 +56,20 @@ public sealed class TestKeyRangeSplitStartupChecks
     }
 
     [Test]
+    public void FollowerReadsWithKeyRangeRouting_IsWarnedAbout()
+    {
+        CamusDBOptions both = Sharded with { FollowerReadsEnabled = true };
+
+        string[] warnings = [.. KeyRangeSplitStartupChecks.Inspect(HealthyCluster(), both)];
+        Assert.That(warnings, Has.Length.EqualTo(1));
+        Assert.That(warnings[0], Does.Contain("follower_reads_enabled").And.Contain("key_range_sharding"));
+
+        Assert.That(
+            KeyRangeSplitStartupChecks.Inspect(new ConfigDefinition { Mode = "cluster" }, HashRouted with { FollowerReadsEnabled = true }),
+            Is.Empty);
+    }
+
+    [Test]
     public void KeyRangeShardingOff_IsWarnedAbout()
     {
         ConfigDefinition config = HealthyCluster();

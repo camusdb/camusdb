@@ -336,6 +336,8 @@ reasonable way to spot one that is behind.
 
 ## Limits to know about
 
+- **`follower_reads_enabled` has no effect on a table that is routed by key range.** Its leader answers
+  every read, including `AS OF SYSTEM TIME` reads.
 - **The setting cannot change at runtime.** Components capture it when they are built.
 - **An index whose key columns cannot be resolved is hash-routed** (see "Which indexes are
   eligible"). The column type does not matter.

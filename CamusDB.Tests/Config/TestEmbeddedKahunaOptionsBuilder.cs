@@ -417,6 +417,22 @@ public sealed class TestEmbeddedKahunaOptionsBuilder
         }
     }
 
+    /// <summary>
+    /// Only a cluster node gets the setting. Kahuna refuses to start with it on and no commit admission lag,
+    /// and a standalone node is allowed to have neither.
+    /// </summary>
+    [Test]
+    public void FollowerReads_ReachesAClusterNodeOnly()
+    {
+        ConfigDefinition config = new() { DataDir = "/data/camus", Kahuna = new KahunaOptionsConfig { CommitAdmissionLagMs = 5_000 } };
+        CamusDBOptions on = CamusDBOptions.Default with { FollowerReadsEnabled = true };
+
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(config, CamusDBOptions.Default).FollowerReads, Is.False);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildCluster(config, on).FollowerReads, Is.True);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandaloneRocksDb("/tmp/follower-reads-db", new KahunaOptionsConfig(), on).FollowerReads, Is.False);
+        Assert.That(EmbeddedKahunaOptionsBuilder.BuildStandalone("/tmp/follower-reads-db", new KahunaOptionsConfig(), on).FollowerReads, Is.False);
+    }
+
     [Test]
     public void CommitShapeSwitches_FlowThroughOneAtATime()
     {
