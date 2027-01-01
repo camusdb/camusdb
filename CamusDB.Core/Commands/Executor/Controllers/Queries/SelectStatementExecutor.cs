@@ -1732,7 +1732,8 @@ internal sealed class SelectStatementExecutor
                 "AS OF SYSTEM TIME requires a storage node to resolve the snapshot timestamp.");
 
         HLCTimestamp now = context.SharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(context.SharedNode.Raft.GetLocalNodeId());
-        HLCTimestamp snapshotT = AsOfSystemTimeResolver.Resolve(ast.extendedSeven, ticket.Parameters, now);
+        HLCTimestamp snapshotT = AsOfSystemTimeResolver.Resolve(
+            ast.extendedSeven, ticket.Parameters, now, context.SharedNode.Options.CommitAdmissionLagMs);
 
         // A request that declared ReadOnly keeps that declaration on the time-travel snapshot.
         KvTransaction snapshotTx = KvTransaction.CreateSnapshotReadOnly(
@@ -2167,7 +2168,8 @@ internal sealed class SelectStatementExecutor
 
         HLCTimestamp now = context.SharedNode.Raft.HybridLogicalClock.SendOrLocalEvent(context.SharedNode.Raft.GetLocalNodeId());
         HLCTimestamp snapshotT = explicitSnapshot
-            ?? AsOfSystemTimeResolver.Resolve(sourceAst.extendedSeven!, ticket.Parameters, now);
+            ?? AsOfSystemTimeResolver.Resolve(
+                sourceAst.extendedSeven!, ticket.Parameters, now, context.SharedNode.Options.CommitAdmissionLagMs);
 
         IKahuna kahuna = database.Kahuna.Kahuna;
         string holderId = $"{database.Id}-asof-{ObjectIdGenerator.Generate()}";

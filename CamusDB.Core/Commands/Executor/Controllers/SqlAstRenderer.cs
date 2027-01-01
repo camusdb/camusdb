@@ -121,6 +121,10 @@ internal class SqlAstRenderer
                 sb.Append("NULL");
                 return;
 
+            case NodeType.FollowerReadTimestamp:
+                sb.Append(AsOfSystemTimeCall.FollowerReadTimestamp).Append("()");
+                return;
+
             case NodeType.String:
                 // yytext carries the source form including its outer quotes; decode it and re-emit in
                 // the canonical single-quoted form so it re-lexes to the same string.

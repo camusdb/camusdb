@@ -164,8 +164,8 @@ SELECT gen_id(), customer, total FROM orders AS OF SYSTEM TIME '-2h' WHERE custo
 ```
 
 The snapshot can be a negative offset (`'-2h'`, `'-500ms'`) or an absolute timestamp. Unix epoch
-milliseconds and parameters are also allowed. The snapshot applies to each table that the source query reads.
-This means that an aggregate over it returns the historical value.
+milliseconds, parameters and `follower_read_timestamp()` are also allowed. The snapshot applies to each
+table that the source query reads. This means that an aggregate over it returns the historical value.
 
 A time-travel source is **cheaper and safer** than a live one. History cannot change. This means
 that the scan takes no range locks and registers no commit dependencies, even under optimistic

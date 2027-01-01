@@ -27,7 +27,7 @@ WHERE score > 5 ORDER BY score DESC LIMIT 10;
 
 String values may be single- or double-quoted (`'-10s'` or `"-10s"`).
 
-The value can take four forms.
+The value can take five forms.
 
 | Form | Example | Meaning |
 |------|---------|---------|
@@ -35,9 +35,12 @@ The value can take four forms.
 | Absolute timestamp (string) | `'2026-07-19 20:00:00+00:00'`, `'2026-07-19T20:00:00Z'` | a UTC instant |
 | Epoch milliseconds (integer) | `1721420000000` | a UTC instant, Unix ms |
 | Parameter | `@ts` | a bound string or integer value, resolved as above |
+| Function | `follower_read_timestamp()` | a recent time that a nearby copy of the data can usually serve (see [Follower reads](#follower-reads)) |
 
 Relative offsets support the units `ms`, `s`, `m`, `h`, `d` and must be negative (into the past).
-A timestamp string that omits the timezone is interpreted as UTC.
+A timestamp string that omits the timezone is interpreted as UTC. `follower_read_timestamp()` takes no
+arguments, and no other function is accepted. The server computes a relative offset and the function again
+each time the statement runs, also for a prepared statement.
 
 ## Semantics
 
@@ -65,9 +68,26 @@ at an earlier point.
 
 By default, the leader of a partition answers every read of it, including a read of the past. With
 `follower_reads_enabled: true`, a node that holds a copy of the partition answers a time-travel read
-itself when the read time is old enough. With the recommended settings, `'-10s'` is old enough in normal
-operation. The result is the same in both cases. For the settings and their limits, see
-[Follower reads](configuration.md#follower-reads).
+itself when the read time is old enough. The result is the same in both cases. For the settings and their
+limits, see [Follower reads](configuration.md#follower-reads).
+
+`follower_read_timestamp()` gives a read time that is old enough in normal operation:
+
+```sql
+SELECT * FROM accounts AS OF SYSTEM TIME follower_read_timestamp() WHERE id = 10;
+```
+
+The function returns the present minus `kahuna.commit_admission_lag_ms` minus 2 seconds. With the
+recommended limit of 5000, the read is 7 seconds old. The 2 seconds cover the replication delay and the
+pause between two log entries of an idle partition. If the follower cannot serve that time, the read goes to
+the leader and returns the same rows.
+
+- **It does not see recent writes.** A row that the client wrote in the last few seconds is not in the
+  result. Use a `SELECT` without the clause to read it.
+- **It works on every node.** On a standalone node, and in a cluster without follower reads, the statement
+  returns rows of the same age, and the node or the leader answers it. With no admission limit set, the
+  read is 2 seconds old.
+- **It is part of the clause only.** `SELECT follower_read_timestamp()` is an unknown function.
 
 ## Restrictions
 

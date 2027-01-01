@@ -629,8 +629,9 @@ kahuna:
   and restart them one by one. When all nodes run with it, set `follower_reads_enabled` on the nodes that
   must serve such reads and restart them. Every node needs Kahuna.Core 1.23.5 or later.
 - **The read time must be old enough.** A follower serves a read when its time is older than the admission
-  limit, plus up to one second, plus the replication delay. With a limit of 5000, `'-10s'` is served by a
-  follower in normal operation. A more recent read goes to the leader.
+  limit, plus up to one second, plus the replication delay. A more recent read goes to the leader.
+  `AS OF SYSTEM TIME follower_read_timestamp()` reads 2 seconds further back than the limit, which a
+  follower serves in normal operation. See [Time-travel reads](time-travel-reads.md#follower-reads).
 - **A `SELECT` without `AS OF SYSTEM TIME` does not change.** The leader answers it.
 - **No effect with `key_range_sharding`.** A table that is routed by key range is always read from its
   leader. The node writes a warning to its log at startup when both settings are on.

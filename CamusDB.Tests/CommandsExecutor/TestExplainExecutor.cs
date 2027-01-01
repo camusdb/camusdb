@@ -716,6 +716,7 @@ public class TestExplainExecutor : SharedNodeBaseTest
     [TestCase("SELECT id, gen_id() AS g FROM robots {cache=hot}", "non-deterministic")]
     [TestCase("SELECT id FROM robots {cache=hot} WHERE id <> (SELECT MAX(gen_id()) FROM robots)", "non-deterministic")]
     [TestCase("SELECT id FROM robots {cache=hot} AS OF SYSTEM TIME '-1s'", "as-of-system-time")]
+    [TestCase("SELECT id FROM robots {cache=hot} AS OF SYSTEM TIME follower_read_timestamp()", "as-of-system-time")]
     public async Task ExplainHintedQuery_WhoseRowsChangeWithoutAWrite_ReportsBypass(string sql, string reason)
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await SetupRobotsTable(CacheOn);

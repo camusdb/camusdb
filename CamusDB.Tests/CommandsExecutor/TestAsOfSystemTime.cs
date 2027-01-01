@@ -167,8 +167,9 @@ public sealed class TestAsOfSystemTime : SharedNodeBaseTest
         Assert.AreEqual(CamusDBErrorCodes.InvalidAsOfSystemTime, ex.Code);
     }
 
-    [Test]
-    public async Task AsOf_InsideReadWriteTransaction_Rejected()
+    [TestCase("'-10s'")]
+    [TestCase("follower_read_timestamp()")]
+    public async Task AsOf_InsideReadWriteTransaction_Rejected(string value)
     {
         (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupLeaderboard();
 
@@ -176,7 +177,7 @@ public sealed class TestAsOfSystemTime : SharedNodeBaseTest
         CamusDBException ex = Assert.ThrowsAsync<CamusDBException>(async () =>
         {
             (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
-                new ExecuteSQLTicket(tx, dbName, "SELECT score FROM leaderboard AS OF SYSTEM TIME '-10s'", null));
+                new ExecuteSQLTicket(tx, dbName, $"SELECT score FROM leaderboard AS OF SYSTEM TIME {value}", null));
             await cursor.ToListAsync();
         })!;
         Assert.AreEqual(CamusDBErrorCodes.InvalidAsOfSystemTime, ex.Code);
@@ -211,6 +212,7 @@ public sealed class TestAsOfSystemTime : SharedNodeBaseTest
             $"SELECT name FROM leaderboard WHERE score IN (SELECT score FROM leaderboard AS OF SYSTEM TIME {t})",
             $"SELECT name FROM leaderboard WHERE EXISTS (SELECT score FROM leaderboard AS OF SYSTEM TIME {t})",
             $"SELECT l.name, v.score FROM leaderboard l, LATERAL (SELECT score FROM leaderboard AS OF SYSTEM TIME {t}) v",
+            "SELECT * FROM (SELECT score FROM leaderboard AS OF SYSTEM TIME follower_read_timestamp()) u",
             "WITH x AS (SELECT score FROM leaderboard AS OF SYSTEM TIME '+1h') SELECT * FROM x",
         ];
 
@@ -244,6 +246,7 @@ public sealed class TestAsOfSystemTime : SharedNodeBaseTest
             $"CREATE VIEW past_scores AS SELECT score FROM leaderboard AS OF SYSTEM TIME {t}",
             $"CREATE VIEW past_scores AS SELECT * FROM (SELECT score FROM leaderboard AS OF SYSTEM TIME {t}) u",
             $"CREATE MATERIALIZED VIEW past_scores AS SELECT score FROM leaderboard AS OF SYSTEM TIME {t}",
+            "CREATE VIEW past_scores AS SELECT score FROM leaderboard AS OF SYSTEM TIME follower_read_timestamp()",
         })
         {
             KvTransaction tx = await db.Transactions.BeginAsync();

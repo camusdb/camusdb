@@ -348,8 +348,9 @@ offset_clause : TOFFSET select_limit_offset { $$.n = $2.n; }
    WHERE, matching the standard SQL time-travel placement. The scanner recognises the whole
    "AS OF SYSTEM TIME" phrase as a single TASOFSYSTEMTIME token, so it never collides with the
    table-alias rule (opt_table_alias : TAS any_identifier). The value is a string ('-10s' relative
-   offset, or an absolute timestamp), a bare integer (Unix epoch milliseconds), or a @placeholder;
-   the executor resolves it to an HLC snapshot timestamp and pins the read to it. */
+   offset, or an absolute timestamp), a bare integer (Unix epoch milliseconds), a @placeholder, or the
+   call follower_read_timestamp(); the executor resolves it to an HLC snapshot timestamp and pins the
+   read to it. AsOfSystemTimeCall refuses a call of any other function. */
 opt_as_of : TASOFSYSTEMTIME as_of_value { $$.n = $2.n; }
           | { $$.n = null; }
           ;
@@ -357,6 +358,8 @@ opt_as_of : TASOFSYSTEMTIME as_of_value { $$.n = $2.n; }
 as_of_value : string { $$.n = $1.n; $$.s = $1.s; }
             | int { $$.n = $1.n; $$.s = $1.s; }
             | placeholder { $$.n = $1.n; $$.s = $1.s; }
+            | identifier LPAREN RPAREN { $$.n = AsOfSystemTimeCall.Build($1.n.yytext, null); }
+            | identifier LPAREN fcall_argument_list RPAREN { $$.n = AsOfSystemTimeCall.Build($1.n.yytext, $3.n); }
             ;
 
 /* EXPLAIN [( LOGICAL | PHYSICAL | ANALYZE )] select_stmt [locking_clause]

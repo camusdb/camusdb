@@ -6,6 +6,7 @@
  */
 
 using NUnit.Framework;
+using CamusDB.Core;
 using CamusDB.Core.SQLParser;
 
 namespace CamusDB.Tests.SQLParser;
@@ -54,6 +55,42 @@ public sealed class TestSQLParserAsOfSystemTime
 
         Assert.AreEqual(NodeType.Placeholder, ast.extendedSeven!.nodeType);
         Assert.AreEqual("@ts", ast.extendedSeven!.yytext);
+    }
+
+    [TestCase("follower_read_timestamp()")]
+    [TestCase("FOLLOWER_READ_TIMESTAMP ( )")]
+    public void FollowerReadTimestamp_ParsesToItsOwnNode(string call)
+    {
+        NodeAst ast = SQLParserProcessor.Parse(
+            $"SELECT score FROM leaderboard l AS OF SYSTEM TIME {call} WHERE score > 5 ORDER BY score LIMIT 10");
+
+        Assert.AreEqual(NodeType.Select, ast.nodeType);
+        Assert.AreEqual(NodeType.FollowerReadTimestamp, ast.extendedSeven!.nodeType);
+        Assert.IsNotNull(ast.extendedOne); // WHERE preserved
+        Assert.IsNotNull(ast.extendedTwo); // ORDER BY preserved
+        Assert.IsNotNull(ast.extendedThree); // LIMIT preserved
+    }
+
+    [TestCase("now()", "now()")]
+    [TestCase("with_max_staleness('10s')", "with_max_staleness()")]
+    [TestCase("follower_read_timestamp('10s')", "does not accept arguments")]
+    public void AnyOtherCall_IsRefusedWithTheCodeOfTheClause(string call, string message)
+    {
+        CamusDBException ex = Assert.Throws<CamusDBException>(() =>
+            SQLParserProcessor.Parse($"SELECT * FROM leaderboard AS OF SYSTEM TIME {call}"))!;
+
+        Assert.AreEqual(CamusDBErrorCodes.InvalidAsOfSystemTime, ex.Code);
+        StringAssert.Contains(message, ex.Message);
+    }
+
+    [Test]
+    public void FollowerReadTimestamp_StaysAnOrdinaryNameElsewhere()
+    {
+        NodeAst ast = SQLParserProcessor.Parse(
+            "SELECT follower_read_timestamp FROM leaderboard AS follower_read_timestamp");
+
+        Assert.AreEqual(NodeType.Identifier, ast.leftAst!.nodeType);
+        Assert.IsNull(ast.extendedSeven);
     }
 
     [Test]

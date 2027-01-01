@@ -86,6 +86,30 @@ public sealed class TestInsertSelectAsOfSystemTime : SharedNodeBaseTest
     }
 
     /// <summary>
+    /// <c>follower_read_timestamp()</c> on the source of a copy. The node runs without a commit admission
+    /// window, so the function reads two seconds back, before the UPDATE.
+    /// </summary>
+    [Test]
+    public async Task FollowerReadTimestampOnTheSource_CopiesThePast()
+    {
+        (string dbName, DatabaseDescriptor db, CommandExecutor executor) = await SetupOrders();
+
+        await SeedAndCaptureSnapshot(dbName, db, executor);
+        await Task.Delay(2_500);
+        await RunNonQuery(dbName, db, executor, "UPDATE orders SET total = 999 WHERE total > 0");
+
+        int copied = await RunNonQuery(dbName, db, executor,
+            "INSERT INTO orders (id, customer, total) " +
+            "SELECT gen_id(), \"copy\", total FROM orders AS OF SYSTEM TIME follower_read_timestamp()");
+
+        Assert.AreEqual(3, copied);
+
+        List<QueryResultRow> rows = await RunSelect(dbName, executor, "SELECT total FROM orders WHERE customer = \"copy\"");
+
+        CollectionAssert.AreEquivalent(new long[] { 10, 20, 30 }, rows.Select(r => r.Row["total"].LongValue));
+    }
+
+    /// <summary>
     /// The headline recovery case: a bad UPDATE, then rebuild the table as it was into a new one. The
     /// recovered table holds the pre-update values and the live table is untouched.
     /// </summary>

@@ -24,8 +24,13 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DML;
 ///   <c>'-1h'</c>, <c>'-1d'</c> — resolved against <paramref name="now"/>;</item>
 /// <item>a string absolute timestamp — <c>'2026-07-19 20:00:00+00:00'</c> or ISO-8601 — parsed as UTC;</item>
 /// <item>a bare integer literal, interpreted as Unix epoch milliseconds;</item>
-/// <item>a <c>@placeholder</c> bound to a string or integer parameter.</item>
+/// <item>a <c>@placeholder</c> bound to a string or integer parameter;</item>
+/// <item>the call <c>follower_read_timestamp()</c> (<see cref="NodeType.FollowerReadTimestamp"/>).</item>
 /// </list>
+/// <para>
+/// <b>Resolved once per execution.</b> A parsed statement is cached and reused, so a relative offset and
+/// <c>follower_read_timestamp()</c> must be read from the clock here and never stored with the statement.
+/// </para>
 /// <para>
 /// Absolute instants are pinned with the maximal logical/node components (<c>C = uint.MaxValue</c>,
 /// <c>N = int.MaxValue</c>) so the snapshot is inclusive of every revision committed within that
@@ -35,8 +40,8 @@ namespace CamusDB.Core.CommandsExecutor.Controllers.DML;
 /// <para>
 /// Only past snapshots are allowed: a value that resolves to a future physical millisecond, or to an
 /// instant at or before the Unix epoch, is rejected with <see cref="CamusDBErrorCodes.InvalidAsOfSystemTime"/>.
-/// Whether history that old is still retained is a storage concern — a snapshot older than Kahuna's
-/// retained revisions simply reads as an empty result rather than an error.
+/// Whether history that old is still retained is decided by the storage layer, which refuses a read that
+/// needs removed history with <see cref="CamusDBErrorCodes.SnapshotTooOld"/>.
 /// </para>
 /// </summary>
 internal static class AsOfSystemTimeResolver
@@ -48,17 +53,37 @@ internal static class AsOfSystemTimeResolver
     private static readonly Regex DurationPattern =
         new(@"^([+-]?)(\d+)\s*(ms|s|m|h|d)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    /// <summary>
+    /// How much older than the commit admission window <c>follower_read_timestamp()</c> reads, in
+    /// milliseconds. A follower serves a read only at or below the closed timestamp of the partition. That
+    /// timestamp trails the present by the window, by up to one second more while the partition is idle
+    /// (its leader then writes one entry per second at most), and by the replication delay. This margin
+    /// covers the last two. A margin that is too small costs speed and no correctness: the leader answers
+    /// the read, with the same rows.
+    /// </summary>
+    internal const int FollowerReadMarginMs = 2_000;
+
+    /// <summary>Resolves <paramref name="valueNode"/> to the timestamp that this execution reads at.</summary>
+    /// <param name="now">The present, from the hybrid logical clock of this node.</param>
+    /// <param name="commitAdmissionLagMs">
+    /// The commit admission window that the storage node runs with, or 0 when it is off. Only
+    /// <c>follower_read_timestamp()</c> reads it. With the window off no follower serves reads, and the
+    /// result is the present minus <see cref="FollowerReadMarginMs"/>.
+    /// </param>
     public static HLCTimestamp Resolve(
         NodeAst valueNode,
         IReadOnlyDictionary<string, ColumnValue>? parameters,
-        HLCTimestamp now)
+        HLCTimestamp now,
+        int commitAdmissionLagMs)
     {
         HLCTimestamp resolved = valueNode.nodeType switch
         {
             NodeType.String => ResolveString(StripQuotes(valueNode.yytext), now),
             NodeType.Integer => FromEpochMillis(ParseLong(valueNode.yytext)),
             NodeType.Placeholder => ResolvePlaceholder(valueNode.yytext, parameters, now),
-            _ => throw Invalid("AS OF SYSTEM TIME requires a string, integer, or parameter value."),
+            NodeType.FollowerReadTimestamp => now - TimeSpan.FromMilliseconds((long)commitAdmissionLagMs + FollowerReadMarginMs),
+            _ => throw Invalid(
+                $"AS OF SYSTEM TIME requires a string, an integer, a parameter or {AsOfSystemTimeCall.FollowerReadTimestamp}()."),
         };
 
         // Compare on the physical millisecond only: absolute snapshots deliberately max out the

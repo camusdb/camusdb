@@ -141,6 +141,33 @@ public sealed class TestClusterFollowerReads
     }
 
     [Test]
+    public async Task AReadAtTheFollowerReadTimestamp_IsServedByTheFollower()
+    {
+        await using InProcessSchemaCluster cluster = await StartAsync(followerReads: true);
+        string db = await CreateLedgerAsync(cluster);
+
+        (InProcessSchemaCluster.Node leader, InProcessSchemaCluster.Node[] followers) = await LeaderAndFollowersAsync(cluster, db);
+        string[] before = await ReadAllShapesAsync(leader, db, asOf: "");
+
+        // The function reads the admission lag plus two seconds back. The rows must exist at that time.
+        await Task.Delay(AdmissionLagMs + 3_000);
+
+        // The reads below end within the age of the function, so none of them may show this change.
+        Stopwatch sinceChange = Stopwatch.StartNew();
+        await MarkThenChangeEveryRowAsync(leader, db);
+
+        using ServedProbe probe = new();
+
+        foreach (InProcessSchemaCluster.Node follower in followers)
+        {
+            for (int shape = 0; shape < Shapes.Length; shape++)
+                await ReadUntilServedHereAsync(follower, db, shape, "AS OF SYSTEM TIME follower_read_timestamp()", before[shape], probe);
+        }
+
+        Assert.That(sinceChange.Elapsed, Is.LessThan(TimeSpan.FromMilliseconds(AdmissionLagMs + 2_000)));
+    }
+
+    [Test]
     public async Task WithTheSettingOff_TheLeaderAnswersTheSamePastRead()
     {
         await using InProcessSchemaCluster cluster = await StartAsync(followerReads: false);

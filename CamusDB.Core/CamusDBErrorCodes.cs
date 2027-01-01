@@ -46,7 +46,8 @@ public static class CamusDBErrorCodes
 
     /// <summary>
     /// An <c>AS OF SYSTEM TIME</c> clause could not be honored: the value is malformed (bad duration
-    /// or timestamp), resolves to a future or pre-epoch instant, or the statement is not an autocommit
+    /// or timestamp, or a function other than <c>follower_read_timestamp()</c>), resolves to a future or
+    /// pre-epoch instant, or the statement is not an autocommit
     /// read-only SELECT (time-travel is rejected inside an explicit or promoted transaction, which
     /// already holds a live Kahuna session pinned to its own read snapshot). A permanent caller
     /// mistake — maps to HTTP 400.

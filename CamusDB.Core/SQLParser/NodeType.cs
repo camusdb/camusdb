@@ -1515,4 +1515,14 @@ public enum NodeType
     /// <see cref="NodeAstWireCodec"/> sends the member's number between nodes.
     /// </summary>
     ExprIsDistinctFrom,
+
+    /// <summary>
+    /// <c>follower_read_timestamp()</c> as the value of an <c>AS OF SYSTEM TIME</c> clause. A leaf with no
+    /// text. It has its own type because it is no ordinary function call: a walk that finds an
+    /// <see cref="ExprFuncCall"/> resolves the name among the SQL functions and the functions of the
+    /// database, and checks the caller's right to run it. Each execution reads the clock again (see
+    /// <c>Commands.Executor.Controllers.DML.AsOfSystemTimeResolver</c>). Appended at the end because
+    /// <see cref="NodeAstWireCodec"/> sends the member's number between nodes.
+    /// </summary>
+    FollowerReadTimestamp,
 }

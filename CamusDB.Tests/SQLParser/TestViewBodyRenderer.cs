@@ -28,6 +28,17 @@ public sealed class TestViewBodyRenderer
 {
     private static string Render(string sql) => ViewBodyRenderer.RenderSelect(SQLParserProcessor.Parse(sql));
 
+    [TestCase("SELECT score FROM leaderboard AS OF SYSTEM TIME '-10s' WHERE score > 5", "AS OF SYSTEM TIME '-10s' WHERE")]
+    [TestCase("SELECT score FROM leaderboard AS OF SYSTEM TIME FOLLOWER_READ_TIMESTAMP() WHERE score > 5",
+        "AS OF SYSTEM TIME follower_read_timestamp() WHERE")]
+    public void AsOfSystemTime_RendersAndParsesBackToTheSameText(string sql, string clause)
+    {
+        string rendered = Render(sql);
+
+        StringAssert.Contains(clause, rendered);
+        Assert.AreEqual(rendered, Render(rendered));
+    }
+
     /// <summary>Renders, re-parses, renders again, and asserts the two renders agree.</summary>
     private static string AssertFixedPoint(string sql)
     {

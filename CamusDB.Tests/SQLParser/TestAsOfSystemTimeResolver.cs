@@ -19,8 +19,8 @@ namespace CamusDB.Tests.SQLParser;
 
 /// <summary>
 /// Unit coverage for <see cref="AsOfSystemTimeResolver"/>: relative offsets, absolute timestamps,
-/// epoch integers, placeholders, and every rejection path. "Now" is a fixed far-future HLC so absolute
-/// past instants are unambiguously in the past.
+/// epoch integers, placeholders, <c>follower_read_timestamp()</c>, and every rejection path. "Now" is a
+/// fixed far-future HLC so absolute past instants are unambiguously in the past.
 /// </summary>
 public sealed class TestAsOfSystemTimeResolver
 {
@@ -37,7 +37,7 @@ public sealed class TestAsOfSystemTimeResolver
         new(NodeType.Placeholder, null, null, null, null, null, null, null, yytext);
 
     private static HLCTimestamp Resolve(NodeAst node, Dictionary<string, ColumnValue>? parameters = null) =>
-        AsOfSystemTimeResolver.Resolve(node, parameters, Now);
+        AsOfSystemTimeResolver.Resolve(node, parameters, Now, commitAdmissionLagMs: 5_000);
 
     [Test]
     public void RelativeSeconds_SubtractsFromNow()
@@ -94,6 +94,24 @@ public sealed class TestAsOfSystemTimeResolver
     {
         Dictionary<string, ColumnValue> p = new() { ["@ts"] = new ColumnValue(ColumnType.Integer64, 1721420000000L) };
         Assert.AreEqual(1721420000000L, Resolve(PlaceholderNode("@ts"), p).L);
+    }
+
+    [TestCase(5_000, 7_000, TestName = "FollowerReadTimestamp_IsOlderThanTheAdmissionWindow")]
+    [TestCase(0, 2_000, TestName = "FollowerReadTimestamp_WithNoAdmissionWindow_IsTheMargin")]
+    public void FollowerReadTimestamp_Resolves(int commitAdmissionLagMs, int expectedAgeMs)
+    {
+        NodeAst call = new(NodeType.FollowerReadTimestamp, null, null, null, null, null, null, null, null);
+
+        HLCTimestamp t = AsOfSystemTimeResolver.Resolve(call, parameters: null, Now, commitAdmissionLagMs);
+
+        Assert.AreEqual(Now.L - expectedAgeMs, t.L);
+    }
+
+    [Test]
+    public void AdmissionWindow_DoesNotMoveTheOtherForms()
+    {
+        foreach (int lag in new[] { 0, 5_000 })
+            Assert.AreEqual(Now.L - 10_000, AsOfSystemTimeResolver.Resolve(StringNode("'-10s'"), null, Now, lag).L);
     }
 
     [Test]
