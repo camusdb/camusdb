@@ -1438,7 +1438,7 @@ public class ConfigDefinition
     /// </summary>
     public int QueryResultCacheSingleflightWaitMs { get; set; } = 250;
 
-    /// <summary>Max keys that the check of one strict entry reads; a query above it runs with no cache. Default: 10 000. Maps to <c>CamusDBOptions.QueryResultCacheStrictValidationMaxKeys</c>.</summary>
+    /// <summary>Max keys that the check of one strict entry reads, where an index read that finds nothing counts as one; a query above it runs with no cache. Default: 10 000. Maps to <c>CamusDBOptions.QueryResultCacheStrictValidationMaxKeys</c>.</summary>
     public int QueryResultCacheStrictValidationMaxKeys { get; set; } = 10_000;
 
     /// <summary>Background sweep interval in milliseconds for TTL expiry. Default: 10 000 ms. Maps to <c>CamusDBOptions.QueryResultCacheSweepIntervalMs</c>.</summary>

@@ -639,6 +639,49 @@ public sealed class TestWatchEvictionSubscriber
         Assert.That((await ReadAsync("entry"))!.SeesEveryWrite, Is.EqualTo(!cluster));
     }
 
+    // ── TTL ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The events of a watch come after the commits, and a node that is cut off gets none. When other nodes write, the
+    /// TTL is then the only limit on the age of the rows, with a watch and with none, so a slow statement uses a part of
+    /// it. The writes of a single node evict its entries themselves, and a strict entry is checked at each hit.
+    /// </summary>
+    [Test]
+    public async Task TheTtl_CountsFromTheRead_WhenOtherNodesWrite([Values("watched", "no watch", "one node")] string writers, [Values] bool strict)
+    {
+        using QueryResultCache alone = new(CamusDBOptions.Default, sweepIntervalMs: -1);
+
+        if (writers == "one node")
+            cache = alone;
+        else if (writers == "no watch")
+            source.Answer = _ => KeyValueResponseType.DoesNotExist;
+
+        await cache.WatchTablesAsync(Database, [Orders], CancellationToken.None);
+
+        async Task<(QueryCacheStatus, QueryCacheBypassReason)> StoreAsync(string fingerprint, int readMsAgo)
+        {
+            HLCTimestamp snapshot = source.ReadClock();
+            Assert.That(Collect(snapshot, [Orders, Markers], Orders).Seal(out CacheGenerationToken? token, out QueryDependencySet deps), Is.EqualTo(QueryCacheBypassReason.None));
+
+            return await cache.TryPublishAsync(
+                new("family-of-" + fingerprint, Database, [], fingerprint, snapshot, QueryCacheStatus.Miss,
+                    HintTtlMs: 2_000, HintIsStrict: strict, ReadAtMs: Environment.TickCount64 - readMsAgo),
+                token!, deps);
+        }
+
+        bool limitsTheAge = writers != "one node" && !strict;
+
+        Assert.That(
+            await StoreAsync("old", readMsAgo: 3_000),
+            Is.EqualTo(limitsTheAge ? (QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.TtlElapsed) : (QueryCacheStatus.Miss, QueryCacheBypassReason.None)));
+
+        Assert.That(await StoreAsync("used", readMsAgo: 1_500), Is.EqualTo((QueryCacheStatus.Miss, QueryCacheBypassReason.None)));
+        Assert.That((await ReadAsync("used"))!.SeesEveryWrite, Is.EqualTo(writers != "no watch"));
+
+        await Task.Delay(600);
+        Assert.That(await CachedAsync("used"), limitsTheAge ? Is.Empty : Is.EqualTo(new[] { "used" }));
+    }
+
     // ── Metrics ───────────────────────────────────────────────────────────────
 
     [Test]

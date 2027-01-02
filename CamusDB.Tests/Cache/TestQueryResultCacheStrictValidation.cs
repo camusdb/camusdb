@@ -200,7 +200,7 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
 
         // Validate: range scan will find rows with LastModified > Zero → stale.
         StrictValidation answer = await StrictValidator.ValidateAsync(
-            staleResult, deps, database.Options, TestNode!.Kahuna, default);
+            staleResult, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
 
         Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A range dep covering rows written after CachedAt=Zero must fail validation");
@@ -240,7 +240,7 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             schemaDeps: []);
 
         StrictValidation answer = await StrictValidator.ValidateAsync(
-            staleResult, deps, database.Options, TestNode!.Kahuna, default);
+            staleResult, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
 
         Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A point dep whose row has LastModified > CachedAt must fail validation (stale update detected)");
@@ -288,7 +288,7 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             schemaDeps: []);
 
         StrictValidation answer = await StrictValidator.ValidateAsync(
-            staleResult, deps, database.Options, TestNode!.Kahuna, default);
+            staleResult, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
 
         Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A point dep whose row was deleted (DoesNotExist) must fail validation");
@@ -330,7 +330,7 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             schemaDeps: [(ordersSchema.Id!, ordersSchema.Version, 0L)]);
 
         StrictValidation answer = await StrictValidator.ValidateAsync(
-            validResult, deps, database.Options, TestNode!.Kahuna, default);
+            validResult, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
 
         Assert.That(answer, Is.EqualTo(StrictValidation.Valid),
             "An entry with no KV deps must pass validation");
@@ -364,7 +364,7 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             schemaDeps: []);
 
         StrictValidation answer = await StrictValidator.ValidateAsync(
-            staleResult, deps, database.Options, TestNode!.Kahuna, default);
+            staleResult, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
 
         Assert.That(answer, Is.EqualTo(keys > 2 ? StrictValidation.LimitReached : StrictValidation.Stale));
     }

@@ -25,7 +25,7 @@ namespace CamusDB.Core.Cache;
 /// <param name="Status">Status to surface in the response envelope for this entry.</param>
 /// <param name="HintTtlMs">Per-query TTL from the <c>{cache=…, ttl=…}</c> hint, or <c>null</c> to use <see cref="CamusDBOptions.QueryResultCacheDefaultTtlMs"/>.</param>
 /// <param name="HintIsStrict">Whether the hint requested strict (read-your-writes) validation. Carried on the entry so revalidation can apply the same strictness the original query requested.</param>
-/// <param name="ReadAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) from just before the snapshot of the rows. The age of the rows in the response counts from it, and so does the TTL of an entry that a write can miss. Zero means that the producer gave none, and the cache uses the time of the store.</param>
+/// <param name="ReadAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) from just before the snapshot of the rows. The age of the rows in the response counts from it. In a cluster the TTL does too, except for a strict entry. Zero means that the producer gave none, and the cache uses the time of the store.</param>
 /// <param name="Columns">The output columns of the statement in order, with their types. A hit has no bind that could compute them, and a transport that sends rows by position needs them. Null means that the producer gave none.</param>
 /// <param name="SeesEveryWrite">True when every committed write to a table of the result removes the entry, whatever node commits it. False when only a write of this node does, so a write of another node shows after the TTL. The cache sets it when it stores the entry.</param>
 public sealed record CachedQueryResult(
@@ -88,8 +88,9 @@ public readonly record struct CacheProbe(CachedQueryResult? Result, QueryDepende
 ///
 /// <para><b>Writes of other nodes.</b> In a cluster a watch on each cached table reports them
 /// (<see cref="Cluster.CacheWatch"/>). A stale hit is possible between the commit on the other node and the moment
-/// when this node applies it. Where no watch can open, it is possible until the TTL ends
-/// (<see cref="CachedQueryResult.SeesEveryWrite"/>). A strict entry is checked at every hit.</para>
+/// when this node applies it. Where no watch can open (<see cref="CachedQueryResult.SeesEveryWrite"/>), or while this
+/// node is cut off, it is possible until the TTL ends. The TTL counts from the snapshot of the rows, so it is the
+/// limit in each case. A strict entry is checked at every hit.</para>
 /// </summary>
 public interface IQueryResultCache
 {

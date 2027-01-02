@@ -17,8 +17,8 @@ public enum QueryCacheStatus
 {
     /// <summary>
     /// The rows come from an entry. They hold every write that this node committed, and every write of another node that
-    /// this node applied when a watch covers the entry (<see cref="CachedQueryResult.SeesEveryWrite"/>). Otherwise the
-    /// TTL limits the age of a missing write of another node. A strict entry was compared with the store first.
+    /// this node applied when a watch covers the entry (<see cref="CachedQueryResult.SeesEveryWrite"/>). The TTL limits
+    /// the age of a missing write of another node. A strict entry was compared with the store first.
     /// </summary>
     Hit,
 
@@ -144,8 +144,8 @@ public enum QueryCacheBypassReason
     UnrecordedRead,
 
     /// <summary>
-    /// The TTL ended before the last row was read. For an entry that a write of another node does not evict, the TTL is
-    /// the limit of the age of the rows, so it counts from the read and not from the store.
+    /// The TTL ended before the last row was read. In a cluster the TTL is the limit on the age of the rows, so it counts
+    /// from the read and not from the store. A strict entry has no such limit, because each hit checks it.
     /// </summary>
     TtlElapsed,
 

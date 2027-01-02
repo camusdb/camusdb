@@ -46,7 +46,7 @@ The cache rests on four ideas.
   readable. The same is true while the outcome of the commit is unknown. A write on another node evicts the
   entry when the replica of this node applies the write (§7). A hit can return the older rows until then. A node
   that has no replica of the table shows the write when the TTL of the entry expires. Each hit on a `strict`
-  entry is first validated against live storage, so it never returns the older rows.
+  entry is first validated against live storage. Its rows are the ones that a live query gives at that moment.
 
 ### 1.1 Vocabulary
 
@@ -84,6 +84,9 @@ in the order in which the replica of this node applies the commits (§7).
 
 **T_cache** — the HLC snapshot timestamp at which a strict entry was computed. Strict validation
 compares each dependency's `LastModified` against it.
+
+**T_check** — the HLC timestamp at which strict validation reads the store. The node takes it from its clock after it
+found the entry (§7.3).
 
 ---
 
@@ -204,7 +207,8 @@ following effect on a query with a hint.
   node, the write evicted the entry, so the hit shows it. When the write was on another node, the hit can
   return rows that are older than the token until this node applies the write, and for at most the TTL of the
   entry (§7).
-- A hit with `strict` compares its entry with the store. It shows every write that ended before it.
+- A hit with `strict` compares its entry with the store, at a time that is not before the token. It shows the same
+  writes as a run that starts at that moment.
 
 Use `strict` on a query that must show a write of another node.
 
@@ -272,7 +276,7 @@ The following reasons come with `evicted-before-publish`.
 - `dependency-limit`: there were too many dependencies to record completely, or a strict entry read more
   rows than it can name.
 - `ttl-elapsed`: the rows were older than the TTL when the client had read the last one (§7.2). It comes only
-  for an entry that no watch covers.
+  in a cluster, and not for a query with `strict`.
 - `unrecorded-read`: the query read a table or an index and recorded no dependency on it (§4). A client
   request has a transaction of its own, so this reason in a response is a fault of the engine. Report it.
 
@@ -549,7 +553,7 @@ changed. A stale entry that survives a committed write is not acceptable.
 ## 7. Writes on other nodes
 
 The commit of another node does not run the protocol of §6 on this node. Three mechanisms cover it. Watches
-evict the entries a short time after the commit. The TTL bounds the cases that the watches do not cover.
+evict the entries a short time after the commit. The TTL limits the age of the rows in every other case.
 Strict validation checks each hit, for the queries that must not return older rows at all.
 
 ### 7.1 Watches
@@ -584,7 +588,8 @@ the node. A statement with a snapshot below it does not store its result.
   learns of the move;
 - when the entry has `cacheEvictedBy: local-writes`, because no watch was open.
 
-The TTL ends each of these cases. A query that cannot accept them needs `strict`.
+The TTL ends each of these cases, because it counts from the snapshot of the rows (§7.2). A query that cannot accept
+them needs `strict`.
 
 **Entries with no watch.** A node can watch only the partitions that it hosts. With a replication factor below
 the number of nodes, some nodes host no replica of a table. The store also accepts at most 65,536 watches on a
@@ -625,13 +630,14 @@ Each entry has an expiry (the per-hint `ttl`, or the configured default). Expiry
 checked on probe, where an expired entry misses and is removed. A background sweep also drops
 expired entries periodically. They do not remain in memory.
 
-The time starts at a different moment for the two kinds of entries.
+The moment at which the time starts depends on who can write.
 
-- **An entry that every write evicts** (`every-write`), and a strict entry: the time starts when the entry is
-  stored. The TTL only limits how long the entry stays in memory.
-- **An entry with no watch** (`local-writes`): the time starts when the statement took its snapshot. A client
-  that reads its rows slowly uses a part of the TTL. The rows of a hit are therefore never older than the TTL.
-  When the TTL is over before the last row, the result is not stored, with the reason `ttl-elapsed`.
+- **In a cluster** the time starts when the statement took its snapshot, with a watch and with none. The rows of a hit
+  are therefore never older than the TTL, also when the node is cut off and its watches report nothing. The run of the
+  query and a client that reads its rows slowly use a part of the TTL. When the TTL is over before the last row, the
+  result is not stored, with the reason `ttl-elapsed`. Give a slow query a `ttl` that is well above its run time.
+- **On a single node, and for a `strict` entry**, the time starts when the entry is stored. Every write evicts the
+  entry, or each hit checks it, so the TTL only limits how long the entry stays in memory.
 
 ### 7.3 Strict validation
 
@@ -648,9 +654,15 @@ checks are made in the following order.
 3. **Scanned tables** — scan the rows of a table that the statement scanned. The scan shows new and changed rows, and
    the rows of the entry that are missing, so step 1 leaves the rows of this table out.
 
-All reads are non-transactional (latest committed). The check **fails closed**: when it cannot confirm a key, the
-entry is stale and the query is re-executed. A failed check evicts the entry. The next probe then doesn't check a
-known-stale one.
+**One read time.** All reads of a check use the same timestamp, `T_check`. The node takes it from its clock after it
+found the entry, in the same way as a live query takes its snapshot. The check therefore compares the entry with one
+state of the store. Reads of the latest values cannot do that. A row that is added and deleted between two such reads
+leaves no trace, and the check could accept a result that was wrong during the whole check. A write that commits after
+`T_check` is later than the hit, as it is later than a live query that started at that moment. A read at `T_check` waits
+for a commit that is in progress, and it does not wait for a transaction that is open.
+
+The check **fails closed**: when it cannot confirm a key, the entry is stale and the query is re-executed. A failed
+check evicts the entry. The next probe then doesn't check a known-stale one.
 
 **Cost.** The check of a lookup or an index range costs two small reads, whatever the size of the table. The check of
 a full scan reads the complete table, as the query itself, so `strict` saves only the work above the scan. The
@@ -665,8 +677,11 @@ with no `strict` takes about 5 µs.
 `strict` pays for a query that does much work on few keys, for example a join, an aggregate or a sort over an index
 range. It does not pay for a simple lookup.
 
-**Key limit.** The check reads at most `query_result_cache_strict_validation_max_keys` keys. For an entry above it the
-query reports `bypass` with `strict-validation-limit`, runs live, and does not try again for 30 seconds (§2).
+**Key limit.** The check reads at most `query_result_cache_strict_validation_max_keys` keys. Each key that the store
+returns counts, and a read of an index that finds nothing counts as one key. An entry that names more keys than the
+limit is refused before the first read. Each later read asks only for the keys that are left. A scan can read up to
+one page of 256 keys above the limit, because it needs one more key to see that there are more. For an entry above
+the limit the query reports `bypass` with `strict-validation-limit`, runs live, and does not try again for 30 seconds (§2).
 
 Note the following two correctness details.
 
@@ -751,7 +766,7 @@ different way.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `query_result_cache_enabled` | `true` | Master switch. When off, hints are reported as `bypass` / `cache-disabled` and no cache/gate work is done. Turn off to eliminate all cache memory and the small per-write gate bookkeeping on deployments that do not use `{cache=…}`. |
-| `query_result_cache_default_ttl_ms` | `5000` | TTL for entries whose hint does not set `ttl`. |
+| `query_result_cache_default_ttl_ms` | `5000` | TTL for entries whose hint does not set `ttl`. In a cluster it counts from the snapshot of the query, so a query that takes longer is not stored (§7.2). |
 | `query_result_cache_max_entries` | `1024` | Entry count cap (LRU eviction beyond it). |
 | `query_result_cache_max_bytes` | `67108864` | Total byte budget across all entries (64 MiB). An estimate of the rows and the dependencies of each entry counts. |
 | `query_result_cache_max_entry_bytes` | `1048576` | Per-entry byte cap (1 MiB) for the rows; larger results are not stored. |
@@ -760,7 +775,7 @@ different way.
 | `query_result_cache_max_point_deps` | `2048` | Point-dep cap per entry. A table that reaches it is covered by its row bucket (§4), and a strict entry is not stored. |
 | `query_result_cache_max_ranges` | `256` | Range-dep cap per entry. |
 | `query_result_cache_singleflight_wait_ms` | `250` | How long a concurrent miss of the same fingerprint waits for one run of another caller. It waits 4 times this value in total before it executes on its own (§3, *Single-flight*). |
-| `query_result_cache_strict_validation_max_keys` | `10000` | The most keys that the check of one strict entry reads. A query above it runs with no cache (§7.3). |
+| `query_result_cache_strict_validation_max_keys` | `10000` | The most keys that the check of one strict entry reads. An index read that finds nothing counts as one key. A query above the limit runs with no cache (§7.3). |
 | `query_result_cache_sweep_interval_ms` | `10000` | Interval of the background sweep, which drops expired entries and closes idle watches. |
 | `query_result_cache_cluster_eviction_enabled` | `true` | In a cluster, evict the entries that a write of another node makes stale (§7.1). When off, such a write shows after the TTL. A standalone node ignores it. |
 | `query_result_cache_watch_idle_close_ms` | `60000` | How long a watch stays open after the last statement or entry that needs it. |

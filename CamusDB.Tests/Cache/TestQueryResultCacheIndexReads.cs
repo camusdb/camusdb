@@ -133,7 +133,7 @@ public sealed class TestQueryResultCacheIndexReads : ResultCacheStatementTest
             foreach (string sql in statements)
             {
                 (CachedQueryResult result, QueryDependencySet deps) = (await Kept(database, sql))!.Value;
-                StrictValidation answer = await StrictValidator.ValidateAsync(result, deps, database.Options, TestNode!.Kahuna, default);
+                StrictValidation answer = await StrictValidator.ValidateAsync(result, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default);
                 bool changed = await LiveRows(dbname, database, executor, sql) != before[sql];
                 string context = $"{sql}\nafter {write}\n{before[sql]}";
 

@@ -379,10 +379,11 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// Stores an entry that the gate accepted, or returns the reason that it must not be stored. Every limit is read
     /// here, under the lock that <see cref="TrimToBounds"/> takes.
     ///
-    /// <para><b>When the TTL begins.</b> The gate accepted the rows, so they are still current when every write reaches
-    /// the gate, and the TTL counts from now. It counts from now for a strict entry too, because each hit checks it. Any
-    /// other entry can miss a write of another node from the moment of its snapshot. The TTL is the only limit of its
-    /// age, so it counts from the read.</para>
+    /// <para><b>When the TTL begins.</b> On a single node every write reaches the gate, and the gate accepted the rows, so
+    /// they are current and the TTL counts from now. It counts from now for a strict entry too, because each hit checks
+    /// it. In a cluster, any other entry can miss a write of another node from the moment of its snapshot. A watch does
+    /// not change that: its events come after the commits, and a node that is cut off gets none. The TTL is then the only
+    /// certain limit on the age of the rows, so it counts from the read.</para>
     /// </summary>
     /// <param name="resultBytes">The size of the rows and the columns.</param>
     /// <param name="entryBytes">The size with the dependencies.</param>
@@ -402,7 +403,7 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         if (result.ReadAtMs == 0)
             result = result with { ReadAtMs = now };
 
-        long expiresAtMs = (result.SeesEveryWrite || result.HintIsStrict ? now : result.ReadAtMs)
+        long expiresAtMs = (result.HintIsStrict || !_hasOtherWriters ? now : result.ReadAtMs)
             + (result.HintTtlMs ?? limits.QueryResultCacheDefaultTtlMs);
 
         if (expiresAtMs < now)

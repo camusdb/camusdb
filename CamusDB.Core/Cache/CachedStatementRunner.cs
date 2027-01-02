@@ -267,7 +267,11 @@ internal sealed class CachedStatementRunner
         if (!CatalogDependencyCheck.IsCurrent(probe.Deps, tables))
             validation = StrictValidation.Stale;
         else if (entry.HintIsStrict)
-            validation = await StrictValidator.ValidateAsync(entry, probe.Deps, options, database.Kahuna.Kahuna, ct).ConfigureAwait(false);
+        {
+            // A new time, because the entry can be newer than the snapshot of the statement.
+            HLCTimestamp readAt = database.Transactions.MintSnapshot();
+            validation = await StrictValidator.ValidateAsync(entry, probe.Deps, readAt, options, database.Kahuna.Kahuna, ct).ConfigureAwait(false);
+        }
 
         if (validation == StrictValidation.Valid)
         {

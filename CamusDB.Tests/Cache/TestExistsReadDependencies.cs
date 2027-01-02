@@ -140,7 +140,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         async Task<bool> IsValid(string sql)
         {
             (CachedQueryResult result, QueryDependencySet deps) = (await Kept(database, sql))!.Value;
-            return await StrictValidator.ValidateAsync(result, deps, database.Options, TestNode!.Kahuna, default) == StrictValidation.Valid;
+            return await StrictValidator.ValidateAsync(result, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default) == StrictValidation.Valid;
         }
 
         foreach (string sql in queries)
@@ -177,7 +177,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         await Write(dbname, otherDatabase, other, "DELETE FROM notes WHERE id = 'b'");
 
         Assert.That(await LiveRows(dbname, database, executor, sql), Is.Not.EqualTo(rows));
-        Assert.That(await StrictValidator.ValidateAsync(result, deps, database.Options, TestNode!.Kahuna, default), Is.EqualTo(StrictValidation.Stale));
+        Assert.That(await StrictValidator.ValidateAsync(result, deps, TestNode!.Clock.Now(), database.Options, TestNode!.Kahuna, default), Is.EqualTo(StrictValidation.Stale));
     }
 
     /// <summary>

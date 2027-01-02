@@ -2775,8 +2775,9 @@ public sealed record CamusDBOptions
     /// <summary>
     /// Default TTL in milliseconds for cache entries that do not carry a per-hint TTL override.
     /// Entries that survive this interval without an invalidating write are expired by the
-    /// background sweep. The interval of an entry that a write of another node does not evict begins at the
-    /// snapshot of its statement. For every other entry it begins when the entry is stored. Default: 5 000 ms.
+    /// background sweep. In a cluster the interval begins at the snapshot of the statement, so the rows of a hit
+    /// are never older than the TTL. For a strict entry, and on a single node, it begins when the entry is stored.
+    /// Default: 5 000 ms.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheDefaultTtlMs { get; init; } = 5_000;
@@ -2829,8 +2830,8 @@ public sealed record CamusDBOptions
 
     /// <summary>
     /// Maximum number of keys that the check of one strict entry reads. The check reads the rows of the result
-    /// and the keys that the query read of each index, and every row of a table that the query scanned. A query
-    /// above the limit runs with no cache. Default: 10 000.
+    /// and the keys that the query read of each index, and every row of a table that the query scanned. A read of an
+    /// index that finds nothing counts as one key. A query above the limit runs with no cache. Default: 10 000.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheStrictValidationMaxKeys { get; init; } = 10_000;
