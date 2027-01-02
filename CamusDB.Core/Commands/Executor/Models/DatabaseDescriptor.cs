@@ -738,25 +738,37 @@ public sealed record DatabaseDescriptor : IDisposable
     }
 
     /// <summary>
-    /// Per-database query result cache, or null when the cache is disabled. Set by
+    /// The query result cache of this node, or null when the cache is disabled. Set by
     /// <see cref="Controllers.DatabaseOpener"/> when the database is first loaded.
     /// Passed to <see cref="KvTransactionsManager"/> so DML commit hooks can drive the
     /// <see cref="CachePublishGate"/> write protocol (mark in-flight → invalidate → commit).
     /// DDL paths call <see cref="IQueryResultCache.InvalidateByTableId"/> directly after
     /// each successful schema commit because schema meta keys do not match the row/index
     /// keyspace bucket pattern used by the automatic key-based invalidation.
+    ///
+    /// <para>Every eviction uses this property. It is the same cache in every flow, also in a flow that reads a
+    /// private schema, so an eviction of such a flow reaches the entries of all other readers. A statement that
+    /// reads or stores an entry uses <see cref="FindStatementCache"/>.</para>
     /// </summary>
-    public IQueryResultCache? Cache
-    {
-        // A statement that reads a transaction's private schema neither reads nor publishes a cached
-        // result: its answers depend on schema no other transaction can see. A statement bound to the
-        // previous edition of a live migration does not either: the same SQL text names other relations
-        // and columns in the shared schema.
-        get => Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this) is null && Catalogs.Editions.EditionScope.ViewFor(this) is null ? cache : null;
-        internal set => cache = value;
-    }
+    public IQueryResultCache? Cache { get; internal set; }
 
-    private IQueryResultCache? cache;
+    /// <summary>
+    /// The cache that a <c>SELECT</c> of the current flow can read and store entries in, or null with the reason in
+    /// <paramref name="bypass"/>.
+    ///
+    /// <para>A statement that reads a transaction's private schema uses no entry: its answers depend on a schema that
+    /// no other transaction can see. A statement bound to the previous edition of a live migration does not either:
+    /// the same SQL text names other relations and columns in the shared schema.</para>
+    /// </summary>
+    internal IQueryResultCache? FindStatementCache(out QueryCacheBypassReason bypass)
+    {
+        bypass = Cache is null ? QueryCacheBypassReason.CacheDisabled
+            : Catalogs.Transactional.TransactionSchemaScope.OverlayFor(this) is not null ? QueryCacheBypassReason.InTransaction
+            : Catalogs.Editions.EditionScope.ViewFor(this) is not null ? QueryCacheBypassReason.PreviousEdition
+            : QueryCacheBypassReason.None;
+
+        return bypass == QueryCacheBypassReason.None ? Cache : null;
+    }
 
     /// <summary>
     /// Evicts one relation's cached statistics on this node, by relation id. Set by the engine that

@@ -440,10 +440,10 @@ The children reference 3 parents. The differences are in the noise of the measur
 
 **One-phase commit.** A foreign-key check does not stop a pessimistic child write from using Kahuna's
 one-phase commit, also when the parent is on another partition. A lock is not a written key. This
-means that it does not add a commit participant. An
-**optimistic** child loses one-phase commit. It validates its reads at commit, and the rendezvous
-lock is a range lock over one key, which the commit path treats as a predicate read on any
-partition.
+means that it does not add a commit participant. An **optimistic** child uses one-phase commit only
+when its parent is on the same partition. It validates its reads at commit, and the rendezvous lock is
+a range lock over one key. The leader term of the child's partition protects that lock only when this
+partition granted it. With the parent on another partition, the commit takes the longer path.
 
 **Metrics.** With `ServerDiagnostics` enabled, the counter `camus.foreign_key.operations` counts the
 work, tagged by `kind`: `lock_acquired`, `lock_covered`, `parent_lock`, `child_probe_batch`,

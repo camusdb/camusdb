@@ -27,7 +27,7 @@ internal sealed class KahunaCacheWatchSource(EmbeddedKahuna node) : ICacheWatchS
         KeyValueWatchOpening opening = await node.Kahuna
             .WatchKeyValues(new KeyValueWatchRequest(scope, KeysOnly: true), cancellationToken).ConfigureAwait(false);
 
-        return new(opening.Type, opening.Watch is { } watch ? new Stream(watch) : null);
+        return new(opening.Type, opening.Watch is { } watch ? new Stream(watch) : null, opening.OpenedAt);
     }
 
     public HLCTimestamp ReadClock() => node.Raft.HybridLogicalClock.SendOrLocalEvent(node.Raft.GetLocalNodeId());

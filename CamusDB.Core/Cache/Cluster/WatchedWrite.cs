@@ -14,4 +14,15 @@ namespace CamusDB.Core.Cache.Cluster;
 /// <param name="CommitTime">
 /// The commit time of its transaction. An entry with a snapshot at or above it holds the write.
 /// </param>
-internal readonly record struct WatchedWrite(string Key, HLCTimestamp CommitTime);
+internal readonly record struct WatchedWrite(string Key, HLCTimestamp CommitTime)
+{
+    /// <summary>
+    /// The order that makes the eviction of a batch cheap: the keys of one bucket stand together, and the latest write
+    /// of a key comes first.
+    /// </summary>
+    internal static int CompareForEviction(WatchedWrite left, WatchedWrite right)
+    {
+        int byKey = string.CompareOrdinal(left.Key, right.Key);
+        return byKey != 0 ? byKey : right.CommitTime.CompareTo(left.CommitTime);
+    }
+}

@@ -477,7 +477,7 @@ internal sealed class IndexNestedLoopJoinOperator
                 if (stats is not null)
                     stats.KvScanEntries++;
 
-                deps?.RecordPoint(table.Store.RowPointKey(rowId));
+                deps?.RecordRow(table.Store, rowId);
                 found.Add(rowId);
                 foundSlot.Add(slot);
             }
@@ -562,7 +562,7 @@ internal sealed class IndexNestedLoopJoinOperator
 
             // Record the row point dep whether or not it passes the execution filter — a later
             // update to a non-indexed column could change what the join returns.
-            deps?.RecordPoint(table.Store.RowPointKey(rowId));
+            deps?.RecordRow(table.Store, rowId);
             found.Add(rowId);
             foundSlot.Add(slot);
         }
@@ -676,7 +676,7 @@ internal sealed class IndexNestedLoopJoinOperator
 
             // Recorded before the fetch, per row id: a later update to a non-indexed projected column
             // must invalidate this result even if the residual filter later rejects the row.
-            deps?.RecordPoint(table.Store.RowPointKey(rowId));
+            deps?.RecordRow(table.Store, rowId);
 
             probePage.Add(rowId);
 

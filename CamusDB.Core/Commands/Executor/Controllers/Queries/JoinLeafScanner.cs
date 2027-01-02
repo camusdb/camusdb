@@ -215,7 +215,7 @@ internal sealed class JoinLeafScanner
 
             // Recorded before the fetch, per row id, exactly as the per-entry path did: a later update
             // to a non-indexed projected column must invalidate this result even if the row is skipped.
-            deps?.RecordPoint(table.Store.RowPointKey(rowId));
+            deps?.RecordRow(table.Store, rowId);
 
             page.Add(rowId, entryKey);
 
@@ -290,7 +290,7 @@ internal sealed class JoinLeafScanner
             if (stats is not null)
                 stats.KvScanEntries++;
 
-            deps?.RecordPoint(table.Store.RowPointKey(rowId));
+            deps?.RecordRow(table.Store, rowId);
 
             page.Add(rowId, entryKey);
 
@@ -381,7 +381,7 @@ internal sealed class JoinLeafScanner
                 if (rowId is null || !seen.Add(rowId.Value))
                     continue;
 
-                deps?.RecordPoint(table.Store.RowPointKey(rowId.Value));
+                deps?.RecordRow(table.Store, rowId.Value);
 
                 page.Add(rowId.Value, lookupKey);
 
@@ -419,7 +419,7 @@ internal sealed class JoinLeafScanner
                     if (!seen.Add(rowId))
                         continue;
 
-                    deps?.RecordPoint(table.Store.RowPointKey(rowId));
+                    deps?.RecordRow(table.Store, rowId);
 
                     page.Add(rowId, entryKey);
 

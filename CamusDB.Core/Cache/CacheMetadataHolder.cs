@@ -45,8 +45,8 @@ public sealed class CacheMetadataHolder
     public HLCTimestamp? CachedAtHlc { get; private set; }
 
     /// <summary>
-    /// Approximate wall-clock age of the cache entry in milliseconds. Non-null only on a cache
-    /// hit where <see cref="CachedQueryResult.CreatedAtMs"/> was stamped.
+    /// The age of the rows in milliseconds, from the read that made them (<see cref="CachedQueryResult.ReadAtMs"/>).
+    /// Non-null only on a cache hit.
     /// </summary>
     public long? AgeMs { get; private set; }
 
@@ -122,6 +122,8 @@ public sealed class CacheMetadataHolder
         QueryCacheBypassReason.CorrelatedSubquery    => "correlated-subquery",
         QueryCacheBypassReason.AsOfSystemTime        => "as-of-system-time",
         QueryCacheBypassReason.UnrecordedRead        => "unrecorded-read",
+        QueryCacheBypassReason.TtlElapsed            => "ttl-elapsed",
+        QueryCacheBypassReason.PreviousEdition       => "previous-edition",
         _                                            => null,
     };
 }

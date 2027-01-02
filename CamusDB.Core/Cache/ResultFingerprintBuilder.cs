@@ -36,7 +36,8 @@ namespace CamusDB.Core.Cache;
 ///   </description></item>
 ///   <item><description>
 ///     Parameter values are serialized with their <see cref="ColumnType"/> tag so integer
-///     <c>1</c> and string <c>"1"</c> cannot collide (<c>i:1</c> vs <c>s:3:1</c>).
+///     <c>1</c> and string <c>"1"</c> cannot collide (<c>i:1</c> vs <c>s:3:1</c>). An array is
+///     serialized with its declared element type.
 ///   </description></item>
 ///   <item><description>
 ///     Parameter dictionaries are serialized in sorted key order for determinism.
@@ -260,9 +261,10 @@ public static class ResultFingerprintBuilder
                   .Append(((ulong)v.LongValue).ToString("x16", CultureInfo.InvariantCulture));
                 break;
             case ColumnType.Array:
-                // Each element is recursively injection-safe; the element count removes the
-                // ambiguity that would otherwise arise from comma-separated variable-length elements.
-                sb.Append("a").Append(v.ArrayValues?.Count ?? 0).Append('[');
+                // The declared element type decides the answer of a function when no element shows it: the array is
+                // empty or holds only NULLs. Each element is recursively injection-safe; the element count removes
+                // the ambiguity that would otherwise arise from comma-separated variable-length elements.
+                sb.Append('a').Append((int)v.ArrayElementType).Append(':').Append(v.ArrayValues?.Count ?? 0).Append('[');
                 if (v.ArrayValues is { Count: > 0 })
                 {
                     for (int i = 0; i < v.ArrayValues.Count; i++)

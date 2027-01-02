@@ -43,8 +43,8 @@ internal sealed class EvictionMarkerWatch(string databaseId, QueryResultCache ca
         return evicted;
     }
 
-    protected override void Fence(HLCTimestamp highestCommit, Action evict) =>
-        Cache.PublishGate.FenceAndInvalidate([Keyspace], highestCommit, _ => evict());
+    protected override void Fence(List<WatchedWrite> writes, HLCTimestamp highestCommit, Action evict) =>
+        Cache.PublishGate.Fence(Keyspace, highestCommit, evict);
 
     /// <summary>The removal of a marker, for example by the drop of the database, is no request to evict.</summary>
     protected override bool Concerns(KeyValueWatchEventKind kind) => kind == KeyValueWatchEventKind.Set;

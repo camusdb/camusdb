@@ -57,7 +57,7 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
 
     /// <summary>
     /// A scan that reads several ranges of a table at the same time records every row it reads, also the rows
-    /// its filter drops, exactly as a scan with one reader does.
+    /// its filter drops, exactly as a scan with one reader does. Only a strict entry keeps the keys of a full scan.
     /// </summary>
     [Test]
     public async Task AScanOfSeveralRanges_RecordsEveryRow()
@@ -79,7 +79,7 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
         {
             long before = executor.QueryExecutorForTests.TableScanner.RangesRead;
             KvTransaction tx = database.Transactions.BeginReadOnly();
-            QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options);
+            QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options, strict: true);
             tx.BeginDependencyCapture(collector);
 
             await Select(dbname, database, executor, sql, tx: tx);
@@ -95,15 +95,15 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
     }
 
     /// <summary>
-    /// The caps count the dependencies of every table together. A scan of the three orders records two key
-    /// spaces, three rows and one schema version, and a scan of the one refund records four more.
+    /// The caps count the dependencies of every table together. A scan of a table records one key space and one schema
+    /// version.
     /// </summary>
     [TestCase("SELECT o.id, r.id AS r FROM orders o CROSS JOIN refunds r")]
     [TestCase("SELECT id FROM orders UNION ALL SELECT id FROM refunds")]
     [TestCase("SELECT id FROM orders WHERE amount = 9 OR EXISTS (SELECT 1 FROM refunds r WHERE r.order_id > orders.id)")]
     public async Task TheCaps_CountTheWholeStatement(string sql)
     {
-        foreach ((int cap, QueryCacheStatus expected) in new[] { (10, QueryCacheStatus.Miss), (9, QueryCacheStatus.EvictedBeforePublish) })
+        foreach ((int cap, QueryCacheStatus expected) in new[] { (4, QueryCacheStatus.Miss), (3, QueryCacheStatus.EvictedBeforePublish) })
         {
             (string dbname, DatabaseDescriptor database, CommandExecutor executor) =
                 await CreateOrders(Options with { QueryResultCacheMaxDeps = cap });
@@ -111,8 +111,8 @@ public sealed class TestQueryDependencyCollectorStatements : ResultCacheStatemen
             (string rows, QueryCacheStatus status, QueryDependencyCollector collector) = await Keep(dbname, database, executor, sql);
 
             Assert.That(status, Is.EqualTo(expected), $"cap {cap}");
-            Assert.That(collector.CapExceeded, Is.EqualTo(cap == 9));
-            Assert.That(await Kept(database, sql), cap == 9 ? Is.Null : Is.Not.Null);
+            Assert.That(collector.CapExceeded, Is.EqualTo(cap == 3));
+            Assert.That(await Kept(database, sql), cap == 3 ? Is.Null : Is.Not.Null);
             Assert.That(rows, Is.EqualTo(await LiveRows(dbname, database, executor, sql)));
         }
     }

@@ -207,8 +207,8 @@ internal sealed class ExplainExecutor
 
         QueryCacheBypassReason bypass = ResultCacheEligibility.BypassReasonOf(selectAst);
 
-        if (bypass == QueryCacheBypassReason.None && database.Cache is null)
-            bypass = QueryCacheBypassReason.CacheDisabled;
+        if (bypass == QueryCacheBypassReason.None)
+            database.FindStatementCache(out bypass);
 
         string eligible = bypass == QueryCacheBypassReason.None
             ? "eligible=true"

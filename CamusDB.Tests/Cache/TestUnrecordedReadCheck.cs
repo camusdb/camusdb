@@ -73,10 +73,10 @@ public sealed class TestUnrecordedReadCheck : ResultCacheStatementTest
     private static async Task<ObjectIdValue> RowIdOf(DatabaseDescriptor database, TableDescriptor table) =>
         (await table.Store.LookupUnique(database.Transactions.BeginReadOnly(), PrimaryKey(table), Key))!.Value;
 
-    private (KvTransaction Tx, QueryDependencyCollector Collector) Capture(DatabaseDescriptor database)
+    private (KvTransaction Tx, QueryDependencyCollector Collector) Capture(DatabaseDescriptor database, bool strict = false)
     {
         KvTransaction tx = database.Transactions.BeginReadOnly();
-        QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options);
+        QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options, strict);
         tx.BeginDependencyCapture(collector);
 
         return (tx, collector);
@@ -140,6 +140,32 @@ public sealed class TestUnrecordedReadCheck : ResultCacheStatementTest
     }
 
     /// <summary>
+    /// The check of a strict entry reads the intervals that are recorded for an index, and no other key of it. A read
+    /// method that records none would leave its keys out of the check as soon as another read records one.
+    /// </summary>
+    [TestCaseSource(nameof(Reads))]
+    public async Task AnIndexRead_RecordsTheKeysThatItAskedFor(StoreRead read)
+    {
+        if (read.Kind != ReadKind.Index)
+            return;
+
+        (_, DatabaseDescriptor database, _) = await CreateOrders();
+        TableDescriptor refunds = await database.TableDescriptors["refunds"];
+        string index = refunds.Store.IndexKeySpace(PrimaryKey(refunds));
+        (KvTransaction tx, QueryDependencyCollector collector) = Capture(database, strict: true);
+
+        collector.RecordIndex(refunds.Store, PrimaryKey(refunds));
+        await read.Run(refunds, tx, await RowIdOf(database, refunds));
+
+        KeyInterval interval = collector.Build().IndexReads[index].Single();
+        string key = $"{index}/{KeyEncoder.Encode(Key)}";
+        bool coversTheKey = string.CompareOrdinal(interval.Start ?? "", key) <= 0
+            && (interval.End is null || string.CompareOrdinal(key, interval.End) <= 0);
+
+        Assert.That(coversTheKey, Is.True, $"{interval} against {key}");
+    }
+
+    /// <summary>
     /// A new read method of the store must be in the list above, so that it gets the check. The methods that
     /// take a lock first belong to writes, and no statement with a collector writes.
     /// </summary>
@@ -168,6 +194,7 @@ public sealed class TestUnrecordedReadCheck : ResultCacheStatementTest
         QueryDependencyCollector collector = new(Cache.PublishGate, tx.ReadTimestamp, database.Options with { QueryResultCacheMaxRanges = 1 });
         tx.BeginDependencyCapture(collector);
 
+        collector.RecordRows((await database.TableDescriptors["orders"]).Store);
         collector.RecordRows(refunds.Store);
         collector.RecordSchema(refunds, 0);
         await Drain(refunds.Store.ScanRows(tx));

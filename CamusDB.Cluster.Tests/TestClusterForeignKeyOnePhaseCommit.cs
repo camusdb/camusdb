@@ -35,10 +35,13 @@ namespace CamusDB.Tests.Cluster;
 /// keys apply only to a Raft group that a remote replica can join. The gate verdict is recorded on
 /// Kahuna's process-wide meter (<c>kahuna.durable_tx.one_phase_gate</c>, tag <c>outcome</c>), from the
 /// coordinator's context, so the test measures the change around its own transactions and runs
-/// serially. Two controls frame the result: an INSERT into a table with no foreign key enters the gate
-/// the same way, and an optimistic child does not enter it. An optimistic child validates its read
-/// set at commit, and the rendezvous lock is a range lock over one key, which the gate counts as a
-/// predicate (<c>predicate_read</c>) on any partition.</para>
+/// serially. A control frames the result: an INSERT into a table with no foreign key enters the gate
+/// the same way.</para>
+///
+/// <para>An optimistic child enters the gate only when its parent is on the same partition. It
+/// validates its read set at commit, and the rendezvous lock is a range lock over one key. The leader
+/// term of the written partition protects that lock only when this partition granted it, so a parent on
+/// another partition closes the gate (<c>lock_off_partition</c>).</para>
 /// </summary>
 [TestFixture]
 [NonParallelizable]
@@ -111,20 +114,25 @@ public sealed class TestClusterForeignKeyOnePhaseCommit
         await DmlOnLeaderAsync(cluster, db, "INSERT INTO cities (id, name) VALUES (1, 'lima')");
 
         // Pick a child table whose rows hash to another partition than the parent's, so the rendezvous
-        // read is an off-partition read. Each table's placement group is its own id.
+        // read is an off-partition read, and one on the parent's own partition. Each table's placement
+        // group is its own id.
         int parentPartition = await PartitionOfAsync(cluster, db, "cities");
         string? child = null;
+        string? childBesideParent = null;
 
-        for (int attempt = 0; attempt < 12 && child is null; attempt++)
+        for (int attempt = 0; attempt < 24 && (child is null || childBesideParent is null); attempt++)
         {
             string candidate = "weather" + attempt;
             await DdlOnLeaderAsync(cluster, db, $"CREATE TABLE {candidate} (id int64 PRIMARY KEY NOT NULL, city string REFERENCES cities (name))");
 
             if (await PartitionOfAsync(cluster, db, candidate) != parentPartition)
-                child = candidate;
+                child ??= candidate;
+            else
+                childBesideParent ??= candidate;
         }
 
         Assert.IsNotNull(child, "No child table landed on another partition than its parent");
+        Assert.IsNotNull(childBesideParent, "No child table landed on the partition of its parent");
 
         InProcessSchemaCluster.Node dataLeader = await DataLeaderAsync(cluster, db, child!);
 
@@ -164,11 +172,25 @@ public sealed class TestClusterForeignKeyOnePhaseCommit
 
             TestContext.Out.WriteLine($"Optimistic child insert: {gate.Describe()}");
 
-            // The verdict is predicate_read: the rendezvous lock is a range lock over one key, and a
-            // validated transaction that holds a range lock cannot be checked at apply time. That holds
-            // whatever partition the parent is on.
-            Assert.AreEqual(0, gate.Count("entered"), "An optimistic child validates its read set, so the gate stays closed: " + gate.Describe());
-            Assert.That(gate.Count("predicate_read"), Is.GreaterThanOrEqualTo(1), gate.Describe());
+            // The rendezvous lock is a range lock over one key, granted by the parent's partition. The
+            // commit of the child's partition names its own leader term only, and that term does not
+            // protect a lock of another partition.
+            Assert.AreEqual(0, gate.Count("entered"), "The lock of an optimistic child is on another partition, so the gate stays closed: " + gate.Describe());
+            Assert.That(gate.Count("lock_off_partition"), Is.GreaterThanOrEqualTo(1), gate.Describe());
+        }
+
+        InProcessSchemaCluster.Node sharedLeader = await DataLeaderAsync(cluster, db, childBesideParent!);
+
+        using (GateProbe gate = new())
+        {
+            await InsertChildAsync(sharedLeader, db, childBesideParent!, 200, KeyValueTransactionLocking.Optimistic);
+
+            TestContext.Out.WriteLine($"Optimistic child insert beside its parent: {gate.Describe()}");
+
+            // The partition that commits the child also granted the lock, so its leader term protects both.
+            Assert.That(gate.Count("entered"), Is.GreaterThanOrEqualTo(1), gate.Describe());
+            Assert.AreEqual(0, gate.Count("predicate_read"), gate.Describe());
+            Assert.AreEqual(0, gate.Count("lock_off_partition"), gate.Describe());
         }
 
         // The constraint is enforced on the same path the gate measured.

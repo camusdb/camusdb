@@ -27,14 +27,21 @@ namespace CamusDB.Core.Cache;
 /// promotion also hold <c>_lock</c> so LRU order stays correct under concurrent access.
 /// The lock is held for short operations only; it is never held across Kahuna calls or I/O.</para>
 ///
-/// <para><b>Publish protocol:</b> <see cref="TryPublishAsync"/> delegates the final insert to
-/// <see cref="CachePublishGate.TryPublishUnderGeneration"/>, which holds its own write lock
-/// to be mutually exclusive with <see cref="CachePublishGate.CommitWrite"/>. The store action
-/// passed to the gate acquires <c>_lock</c> to update the dictionary and LRU list.</para>
+/// <para><b>Publish protocol:</b> <see cref="TryPublishAsync"/> gives the insert to
+/// <see cref="CachePublishGate.TryPublish"/>, which runs it under the lock of the gate. No write can begin or
+/// end between the check of the gate and the insert. The insert takes <c>_lock</c>.</para>
+///
+/// <para><b>Write protocol:</b> a commit holds the entries that it makes stale before its request leaves the node, and
+/// removes or releases them at its outcome (<see cref="CommitCacheFence"/>). The walk from the keys of the write to
+/// the entries takes <c>_lock</c> for <see cref="KeysPerWalk"/> keys at a time, so a commit with many keys does
+/// not stop the readers.</para>
 ///
 /// <para><b>Byte estimation:</b> per-entry byte cost is approximated at store time by
 /// <see cref="EstimateBytes"/>. The estimate is deliberately coarse (over-estimate rather
-/// than under-estimate) so the byte cap is never silently violated.</para>
+/// than under-estimate) so the byte cap is never silently violated. The limit of one entry
+/// applies to its rows and columns, which is what a user can predict from the statement. The
+/// limit of the cache also applies to the dependencies (<see cref="EstimateDependencyBytes"/>):
+/// an aggregate with one row can rest on thousands of row keys.</para>
 /// </summary>
 public sealed class QueryResultCache : IQueryResultCache, IDisposable
 {
@@ -44,15 +51,18 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         public string Fingerprint    { get; }
         public string CacheName      { get; }
         public string DatabaseId     { get; }
-        public CachedQueryResult Result { get; private set; }
+        public CachedQueryResult Result { get; }
         public QueryDependencySet Deps { get; }
         public long ByteSize         { get; }
         public long ExpiresAtMs      { get; }  // Environment.TickCount64 ticks
 
         public LinkedListNode<string>? LruNode;  // node in _lruList; null if evicted
 
-        /// <summary>Set once, before the entry is visible. See <see cref="CachedQueryResult.SeesEveryWrite"/>.</summary>
-        public bool SeesEveryWrite { set => Result = Result with { SeesEveryWrite = value }; }
+        /// <summary>
+        /// How many commits of this node that have no outcome yet make the entry stale. No reader gets the entry while
+        /// it is above zero.
+        /// </summary>
+        public int Holds;
 
         public CacheEntry(
             string entryId,
@@ -107,10 +117,32 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         internal TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal int Waiters { get; set; }
+
+        internal long StartedAtMs { get; } = Environment.TickCount64;
     }
 
     // The flight of each fingerprint that a statement computes now. Protected by _lock.
     private readonly Dictionary<string, Flight> _inFlight = new(StringComparer.Ordinal);
+
+    /// <summary>How many keys of a write are looked up under one hold of <c>_lock</c>.</summary>
+    private const int KeysPerWalk = 256;
+
+    /// <summary>
+    /// How long a statement that can have no entry runs with no attempt to store its result. Its data can change in
+    /// that time, so the answer is asked for again after it.
+    /// </summary>
+    internal const int RefusalMemoryMs = 30_000;
+
+    private const int MaxRefusals = 1_024;
+
+    /// <summary>A flight that is older than this belongs to a cursor that nobody reads.</summary>
+    internal const int MaxFlightAgeMs = CachePublishGate.MaxReadAgeMs;
+
+    /// <summary>
+    /// The statements whose result was refused for a reason that the next run meets again
+    /// (<see cref="RememberRefusal"/>). Protected by _lock.
+    /// </summary>
+    private readonly Dictionary<string, (QueryCacheBypassReason Reason, long UntilMs)> _refusals = new(StringComparer.Ordinal);
 
     private readonly Timer _sweepTimer;
 
@@ -129,9 +161,10 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// </param>
     /// <summary>
     /// Configuration for the engine this cache serves; injected, never ambient. Swapped by
-    /// <see cref="ApplyOptions"/>: each publish pins one snapshot for its TTL and its entry/byte
-    /// bounds, so a published change governs the next publish, and <see cref="ApplyOptions"/> trims
-    /// the cache down to the new bounds immediately. An entry keeps the expiry it was stamped with,
+    /// <see cref="ApplyOptions"/>, which then trims the cache down to the new bounds. A publish reads
+    /// one snapshot for its TTL and its bounds under <see cref="_lock"/>, which the trim takes too. It
+    /// therefore finds the new bounds or comes before the trim, and never adds an entry above them
+    /// after the trim. An entry keeps the expiry it was stamped with,
     /// so a lower TTL shortens new entries only.
     /// </summary>
     private CamusDBOptions options;
@@ -178,6 +211,11 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         }
 
         TrimToBounds();
+
+        // A limit that changed can admit what the old one refused.
+        lock (_lock)
+            _refusals.Clear();
+
         Volatile.Read(ref _watches)?.ApplyOptions(next);
     }
 
@@ -203,6 +241,10 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         Volatile.Read(ref _watches) is { } watches
             ? watches.EnsureOpenAsync(databaseId, rowKeySpaces, cancellationToken)
             : ValueTask.CompletedTask;
+
+    /// <inheritdoc />
+    public void RequestTableWatches(string databaseId, IReadOnlyList<string> rowKeySpaces) =>
+        Volatile.Read(ref _watches)?.RequestOpen(databaseId, rowKeySpaces);
 
     /// <summary>
     /// Evicts LRU entries until the cache is within the configured entry and byte caps, mirroring
@@ -230,23 +272,23 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <inheritdoc />
-    public Task<CachedQueryResult?> TryGetAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default)
+    public CacheProbe Probe(string fingerprint)
     {
+        long now = Environment.TickCount64;
+
         lock (_lock)
         {
             if (!_entries.TryGetValue(fingerprint, out CacheEntry? entry))
-                return Task.FromResult<CachedQueryResult?>(null);
+                return CacheProbe.Nothing with { Bypass = RememberedRefusalLocked(fingerprint, now) };
 
-            // TTL check
-            if (Environment.TickCount64 > entry.ExpiresAtMs)
+            if (now > entry.ExpiresAtMs)
             {
                 RemoveEntryLocked(entry);
-                return Task.FromResult<CachedQueryResult?>(null);
+                return CacheProbe.Nothing;
             }
+
+            if (entry.Holds > 0)
+                return CacheProbe.Nothing with { Bypass = QueryCacheBypassReason.InFlightWrite };
 
             // Promote to MRU
             if (entry.LruNode is not null)
@@ -255,47 +297,55 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
                 _lruList.AddFirst(entry.LruNode);
             }
 
-            return Task.FromResult<CachedQueryResult?>(entry.Result);
+            return new(entry.Result, entry.Deps, QueryCacheBypassReason.None);
         }
     }
 
     /// <inheritdoc />
-    public Task<(CachedQueryResult Result, QueryDependencySet Deps)?> TryGetWithDepsAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default)
+    public void RememberRefusal(string fingerprint, QueryCacheBypassReason reason)
     {
+        long now = Environment.TickCount64;
+
         lock (_lock)
         {
-            if (!_entries.TryGetValue(fingerprint, out CacheEntry? entry))
-                return Task.FromResult<(CachedQueryResult, QueryDependencySet)?>(null);
+            if (_refusals.Count >= MaxRefusals)
+                ForgetRefusalsLocked(now);
 
-            if (Environment.TickCount64 > entry.ExpiresAtMs)
-            {
-                RemoveEntryLocked(entry);
-                return Task.FromResult<(CachedQueryResult, QueryDependencySet)?>(null);
-            }
+            // A full memory gives its place to the newest statements. A statement that is forgotten is refused again.
+            if (_refusals.Count >= MaxRefusals)
+                _refusals.Clear();
 
-            if (entry.LruNode is not null)
-            {
-                _lruList.Remove(entry.LruNode);
-                _lruList.AddFirst(entry.LruNode);
-            }
+            _refusals[fingerprint] = (reason, now + RefusalMemoryMs);
+        }
+    }
 
-            return Task.FromResult<(CachedQueryResult, QueryDependencySet)?>((entry.Result, entry.Deps));
+    private QueryCacheBypassReason RememberedRefusalLocked(string fingerprint, long nowMs) =>
+        _refusals.TryGetValue(fingerprint, out (QueryCacheBypassReason Reason, long UntilMs) refusal) && nowMs <= refusal.UntilMs
+            ? refusal.Reason
+            : QueryCacheBypassReason.None;
+
+    private void ForgetRefusalsLocked(long nowMs)
+    {
+        foreach ((string fingerprint, (_, long untilMs)) in _refusals)
+        {
+            if (nowMs > untilMs)
+                _refusals.Remove(fingerprint);
         }
     }
 
     /// <inheritdoc />
-    public void InvalidateEntry(string databaseId, string cacheName, string fingerprint)
+    public void InvalidateEntry(CachedQueryResult observed)
     {
         lock (_lock)
         {
-            if (_entries.TryGetValue(fingerprint, out CacheEntry? entry))
+            if (EntryOfLocked(observed) is { } entry)
                 RemoveEntryLocked(entry);
         }
     }
+
+    /// <summary>The entry that has exactly this result, or null when it is gone or another one has its place.</summary>
+    private CacheEntry? EntryOfLocked(CachedQueryResult result) =>
+        _entries.TryGetValue(result.ResultFingerprint, out CacheEntry? entry) && ReferenceEquals(entry.Result, result) ? entry : null;
 
     /// <inheritdoc />
     public Task<(QueryCacheStatus Status, QueryCacheBypassReason Reason)> TryPublishAsync(
@@ -304,129 +354,184 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         QueryDependencySet? deps = null,
         CancellationToken cancellationToken = default)
     {
-        // One snapshot for the whole publish, so a concurrent ApplyOptions cannot give this entry
-        // the TTL of one configuration and the caps of another.
-        CamusDBOptions options = Volatile.Read(ref this.options);
+        deps ??= QueryDependencySet.Empty;
 
-        // Per-entry row and byte caps — belt-and-suspenders; CachedQueryRunner's _capBreached
-        // flag catches these before TryPublishAsync is called in normal usage.
-        if (result.Rows.Count > options.QueryResultCacheMaxEntryRows)
-            return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult));
+        long resultBytes = EstimateBytes(result);
+        long entryBytes = resultBytes + EstimateDependencyBytes(deps);
 
-        long estimatedBytes = EstimateBytes(result);
-        if (estimatedBytes > options.QueryResultCacheMaxEntryBytes)
-            return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult));
+        // The answer of a gate that refuses: the result can lack a write.
+        QueryCacheBypassReason refusal = QueryCacheBypassReason.InFlightWrite;
 
-        int ttlMs = result.HintTtlMs ?? options.QueryResultCacheDefaultTtlMs;
-
-        long now = Environment.TickCount64;
-        long expiresAtMs = now + ttlMs;
-
-        // Stamp creation time for age computation in the response envelope.
-        result = result with { CreatedAtMs = now };
-
-        var entry = new CacheEntry(
-            entryId:    result.ResultFingerprint,
-            fingerprint: result.ResultFingerprint,
-            cacheName:  result.CacheName,
-            databaseId: result.DatabaseId,
-            result:     result,
-            deps:       deps ?? QueryDependencySet.Empty,
-            byteSize:   estimatedBytes,
-            expiresAtMs: expiresAtMs);
-
-        bool stored = false;
-
-        bool gateAllowed = PublishGate.TryPublishUnderGeneration(generationToken, () =>
+        PublishGate.TryPublish(generationToken, () =>
         {
             // The lock of the gate is held, so no watch can end before the entry is in the index that the end evicts.
-            entry.SeesEveryWrite = !_hasOtherWriters || PublishGate.AreAllWatched(generationToken);
+            bool seesEveryWrite = !_hasOtherWriters || PublishGate.AreAllWatched(generationToken);
 
             lock (_lock)
-            {
-                // Idempotent: if a concurrent miss already stored this fingerprint, skip.
-                if (_entries.ContainsKey(entry.Fingerprint))
-                {
-                    stored = true; // treat as stored (caller gets Miss = was published)
-                    return;
-                }
-
-                // Global byte cap: evict LRU until we have room.
-                // This eviction path (total bytes exceeded → drain LRU) is not directly
-                // tested; only the per-entry byte cap is. A dedicated test that fills the
-                // cache past QueryResultCacheMaxBytes and asserts the oldest entry is
-                // evicted is still missing.
-                while (_totalBytes + entry.ByteSize > options.QueryResultCacheMaxBytes
-                       && _lruList.Count > 0)
-                {
-                    EvictLruLocked();
-                }
-
-                // Global entry cap
-                while (_entries.Count >= options.QueryResultCacheMaxEntries
-                       && _lruList.Count > 0)
-                {
-                    EvictLruLocked();
-                }
-
-                // If caps still exceeded after draining all LRU, bypass
-                if (_totalBytes + entry.ByteSize > options.QueryResultCacheMaxBytes)
-                    return;
-                if (_entries.Count >= options.QueryResultCacheMaxEntries)
-                    return;
-
-                InsertEntryLocked(entry);
-                stored = true;
-            }
+                refusal = StoreLocked(result with { SeesEveryWrite = seesEveryWrite }, deps, resultBytes, entryBytes);
         });
 
-        if (stored)
-            return Task.FromResult((QueryCacheStatus.Miss, QueryCacheBypassReason.None));
+        return Task.FromResult((
+            refusal == QueryCacheBypassReason.None ? QueryCacheStatus.Miss : QueryCacheStatus.EvictedBeforePublish, refusal));
+    }
 
-        // Generation fence rejected: a write committed into this keyspace during the query.
-        if (!gateAllowed)
-            return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.InFlightWrite));
+    /// <summary>
+    /// Stores an entry that the gate accepted, or returns the reason that it must not be stored. Every limit is read
+    /// here, under the lock that <see cref="TrimToBounds"/> takes.
+    ///
+    /// <para><b>When the TTL begins.</b> The gate accepted the rows, so they are still current when every write reaches
+    /// the gate, and the TTL counts from now. It counts from now for a strict entry too, because each hit checks it. Any
+    /// other entry can miss a write of another node from the moment of its snapshot. The TTL is the only limit of its
+    /// age, so it counts from the read.</para>
+    /// </summary>
+    /// <param name="resultBytes">The size of the rows and the columns.</param>
+    /// <param name="entryBytes">The size with the dependencies.</param>
+    private QueryCacheBypassReason StoreLocked(CachedQueryResult result, QueryDependencySet deps, long resultBytes, long entryBytes)
+    {
+        CamusDBOptions limits = Volatile.Read(ref options);
 
-        // Gate allowed but caps still exceeded after LRU drain.
-        return Task.FromResult((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult));
+        // An entry that never fits is refused before it can evict the entries that do.
+        if (result.Rows.Count > limits.QueryResultCacheMaxEntryRows
+            || resultBytes > limits.QueryResultCacheMaxEntryBytes
+            || entryBytes > limits.QueryResultCacheMaxBytes
+            || limits.QueryResultCacheMaxEntries <= 0)
+            return QueryCacheBypassReason.OversizedResult;
+
+        long now = Environment.TickCount64;
+
+        if (result.ReadAtMs == 0)
+            result = result with { ReadAtMs = now };
+
+        long expiresAtMs = (result.SeesEveryWrite || result.HintIsStrict ? now : result.ReadAtMs)
+            + (result.HintTtlMs ?? limits.QueryResultCacheDefaultTtlMs);
+
+        if (expiresAtMs < now)
+            return QueryCacheBypassReason.TtlElapsed;
+
+        if (_entries.TryGetValue(result.ResultFingerprint, out CacheEntry? existing))
+        {
+            // A concurrent miss of the same statement stored its result. It stays when it is as new as this one. One
+            // that a commit holds is going away, and the gate accepted this one.
+            if (now <= existing.ExpiresAtMs && existing.Holds == 0 && result.CachedAt <= existing.Result.CachedAt)
+                return QueryCacheBypassReason.None;
+
+            RemoveEntryLocked(existing);
+        }
+
+        while (_lruList.Count > 0
+               && (_totalBytes + entryBytes > limits.QueryResultCacheMaxBytes || _entries.Count >= limits.QueryResultCacheMaxEntries))
+        {
+            EvictLruLocked();
+        }
+
+        InsertEntryLocked(new CacheEntry(
+            entryId:     result.ResultFingerprint,
+            fingerprint: result.ResultFingerprint,
+            cacheName:   result.CacheName,
+            databaseId:  result.DatabaseId,
+            result:      result,
+            deps:        deps,
+            byteSize:    entryBytes,
+            expiresAtMs: expiresAtMs));
+
+        return QueryCacheBypassReason.None;
     }
 
     /// <inheritdoc />
-    public void InvalidateByModifiedKeys(
+    public IReadOnlyCollection<CachedQueryResult> HoldByModifiedKeys(
         IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys)
     {
+        HashSet<CachedQueryResult>? held = null;
+
         lock (_lock)
         {
-            // A node that caches nothing commits writes too. No entry can appear after this check: a publish needs
-            // the lock of the gate, and the caller holds it.
+            // A node that caches nothing commits writes too.
             if (_entries.Count == 0)
-                return;
-
-            HashSet<string>? stale = null;
+                return [];
 
             foreach (string keyspace in keyspaces)
-                AddAll(_depIndex.FindByKeyspace(keyspace));
+                HoldLocked(_depIndex.FindByKeyspace(keyspace), ref held);
 
-            if (_depIndex.HasPoints)
+            if (!_depIndex.HasPoints)
+                return held ?? [];
+        }
+
+        using IEnumerator<(string key, KeyValueDurability durability)> keys = modifiedKeys.GetEnumerator();
+        bool more = keys.MoveNext();
+
+        while (more)
+        {
+            lock (_lock)
             {
-                foreach ((string key, _) in modifiedKeys)
-                    AddAll(_depIndex.FindByPoint(key));
+                for (int i = 0; more && i < KeysPerWalk; i++, more = keys.MoveNext())
+                    HoldLocked(_depIndex.FindByPoint(keys.Current.key), ref held);
             }
+        }
 
-            if (stale is null)
-                return;
+        return held ?? [];
+    }
 
-            // After the lookups, because a removal changes the sets that they read.
-            foreach (string id in stale)
+    /// <inheritdoc />
+    public IReadOnlyCollection<CachedQueryResult> HoldByTables(IReadOnlyCollection<string> rowKeySpaces)
+    {
+        HashSet<CachedQueryResult>? held = null;
+
+        lock (_lock)
+        {
+            if (_entries.Count == 0 || rowKeySpaces.Count == 0)
+                return [];
+
+            HashSet<string> dependents = new(StringComparer.Ordinal);
+
+            foreach (string rowKeySpace in rowKeySpaces)
+                _depIndex.CollectByTable(rowKeySpace, dependents);
+
+            HoldLocked(dependents, ref held);
+        }
+
+        return held ?? [];
+    }
+
+    // One commit holds an entry once, however many of its keys find it.
+    private void HoldLocked(IEnumerable<string> entryIds, ref HashSet<CachedQueryResult>? held)
+    {
+        foreach (string id in entryIds)
+        {
+            // By reference: two results with the same rows are two entries.
+            if (_entries.TryGetValue(id, out CacheEntry? entry)
+                && (held ??= new(ReferenceEqualityComparer.Instance)).Add(entry.Result))
+                entry.Holds++;
+        }
+    }
+
+    /// <inheritdoc />
+    public void RemoveHeld(IReadOnlyCollection<CachedQueryResult> held)
+    {
+        if (held.Count == 0)
+            return;
+
+        lock (_lock)
+        {
+            foreach (CachedQueryResult result in held)
             {
-                if (_entries.TryGetValue(id, out CacheEntry? entry))
+                if (EntryOfLocked(result) is { } entry)
                     RemoveEntryLocked(entry);
             }
+        }
+    }
 
-            void AddAll(IEnumerable<string> entryIds)
+    /// <inheritdoc />
+    public void ReleaseHeld(IReadOnlyCollection<CachedQueryResult> held)
+    {
+        if (held.Count == 0)
+            return;
+
+        lock (_lock)
+        {
+            foreach (CachedQueryResult result in held)
             {
-                foreach (string id in entryIds)
-                    (stale ??= new(StringComparer.Ordinal)).Add(id);
+                if (EntryOfLocked(result) is { } entry)
+                    entry.Holds--;
             }
         }
     }
@@ -437,9 +542,13 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// An entry with no snapshot is always removed.
     ///
     /// <para>For the writes that a watch reports (<see cref="CacheWatch"/>). A write of this node uses
-    /// <see cref="InvalidateByModifiedKeys"/>, which needs no time: no entry can be newer than a commit that is still
-    /// under the lock of the gate.</para>
+    /// <see cref="HoldByModifiedKeys"/>, which needs no time: no entry can be newer than a commit that has no outcome
+    /// yet.</para>
     /// </summary>
+    /// <param name="writes">
+    /// The writes in any order. The order decides the cost: the entries of a bucket are read once for each run of its
+    /// keys, so the caller sorts them (<see cref="WatchedWrite.CompareForEviction"/>).
+    /// </param>
     internal int InvalidateOlderThan(List<WatchedWrite> writes)
     {
         lock (_lock)
@@ -452,14 +561,21 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
             HashSet<string> dependents = new(StringComparer.Ordinal);
             List<CacheEntry> stale = [];
 
-            // The keys of one statement come in runs of one bucket. All the writes of a run are one write at the
-            // highest of their times, as far as the entries with a range on the bucket are concerned.
+            // All the writes of a run of one bucket are one write at the highest of their times, as far as the entries
+            // with a range on the bucket are concerned.
             string bucket = "";
             HLCTimestamp bucketTime = HLCTimestamp.Zero;
+            WatchedWrite previous = default;
 
             foreach (WatchedWrite write in writes)
             {
-                if (IsInBucket(write.Key, bucket))
+                // An earlier write of the same key evicts nothing that the later one left.
+                if (write.CommitTime <= previous.CommitTime && write.Key == previous.Key)
+                    continue;
+
+                previous = write;
+
+                if (bucket.Length > 0 && KvKeyBuilder.IsInKeySpace(write.Key, bucket))
                 {
                     if (write.CommitTime > bucketTime)
                         bucketTime = write.CommitTime;
@@ -504,9 +620,6 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         }
     }
 
-    private static bool IsInBucket(string key, string bucket) =>
-        bucket.Length > 0 && key.Length > bucket.Length && key[bucket.Length] == '/' && key.StartsWith(bucket, StringComparison.Ordinal);
-
     /// <summary>
     /// The keyspaces of the publish gate that an entry depends on: the row keyspace of each table that it read, and
     /// the eviction markers of its database. A watch on any other keyspace serves no entry.
@@ -519,11 +632,8 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         {
             _depIndex.CollectTables(keyspaces);
 
-            foreach ((string databaseId, HashSet<string> entries) in _byDatabaseId)
-            {
-                if (entries.Count > 0)
-                    keyspaces.Add(MetaKeys.CacheEvictionKeyPrefix(databaseId));
-            }
+            foreach (string databaseId in _byDatabaseId.Keys)
+                keyspaces.Add(MetaKeys.CacheEvictionKeyPrefix(databaseId));
         }
 
         return keyspaces;
@@ -642,15 +752,24 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         }
 
         // Secondary indexes
-        string compositeKey = entry.DatabaseId + ":" + entry.CacheName;
-        if (_byCacheName.TryGetValue(compositeKey, out HashSet<string>? byName))
-            byName.Remove(entry.Fingerprint);
-
-        if (_byDatabaseId.TryGetValue(entry.DatabaseId, out HashSet<string>? byDb))
-            byDb.Remove(entry.Fingerprint);
+        RemoveFromFamilyLocked(_byCacheName, entry.DatabaseId + ":" + entry.CacheName, entry.Fingerprint);
+        RemoveFromFamilyLocked(_byDatabaseId, entry.DatabaseId, entry.Fingerprint);
 
         // Dep index
         _depIndex.Remove(entry.EntryId, entry.Deps, entry.DatabaseId);
+    }
+
+    // An empty set is removed: a statement can choose any cache name, so the names have no limit of their own.
+    private static void RemoveFromFamilyLocked(Dictionary<string, HashSet<string>> families, string family, string fingerprint)
+    {
+        if (families.TryGetValue(family, out HashSet<string>? members) && members.Remove(fingerprint) && members.Count == 0)
+            families.Remove(family);
+    }
+
+    /// <summary>The number of cache names and databases that have an entry. For tests.</summary>
+    internal int FamilyCount
+    {
+        get { lock (_lock) return _byCacheName.Count + _byDatabaseId.Count; }
     }
 
     private void EvictLruLocked()
@@ -669,12 +788,16 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Removes all entries whose TTL has elapsed, then closes the watches that no entry needs. Called by the
-    /// background timer and may be called manually in tests.
+    /// Removes all entries whose TTL has elapsed, the flights of cursors that nobody reads and the refusals that are out
+    /// of date. Then it closes the watches that no entry needs, and cleans the gate. Called by the background timer and
+    /// may be called manually in tests.
     /// </summary>
-    public void Sweep()
+    public void Sweep() => Sweep(Environment.TickCount64);
+
+    /// <inheritdoc cref="Sweep()"/>
+    /// <param name="now">A reading of <see cref="Environment.TickCount64"/>. A test passes a later one.</param>
+    internal void Sweep(long now)
     {
-        long now = Environment.TickCount64;
         List<CacheEntry>? expired = null;
 
         lock (_lock)
@@ -688,8 +811,18 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
             if (expired is not null)
                 foreach (CacheEntry e in expired)
                     RemoveEntryLocked(e);
+
+            // Its waiters are gone: each of them took the flight over or ran on its own long ago.
+            foreach ((string fingerprint, Flight flight) in _inFlight)
+            {
+                if (now - flight.StartedAtMs > MaxFlightAgeMs)
+                    _inFlight.Remove(fingerprint);
+            }
+
+            ForgetRefusalsLocked(now);
         }
 
+        PublishGate.Sweep(now);
         Volatile.Read(ref _watches)?.CloseIdle();
     }
 
@@ -748,9 +881,60 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
             ColumnType.String    => 16 + ((long)(v.StrValue?.Length ?? 0)) * 2,
             ColumnType.Bytes     => 32 + (long)(v.BytesValue?.Length ?? 0),
             ColumnType.Jsonb     => 32 + (long)(v.BytesValue?.Length ?? 0),
-            ColumnType.Array     => 32 + (v.ArrayValues?.Count ?? 0) * 32,
+            ColumnType.Array     => EstimateArrayBytes(v.ArrayValues),
             _                    => 32,
         };
+    }
+
+    private static long EstimateArrayBytes(IReadOnlyList<ColumnValue>? elements)
+    {
+        const int ArrayOverhead = 32;
+        const int ElementOverhead = 32;
+
+        if (elements is null)
+            return ArrayOverhead;
+
+        long total = ArrayOverhead + (long)ElementOverhead * elements.Count;
+
+        for (int i = 0; i < elements.Count; i++)
+        {
+            if (elements[i] is { Type: ColumnType.String or ColumnType.Bytes or ColumnType.Array } element)
+                total += EstimateColumnValueBytes(element);
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// Estimates what the dependencies of an entry keep in memory: each key, its place in the entry, and its set in the
+    /// <see cref="DependencyIndex"/>. A key that several entries depend on is counted for each of them.
+    /// </summary>
+    private static long EstimateDependencyBytes(QueryDependencySet deps)
+    {
+        // The string object, the reference of the entry, the slot of the dictionary, and a set with one member.
+        const int KeyOverhead = 250;
+
+        long total = 0;
+
+        foreach (string range in deps.RangeDeps)
+            total += KeyOverhead + range.Length * 2;
+
+        foreach (string point in deps.PointDeps)
+            total += KeyOverhead + point.Length * 2;
+
+        foreach ((string tableId, _, _) in deps.SchemaDeps)
+            total += KeyOverhead + tableId.Length * 2;
+
+        // Two string objects and the interval itself.
+        const int IntervalOverhead = 90;
+
+        foreach (IReadOnlyList<KeyInterval> intervals in deps.IndexReads.Values)
+        {
+            foreach (KeyInterval interval in intervals)
+                total += IntervalOverhead + 2L * ((interval.Start?.Length ?? 0) + (interval.End?.Length ?? 0));
+        }
+
+        return total;
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -779,35 +963,32 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// <para>Internal (not private) so the mapping can be unit-tested directly against the real
     /// <c>KvTableStore</c> key formats without populating dependency sets.</para>
     /// </summary>
-    internal static string ExtractKeyspaceBucket(string key)
+    internal static string ExtractKeyspaceBucket(string key) => KeyspaceBucketOf(key).ToString();
+
+    /// <inheritdoc cref="ExtractKeyspaceBucket"/>
+    internal static ReadOnlySpan<char> KeyspaceBucketOf(ReadOnlySpan<char> key)
     {
         int group = key.IndexOf(KvKeyBuilder.GroupSeparator);
         if (group < 0 || group + 1 >= key.Length)
-            return "";
+            return [];
 
-        char segment = key[group + 1];
-
-        if (segment == 'r')
+        // The rows are "|r" and an index is "|i:{indexId}". Each ends before the first slash.
+        int idStart = key[group + 1] switch
         {
-            // Row key: "{dbId}:{tableId}|r/{rowIdHex24}"
-            // Bucket is everything up to and including "|r" (the slash is NOT part of the bucket).
-            int slashPos = key.IndexOf('/', group + 2);
-            return slashPos >= 0 ? key[..slashPos] : key[..(group + 2)];
-        }
+            'r' => group + 2,
+            'i' when group + 2 < key.Length && key[group + 2] == ':' => group + 3,
+            _ => -1,
+        };
 
-        if (segment == 'i')
-        {
-            // Index key: "{dbId}:{tableId}|i:{indexId}/{encodedKey}"
-            // There is a colon immediately after "|i", then the indexId, then "/".
-            // Bucket = "{dbId}:{tableId}|i:{indexId}" — up to but not including the first "/".
-            int colonAfterI = group + 2;   // points at ':' before indexId
-            if (colonAfterI >= key.Length || key[colonAfterI] != ':') return "";
+        if (idStart < 0)
+            return [];
 
-            int slashAfterIndexId = key.IndexOf('/', colonAfterI + 1);
-            return slashAfterIndexId >= 0 ? key[..slashAfterIndexId] : key;
-        }
+        int slash = key[idStart..].IndexOf('/');
 
-        return "";
+        if (slash >= 0)
+            return key[..(idStart + slash)];
+
+        return key[group + 1] == 'r' ? key[..idStart] : key;
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -870,35 +1051,20 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     /// </summary>
     internal void InjectEntryForTest(CachedQueryResult result, QueryDependencySet deps, int ttlMs = 60_000)
     {
-        long byteSize = EstimateBytes(result);
-        long expiresAtMs = Environment.TickCount64 + ttlMs;
-
-        var entry = new CacheEntry(
+        CacheEntry entry = new(
             entryId:     result.ResultFingerprint,
             fingerprint: result.ResultFingerprint,
             cacheName:   result.CacheName,
             databaseId:  result.DatabaseId,
             result:      result,
             deps:        deps,
-            byteSize:    byteSize,
-            expiresAtMs: expiresAtMs);
+            byteSize:    EstimateBytes(result) + EstimateDependencyBytes(deps),
+            expiresAtMs: Environment.TickCount64 + ttlMs);
 
         lock (_lock)
         {
-            if (_entries.ContainsKey(entry.Fingerprint))
-                return;
-
-            entry.LruNode = _lruList.AddFirst(entry.Fingerprint);
-            _entries[entry.Fingerprint] = entry;
-            _totalBytes += byteSize;
-
-            if (!_byCacheName.TryGetValue(entry.CacheName, out HashSet<string>? byName))
-                _byCacheName[entry.CacheName] = byName = [];
-            byName.Add(entry.Fingerprint);
-
-            if (!_byDatabaseId.TryGetValue(entry.DatabaseId, out HashSet<string>? byDb))
-                _byDatabaseId[entry.DatabaseId] = byDb = [];
-            byDb.Add(entry.Fingerprint);
+            if (!_entries.ContainsKey(entry.Fingerprint))
+                InsertEntryLocked(entry);
         }
     }
 
@@ -910,20 +1076,23 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
     public SingleFlightSlot EnterSingleFlight(string fingerprint)
     {
         lock (_lock)
-        {
-            if (!_inFlight.TryGetValue(fingerprint, out Flight? flight))
-                return BeginFlightLocked(fingerprint);
+            return EnterFlightLocked(fingerprint);
+    }
 
-            flight.Waiters++;
-            return new SingleFlightSlot(fingerprint, isOwner: false, flight.Completion);
-        }
+    private SingleFlightSlot EnterFlightLocked(string fingerprint)
+    {
+        if (!_inFlight.TryGetValue(fingerprint, out Flight? flight))
+            return BeginFlightLocked(fingerprint);
+
+        flight.Waiters++;
+        return new SingleFlightSlot(fingerprint, isOwner: false, flight.Completion);
     }
 
     /// <inheritdoc />
     public SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter)
     {
         lock (_lock)
-            return IsCurrentLocked(waiter) ? BeginFlightLocked(waiter.Fingerprint) : waiter;
+            return IsCurrentLocked(waiter) ? BeginFlightLocked(waiter.Fingerprint) : EnterFlightLocked(waiter.Fingerprint);
     }
 
     /// <inheritdoc />
@@ -932,15 +1101,19 @@ public sealed class QueryResultCache : IQueryResultCache, IDisposable
         if (!slot.IsOwner)
             return;
 
+        Flight? ended = null;
+
         lock (_lock)
         {
-            if (IsCurrentLocked(slot))
-                _inFlight.Remove(slot.Fingerprint);
+            // An entry serves the waiters of the next owner too, so they do not wait for its run.
+            if (published || IsCurrentLocked(slot))
+                _inFlight.Remove(slot.Fingerprint, out ended);
         }
 
         // Signalled outside the lock. The continuations run asynchronously, so they cannot enter _lock
         // on this thread.
         slot.Completion.TrySetResult(published);
+        ended?.Completion.TrySetResult(published);
     }
 
     private SingleFlightSlot BeginFlightLocked(string fingerprint)

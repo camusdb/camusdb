@@ -251,7 +251,7 @@ public sealed class TestClusterResultCacheEvictionFaults
         InProcessSchemaCluster.Node slow = await AFollowerAsync(cluster);
         using ManualResetEventSlim release = new();
         Task holder = Task.Factory.StartNew(
-            () => slow.ResultCache!.PublishGate.FenceAndInvalidate(["held"], HLCTimestamp.Zero, _ => release.Wait()), TaskCreationOptions.LongRunning);
+            () => slow.ResultCache!.PublishGate.Fence("held", HLCTimestamp.Zero, () => release.Wait()), TaskCreationOptions.LongRunning);
 
         try
         {
@@ -329,6 +329,59 @@ public sealed class TestClusterResultCacheEvictionFaults
 
         foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
             await ExpectAsync(node, db, shortLived, "a/7,b/2,c/3,d/4");
+    }
+
+    /// <summary>
+    /// The store moves the replica of the table away from a node that holds an entry. The watch of the node would report
+    /// nothing more, so it must end and take the entry with it. The next entry says that it has no watch.
+    /// </summary>
+    [Test]
+    public async Task WhenTheReplicaLeavesTheNode_TheEntryGoes_AndTheNextOneHasTheTtlAlone()
+    {
+        const string shortLived = "SELECT id, amount FROM orders {cache=short_lived, ttl=3s} ORDER BY id";
+
+        using WatchCloses closes = new();
+        (InProcessSchemaCluster cluster, string db) = await StartAsync(configureNode: node =>
+        {
+            node.ReplicationFactor = 3;
+            node.EnablePlacementRebalancer = true;
+            node.PlacementPassInterval = TimeSpan.FromMilliseconds(500);
+        });
+        await using InProcessSchemaCluster owned = cluster;
+
+        await ExpectOnEveryNodeAsync(cluster, db, AllOrders, "a/1,b/2,c/3,d/4");
+
+        foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            Assert.That((await SelectAsync(node, db, AllOrders)).Cache.SeesEveryWrite, Is.True, $"node {node.Index} hosts the table");
+
+        int partition = cluster.Nodes[0].Kahuna.ReadPlacementUncached(await RowKeySpaceAsync(cluster.Nodes[0], db), out _).Spans[0].PartitionId;
+        InProcessSchemaCluster.Node? left = null;
+
+        await UntilAsync(async () =>
+        {
+            foreach (InProcessSchemaCluster.Node node in cluster.Nodes)
+            {
+                if (await node.Kahuna.Raft.AmILeaderQuick(0) && (await node.Kahuna.Raft.SetReplicationFactorAsync(partition, 2)).Success)
+                    return true;
+            }
+
+            return false;
+        }, () => "no leader accepts the new number of replicas");
+
+        await UntilAsync(() =>
+        {
+            left = cluster.Nodes.FirstOrDefault(node => !node.Kahuna.Raft.HostsPartition(partition));
+            return Task.FromResult(left is not null);
+        }, () => "no replica leaves a node");
+
+        CachedAnswer hit = null!;
+        await UntilAsync(
+            async () => (hit = await SelectAsync(left!, db, AllOrders)).IsHit && hit.Cache.SeesEveryWrite == false,
+            () => $"node {left!.Index} still promises every write: {hit.Cache.Status}, {hit.Cache.SeesEveryWrite}");
+        Assert.That(closes.Reasons, Does.Contain(nameof(KeyValueWatchLagReason.PartitionStateReplaced)));
+
+        await RetryAsync(() => WriteAsync(cluster.Nodes.First(node => node != left), db, "UPDATE orders SET amount = 7 WHERE id = 'a'"));
+        await ExpectOnEveryNodeAsync(cluster, db, shortLived, "a/7,b/2,c/3,d/4");
     }
 
     [Test]

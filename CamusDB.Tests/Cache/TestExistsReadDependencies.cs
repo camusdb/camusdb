@@ -90,7 +90,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         TableDescriptor table = await database.TableDescriptors[access.Table];
 
         string[] expected = access.Index is null
-            ? [table.Store.RowKeySpace, table.Store.LargeValueKeySpace]
+            ? [table.Store.RowKeySpace]
             : [table.Store.IndexKeySpace(table.Indexes[access.Index].KvId)];
 
         string own = table.Store.PlacementGroup + "|";
@@ -140,7 +140,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         async Task<bool> IsValid(string sql)
         {
             (CachedQueryResult result, QueryDependencySet deps) = (await Kept(database, sql))!.Value;
-            return await StrictValidator.ValidateAsync(result, deps, database, TestNode!.Kahuna, default);
+            return await StrictValidator.ValidateAsync(result, deps, database.Options, TestNode!.Kahuna, default) == StrictValidation.Valid;
         }
 
         foreach (string sql in queries)
@@ -177,7 +177,7 @@ public sealed class TestExistsReadDependencies : ResultCacheStatementTest
         await Write(dbname, otherDatabase, other, "DELETE FROM notes WHERE id = 'b'");
 
         Assert.That(await LiveRows(dbname, database, executor, sql), Is.Not.EqualTo(rows));
-        Assert.That(await StrictValidator.ValidateAsync(result, deps, database, TestNode!.Kahuna, default), Is.False);
+        Assert.That(await StrictValidator.ValidateAsync(result, deps, database.Options, TestNode!.Kahuna, default), Is.EqualTo(StrictValidation.Stale));
     }
 
     /// <summary>

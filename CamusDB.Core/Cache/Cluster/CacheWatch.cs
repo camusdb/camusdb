@@ -17,9 +17,10 @@ namespace CamusDB.Core.Cache.Cluster;
 /// node commits a write to the keyspace.
 ///
 /// <para><b>Order of a miss.</b> A statement asks for the watch, then takes its snapshot, then takes the fence of the
-/// keyspace, then reads. The opening of a watch counts as a commit at the moment after the registration
-/// (<see cref="CachePublishGate.BeginWatch"/>). A statement with an older snapshot cannot store its result, because
-/// a write that this node applied before the registration is in neither its rows nor the watch.</para>
+/// keyspace, then reads. The opening of a watch counts as a commit to the whole keyspace, at a time that is not below
+/// any commit from before the registration (<see cref="CacheWatchOpening.OpenedAt"/>). A statement with an older
+/// snapshot cannot store its result, because a write that this node applied before the registration can be in neither
+/// its rows nor the watch.</para>
 ///
 /// <para><b>Commit time.</b> An event evicts the entries whose snapshot is below its commit time. An entry at or
 /// above it holds the write, so a repeated event and the late event of a write of this node evict nothing.</para>
@@ -33,7 +34,8 @@ namespace CamusDB.Core.Cache.Cluster;
 /// <para><b>No watch.</b> A node that hosts no replica of the partition cannot open one. The statement then stores its
 /// result as if the cache were on one node: a write of this node evicts it, and a write of another node is seen
 /// after the TTL. The entry says so (<see cref="CachedQueryResult.SeesEveryWrite"/>). The watch is asked for again
-/// after a pause that grows, up to <see cref="MaxRetryPauseMs"/>.</para>
+/// after a pause that grows, up to <see cref="MaxRetryPauseMs"/>. A miss asks for it, and so does a hit on an entry
+/// that has no watch. A watch that opens evicts the entry, and the next miss stores one that sees every write.</para>
 ///
 /// <para><b>Concurrency.</b> <c>sync</c> guards the state. The changes of the gate that belong to a change of state run
 /// under it, so the end of an old watch cannot reach the gate after the begin of a new one. The order of the locks is
@@ -113,13 +115,13 @@ internal abstract class CacheWatch
     protected abstract int Evict(List<WatchedWrite> writes);
 
     /// <summary>
-    /// Tells the publish gate about reported writes and runs <paramref name="evict"/> under its lock. The commit time
-    /// decides here which running statements saw the writes. It can decide because the statements read the keyspace: a
+    /// Tells the publish gate about reported writes and runs <paramref name="evict"/> under its lock. The commit time and
+    /// the key decide here which running statements lack a write. It can decide because the statements read the keyspace: a
     /// write that commits after a read of its key has a commit time above the snapshot of the read, also when the clock
     /// of the reader is ahead.
     /// </summary>
-    protected virtual void Fence(HLCTimestamp highestCommit, Action evict) =>
-        Cache.PublishGate.ApplyWatchedWrites(Keyspace, highestCommit, evict);
+    protected virtual void Fence(List<WatchedWrite> writes, HLCTimestamp highestCommit, Action evict) =>
+        Cache.PublishGate.ApplyWatchedWrites(Keyspace, writes, highestCommit, evict);
 
     /// <summary>True when an event of this kind can make an entry stale.</summary>
     protected virtual bool Concerns(KeyValueWatchEventKind kind) => true;
@@ -241,12 +243,12 @@ internal abstract class CacheWatch
                 if (attempt > 0)
                     await Task.Delay(Math.Min(5 << Math.Min(attempt, 5), 100), limit.Token).ConfigureAwait(false);
 
-                (answer, ICacheWatchStream? opened) = await source.OpenAsync(scope, limit.Token).ConfigureAwait(false);
+                (answer, ICacheWatchStream? opened, HLCTimestamp openedAt) = await source.OpenAsync(scope, limit.Token).ConfigureAwait(false);
 
                 if (opened is null)
                     continue;
 
-                if (!TryAdopt(opened))
+                if (!TryAdopt(opened, openedAt))
                     await opened.DisposeAsync().ConfigureAwait(false);
 
                 return;
@@ -264,14 +266,17 @@ internal abstract class CacheWatch
         Refuse(answer);
     }
 
-    private bool TryAdopt(ICacheWatchStream opened)
+    private bool TryAdopt(ICacheWatchStream opened, HLCTimestamp openedAt)
     {
         lock (sync)
         {
             if (state != WatchState.Opening)
                 return false;
 
-            Cache.PublishGate.BeginWatch(Keyspace, source.ReadClock(), EvictAll);
+            // The later of the two. The clock alone can be behind a write that the watch does not report, and a snapshot
+            // from before that write would then give an entry that nothing evicts.
+            HLCTimestamp now = source.ReadClock();
+            Cache.PublishGate.BeginWatch(Keyspace, openedAt > now ? openedAt : now, EvictAll);
             stream = opened;
             state = WatchState.Open;
             refusals = 0;
@@ -361,25 +366,36 @@ internal abstract class CacheWatch
         }
     }
 
+    /// <summary>
+    /// Tells the gate about the events of <paramref name="batch"/> and evicts. The events are sorted first, because every
+    /// commit and every cached read of the node waits while the eviction runs. The delay in the metric is the one of the
+    /// oldest event, up to the end of the eviction: a hit could return the row from before that write until then.
+    /// </summary>
     private void Apply(List<WatchedWrite> batch)
     {
         HLCTimestamp now = source.ReadClock();
         HLCTimestamp highest = HLCTimestamp.Zero;
+        HLCTimestamp oldest = now;
 
         for (int i = 0; i < batch.Count; i++)
         {
-            // This node applied the write, so a reading of its clock is above the commit time that is missing.
+            // A write that reports no commit time counts as a write of this moment.
             if (batch[i].CommitTime.IsNull())
                 batch[i] = batch[i] with { CommitTime = now };
 
             if (batch[i].CommitTime > highest)
                 highest = batch[i].CommitTime;
+
+            if (batch[i].CommitTime < oldest)
+                oldest = batch[i].CommitTime;
         }
 
-        int evicted = 0;
-        Fence(highest, () => evicted = Evict(batch));
+        batch.Sort(WatchedWrite.CompareForEviction);
 
-        ServerDiagnostics.RecordCacheWatchEvents(Kind, batch.Count, evicted, now.L - highest.L);
+        int evicted = 0;
+        Fence(batch, highest, () => evicted = Evict(batch));
+
+        ServerDiagnostics.RecordCacheWatchEvents(Kind, batch.Count, evicted, source.ReadClock().L - oldest.L);
     }
 
     private void EndLocked(string reason)

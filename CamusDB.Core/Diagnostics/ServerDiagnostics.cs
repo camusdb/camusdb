@@ -363,7 +363,7 @@ public static class ServerDiagnostics
         Meter.CreateCounter<long>("camus.query_cache.watch.unknown_keys", unit: "{event}", description: "Reported writes to a key of a form that the result cache does not know. Each one evicts every cached result of the table.");
 
     private static readonly Histogram<double> CacheWatchDelay =
-        Meter.CreateHistogram<double>("camus.query_cache.watch.delay", unit: "ms", description: "Time from the commit of a reported write to its eviction on this node, by watch. One value for each batch of events, for its newest write.");
+        Meter.CreateHistogram<double>("camus.query_cache.watch.delay", unit: "ms", description: "Time from the commit of a reported write to the end of its eviction on this node, by watch. One value for each batch of events, for its oldest write.");
 
     private static readonly Counter<long> QueryCacheRefusals =
         Meter.CreateCounter<long>("camus.query_cache.refusals", unit: "{statement}", description: "Statements with a cache hint whose result was not stored or not served from the cache, by reason.");

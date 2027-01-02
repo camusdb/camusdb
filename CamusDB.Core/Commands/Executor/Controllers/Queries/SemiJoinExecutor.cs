@@ -135,7 +135,7 @@ internal sealed class SemiJoinExecutor
     /// both keys and an update writes a new version of the row.
     /// </summary>
     internal static void RecordInnerRow(TableDescriptor inner, QueryPlan plan, ObjectIdValue rowId)
-        => plan.DepCollector?.RecordPoint(inner.Store.RowPointKey(rowId));
+        => plan.DepCollector?.RecordRow(inner.Store, rowId);
 
     // ── hash ─────────────────────────────────────────────────────────────
 

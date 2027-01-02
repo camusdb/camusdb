@@ -189,6 +189,12 @@ public sealed class QueryRow : IReadOnlyDictionary<string, ColumnValue>
     internal bool IsBorrowedBacked => _rowView is not null && _eager is null;
 
     /// <summary>
+    /// True when this row holds its values and nothing that they came from. Every cell then exists, so a read writes no
+    /// cell cache and many threads can read the row at the same time.
+    /// </summary>
+    internal bool HoldsValuesOnly => _slots is null && _rowView is null && _pairMap is null;
+
+    /// <summary>
     /// Estimated heap bytes this row keeps alive, for the byte cap of a retaining operator
     /// (<see cref="RowMemoryEstimator"/>). Reads only what the backing already holds, so it decodes and
     /// materializes nothing:

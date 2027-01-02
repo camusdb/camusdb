@@ -450,8 +450,10 @@ the hint will be ignored.
 
 - `reason=non-deterministic` — the statement calls a volatile function, at any depth.
 - `reason=as-of-system-time` — the statement reads the past.
-- `reason=cache-disabled` — the result cache is off (`query_result_cache_enabled: false`), or the query
-  reads a derived catalog of a [schema edition](schema-editions.md).
+- `reason=cache-disabled` — the result cache is off (`query_result_cache_enabled: false`).
+- `reason=previous-edition` — the query reads the previous edition during a
+  [schema edition](schema-editions.md) migration.
+- `reason=in-transaction` — the transaction has a schema change that is not committed.
 
 `ttl` and `strict` echo the hint's options (`ttl=default` when no `ttl=` was given). Eligibility
 here is a property of the statement. At run time the cache applies only to autocommit reads: an

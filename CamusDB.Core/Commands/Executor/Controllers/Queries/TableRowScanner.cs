@@ -120,7 +120,7 @@ internal sealed class TableRowScanner(ScanWorkerBudget budget)
                         continue;
 
                     spec.CountRows(1);
-                    deps?.RecordPoint(store.RowPointKey(rowId));
+                    deps?.RecordRow(store, rowId);
 
                     await stage.AddAsync(rowId, data, ready, cancellationToken).ConfigureAwait(false);
 
@@ -163,7 +163,7 @@ internal sealed class TableRowScanner(ScanWorkerBudget budget)
                 if (batch.ReadRowIds is { } readRowIds)
                 {
                     foreach (ObjectIdValue rowId in readRowIds)
-                        deps!.RecordPoint(store.RowPointKey(rowId));
+                        deps!.RecordRow(store, rowId);
                 }
 
                 foreach (QueryResultRow row in batch.Rows)

@@ -78,7 +78,7 @@ public sealed class TestCachePublishGateCommitTimes
     {
         CachePublishGate gate = new();
         gate.MarkWriteInFlight([Orders]);
-        gate.FenceAndInvalidate([Orders], At(130));
+        gate.CommitWrite([Orders], At(130));
 
         Assert.That(TryPublish(gate, gate.SnapshotGenerations([Orders], At(129))), Is.False);
         Assert.That(TryPublish(gate, gate.SnapshotGenerations([Orders], At(131))), Is.True);

@@ -16,9 +16,9 @@ namespace CamusDB.Core.Cache;
 public enum QueryCacheStatus
 {
     /// <summary>
-    /// A valid, fully-materialized entry was found and returned without touching storage.
-    /// The result is guaranteed to reflect all committed writes on this node up to the point
-    /// the entry was published; cross-node writes are bounded by TTL or strict validation.
+    /// The rows come from an entry. They hold every write that this node committed, and every write of another node that
+    /// this node applied when a watch covers the entry (<see cref="CachedQueryResult.SeesEveryWrite"/>). Otherwise the
+    /// TTL limits the age of a missing write of another node. A strict entry was compared with the store first.
     /// </summary>
     Hit,
 
@@ -36,9 +36,9 @@ public enum QueryCacheStatus
     Bypass,
 
     /// <summary>
-    /// A strict-mode entry was found but failed dependency validation (a row was updated,
-    /// deleted, or inserted into a scanned range since the entry was computed). The query was
-    /// re-executed against live storage and a fresh entry published if the new result fits.
+    /// An entry was found and was out of date: the check of a strict entry found a change or could not confirm a key, or a
+    /// table of the entry has another schema version or other contents now. The statement ran again, and its result is
+    /// stored when nothing refuses it.
     /// </summary>
     StaleRevalidated,
 
@@ -80,22 +80,33 @@ public enum QueryCacheBypassReason
     /// <summary>The cache name or option values were syntactically invalid.</summary>
     InvalidCacheOptions,
 
-    /// <summary>The result exceeded the configured per-entry row or byte cap; rows were returned from live storage.</summary>
+    /// <summary>
+    /// The result exceeded the configured per-entry row or byte cap; rows were returned from live storage. With
+    /// <see cref="QueryCacheStatus.Bypass"/>: a run of the same statement met the cap a short time ago, so this one did
+    /// not try to store its result (<see cref="IQueryResultCache.RememberRefusal"/>).
+    /// </summary>
     OversizedResult,
 
-    /// <summary>The dependency set exceeded the configured cap and could not be safely promoted to a coarser range.</summary>
+    /// <summary>
+    /// The dependency set exceeded the configured cap and could not be safely promoted to a coarser range. With
+    /// <see cref="QueryCacheStatus.Bypass"/>: a run of the same statement met the cap a short time ago.
+    /// </summary>
     DependencyLimitExceeded,
 
     /// <summary>The schema changed between plan time and publish time; the entry was not stored.</summary>
     SchemaChanged,
 
     /// <summary>
-    /// A write committed into an overlapping keyspace between query-start and publish time.
-    /// The live rows were returned; the next miss will repopulate with the updated data.
+    /// A write that can be missing from the rows committed while the statement ran, or had no outcome at its end. With
+    /// <see cref="QueryCacheStatus.Bypass"/>: a commit of this node makes the entry stale and has no outcome yet, or a
+    /// write with unknown keys to a table of the statement has none. The live rows were returned in each case.
     /// </summary>
     InFlightWrite,
 
-    /// <summary>Strict-validation exceeded the configured key/scan limit; treated as a miss.</summary>
+    /// <summary>
+    /// The check of a strict entry has more keys to read than the configured limit. The statement runs live, and it does
+    /// not make a new entry for a short time, because the check of that one would meet the same limit.
+    /// </summary>
     StrictValidationLimit,
 
     /// <summary>The statement type is not eligible for result caching (e.g. DML, DDL, EXPLAIN).</summary>
@@ -131,4 +142,16 @@ public enum QueryCacheBypassReason
     /// are not stored. With one open cursor for each transaction this is a fault of the engine.
     /// </summary>
     UnrecordedRead,
+
+    /// <summary>
+    /// The TTL ended before the last row was read. For an entry that a write of another node does not evict, the TTL is
+    /// the limit of the age of the rows, so it counts from the read and not from the store.
+    /// </summary>
+    TtlElapsed,
+
+    /// <summary>
+    /// A schema edition migration is live, and the statement reads the previous edition. The same text can name other
+    /// relations and columns in the shared catalog, which the entries are made from.
+    /// </summary>
+    PreviousEdition,
 }

@@ -157,8 +157,11 @@ public sealed class TestMaterializedViewCacheInvalidation : BaseTest
             racedDeps);
 
         // It is in the cache, and it must still not be served.
+        TableDescriptor opened = await executor.OpenTable(new OpenTableTicket(dbname, "mv"));
+        QueryDependencySet currentDeps = new([], [], [(relationId, opened.Schema.Version, opened.Schema.ContentsGeneration)]);
+        Assert.IsTrue(CatalogDependencyCheck.IsCurrent(currentDeps, [opened]));
         Assert.IsFalse(
-            StrictValidator.SchemaDepsCurrent(racedDeps, database),
+            CatalogDependencyCheck.IsCurrent(racedDeps, [opened]),
             "an entry carrying a superseded contents generation must not validate as current");
     }
 }

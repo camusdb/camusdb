@@ -45,7 +45,7 @@ internal static class CacheEvictionMarker
         {
             // The fence refuses the result of a statement that runs now. It read before this eviction, and it would
             // store its result after it.
-            cache.PublishGate.FenceAndInvalidate([MetaKeys.CacheEvictionKeyPrefix(database.Id)], HLCTimestamp.Zero, _ =>
+            cache.PublishGate.Fence(MetaKeys.CacheEvictionKeyPrefix(database.Id), HLCTimestamp.Zero, () =>
             {
                 if (cacheName is null)
                     cache.InvalidateDatabase(database.Id);

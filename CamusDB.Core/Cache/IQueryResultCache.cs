@@ -19,13 +19,13 @@ namespace CamusDB.Core.Cache;
 /// </summary>
 /// <param name="CacheName">Logical family name supplied by the query hint.</param>
 /// <param name="DatabaseId">Identifies the database so entries from different databases never collide.</param>
-/// <param name="Rows">Fully materialized result set; never partial.</param>
+/// <param name="Rows">Fully materialized result set; never partial. The rows belong to the entry: a caller gets its own (<see cref="CachedRows.Detach"/>).</param>
 /// <param name="ResultFingerprint">Stable, collision-resistant key of the statement, its typed parameters, its relations and its cache options (<see cref="ResultFingerprintBuilder"/>).</param>
 /// <param name="CachedAt">HLC timestamp at which the result was computed; used by strict validation.</param>
 /// <param name="Status">Status to surface in the response envelope for this entry.</param>
 /// <param name="HintTtlMs">Per-query TTL from the <c>{cache=…, ttl=…}</c> hint, or <c>null</c> to use <see cref="CamusDBOptions.QueryResultCacheDefaultTtlMs"/>.</param>
 /// <param name="HintIsStrict">Whether the hint requested strict (read-your-writes) validation. Carried on the entry so revalidation can apply the same strictness the original query requested.</param>
-/// <param name="CreatedAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) stamped when the entry is stored. Used to compute <c>ageMs</c> in the response envelope. Zero for entries created before this field was added.</param>
+/// <param name="ReadAtMs">Monotonic tick count (<see cref="Environment.TickCount64"/>) from just before the snapshot of the rows. The age of the rows in the response counts from it, and so does the TTL of an entry that a write can miss. Zero means that the producer gave none, and the cache uses the time of the store.</param>
 /// <param name="Columns">The output columns of the statement in order, with their types. A hit has no bind that could compute them, and a transport that sends rows by position needs them. Null means that the producer gave none.</param>
 /// <param name="SeesEveryWrite">True when every committed write to a table of the result removes the entry, whatever node commits it. False when only a write of this node does, so a write of another node shows after the TTL. The cache sets it when it stores the entry.</param>
 public sealed record CachedQueryResult(
@@ -37,9 +37,24 @@ public sealed record CachedQueryResult(
     QueryCacheStatus Status,
     int? HintTtlMs = null,
     bool HintIsStrict = false,
-    long CreatedAtMs = 0,
+    long ReadAtMs = 0,
     IReadOnlyList<DerivedColumnSchema>? Columns = null,
     bool SeesEveryWrite = false);
+
+/// <summary>The answer of <see cref="IQueryResultCache.Probe"/>.</summary>
+/// <param name="Result">The entry, or null when there is none to serve.</param>
+/// <param name="Deps">What the entry depends on, for the checks of a hit.</param>
+/// <param name="Bypass">
+/// The reason that the statement must run with no cache, or <see cref="QueryCacheBypassReason.None"/>.
+/// <see cref="QueryCacheBypassReason.InFlightWrite"/>: a commit of this node makes the entry stale and has no outcome
+/// yet, so its rows can be readable already. Any other reason comes from
+/// <see cref="IQueryResultCache.RememberRefusal"/>.
+/// </param>
+public readonly record struct CacheProbe(CachedQueryResult? Result, QueryDependencySet Deps, QueryCacheBypassReason Bypass)
+{
+    /// <summary>No entry, and no reason against one.</summary>
+    internal static CacheProbe Nothing => new(null, QueryDependencySet.Empty, QueryCacheBypassReason.None);
+}
 
 /// <summary>
 /// Core contract for the per-node in-memory query result cache.
@@ -65,9 +80,9 @@ public sealed record CachedQueryResult(
 ///   <item><description>
 ///     <b>Stale same-node hit forbidden after commit boundary.</b> Once a write transaction
 ///     commits on this node, no subsequent probe for a keyspace that overlaps the write may
-///     return an entry that pre-dates the write. This property is enforced by
-///     <see cref="CachePublishGate"/>: the gate is consulted both at probe time (in-flight
-///     check) and at publish time (generation check).
+///     return an entry that pre-dates the write. The same holds while the commit has no outcome, because its rows
+///     can be readable already. <see cref="CommitCacheFence"/> enforces both: it holds the entries before the commit
+///     request leaves the node, and <see cref="CachePublishGate"/> refuses the results of the running statements.
 ///   </description></item>
 /// </list>
 ///
@@ -96,21 +111,26 @@ public interface IQueryResultCache
     ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Probes the cache for a result matching <paramref name="fingerprint"/>.
-    ///
-    /// <para>Returns a non-null <see cref="CachedQueryResult"/> on a cache hit. The caller
-    /// must check <see cref="CachedQueryResult.Status"/> — a
-    /// <see cref="QueryCacheStatus.Hit"/> means rows can be returned immediately; a
-    /// <see cref="QueryCacheStatus.StaleRevalidated"/> means the caller should re-execute
-    /// and then call <see cref="TryPublishAsync"/> with the fresh result.</para>
-    ///
-    /// <para>Returns <c>null</c> on a miss or bypass (e.g. in-flight write detected).</para>
+    /// Asks for the same watches as <see cref="WatchTablesAsync"/> and does not wait for them. Call it for a hit on an
+    /// entry that a write of another node does not evict (<see cref="CachedQueryResult.SeesEveryWrite"/>). Without it, a
+    /// table that is only read from the cache gets no watch until an entry expires. A watch that opens evicts the entry.
+    /// A watch that was refused has a pause before the next try, so this call can come with every hit.
     /// </summary>
-    Task<CachedQueryResult?> TryGetAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default);
+    /// <param name="rowKeySpaces">The row key space of each table (<c>{dbId}:{tableId}|r</c>).</param>
+    void RequestTableWatches(string databaseId, IReadOnlyList<string> rowKeySpaces);
+
+    /// <summary>
+    /// Looks for the entry of a statement. The answer is the entry, or the reason that the statement must run with no
+    /// cache, or neither, which is a miss (<see cref="CacheProbe"/>).
+    /// </summary>
+    CacheProbe Probe(string fingerprint);
+
+    /// <summary>
+    /// Keeps for a short time that the result of a statement was refused for a reason that its next run meets again: it
+    /// is too large, or it has too many dependencies, or its strict check reads too many keys. Until then
+    /// <see cref="Probe"/> answers with the reason, so a run does not pay for an entry that it cannot have.
+    /// </summary>
+    void RememberRefusal(string fingerprint, QueryCacheBypassReason reason);
 
     /// <summary>
     /// Attempts to publish <paramref name="result"/> to the cache after the query has been
@@ -126,14 +146,9 @@ public interface IQueryResultCache
     ///   </description></item>
     /// </list>
     ///
-    /// <para><b>Implementation requirement — atomic publish:</b> implementations must insert
-    /// the entry into the cache dictionary by calling
-    /// <see cref="CachePublishGate.TryPublishUnderGeneration"/>, which holds the same internal
-    /// lock as <see cref="CachePublishGate.CommitWrite"/>. Calling
-    /// <see cref="CachePublishGate.CanPublish"/> and then inserting separately is a TOCTOU
-    /// race: <see cref="CachePublishGate.CommitWrite"/> can bump the generation and run its
-    /// invalidation callback between the check and the insert, leaving a stale entry that
-    /// survives until TTL.</para>
+    /// <para><b>Atomic publish.</b> An implementation inserts the entry in the store action of
+    /// <see cref="CachePublishGate.TryPublish"/>. A check that is followed by an insert outside that call is a race: a
+    /// commit between the two finds no entry to remove, and the stale entry stays until its TTL ends.</para>
     ///
     /// <para>Pass <see cref="QueryDependencySet.Empty"/> when no dep collector was attached
     /// (uncached paths). The implementation must bypass publish rather than store an incomplete
@@ -142,8 +157,9 @@ public interface IQueryResultCache
     /// <para>Returns the status and bypass reason to surface to the caller:
     /// <c>(Miss, None)</c> if the entry was stored;
     /// <c>(EvictedBeforePublish, OversizedResult)</c> if a per-entry or global byte/row cap
-    /// rejected it; <c>(EvictedBeforePublish, InFlightWrite)</c> if the generation fence
-    /// rejected it (a write that the query did not see committed into one of its keyspaces).</para>
+    /// rejected it; <c>(EvictedBeforePublish, InFlightWrite)</c> if the gate refused it, because the
+    /// result can lack a write;
+    /// <c>(EvictedBeforePublish, TtlElapsed)</c> if the rows are already older than their TTL allows.</para>
     /// </summary>
     Task<(QueryCacheStatus Status, QueryCacheBypassReason Reason)> TryPublishAsync(
         CachedQueryResult result,
@@ -152,54 +168,51 @@ public interface IQueryResultCache
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Probes the cache for a result matching <paramref name="fingerprint"/> and, on a hit,
-    /// also returns the stored <see cref="QueryDependencySet"/> so the caller can run strict
-    /// validation before serving cached rows. Returns <c>null</c> on miss, expired entry, or
-    /// in-flight write bypass — identical miss semantics to <see cref="TryGetAsync"/>.
+    /// Removes the entry that holds <paramref name="observed"/>, a result that a probe returned and that is out of date.
+    /// The next reader then does not check it again.
     ///
-    /// <para>Used by the strict-validation read path, which needs deps to probe point and range
-    /// deps against current KV state. Non-strict reads should use <see cref="TryGetAsync"/>
-    /// to avoid the additional tuple allocation.</para>
+    /// <para>A no-op when the entry is gone, or when another result has its place. The check of a strict entry reads
+    /// the store. In that time a write can evict the entry and another statement can store a new one under the same
+    /// key, and that one is not out of date.</para>
     /// </summary>
-    Task<(CachedQueryResult Result, QueryDependencySet Deps)?> TryGetWithDepsAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default);
+    void InvalidateEntry(CachedQueryResult observed);
 
     /// <summary>
-    /// Removes a single entry by its exact fingerprint. Used by the strict-validation path
-    /// when a hit is detected as stale — evicting it avoids re-validating the same stale
-    /// entry on every subsequent probe until TTL expiry.
+    /// Holds every entry that depends on one of <paramref name="modifiedKeys"/>: through a range on the keyspace of the
+    /// key, or through the key itself. A probe does not return an entry that is held. <see cref="CommitCacheFence"/>
+    /// calls it for a write of this node, after it registered the write in the gate.
     ///
-    /// <para>A no-op if the entry does not exist (was already evicted by a concurrent write
-    /// or TTL sweep). Idempotent.</para>
-    /// </summary>
-    void InvalidateEntry(string databaseId, string cacheName, string fingerprint);
-
-    /// <summary>
-    /// Removes every entry that depends on one of <paramref name="modifiedKeys"/>: through a range on the keyspace of
-    /// the key, or through the key itself. <see cref="CommitCacheFence"/> calls it for a write of this node.
+    /// <para>It finds the entries that exist. The gate refuses the ones that a running statement would still store. A
+    /// commit needs both, also when the cache is empty.</para>
     ///
-    /// <para>It removes the entries that exist. The fence of <see cref="CachePublishGate"/> refuses the ones that a
-    /// running statement would still store. A commit needs both, also when the cache is empty.</para>
-    ///
-    /// <para>It runs inside the lock of the gate, where it holds up every other commit of the node, and inside the
-    /// lock of the cache, where it holds up every cached read. So the caller derives the keyspaces before it takes a
-    /// lock, and the keys are read only when an entry depends on a single key.</para>
+    /// <para>End the hold with exactly one of <see cref="RemoveHeld"/> and <see cref="ReleaseHeld"/>.</para>
     /// </summary>
     /// <param name="keyspaces">
-    /// The keyspace of each modified key, each one once (<see cref="CommitCacheFence.UniqueKeyspacesOf"/>). A keyspace
-    /// that is missing leaves a stale entry in the cache.
+    /// The keyspace of each modified key, each one once. A keyspace that is missing leaves a stale entry in the cache.
     /// </param>
-    /// <param name="modifiedKeys">The full keys of the write.</param>
-    void InvalidateByModifiedKeys(
+    /// <param name="modifiedKeys">The full keys of the write. They are read only when an entry depends on a single key.</param>
+    IReadOnlyCollection<CachedQueryResult> HoldByModifiedKeys(
         IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys);
 
     /// <summary>
-    /// Invalidates all entries that read rows or an index of a table in <paramref name="rowKeySpaces"/>
-    /// (<c>{dbId}:{tableId}|r</c>). For a write whose exact keys are not known. It drops more entries than
-    /// <see cref="InvalidateByModifiedKeys"/>: also an entry that rests on an index the write did not touch.
+    /// Holds all entries that read rows or an index of a table in <paramref name="rowKeySpaces"/>
+    /// (<c>{dbId}:{tableId}|r</c>). For a write whose exact keys are not known. It holds more entries than
+    /// <see cref="HoldByModifiedKeys"/>: also an entry that rests on an index the write did not touch.
+    /// </summary>
+    IReadOnlyCollection<CachedQueryResult> HoldByTables(IReadOnlyCollection<string> rowKeySpaces);
+
+    /// <summary>
+    /// Removes the entries of a hold, because the write committed or can have committed. An entry that is gone already
+    /// is ignored, also when a new entry has its key.
+    /// </summary>
+    void RemoveHeld(IReadOnlyCollection<CachedQueryResult> held);
+
+    /// <summary>Ends a hold whose write did not commit. The entries are served again when no other commit holds them.</summary>
+    void ReleaseHeld(IReadOnlyCollection<CachedQueryResult> held);
+
+    /// <summary>
+    /// Removes all entries that read rows or an index of a table in <paramref name="rowKeySpaces"/>
+    /// (<c>{dbId}:{tableId}|r</c>).
     /// </summary>
     void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces);
 
@@ -238,25 +251,23 @@ public interface IQueryResultCache
     SingleFlightSlot EnterSingleFlight(string fingerprint);
 
     /// <summary>
-    /// Makes a waiter whose wait ran out the owner of the fingerprint, and returns its new slot. The owner
-    /// that it waited for can be a statement whose cursor was lost: with no takeover, every later caller
-    /// would wait for the full time. Returns <paramref name="waiter"/> itself when the flight that it waited
-    /// for already ended or has a new owner. The caller then executes the plan with no flight.
+    /// Gives a waiter whose wait ran out its next slot. The owner that it waited for is slow, or it is a statement whose
+    /// cursor was lost. The first of its waiters becomes the owner of a new flight. The other ones get a slot that waits
+    /// for that flight, so one more statement runs and not all of them.
     /// </summary>
     SingleFlightSlot TakeOverSingleFlight(SingleFlightSlot waiter);
 
     /// <summary>
-    /// Ends the flight of <paramref name="slot"/>: wakes its waiters, and removes the registration unless
-    /// another caller took it over. Does nothing for the slot of a waiter, and nothing on a second call.
+    /// Ends the flight of <paramref name="slot"/> and wakes its waiters. Does nothing for the slot of a waiter, and
+    /// nothing on a second call. When another caller took the flight over, its flight goes on without an entry, and ends
+    /// too with one: the entry serves the waiters of both.
     ///
-    /// <para>Pass <paramref name="published"/> == <c>true</c> when the owner successfully
-    /// materialized and stored an entry, so waiters re-probe the cache instead of duplicating the
-    /// execution. Pass <c>false</c> when the owner failed (exception, cancellation, generation fence
-    /// rejected, byte cap exceeded) — waiters will then execute the plan independently.</para>
+    /// <para>Pass <paramref name="published"/> == <c>true</c> when the owner stored an entry. Pass <c>false</c> when it
+    /// did not (exception, cancellation, a write, a limit). The waiters then look for a remembered refusal
+    /// (<see cref="RememberRefusal"/>), and one of them becomes the next owner.</para>
     ///
-    /// <para>The signal is deliberately a flag rather than the result object: an entry published a
-    /// moment ago can be evicted by a write committing before waiters wake, so only a fresh probe
-    /// through the normal read path can decide whether serving it is still correct.</para>
+    /// <para>The signal is a flag and not the result object: an entry published a moment ago can be evicted by a write
+    /// that commits before the waiters wake, so only a new probe can decide whether it can be served.</para>
     /// </summary>
     void ExitSingleFlight(SingleFlightSlot slot, bool published);
 

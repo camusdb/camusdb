@@ -7,6 +7,7 @@
  */
 
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using CamusDB.Core;
@@ -66,6 +67,9 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
     /// as after another test of this class.
     /// </summary>
     private QueryResultCache Cache => _cache ??= new QueryResultCache(Options, sweepIntervalMs: -1);
+
+    [SetUp]
+    public void ForgetTheCacheOfTheLastTest() => _cache = null;
 
     // ─────────────────────────────────────────────────────────────────────────
     // Helpers
@@ -195,10 +199,10 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             schemaDeps: []);
 
         // Validate: range scan will find rows with LastModified > Zero → stale.
-        bool valid = await StrictValidator.ValidateAsync(
-            staleResult, deps, database, TestNode!.Kahuna, default);
+        StrictValidation answer = await StrictValidator.ValidateAsync(
+            staleResult, deps, database.Options, TestNode!.Kahuna, default);
 
-        Assert.That(valid, Is.False,
+        Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A range dep covering rows written after CachedAt=Zero must fail validation");
     }
 
@@ -235,10 +239,10 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             pointDeps: [rowPointKey],
             schemaDeps: []);
 
-        bool valid = await StrictValidator.ValidateAsync(
-            staleResult, deps, database, TestNode!.Kahuna, default);
+        StrictValidation answer = await StrictValidator.ValidateAsync(
+            staleResult, deps, database.Options, TestNode!.Kahuna, default);
 
-        Assert.That(valid, Is.False,
+        Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A point dep whose row has LastModified > CachedAt must fail validation (stale update detected)");
     }
 
@@ -283,58 +287,24 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             pointDeps: [rowPointKey],
             schemaDeps: []);
 
-        bool valid = await StrictValidator.ValidateAsync(
-            staleResult, deps, database, TestNode!.Kahuna, default);
+        StrictValidation answer = await StrictValidator.ValidateAsync(
+            staleResult, deps, database.Options, TestNode!.Kahuna, default);
 
-        Assert.That(valid, Is.False,
+        Assert.That(answer, Is.EqualTo(StrictValidation.Stale),
             "A point dep whose row was deleted (DoesNotExist) must fail validation");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Test 3: StrictValidator — schema version mismatch detected
+    // Test 4: StrictValidator — an entry with no keys passes
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// <see cref="StrictValidator.ValidateAsync"/> returns <c>false</c> when a schema dep's
-    /// version no longer matches the live schema version. This simulates a column add/drop
-    /// after the entry was cached.
+    /// <see cref="StrictValidator.ValidateAsync"/> returns <c>true</c> when the entry has no key
+    /// and no range to compare. The schema of an entry has a check of its own
+    /// (<see cref="CatalogDependencyCheck"/>).
     /// </summary>
     [Test]
-    public async Task StrictValidator_SchemaDep_WrongVersion_ReturnsFalse()
-    {
-        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
-        TrackDatabase(dbname, executor);
-
-        await CreateOrdersTable(dbname, database, executor);
-
-        TableSchema ordersSchema = database.Schema.Tables["orders"];
-        int currentVersion = ordersSchema.Version;
-
-        var staleResult = MakeStrictResult("orders_schema", database.Id, [], "test-fp-schema");
-
-        // Schema dep claims version is currentVersion + 99 — can never match.
-        var deps = new QueryDependencySet(
-            rangeDeps: [],
-            pointDeps: [],
-            schemaDeps: [(ordersSchema.Id!, currentVersion + 99, 0L)]);
-
-        bool valid = await StrictValidator.ValidateAsync(
-            staleResult, deps, database, TestNode!.Kahuna, default);
-
-        Assert.That(valid, Is.False,
-            "A schema dep with an outdated version must fail validation");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Test 4: StrictValidator — correct schema and empty keyspace passes
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// <see cref="StrictValidator.ValidateAsync"/> returns <c>true</c> when all schema deps
-    /// match the live version and all dep sets are empty (no KV probes needed).
-    /// </summary>
-    [Test]
-    public async Task StrictValidator_ValidSchemaNoPointOrRange_ReturnsTrue()
+    public async Task StrictValidator_NoPointOrRange_ReturnsTrue()
     {
         (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateDatabase();
         TrackDatabase(dbname, executor);
@@ -359,11 +329,11 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
             pointDeps: [],
             schemaDeps: [(ordersSchema.Id!, ordersSchema.Version, 0L)]);
 
-        bool valid = await StrictValidator.ValidateAsync(
-            validResult, deps, database, TestNode!.Kahuna, default);
+        StrictValidation answer = await StrictValidator.ValidateAsync(
+            validResult, deps, database.Options, TestNode!.Kahuna, default);
 
-        Assert.That(valid, Is.True,
-            "Matching schema dep with no KV deps must pass validation");
+        Assert.That(answer, Is.EqualTo(StrictValidation.Valid),
+            "An entry with no KV deps must pass validation");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -371,11 +341,11 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// When point deps exceed <see cref="CamusDBOptions.QueryResultCacheStrictValidationMaxKeys"/>,
-    /// <see cref="StrictValidator.ValidateAsync"/> must return <c>false</c> (fail closed).
+    /// An entry with more keys than <see cref="CamusDBOptions.QueryResultCacheStrictValidationMaxKeys"/> is not checked,
+    /// and the answer does not say that its data changed.
     /// </summary>
     [Test]
-    public async Task StrictValidator_ProbeLimitExceeded_ReturnsFalseFailClosed()
+    public async Task StrictValidator_ProbeLimitExceeded_KnowsNothing([Values(2, 3)] int keys)
     {
         // The validator reads its probe limit from the database's own options, so the ceiling is part of
         // how this database is created.
@@ -387,50 +357,49 @@ public sealed class TestQueryResultCacheStrictValidation : CommandsExecutor.Base
 
         var staleResult = MakeStrictResult("orders_limit", database.Id, [], "test-fp-limit");
 
-        // 3 point deps exceeds the limit of 2.
+        // The keys do not exist, so a check that reads them finds a change.
         var deps = new QueryDependencySet(
             rangeDeps: [],
-            pointDeps: ["fake-key-1", "fake-key-2", "fake-key-3"],
+            pointDeps: [.. Enumerable.Range(1, keys).Select(key => $"fake-key-{key}")],
             schemaDeps: []);
 
-        bool valid = await StrictValidator.ValidateAsync(
-            staleResult, deps, database, TestNode!.Kahuna, default);
+        StrictValidation answer = await StrictValidator.ValidateAsync(
+            staleResult, deps, database.Options, TestNode!.Kahuna, default);
 
-        Assert.That(valid, Is.False,
-            "Exceeding the probe limit must fail closed (return false)");
+        Assert.That(answer, Is.EqualTo(keys > 2 ? StrictValidation.LimitReached : StrictValidation.Stale));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Test 6: InvalidateEntry removes a specific entry by fingerprint
+    // Test 6: InvalidateEntry removes the result that was observed, and no other
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// <see cref="QueryResultCache.InvalidateEntry"/> must remove exactly the targeted
-    /// fingerprint and leave other entries intact.
+    /// A reader keeps the entry that it found while it compares it with the store. A write evicts that entry in the
+    /// meantime, and another reader stores a new one under the same key. The first reader then rejects the entry that
+    /// it checked, and the new one must stay.
     /// </summary>
     [Test]
-    public async Task InvalidateEntry_RemovesTargetedFingerprint_LeavesOthersIntact()
+    public async Task InvalidateEntry_LeavesTheEntryThatReplacedTheObservedOne()
     {
-        // CreateDatabase triggers CreateCommandExecutor which initializes _cache.
-        (string dbname, _, CommandExecutor executor) = await CreateDatabase();
-        TrackDatabase(dbname, executor);
+        using QueryResultCache cache = new(Options, sweepIntervalMs: -1);
 
-        var r1 = new CachedQueryResult(
-            CacheName: "c1", DatabaseId: "db1", Rows: [], ResultFingerprint: "fp-1",
-            CachedAt: HLCTimestamp.Zero, Status: QueryCacheStatus.Miss, HintIsStrict: false);
-        var r2 = new CachedQueryResult(
-            CacheName: "c2", DatabaseId: "db1", Rows: [], ResultFingerprint: "fp-2",
-            CachedAt: HLCTimestamp.Zero, Status: QueryCacheStatus.Miss, HintIsStrict: false);
+        CachedQueryResult Result(string fingerprint) => new(
+            CacheName: "c", DatabaseId: "db1", Rows: [], ResultFingerprint: fingerprint,
+            CachedAt: HLCTimestamp.Zero, Status: QueryCacheStatus.Miss, HintIsStrict: true);
 
-        Cache.InjectEntryForTest(r1, QueryDependencySet.Empty);
-        Cache.InjectEntryForTest(r2, QueryDependencySet.Empty);
-        Assert.That(Cache.EntryCount, Is.EqualTo(2));
+        async Task<CachedQueryResult?> Probe(string fingerprint) => (await cache.TryGetWithDepsAsync("db1", "c", fingerprint))?.Result;
 
-        Cache.InvalidateEntry("db1", "c1", "fp-1");
-        Assert.That(Cache.EntryCount, Is.EqualTo(1), "InvalidateEntry must remove exactly the targeted fingerprint");
+        await cache.TryPublishAsync(Result("fp-1"), cache.PublishGate.SnapshotGenerations([]), QueryDependencySet.Empty);
+        await cache.TryPublishAsync(Result("fp-2"), cache.PublishGate.SnapshotGenerations([]), QueryDependencySet.Empty);
+        CachedQueryResult observed = (await Probe("fp-1"))!;
 
-        Cache.InvalidateEntry("db1", "c1", "fp-1"); // idempotent
-        Assert.That(Cache.EntryCount, Is.EqualTo(1), "InvalidateEntry on missing fingerprint must be a no-op");
+        cache.InvalidateEntry(observed);
+        Assert.That(await Probe("fp-1"), Is.Null);
+        Assert.That(await Probe("fp-2"), Is.Not.Null, "another statement");
+
+        await cache.TryPublishAsync(Result("fp-1"), cache.PublishGate.SnapshotGenerations([]), QueryDependencySet.Empty);
+        cache.InvalidateEntry(observed);
+        Assert.That(await Probe("fp-1"), Is.Not.Null, "the entry that replaced the observed one");
     }
 
     // ─────────────────────────────────────────────────────────────────────────

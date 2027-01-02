@@ -174,7 +174,7 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
             if (data.Length == 0)
                 continue;
 
-            deps?.RecordPoint(innerTable.Store.RowPointKey(rowId));
+            deps?.RecordRow(innerTable.Store, rowId);
 
             // With no inner predicate, any surviving row proves existence — decoding and merging it
             // would only produce a value nothing reads.
@@ -301,7 +301,7 @@ internal sealed class ExistsSubqueryExecutor(SubqueryQueryExecutor? queryExecuto
 
             // Recorded for a row that the predicate rejects too: an update of a column outside the index can
             // make it a match, and it writes no key of the index.
-            deps?.RecordPoint(innerTable.Store.RowPointKey(rowId));
+            deps?.RecordRow(innerTable.Store, rowId);
 
             ReadOnlyMemory<byte>? data = await innerTable.Store.GetRow(txnState, rowId, cancellationToken).ConfigureAwait(false);
 

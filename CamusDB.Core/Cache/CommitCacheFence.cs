@@ -13,22 +13,27 @@ using Kommander.Time;
 namespace CamusDB.Core.Cache;
 
 /// <summary>
-/// The write side of the <see cref="CachePublishGate"/> for one commit attempt. It decides which key spaces
-/// the attempt marks and which cached results go when the write lands, and it releases the marks once.
+/// The write side of the <see cref="CachePublishGate"/> for one transaction that commits. It registers the write in the
+/// gate and holds the cached results that the write makes stale, before the commit request leaves the node. At the
+/// outcome it removes those results, or gives them back when nothing committed.
 ///
 /// <para><b>Two sources for the write.</b> The coordinator names the exact keys when it answers the close of
-/// the session. Then only the results that depend on those keys go. Without an answer the attempt covers
+/// the session. Then only the results that depend on those keys go. Without an answer the write covers
 /// every table that the transaction reserved a write to
 /// (<see cref="KvTransaction.GetWrittenRowKeySpaces"/>). That can drop a result that is still correct, and it
 /// cannot keep one that is stale. The keys that the transaction recorded itself are no substitute: a write
 /// that still runs is missing from them.</para>
 ///
 /// <para><b>Late tables.</b> A statement that still runs can reserve a write to one more table after the
-/// marks are set, and the commit can store it. So the tables are read again when the write is fenced. Until
-/// then such a table has no mark. A query can then start a read that the fence refuses to publish, which
-/// costs a miss.</para>
+/// registration, and the commit can store it. So the tables are read again at the outcome.</para>
 ///
-/// <para>Not thread-safe: one commit attempt owns it.</para>
+/// <para><b>A commit with no outcome.</b> The commit call can return to its client while nobody knows whether the write
+/// landed, and the write can still land later. The fence then stays open on the transaction
+/// (<see cref="KvTransaction.OpenCacheFence"/>) until another attempt or a rollback finds the outcome. Until then no
+/// result that the write concerns is served or stored.</para>
+///
+/// <para>The attempts to end one transaction run one after the other. Only the disposal of the transaction manager can
+/// end a fence at the same time as one of them, and the first end counts.</para>
 /// </summary>
 internal sealed class CommitCacheFence
 {
@@ -36,134 +41,96 @@ internal sealed class CommitCacheFence
 
     private readonly KvTransaction transaction;
 
-    /// <summary>The exact keys of the write, or null when the coordinator did not name them.</summary>
-    private readonly List<(string key, KeyValueDurability durability)>? modifiedKeys;
+    private readonly CacheWrite write;
 
-    /// <summary>The key spaces that carry a mark of this attempt.</summary>
-    private readonly List<string> marked;
+    /// <summary>The cached results that the write makes stale. No reader gets them while the fence is open.</summary>
+    private readonly IReadOnlyCollection<CachedQueryResult> held;
+
+    /// <summary>True when the coordinator named the keys of the write.</summary>
+    private readonly bool keysAreKnown;
 
     private CommitCacheFence(
-        IQueryResultCache cache,
-        KvTransaction transaction,
-        List<(string key, KeyValueDurability durability)>? modifiedKeys,
-        List<string> marked)
+        IQueryResultCache cache, KvTransaction transaction, List<(string key, KeyValueDurability durability)>? modifiedKeys)
     {
         this.cache = cache;
         this.transaction = transaction;
-        this.modifiedKeys = modifiedKeys;
-        this.marked = marked;
+        keysAreKnown = modifiedKeys is not null;
+        write = modifiedKeys is null ? CacheWrite.OfTables(transaction.GetWrittenRowKeySpaces()) : CacheWrite.OfKeys(modifiedKeys);
+
+        // In this order: no entry that the write concerns can appear after the first step, so the second one finds all.
+        cache.PublishGate.BeginWrite(write);
+        held = modifiedKeys is null ? cache.HoldByTables(write.RowKeySpaces) : cache.HoldByModifiedKeys(write.Buckets, modifiedKeys);
     }
 
-    /// <summary>True until the outcome of the attempt reached the gate.</summary>
-    public bool IsOpen { get; private set; } = true;
+    private int ended;
+
+    /// <summary>True until the outcome of the write reached the gate.</summary>
+    public bool IsOpen => Volatile.Read(ref ended) == 0;
+
+    private bool TryEnd() => Interlocked.Exchange(ref ended, 1) == 0;
 
     /// <summary>
-    /// Marks the key spaces of the write in the gate. Call it before the commit request leaves the node, and
-    /// end it with exactly one of <see cref="Committed"/>, <see cref="OutcomeUnknown"/> and
-    /// <see cref="NotCommitted"/>.
+    /// Registers the write of a transaction. Call it before the commit request leaves the node, and end it with exactly
+    /// one of <see cref="Committed"/>, <see cref="OutcomeUnknown"/> and <see cref="NotCommitted"/>.
     /// </summary>
     /// <param name="modifiedKeys">The keys of the frozen working set, or null when the close had no answer.</param>
     public static CommitCacheFence Mark(
-        IQueryResultCache cache,
-        KvTransaction transaction,
-        List<(string key, KeyValueDurability durability)>? modifiedKeys)
-    {
-        List<string> keyspaces = modifiedKeys is null
-            ? transaction.GetWrittenRowKeySpaces()
-            : UniqueKeyspacesOf(modifiedKeys);
+        IQueryResultCache cache, KvTransaction transaction, List<(string key, KeyValueDurability durability)>? modifiedKeys) =>
+        new(cache, transaction, modifiedKeys);
 
-        cache.PublishGate.MarkWriteInFlight(keyspaces);
-
-        return new CommitCacheFence(cache, transaction, modifiedKeys, keyspaces);
-    }
-
-    /// <summary>The write committed: evicts the results that it made stale and fences the running queries.</summary>
+    /// <summary>The write committed: removes the results that it made stale and refuses those of the running statements.</summary>
     /// <param name="commitTimestamp">The commit time, or a reading of the local clock when the answer names none.</param>
-    public void Committed(HLCTimestamp commitTimestamp)
-    {
-        IsOpen = false;
-        MarkLateTables();
-
-        if (marked.Count > 0)
-            cache.PublishGate.CommitWrite(marked, commitTimestamp, Evict);
-    }
+    public void Committed(HLCTimestamp commitTimestamp) => End(commitTimestamp);
 
     /// <summary>
-    /// The write can have committed: a commit request left the node and no terminal answer came back. The
-    /// same as for a commit, because the rows can be readable already.
+    /// The write can have committed, and nothing on this node will learn more about it. The same as for a commit,
+    /// because the rows can be readable already.
     /// </summary>
     /// <param name="fenceTimestamp">A new reading of the local clock.</param>
-    public void OutcomeUnknown(HLCTimestamp fenceTimestamp)
-    {
-        IsOpen = false;
-        MarkLateTables();
-
-        if (marked.Count > 0)
-            cache.PublishGate.FenceAndInvalidate(marked, fenceTimestamp, Evict);
-    }
+    public void OutcomeUnknown(HLCTimestamp fenceTimestamp) => End(fenceTimestamp);
 
     /// <summary>
-    /// The write did not commit: the coordinator aborted it, or no commit request left the node. The cached
-    /// results stay.
+    /// The write did not commit: the coordinator aborted it, its rollback was confirmed, or no commit request left the
+    /// node. The cached results stay.
     /// </summary>
     public void NotCommitted()
     {
-        IsOpen = false;
-        cache.PublishGate.AbortWrite(marked);
-    }
-
-    // Marked first, because the fence takes one mark off each key space it gets. Without its own mark it
-    // would take the mark of another transaction.
-    private void MarkLateTables()
-    {
-        if (modifiedKeys is not null)
+        if (!TryEnd())
             return;
 
+        cache.PublishGate.AbortWrite(write);
+        cache.ReleaseHeld(held);
+    }
+
+    private void End(HLCTimestamp commitTimestamp)
+    {
+        if (!TryEnd())
+            return;
+
+        // The gate first. A statement that reads from now on can then store its result in the place of a held one.
+        cache.PublishGate.EndWrite(write, commitTimestamp);
+        cache.RemoveHeld(held);
+
+        if (!keysAreKnown && LateTables() is { } late)
+        {
+            CacheWrite lateWrite = CacheWrite.OfTables(late);
+            cache.PublishGate.BeginWrite(lateWrite);
+            IReadOnlyCollection<CachedQueryResult> lateHeld = cache.HoldByTables(late);
+            cache.PublishGate.EndWrite(lateWrite, commitTimestamp);
+            cache.RemoveHeld(lateHeld);
+        }
+    }
+
+    private List<string>? LateTables()
+    {
         List<string>? late = null;
 
         foreach (string rowKeySpace in transaction.GetWrittenRowKeySpaces())
         {
-            if (!marked.Contains(rowKeySpace))
+            if (!write.RowKeySpaces.Contains(rowKeySpace))
                 (late ??= []).Add(rowKeySpace);
         }
 
-        if (late is null)
-            return;
-
-        cache.PublishGate.MarkWriteInFlight(late);
-        marked.AddRange(late);
-    }
-
-    // Runs inside the lock of the gate. The key spaces are the marked ones, so with exact keys they are the key
-    // spaces of those keys.
-    private void Evict(IReadOnlyCollection<string> keyspaces)
-    {
-        if (modifiedKeys is null)
-            cache.InvalidateByTables(keyspaces);
-        else
-            cache.InvalidateByModifiedKeys(keyspaces, modifiedKeys);
-    }
-
-    /// <summary>
-    /// The unique key space buckets of a set of keys. A row key (<c>{dbId}:{tableId}|r/{rowId}</c>) gives
-    /// <c>{dbId}:{tableId}|r</c> and an index key (<c>{dbId}:{tableId}|i:{indexId}/...</c>) gives
-    /// <c>{dbId}:{tableId}|i:{indexId}</c>. A key of neither kind, such as a schema key, gives none: the DDL
-    /// paths evict by table id. <see cref="QueryResultCache.ExtractKeyspaceBucket"/> defines the buckets for
-    /// the dependency collector and the dependency index too, so all of them agree.
-    /// </summary>
-    internal static List<string> UniqueKeyspacesOf(IReadOnlyCollection<(string key, KeyValueDurability durability)> keys)
-    {
-        HashSet<string> seen = new(StringComparer.Ordinal);
-        List<string> keyspaces = [];
-
-        foreach ((string key, _) in keys)
-        {
-            string bucket = QueryResultCache.ExtractKeyspaceBucket(key);
-
-            if (bucket.Length > 0 && seen.Add(bucket))
-                keyspaces.Add(bucket);
-        }
-
-        return keyspaces;
+        return late;
     }
 }

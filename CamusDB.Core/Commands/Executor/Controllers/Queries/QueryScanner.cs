@@ -313,7 +313,7 @@ internal sealed class QueryScanner
                     scanStats.RowsRead++;
                 }
 
-                deps?.RecordPoint(table.Store.RowPointKey(rowId));
+                deps?.RecordRow(table.Store, rowId);
 
                 // A remotely executed span already applied the residual filter at the data;
                 // re-evaluating would double-run the predicate (wrong for anything stateful
@@ -782,7 +782,7 @@ internal sealed class QueryScanner
                     logger.LogWarning("Row {RowId} found in index {IndexName} but data is missing in table {TableName}", batchRowId, index.Name, table.Name);
                     continue;
                 }
-                deps?.RecordPoint(table.Store.RowPointKey(batchRowId));
+                deps?.RecordRow(table.Store, batchRowId);
                 probe?.AddRowRead();
                 if (scanStats is not null) scanStats.RowsRead++;
                 QueryRow queryRow = await RowEncoder.DecodeToQueryRowAsync(

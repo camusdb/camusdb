@@ -11,41 +11,50 @@ using Kommander.Time;
 namespace CamusDB.Core.Cache;
 
 /// <summary>
-/// An immutable snapshot of per-keyspace generation counters taken at the moment a
-/// cacheable query begins executing, with the snapshot timestamp the query reads at.
+/// What a cacheable statement holds in the <see cref="CachePublishGate"/> while it runs: its snapshot and, for each
+/// table that it read, the number of the newest write that the gate knew when the statement took the fence of the
+/// table. The gate compares every later write of the table with the reads of the statement before it stores the result.
 ///
-/// <para>The token is passed back to <see cref="CachePublishGate.CanPublish"/> once
-/// the query finishes materializing. If any keyspace in the snapshot has a higher
-/// generation in the gate than it did at snapshot time, a write committed into that
-/// keyspace while the query ran and the result must not be published — the live rows
-/// are already correct but would be stale on the next cache hit.</para>
+/// <para><b>Open and closed.</b> The gate keeps the finished writes of a table only while a statement that read the
+/// table is open. The owner therefore closes the token when the statement ends, with or without an entry
+/// (<see cref="CachePublishGate.EndRead"/>). A closed token stores nothing.</para>
 ///
-/// <para><b>Invariant:</b> a token that observed generation N for keyspace K may only
-/// publish if K's current generation is still N. Generation gaps are monotone and never
-/// reset, so <c>current == snapshot</c> is sufficient; no wraparound is possible. The highest
-/// commit time of K must also be at or below <see cref="ReadTimestamp"/>.</para>
+/// <para>The gate changes this object, under its lock.</para>
 /// </summary>
 public sealed class CacheGenerationToken
 {
     /// <summary>
-    /// Snapshot of (keyspace → generation) taken just before scan execution started.
-    /// Keyspaces not present in the gate at snapshot time are recorded as generation 0
-    /// so any future write to that keyspace (which would set generation ≥ 1) is detected.
+    /// For each keyspace that the statement read, the number of the newest write at its first touch. A number that is
+    /// higher belongs to a write that the statement can lack.
     /// </summary>
-    public IReadOnlyDictionary<string, long> Generations { get; }
+    internal Dictionary<string, long> Generations { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// The snapshot the query reads at, or Zero when it reads the latest committed values. It is older
-    /// than the token, so a write can commit above it and still be counted in <see cref="Generations"/>.
+    /// The snapshot the statement reads at, or Zero when it reads the latest committed values. It is older than the
+    /// fence of each table, so a write can commit above it and still be older than the fence.
     /// </summary>
     public HLCTimestamp ReadTimestamp { get; }
 
     /// <summary>Monotonic timestamp (Environment.TickCount64) when this token was minted.</summary>
     public long MintedAtMs { get; }
 
-    internal CacheGenerationToken(Dictionary<string, long> generations, HLCTimestamp readTimestamp)
+    /// <summary>
+    /// What the statement read, or null before its last read. With null every write to one of its tables refuses the
+    /// result.
+    /// </summary>
+    internal StatementReads? Reads { get; set; }
+
+    /// <summary>
+    /// True when a write that is older than a fence has a commit time above <see cref="ReadTimestamp"/>. Its rows are
+    /// not in the result.
+    /// </summary>
+    internal bool LacksEarlierWrite { get; set; }
+
+    /// <summary>True when the gate no longer keeps the writes for this statement.</summary>
+    internal bool IsClosed { get; set; }
+
+    internal CacheGenerationToken(HLCTimestamp readTimestamp)
     {
-        Generations   = generations;
         ReadTimestamp = readTimestamp;
         MintedAtMs    = Environment.TickCount64;
     }

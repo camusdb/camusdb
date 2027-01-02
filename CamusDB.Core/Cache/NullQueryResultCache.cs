@@ -19,8 +19,7 @@ namespace CamusDB.Core.Cache;
 /// All probes miss, all publishes silently succeed with a <see cref="QueryCacheStatus.Bypass"/>
 /// status, and invalidation is a no-op. The <see cref="PublishGate"/> is a real
 /// <see cref="CachePublishGate"/> instance so write paths can always call into it safely
-/// without a null check, but since nothing ever publishes, the gate's generation counters are
-/// irrelevant.
+/// without a null check, but since nothing ever publishes, what the gate keeps has no effect.
 /// </summary>
 public sealed class NullQueryResultCache : IQueryResultCache
 {
@@ -31,21 +30,13 @@ public sealed class NullQueryResultCache : IQueryResultCache
     public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken)
         => ValueTask.CompletedTask;
 
-    public Task<CachedQueryResult?> TryGetAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default)
-        => Task.FromResult<CachedQueryResult?>(null);
+    public void RequestTableWatches(string databaseId, IReadOnlyList<string> rowKeySpaces) { }
 
-    public Task<(CachedQueryResult Result, QueryDependencySet Deps)?> TryGetWithDepsAsync(
-        string databaseId,
-        string cacheName,
-        string fingerprint,
-        CancellationToken cancellationToken = default)
-        => Task.FromResult<(CachedQueryResult, QueryDependencySet)?>(null);
+    public CacheProbe Probe(string fingerprint) => CacheProbe.Nothing;
 
-    public void InvalidateEntry(string databaseId, string cacheName, string fingerprint) { }
+    public void RememberRefusal(string fingerprint, QueryCacheBypassReason reason) { }
+
+    public void InvalidateEntry(CachedQueryResult observed) { }
 
     public Task<(QueryCacheStatus Status, QueryCacheBypassReason Reason)> TryPublishAsync(
         CachedQueryResult result,
@@ -54,8 +45,14 @@ public sealed class NullQueryResultCache : IQueryResultCache
         CancellationToken cancellationToken = default)
         => Task.FromResult((QueryCacheStatus.Bypass, QueryCacheBypassReason.None));
 
-    public void InvalidateByModifiedKeys(
-        IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys) { }
+    public IReadOnlyCollection<CachedQueryResult> HoldByModifiedKeys(
+        IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, KeyValueDurability durability)> modifiedKeys) => [];
+
+    public IReadOnlyCollection<CachedQueryResult> HoldByTables(IReadOnlyCollection<string> rowKeySpaces) => [];
+
+    public void RemoveHeld(IReadOnlyCollection<CachedQueryResult> held) { }
+
+    public void ReleaseHeld(IReadOnlyCollection<CachedQueryResult> held) { }
 
     public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
 

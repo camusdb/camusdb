@@ -6,6 +6,8 @@
  * file that was distributed with this source code.
  */
 
+using System.Collections.ObjectModel;
+
 namespace CamusDB.Core.Cache;
 
 /// <summary>
@@ -27,7 +29,7 @@ namespace CamusDB.Core.Cache;
 ///   <item><description>
 ///     <b>SchemaDeps</b>: (tableId, schemaVersion) pairs recording the schema version
 ///     used by the plan and row decoder. A schema change (DDL) invalidates any entry
-///     whose schema version no longer matches. Strict hits also re-check these live.
+///     whose schema version no longer matches.
 ///   </description></item>
 /// </list>
 ///
@@ -71,6 +73,14 @@ public sealed class QueryDependencySet
     /// contents a refresh has since retired matches every field this check compares, and is served.</para>
     /// </summary>
     public IReadOnlyList<(string TableId, int SchemaVersion, long ContentsGeneration)> SchemaDeps { get; }
+
+    /// <summary>
+    /// What a strict entry read of each index in <see cref="RangeDeps"/>, so that its check reads no more
+    /// (<see cref="StrictValidator"/>). A bucket with no value here is checked whole. A write still evicts by the
+    /// bucket. Empty for an entry that is not strict.
+    /// </summary>
+    internal IReadOnlyDictionary<string, IReadOnlyList<KeyInterval>> IndexReads { get; init; } =
+        ReadOnlyDictionary<string, IReadOnlyList<KeyInterval>>.Empty;
 
     public QueryDependencySet(
         IReadOnlyList<string> rangeDeps,

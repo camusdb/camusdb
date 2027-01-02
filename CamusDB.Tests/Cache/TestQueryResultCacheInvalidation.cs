@@ -71,9 +71,9 @@ public sealed class TestQueryResultCacheInvalidation
     // ���───────────────────────���────────────────────────────────────────────────
 
     /// <summary>
-    /// MarkWriteInFlight sets HasInFlightWrite so concurrent probes bypass. CommitWrite bumps
-    /// the generation, making any pre-commit token stale. A fresh token taken after CommitWrite
-    /// is valid again.
+    /// A write with unknown keys lets a statement of the table stop its work for the cache at once. A statement from
+    /// before the write cannot publish while the write has no outcome, because the write can be readable already, and
+    /// it cannot publish after the commit. A statement from after the commit can.
     /// </summary>
     [Test]
     public void PublishGate_InFlightKeyspace_SetsHasInFlightAndCommitMakesTokenStale()
@@ -92,10 +92,7 @@ public sealed class TestQueryResultCacheInvalidation
         Assert.That(gate.HasInFlightWrite(keyspaces), Is.True,
             "HasInFlightWrite must return true after MarkWriteInFlight");
 
-        // A pre-write token is still valid while in-flight (generation has not changed yet)
-        bool stillValidWhileInFlight = gate.TryPublishUnderGeneration(preWriteToken, () => { });
-        Assert.That(stillValidWhileInFlight, Is.True,
-            "Token taken before MarkWriteInFlight is still valid until CommitWrite bumps the generation");
+        Assert.That(gate.TryPublishUnderGeneration(preWriteToken, () => { }), Is.False, "the outcome of the write is not known");
 
         bool wasInvalidated = false;
         gate.CommitWrite(keyspaces, HLCTimestamp.Zero, ks => wasInvalidated = true);
@@ -249,26 +246,26 @@ public sealed class TestQueryResultCacheInvalidation
     }
 
     /// <summary>
-    /// The keys of a large write are many, and each commit and each cached read of the node waits for the loop over
-    /// them. The keyspaces are enough until an entry depends on a single key, and nothing is needed for an empty cache.
+    /// The keys of a large write are many, and the cached reads of the node wait for parts of the loop over them. The
+    /// keyspaces are enough until an entry depends on a single key, and nothing is needed for an empty cache.
     /// </summary>
     [Test]
-    public async Task InvalidateByModifiedKeys_ReadsTheKeys_OnlyWhenAnEntryDependsOnASingleKey()
+    public async Task HoldByModifiedKeys_ReadsTheKeys_OnlyWhenAnEntryDependsOnASingleKey()
     {
         using var cache = new QueryResultCache(CamusDBOptions.Default, sweepIntervalMs: -1);
         CountedKeys keys = new("db1:t1|r/01", "db1:t1|r/02");
 
-        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        cache.RemoveHeld(cache.HoldByModifiedKeys(["db1:t1|r"], keys));
         Assert.That(keys.Reads, Is.Zero, "an empty cache");
 
         string ranged = await PublishEntry(cache, "db1", "ranged", ["db1:t1|r"]);
-        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        cache.RemoveHeld(cache.HoldByModifiedKeys(["db1:t1|r"], keys));
         Assert.That(keys.Reads, Is.Zero, "an entry with a range only");
         Assert.That(await cache.TryGetAsync("db1", "test", ranged), Is.Null);
 
         await cache.TryPublishAsync(
             MakeResult("db1", "pointed"), SnapshotToken(cache, "db1:t1|r"), new QueryDependencySet(["db1:t1|i:code"], ["db1:t1|r/02"], []));
-        cache.InvalidateByModifiedKeys(["db1:t1|r"], keys);
+        cache.RemoveHeld(cache.HoldByModifiedKeys(["db1:t1|r"], keys));
         Assert.That(keys.Reads, Is.EqualTo(1), "an entry with a key");
         Assert.That(await cache.TryGetAsync("db1", "test", "pointed"), Is.Null);
     }

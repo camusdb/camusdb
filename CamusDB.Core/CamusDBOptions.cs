@@ -2775,7 +2775,8 @@ public sealed record CamusDBOptions
     /// <summary>
     /// Default TTL in milliseconds for cache entries that do not carry a per-hint TTL override.
     /// Entries that survive this interval without an invalidating write are expired by the
-    /// background sweep. Default: 5 000 ms.
+    /// background sweep. The interval of an entry that a write of another node does not evict begins at the
+    /// snapshot of its statement. For every other entry it begins when the entry is stored. Default: 5 000 ms.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheDefaultTtlMs { get; init; } = 5_000;
@@ -2784,7 +2785,10 @@ public sealed record CamusDBOptions
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheMaxEntries { get; init; } = 1_024;
 
-    /// <summary>Maximum total bytes across all cached entries. Default: 64 MiB.</summary>
+    /// <summary>
+    /// Maximum total bytes across all cached entries, as an estimate of their rows and their dependencies.
+    /// Default: 64 MiB.
+    /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public long QueryResultCacheMaxBytes { get; init; } = 64 * 1024 * 1024;
 
@@ -2804,7 +2808,10 @@ public sealed record CamusDBOptions
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheMaxDeps { get; init; } = 4_096;
 
-    /// <summary>Maximum point-key dependencies per entry before promotion or bypass. Default: 2 048.</summary>
+    /// <summary>
+    /// Maximum number of row keys per entry. A table that reaches it is covered by its whole row range in the
+    /// place of its row keys, and a strict entry is not stored. Default: 2 048.
+    /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheMaxPointDeps { get; init; } = 2_048;
 
@@ -2813,15 +2820,17 @@ public sealed record CamusDBOptions
     public int QueryResultCacheMaxRanges { get; init; } = 256;
 
     /// <summary>
-    /// How long, in milliseconds, a waiter in the single-flight gate may block before giving up
-    /// and executing the query independently. Default: 250 ms.
+    /// How long, in milliseconds, a cached query waits for the run of another caller with the same query. After
+    /// this time one waiter runs the query too, and the others wait for that run. A caller waits up to 4 times
+    /// this value in total, and then runs the query on its own. Default: 250 ms.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheSingleFlightWaitMs { get; init; } = 250;
 
     /// <summary>
-    /// Maximum number of keys probed during strict validation before the entry is treated as
-    /// invalid and recomputed. Default: 10 000.
+    /// Maximum number of keys that the check of one strict entry reads. The check reads the rows of the result
+    /// and the keys that the query read of each index, and every row of a table that the query scanned. A query
+    /// above the limit runs with no cache. Default: 10 000.
     /// </summary>
     [ConfigSetting(ConfigMutability.Runtime, ConfigScope.Node)]
     public int QueryResultCacheStrictValidationMaxKeys { get; init; } = 10_000;

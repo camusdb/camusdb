@@ -127,6 +127,8 @@ internal sealed class KvIndexAccessor
         if (!keys.TryBuildUniqueIndexKey(indexId, key, out string kvKey))
             return null;
 
+        RecordKeyRead(tx, indexId, kvKey);
+
         if (tx.IsolationLevel == CamusIsolationLevel.Serializable && tx.TransactionMode == CamusTransactionMode.ReadWrite)
             await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken, noWait).ConfigureAwait(false);
 
@@ -188,6 +190,8 @@ internal sealed class KvIndexAccessor
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
         string?[] kvKeys = EncodeUniqueKeys(indexId, lookupKeys);
+        RecordKeyReads(tx, indexId, kvKeys);
+
         return await ProbeUniqueKeysAsync(tx, indexId, lookupKeys, kvKeys, cancellationToken).ConfigureAwait(false);
     }
 
@@ -212,6 +216,7 @@ internal sealed class KvIndexAccessor
         await tx.EnsureSessionStartedAsync(cancellationToken, keys.TableKeyPrefix).ConfigureAwait(false);
 
         string?[] kvKeys = EncodeUniqueKeys(indexId, lookupKeys);
+        RecordKeyReads(tx, indexId, kvKeys);
 
         if (KvRangeLockManager.IsSerializableReadWrite(tx))
         {
@@ -367,6 +372,22 @@ internal sealed class KvIndexAccessor
         }
 
         return false;
+    }
+
+    /// <summary>Gives a lookup of one key to the cached statement that runs, if there is one.</summary>
+    private void RecordKeyRead(KvTransaction tx, string indexId, string kvKey) =>
+        tx.DependencyCollector?.RecordIndexRead(keys.BuildIndexBucketPrefix(indexId), Cache.KeyInterval.Of(kvKey));
+
+    private void RecordKeyReads(KvTransaction tx, string indexId, string?[] kvKeys)
+    {
+        if (tx.DependencyCollector is null)
+            return;
+
+        foreach (string? kvKey in kvKeys)
+        {
+            if (kvKey is not null)
+                RecordKeyRead(tx, indexId, kvKey);
+        }
     }
 
     private string?[] EncodeUniqueKeys(string indexId, IReadOnlyList<CompositeColumnValue> lookupKeys)
@@ -602,6 +623,8 @@ internal sealed class KvIndexAccessor
         if (!keys.TryBuildUniqueIndexKey(indexId, key, out string kvKey))
             return null;
 
+        RecordKeyRead(tx, indexId, kvKey);
+
         if (tx.IsolationLevel == CamusIsolationLevel.Serializable && tx.TransactionMode == CamusTransactionMode.ReadWrite)
             await locks.AcquireSharedPointLockAsync(tx, keys.BuildIndexBucketPrefix(indexId), kvKey, cancellationToken, noWait).ConfigureAwait(false);
 
@@ -675,6 +698,7 @@ internal sealed class KvIndexAccessor
         // "{bucket}/{encoded}": a stored key matches when it starts with the whole start key.
         string startKey = keys.BuildIndexScanBound(indexId, key, withSentinel: false);
         string endKey = keys.BuildIndexScanBound(indexId, key, withSentinel: true);
+        tx.DependencyCollector?.RecordIndexRead(bucketPrefix, new(startKey, true, endKey, true));
         KvReadView view = tx.QueryReadView;
 
         string scanCoordinatorKey = tx.ScanRegistrationKey();
@@ -806,6 +830,7 @@ internal sealed class KvIndexAccessor
         {
             startKeys[i] = keys.BuildIndexScanBound(indexId, lookupKeys[i], withSentinel: false);
             seeks[i] = new KeyValueProbeRange(startKeys[i], true, keys.BuildIndexScanBound(indexId, lookupKeys[i], withSentinel: true), true, pageSize);
+            tx.DependencyCollector?.RecordIndexRead(bucketPrefix, new(startKeys[i], true, seeks[i].EndKey, true));
         }
 
         string scanCoordinatorKey = tx.ScanRegistrationKey();
@@ -1060,6 +1085,8 @@ internal sealed class KvIndexAccessor
         string? endKey   = to is not null
             ? keys.BuildIndexScanBound(indexId, to, withSentinel: !(unique && !toIsPrefixBound))
             : null;
+
+        tx.DependencyCollector?.RecordIndexRead(bucketPrefix, new(startKey, fromInclusive, endKey, toInclusive));
 
         if (!branch.IsBranch)
         {

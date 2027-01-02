@@ -123,6 +123,40 @@ public sealed class TestWatchEvictionSubscriber
         Assert.That(await CachedAsync("rows", "index"), Is.EqualTo(new[] { "rows" }));
     }
 
+    /// <summary>
+    /// The keys of two buckets alternate, and each key has an early and a late write. The entries read between the two
+    /// writes, or after both.
+    /// </summary>
+    [Test]
+    public async Task ABatchInAnyOrder_EvictsByTheLatestWriteOfEachKey([Values] bool latestFirst)
+    {
+        string index = KvKeyBuilder.IndexSpaceOf(Database, "1", "7");
+        await cache.WatchTablesAsync(Database, [Orders], CancellationToken.None);
+
+        HLCTimestamp early = source.ReadClock();
+        await PublishAsync("rows between", [Orders], Orders);
+        await PublishAsync("index between", [Orders], index);
+        HLCTimestamp late = source.ReadClock();
+        await PublishAsync("rows after", [Orders], Orders);
+        await PublishAsync("index after", [Orders], index);
+
+        source.Of(Orders).Hold();
+
+        for (int key = 0; key < 50; key++)
+        {
+            foreach (HLCTimestamp commit in latestFirst ? new[] { late, early } : [early, late])
+            {
+                source.Of(Orders).Write($"{Orders}/{key}", commit);
+                source.Of(Orders).Write($"{index}/{key}", commit);
+            }
+        }
+
+        source.Of(Orders).Release();
+        await source.Of(Orders).ReadAsync();
+
+        Assert.That(await CachedAsync("rows between", "index between", "rows after", "index after"), Is.EqualTo(new[] { "rows after", "index after" }));
+    }
+
     [Test]
     public async Task ADelete_Evicts()
     {
@@ -205,6 +239,22 @@ public sealed class TestWatchEvictionSubscriber
         Assert.That(await PublishAtAsync("moved", source.ReadClock(), Orders), Is.EqualTo(QueryCacheStatus.Miss));
     }
 
+    /// <summary>
+    /// The commit time of a write can be ahead of the clock of a node that applied it. A snapshot that the node takes
+    /// after the registration is then still older than the write, and no event reports it.
+    /// </summary>
+    [Test]
+    public async Task ASnapshotBelowAWriteThatIsAheadOfTheClock_DoesNotPublish()
+    {
+        source.OpenedAhead = 500;
+        await cache.WatchTablesAsync(Database, [Orders], CancellationToken.None);
+
+        Assert.That(await PublishAtAsync("below", source.ReadClock(), Orders), Is.EqualTo(QueryCacheStatus.Bypass));
+
+        source.Advance(500);
+        Assert.That(await PublishAtAsync("above", source.ReadClock(), Orders), Is.EqualTo(QueryCacheStatus.Miss));
+    }
+
     [Test]
     public async Task ARunningStatementWithAnOlderSnapshot_DoesNotPublishAfterTheRegistration()
     {
@@ -280,6 +330,27 @@ public sealed class TestWatchEvictionSubscriber
         Assert.That(await CachedAsync("entry"), Is.Empty, "a write between the entry and the watch is not known");
         await PublishAsync("entry", Orders);
         Assert.That((await ReadAsync("entry"))!.SeesEveryWrite, Is.True);
+    }
+
+    /// <summary>A hit asks for the watch too. It does not wait for the answer, because the entry has its TTL.</summary>
+    [Test]
+    public async Task ARequestWithNoWait_OpensTheWatchThatWasRefused()
+    {
+        source.Answer = _ => KeyValueResponseType.DoesNotExist;
+        await PublishAsync("entry", Orders);
+
+        source.Answer = _ => KeyValueResponseType.Get;
+        source.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await WaitUntilAsync(() =>
+        {
+            cache.RequestTableWatches(Database, [Orders]);
+            return Task.FromResult(source.Requests.Count == 4);
+        });
+        Assert.That(await CachedAsync("entry"), Is.EqualTo(new[] { "entry" }), "the watch is not open yet");
+
+        source.Gate.SetResult();
+        await WaitUntilAsync(() => Task.FromResult(subscriber.OpenWatchCount == 2));
+        Assert.That(await CachedAsync("entry"), Is.Empty, "a write between the entry and the watch is not known");
     }
 
     [Test]
@@ -603,6 +674,29 @@ public sealed class TestWatchEvictionSubscriber
         Assert.That(metrics["watch.closes", "evict-marker", "Stopped"], Is.EqualTo(1));
     }
 
+    /// <summary>
+    /// A hit can return the row from before the first write of the batch until the eviction ends, so that write gives
+    /// the delay. The last write of the batch waited for the least time.
+    /// </summary>
+    [Test]
+    public async Task TheDelay_IsTheOneOfTheOldestWriteOfTheBatch()
+    {
+        using RecordedMetrics metrics = new();
+        await PublishAsync("entry", Orders);
+        HLCTimestamp oldest = source.ReadClock();
+        source.Advance(500);
+
+        source.Of(Orders).Hold();
+        source.Of(Orders).Write(Orders + "/a", source.ReadClock());
+        source.Of(Orders).Write(Orders + "/b", oldest);
+        source.Of(Orders).Write(Orders + "/c", source.ReadClock());
+        source.Of(Orders).Release();
+        await source.Of(Orders).ReadAsync();
+        await WaitUntilAsync(() => Task.FromResult(metrics["watch.delay", "table"] == 1));
+
+        Assert.That(metrics.LastDelayMs, Is.InRange(500, 600));
+    }
+
     /// <summary>The metrics can be turned on after a watch opened, and its close must not leave the count below zero.</summary>
     [Test]
     public async Task TheCountOfOpenWatches_IsKeptWhileTheMetricsAreOff()
@@ -642,9 +736,16 @@ public sealed class TestWatchEvictionSubscriber
                     self.EnableMeasurementEvents(instrument);
             };
             listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) => Add(instrument, value, tags));
-            listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) => Add(instrument, 1, tags));
+            listener.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>
+            {
+                LastDelayMs = value;
+                Add(instrument, 1, tags);
+            });
             listener.Start();
         }
+
+        /// <summary>The last value of the only histogram of the watches.</summary>
+        internal double LastDelayMs { get; private set; }
 
         internal long this[string metric, params string[] tags] => sums.GetValueOrDefault(string.Join('|', [metric, .. tags]));
 
@@ -739,10 +840,15 @@ public sealed class TestWatchEvictionSubscriber
 
         internal Func<KeyValueWatchScope, KeyValueResponseType> Answer { get; set; } = _ => KeyValueResponseType.Get;
 
+        /// <summary>How far the newest write from before an opening is ahead of the clock.</summary>
+        internal long OpenedAhead { get; set; }
+
         /// <summary>When it is set, an opening waits for it.</summary>
         internal TaskCompletionSource? Gate { get; set; }
 
         public HLCTimestamp ReadClock() => new(1, Interlocked.Increment(ref clock), 0);
+
+        internal void Advance(long milliseconds) => Interlocked.Add(ref clock, milliseconds);
 
         public async Task<CacheWatchOpening> OpenAsync(KeyValueWatchScope scope, CancellationToken cancellationToken)
         {
@@ -753,7 +859,9 @@ public sealed class TestWatchEvictionSubscriber
                 await gate.Task.WaitAsync(cancellationToken);
 
             KeyValueResponseType answer = Answer(scope);
-            return new(answer, answer == KeyValueResponseType.Get ? streams[keyspace] = new FakeStream(scope) : null);
+            return answer == KeyValueResponseType.Get
+                ? new(answer, streams[keyspace] = new FakeStream(scope), new(1, Interlocked.Read(ref clock) + OpenedAhead, 0))
+                : new(answer, null);
         }
 
         internal FakeStream Of(string keyspace) => streams[keyspace];

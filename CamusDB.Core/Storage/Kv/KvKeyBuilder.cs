@@ -164,6 +164,12 @@ internal sealed class KvKeyBuilder
     /// </summary>
     internal static string RowSpaceOf(string dbId, string tableId) => string.Concat(dbId, ":", tableId, RowSpaceSuffix);
 
+    /// <summary>The row key space of the table that <paramref name="bucket"/> belongs to. A row key space gives itself.</summary>
+    /// <param name="bucket">A key space with a group separator, such as <c>{dbId}:{tableId}|i:{indexId}</c>.</param>
+    internal static string RowSpaceOfBucket(string bucket) => bucket.EndsWith(RowSpaceSuffix, StringComparison.Ordinal)
+        ? bucket
+        : string.Concat(bucket.AsSpan(0, bucket.IndexOf(GroupSeparator)), RowSpaceSuffix);
+
     /// <summary>
     /// <c>{dbId}:{tableId}|i:{indexId}</c> — the key space of one index, for callers that address a
     /// table without opening it. Identical to <see cref="BuildIndexBucketPrefix"/> on an instance for
@@ -184,6 +190,23 @@ internal sealed class KvKeyBuilder
     {
         int separator = key.IndexOf(GroupSeparator);
         return separator >= 0 && key.AsSpan(separator).StartsWith(LargeValueSpaceSuffix + "/", StringComparison.Ordinal);
+    }
+
+    /// <summary>True when <paramref name="key"/> is a key of <paramref name="keySpace"/>, such as the key of a row and <c>{dbId}:{tableId}|r</c>.</summary>
+    internal static bool IsInKeySpace(string key, string keySpace) =>
+        key.Length > keySpace.Length && key[keySpace.Length] == '/' && key.StartsWith(keySpace, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Splits a key space of a table into the placement group of the table and the id of the index. The id is empty for
+    /// the rows and for the large values, and both parts are empty for a key space of another form.
+    /// </summary>
+    internal static void SplitKeySpace(string keySpace, out ReadOnlySpan<char> placementGroup, out ReadOnlySpan<char> indexId)
+    {
+        ReadOnlySpan<char> group = keySpace.AsSpan(0, Math.Max(keySpace.IndexOf(GroupSeparator), 0));
+        ReadOnlySpan<char> segment = keySpace.AsSpan(group.Length);
+
+        placementGroup = group;
+        indexId = segment.StartsWith(IndexSpaceInfix, StringComparison.Ordinal) ? segment[IndexSpaceInfix.Length..] : [];
     }
 
     /// <summary>

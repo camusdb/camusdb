@@ -76,13 +76,13 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
     }
 
     private static async Task<CacheMetadataHolder> RunHintedQuery(
-        string dbname, CommandExecutor exec, string cacheName)
+        string dbname, CommandExecutor exec, string cacheName, CancellationToken cancellationToken = default)
     {
         var meta = new CacheMetadataHolder();
         KvTransaction readTx = KvTransaction.CreateReadOnly();
         string sql = $"SELECT * FROM robots{{cache={cacheName}}}";
         (_, IAsyncEnumerable<QueryResultRow> cursor) =
-            await exec.ExecuteSQLQuery(new ExecuteSQLTicket(readTx, dbname, sql, null), meta);
+            await exec.ExecuteSQLQuery(new ExecuteSQLTicket(readTx, dbname, sql, null, cancellationToken: cancellationToken), meta);
         await foreach (QueryResultRow _ in cursor) { }
         return meta;
     }
@@ -234,7 +234,142 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         Assert.That(cache.EnterSingleFlight(fp).IsOwner, Is.True, "the flight is gone");
     }
 
+    /// <summary>
+    /// The first owner is slow, not lost. Its entry serves the callers that wait for the owner that took its place, and
+    /// the end of that owner later harms no newer flight.
+    /// </summary>
+    [Test]
+    public async Task ExitSingleFlight_OfASlowOwnerThatPublished_WakesTheWaitersOfTheNextOwner()
+    {
+        using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
+        const string fp = "fp-slow-owner";
+
+        SingleFlightSlot slow = cache.EnterSingleFlight(fp);
+        SingleFlightSlot next = cache.TakeOverSingleFlight(cache.EnterSingleFlight(fp));
+        Task<bool> wait = cache.EnterSingleFlight(fp).WaitAsync(5_000, CancellationToken.None);
+
+        cache.ExitSingleFlight(slow, published: true);
+        Assert.That(await wait, Is.True);
+
+        SingleFlightSlot third = cache.EnterSingleFlight(fp);
+        Assert.That(third.IsOwner, Is.True);
+        cache.ExitSingleFlight(next, published: false);
+        Assert.That(cache.HasInFlightSlot(fp), Is.True, "the flight of the third owner stays");
+        cache.ExitSingleFlight(third, published: false);
+        Assert.That(cache.HasInFlightSlot(fp), Is.False);
+    }
+
+    /// <summary>A cursor that nobody reads never ends its flight, and the statement may not be asked for again.</summary>
+    [Test]
+    public void Sweep_RemovesTheFlightOfALostOwner()
+    {
+        using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
+        cache.EnterSingleFlight("fp-lost");
+
+        cache.Sweep();
+        Assert.That(cache.HasInFlightSlot("fp-lost"), Is.True);
+
+        cache.Sweep(Environment.TickCount64 + QueryResultCache.MaxFlightAgeMs + 1_000);
+        Assert.That(cache.HasInFlightSlot("fp-lost"), Is.False);
+    }
+
     // ── Integration tests: single-flight through the full query path ───────────
+
+    /// <summary>
+    /// The owner of the flight is slower than the wait, or ends with no entry. The callers behind it must not all run
+    /// the statement: one of them runs it, and the others wait for that run.
+    /// </summary>
+    [Test]
+    public async Task WhenTheOwnerGivesNoEntry_OneWaiterRunsForTheOthers([Values] bool ownerEnds)
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor exec) =
+            await CreateDatabase(Options with { QueryResultCacheSingleFlightWaitMs = ownerEnds ? 20_000 : 400 });
+        await SetupRobotsTable(dbname, db, exec);
+
+        await RunHintedQuery(dbname, exec, "sf_next_owner");
+        string fp = _cache!.GetFirstFingerprintByCacheName(db.Id, "sf_next_owner")!;
+        _cache.InvalidateCacheName(db.Id, "sf_next_owner");
+
+        SingleFlightSlot owner = _cache.EnterSingleFlight(fp);
+        Task<CacheMetadataHolder>[] callers = [.. Enumerable.Range(0, 12).Select(_ => Task.Run(() => RunHintedQuery(dbname, exec, "sf_next_owner")))];
+
+        if (ownerEnds)
+        {
+            await WaitUntilAsync(() => _cache.WaiterCount(fp) == callers.Length);
+            _cache.ExitSingleFlight(owner, published: false);
+        }
+
+        QueryCacheStatus[] statuses = [.. (await Task.WhenAll(callers)).Select(meta => meta.Status)];
+
+        Assert.That(statuses.Count(status => status == QueryCacheStatus.Miss), Is.EqualTo(1), string.Join(", ", statuses));
+        Assert.That(statuses.Count(status => status == QueryCacheStatus.Hit), Is.EqualTo(callers.Length - 1), string.Join(", ", statuses));
+    }
+
+    /// <summary>The client gave up, so its statement does not run after the wait, and it takes no flight.</summary>
+    [Test]
+    public async Task ACallerThatIsCancelledWhileItWaits_DoesNotRun()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor exec) = await CreateDatabase(Options with { QueryResultCacheSingleFlightWaitMs = 20_000 });
+        await SetupRobotsTable(dbname, db, exec);
+        await RunHintedQuery(dbname, exec, "sf_cancel");
+        string fp = _cache!.GetFirstFingerprintByCacheName(db.Id, "sf_cancel")!;
+        _cache.InvalidateCacheName(db.Id, "sf_cancel");
+
+        SingleFlightSlot owner = _cache.EnterSingleFlight(fp);
+        using CancellationTokenSource client = new();
+        Task<CacheMetadataHolder> caller = Task.Run(() => RunHintedQuery(dbname, exec, "sf_cancel", client.Token));
+        await WaitUntilAsync(() => _cache.WaiterCount(fp) == 1);
+        client.Cancel();
+
+        Assert.That(async () => await caller, Throws.InstanceOf<OperationCanceledException>());
+        Assert.That(_cache.HasInFlightSlot(fp), Is.True, "the flight still belongs to its owner");
+        _cache.ExitSingleFlight(owner, published: false);
+        Assert.That((await RunHintedQuery(dbname, exec, "sf_cancel")).Status, Is.EqualTo(QueryCacheStatus.Miss));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        for (int i = 0; i < 1_000 && !condition(); i++)
+            await Task.Delay(10);
+
+        Assert.That(condition(), Is.True);
+    }
+
+    /// <summary>
+    /// A statement whose result never fits runs at the speed of a statement with no hint: its callers do not wait for
+    /// each other, and it does not collect rows that it cannot store.
+    /// </summary>
+    [Test]
+    public async Task AStatementWhoseResultIsTooLarge_IsNotTriedAgainForAWhile()
+    {
+        (string dbname, DatabaseDescriptor db, CommandExecutor exec) = await CreateDatabase(Options with { QueryResultCacheMaxEntryRows = 1 });
+        await SetupRobotsTable(dbname, db, exec);
+
+        CacheMetadataHolder first = await RunHintedQuery(dbname, exec, "sf_large");
+        Assert.That((first.Status, first.BypassReason), Is.EqualTo((QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.OversizedResult)));
+
+        CacheMetadataHolder second = await RunHintedQuery(dbname, exec, "sf_large");
+        Assert.That((second.Status, second.BypassReason), Is.EqualTo((QueryCacheStatus.Bypass, QueryCacheBypassReason.OversizedResult)));
+
+        _cache!.Sweep(Environment.TickCount64 + QueryResultCache.RefusalMemoryMs + 1_000);
+        Assert.That((await RunHintedQuery(dbname, exec, "sf_large")).Status, Is.EqualTo(QueryCacheStatus.EvictedBeforePublish), "the memory of the refusal ends");
+
+        _cache.ApplyOptions(Options with { QueryResultCacheMaxEntryRows = 10 });
+        Assert.That((await RunHintedQuery(dbname, exec, "sf_large")).Status, Is.Not.EqualTo(QueryCacheStatus.Bypass), "a new limit counts at once");
+    }
+
+    [Test]
+    public void TheRememberedRefusals_HaveALimit()
+    {
+        using var cache = new QueryResultCache(Options, sweepIntervalMs: -1);
+
+        for (int i = 0; i < 5_000; i++)
+            cache.RememberRefusal($"fp{i}", QueryCacheBypassReason.OversizedResult);
+
+        int remembered = Enumerable.Range(0, 5_000).Count(i => cache.Probe($"fp{i}").Bypass != QueryCacheBypassReason.None);
+        Assert.That(remembered, Is.InRange(1, 1_024));
+        Assert.That(cache.Probe("fp4999").Bypass, Is.EqualTo(QueryCacheBypassReason.OversizedResult));
+    }
 
     /// <summary>
     /// Deterministic end-to-end test of the waiter path.
@@ -272,7 +407,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         Assert.IsNotNull(fp, "Fingerprint must be discoverable after a cold miss");
 
         // ── Step 2: evict so the cache is cold again ──────────────────────────
-        _cache.InvalidateEntry(db.Id, cacheName, fp!);
+        _cache.InvalidateCacheName(db.Id, cacheName);
         Assert.That(_cache.EntryCount, Is.EqualTo(0), "Cache must be empty after eviction");
 
         // ── Step 3: pre-occupy as a fake owner ────────────────────────────────
@@ -370,7 +505,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         await RunHintedQuery(dbname, exec, cacheName);
         string? fp = _cache!.GetFirstFingerprintByCacheName(db.Id, cacheName);
         Assert.IsNotNull(fp, "Fingerprint must be discoverable after a cold miss");
-        _cache.InvalidateEntry(db.Id, cacheName, fp!);
+        _cache.InvalidateCacheName(db.Id, cacheName);
 
         // Step 1: an owner holds the slot and has stored an entry with rows that cannot come from
         // the table, so serving them is unambiguous evidence of the detached-result path.
@@ -395,7 +530,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         _cache.InjectEntryForTest(ownerResult, QueryDependencySet.Empty);
 
         // Step 2: a committed write's invalidation removes the entry while the slot is still open.
-        _cache.InvalidateEntry(db.Id, cacheName, fp!);
+        _cache.InvalidateCacheName(db.Id, cacheName);
         Assert.That(_cache.EntryCount, Is.EqualTo(0),
             "The entry must be gone before the waiter joins, mirroring a committed write's eviction");
 
@@ -474,7 +609,7 @@ public sealed class TestQueryResultCacheSingleFlight : CommandsExecutor.BaseTest
         await RunHintedQuery(dbname, exec, cacheName);
         string? fp = _cache!.GetFirstFingerprintByCacheName(db.Id, cacheName);
         Assert.IsNotNull(fp);
-        _cache.InvalidateEntry(db.Id, cacheName, fp!);
+        _cache.InvalidateCacheName(db.Id, cacheName);
 
         // Pre-occupy as fake owner.
         SingleFlightSlot failedOwner = _cache.EnterSingleFlight(fp!);

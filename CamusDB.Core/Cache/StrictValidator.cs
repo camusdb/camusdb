@@ -10,176 +10,237 @@ using Kahuna;
 using Kahuna.Server.KeyValues;
 using Kahuna.Shared.KeyValue;
 using Kommander.Time;
-using CamusDB.Core.Catalogs.Models;
-using CamusDB.Core.CommandsExecutor.Models;
-using CamusDB.Core.Config;
 using CamusDB.Core.Storage.Kv;
 
 namespace CamusDB.Core.Cache;
 
+/// <summary>The answer of the check of a strict entry.</summary>
+internal enum StrictValidation
+{
+    /// <summary>No key that the entry depends on changed since its snapshot.</summary>
+    Valid,
+
+    /// <summary>A key changed, appeared or went, or a write of it was in progress.</summary>
+    Stale,
+
+    /// <summary>
+    /// The entry depends on more keys than <see cref="CamusDBOptions.QueryResultCacheStrictValidationMaxKeys"/>, so
+    /// nothing is known about it. A new entry of the statement would give the same answer.
+    /// </summary>
+    LimitReached
+}
+
 /// <summary>
-/// Validates a strict cache hit against the current state of the KV store.
+/// Compares a strict entry with the latest committed state of the store, before its rows are returned.
 ///
-/// <para><b>When validation is needed:</b> a hit is strict when
-/// <see cref="CachedQueryResult.HintIsStrict"/> is true. Strict hits must pass this check
-/// before rows are served. A failed validation evicts the stale entry; the request falls
-/// through to a live execution path, which may or may not store a new entry depending on
-/// whether a stable read snapshot is available.</para>
+/// <para>The tables and the indexes of the entry are not checked here. Every hit checks them, strict or not
+/// (<see cref="CatalogDependencyCheck"/>). That check must pass first: the range of a dropped index holds no
+/// new key, so this check would accept it.</para>
 ///
-/// <para><b>Checks performed (in order):</b></para>
+/// <para><b>What is read.</b> A key that changed or appeared after the snapshot of the entry has a later
+/// <c>LastModified</c>. A key that went leaves nothing, so the entry names the key of each row that it rests on.</para>
 /// <list type="number">
 ///   <item><description>
-///     <b>Schema deps:</b> for each <c>(tableId, version)</c> in the dep set, confirm the
-///     table still exists and its current schema version matches. A version mismatch means a
-///     column add/drop/rename happened since the entry was computed — the stored rows may be
-///     decoded under a stale column layout.
+///     The rows that the statement found through an index: each row key, in batches. An absent key is a deleted row.
 ///   </description></item>
 ///   <item><description>
-///     <b>Point deps:</b> for each row key in the dep set, probe Kahuna for the latest
-///     committed value. If the key is absent (row deleted) or has
-///     <c>LastModified &gt; CachedAt</c> (row updated), the entry is stale.
+///     The indexes: only the intervals that the statement read (<see cref="QueryDependencySet.IndexReads"/>), in
+///     batches. This finds a row that joined the interval. A row that left it has a changed or absent row key.
 ///   </description></item>
 ///   <item><description>
-///     <b>Range deps:</b> for each keyspace prefix in the dep set, scan Kahuna for the latest
-///     committed keys. If any key has <c>LastModified &gt; CachedAt</c>, a phantom insert or
-///     an untracked update occurred since the entry was computed.
-///   </description></item>
-///   <item><description>
-///     <b>Probe limit:</b> if the total number of keys probed across point and range checks
-///     exceeds <see cref="CamusDBOptions.QueryResultCacheStrictValidationMaxKeys"/>, validation
-///     fails closed — the stale entry is evicted and the request falls through to live execution.
+///     The rows of a table that the statement scanned: all of them. The row keys of the entry are compared with the
+///     keys of the scan, so they need no read of their own.
 ///   </description></item>
 /// </list>
 ///
-/// <para><b>All reads are non-transactional</b> (<c>txId = HLCTimestamp.Zero</c>,
-/// <c>readTimestamp = HLCTimestamp.Zero</c>) so the validator always sees the latest committed
-/// state with no Kahuna transaction overhead.</para>
+/// <para><b>Cost.</b> It follows the keys that the statement read. A lookup costs two small reads. A table scan costs
+/// another table scan with its values, because Kahuna has no scan that returns the keys alone.</para>
+///
+/// <para><b>One moment.</b> The reads run one after the other, with no transaction. When each of them finds no change,
+/// all the keys had the state of the entry at the time of the first read.</para>
 /// </summary>
 internal static class StrictValidator
 {
+    private const int ScanPageSize = 256;
+
     /// <summary>
-    /// Validates <paramref name="result"/> against current KV state.
-    /// Returns <c>true</c> if the entry is still valid and can be served; <c>false</c> if
-    /// it is stale and must be evicted. A <c>false</c> return always causes the stale entry
-    /// to be evicted at the call site before falling through to live execution.
+    /// The keys of one interval that a batch returns. A longer interval continues with a scan, which stops at the key
+    /// limit.
     /// </summary>
-    internal static async Task<bool> ValidateAsync(
+    private const int KeysPerInterval = 16;
+
+    internal static async Task<StrictValidation> ValidateAsync(
         CachedQueryResult result,
         QueryDependencySet deps,
-        DatabaseDescriptor database,
+        CamusDBOptions options,
         IKahuna kahuna,
         CancellationToken ct)
     {
-        int probeCount = 0;
-        int maxKeys = database.Options.QueryResultCacheStrictValidationMaxKeys;
+        Check check = new(kahuna, result.CachedAt, options.QueryResultCacheStrictValidationMaxKeys, ct);
 
-        // ── Schema deps ────────────────────────────────────────────────────────
-        // Check that every table referenced by the cached plan still exists at the
-        // same schema version. A schema version bump means a column layout change
-        // that affects how row bytes are decoded — serve the cached (old-layout) rows
-        // would be incorrect.
-        // Note: index adds and drops also bump the table schema version, so index
-        // identity changes are caught transitively through the same version check.
-        if (!SchemaDepsCurrent(deps, database))
-            return false;
+        Dictionary<string, HashSet<string>> rowsOfScans = new(StringComparer.Ordinal);
 
-        // ── Point deps ─────────────────────────────────────────────────────────
-        // Each point dep is the full KV key of a row that was fetched at cache time.
-        // If the row was deleted (key absent) or updated (LastModified > CachedAt),
-        // the cached result is stale.
-        foreach (string pointKey in deps.PointDeps)
+        foreach (string bucket in deps.RangeDeps)
         {
-            if (++probeCount > maxKeys)
-                return false;  // limit exceeded — fail closed
-
-            (KeyValueResponseType type, ReadOnlyKeyValueEntry? entry) =
-                await kahuna.LocateAndTryGetValue(
-                    HLCTimestamp.Zero, pointKey, -1,
-                    HLCTimestamp.Zero, KeyValueDurability.Persistent, ct)
-                .ConfigureAwait(false);
-            KahunaRetryPolicy.ThrowIfReadRefused(type);
-
-            if (type == KeyValueResponseType.DoesNotExist || entry is null)
-                return false;  // row deleted since T_cache
-
-            if (entry.LastModified > result.CachedAt)
-                return false;  // row updated since T_cache
+            if (!deps.IndexReads.ContainsKey(bucket))
+                rowsOfScans.TryAdd(bucket, new(StringComparer.Ordinal));
         }
 
-        // ── Range deps ─────────────────────────────────────────────────────────
-        // Each range dep is a bucket prefix (e.g. "{dbId}:{tableId}|r") identifying a
-        // keyspace scanned for membership. If any key in the range has
-        // LastModified > CachedAt, a phantom insert occurred — the cached row set is
-        // missing at least one row that would now match.
-        // Fixed page size for range scans. The probe-limit counter still enforces the budget
-        // mid-scan; using a fixed page rather than `remaining` avoids requesting an
-        // unnecessarily large first batch when the budget is large.
-        const int rangeScanPageSize = 256;
+        Dictionary<string, HashSet<string>>.AlternateLookup<ReadOnlySpan<char>> scanOf = rowsOfScans.GetAlternateLookup<ReadOnlySpan<char>>();
 
-        foreach (string rangePrefix in deps.RangeDeps)
+        Dictionary<string, List<string>> rowsOfIndexReads = new(StringComparer.Ordinal);
+        Dictionary<string, List<string>>.AlternateLookup<ReadOnlySpan<char>> rowsOf = rowsOfIndexReads.GetAlternateLookup<ReadOnlySpan<char>>();
+
+        foreach (string rowKey in deps.PointDeps)
         {
-            if (probeCount >= maxKeys)
-                return false;  // already at limit before starting this range
+            ReadOnlySpan<char> bucket = QueryResultCache.KeyspaceBucketOf(rowKey);
 
-            await foreach ((string _, ReadOnlyKeyValueEntry rangeEntry) in
-                kahuna.LocateAndScanRange(
-                    HLCTimestamp.Zero, rangePrefix,
-                    null, false, null, false,
-                    rangeScanPageSize, HLCTimestamp.Zero,
-                    KeyValueDurability.Persistent, ct)
-                .ConfigureAwait(false))
+            if (scanOf.TryGetValue(bucket, out HashSet<string>? scanned))
+                scanned.Add(rowKey);
+            else if (rowsOf.TryGetValue(bucket, out List<string>? rows))
+                rows.Add(rowKey);
+            else
+                rowsOf[bucket] = [rowKey];
+        }
+
+        StrictValidation answer = StrictValidation.Valid;
+
+        foreach (List<string> rows in rowsOfIndexReads.Values)
+        {
+            if (answer == StrictValidation.Valid)
+                answer = await check.RowsAsync(rows).ConfigureAwait(false);
+        }
+
+        foreach ((string bucket, IReadOnlyList<KeyInterval> intervals) in deps.IndexReads)
+        {
+            if (answer == StrictValidation.Valid)
+                answer = await check.IntervalsAsync(bucket, intervals).ConfigureAwait(false);
+        }
+
+        foreach ((string bucket, HashSet<string> expected) in rowsOfScans)
+        {
+            if (answer == StrictValidation.Valid)
+                answer = await check.ScanAsync(bucket, default, expected).ConfigureAwait(false);
+        }
+
+        return answer;
+    }
+
+    /// <summary>One check, with the keys that it read so far.</summary>
+    private sealed class Check(IKahuna kahuna, HLCTimestamp snapshot, int maxKeys, CancellationToken ct)
+    {
+        private long keysRead;
+
+        /// <param name="rows">Row keys of one table. Kahuna refuses a batch with the keys of several key spaces.</param>
+        internal async Task<StrictValidation> RowsAsync(List<string> rows)
+        {
+            for (int offset = 0; offset < rows.Count; offset += KvStoreConstants.ProbeBatchMaxKeys)
             {
-                if (++probeCount > maxKeys)
-                    return false;  // limit exceeded mid-scan
+                List<string> batch = rows.GetRange(offset, Math.Min(KvStoreConstants.ProbeBatchMaxKeys, rows.Count - offset));
 
-                if (rangeEntry.LastModified > result.CachedAt)
-                    return false;  // phantom insert or untracked update
+                if (IsOverLimit(batch.Count))
+                    return StrictValidation.LimitReached;
+
+                KeyValueProbeResult[]? answers = await KahunaRetryPolicy.InvokeOrUnanswered(
+                    () => kahuna.LocateAndTryProbeMany(
+                        HLCTimestamp.Zero, HLCTimestamp.Zero, batch, KeyValueProbeLock.None, 0, KeyValueDurability.Persistent, ct),
+                    ct).ConfigureAwait(false);
+
+                if (answers is null || answers.Length != batch.Count)
+                    return StrictValidation.Stale;
+
+                foreach (KeyValueProbeResult answer in answers)
+                {
+                    KahunaRetryPolicy.ThrowIfReadRefused(answer.Type);
+
+                    if (answer is not { Type: KeyValueResponseType.Get, Entry: { } entry } || entry.LastModified > snapshot)
+                        return StrictValidation.Stale;
+                }
             }
+
+            return StrictValidation.Valid;
         }
 
-        return true;
-    }
-
-    /// <summary>
-    /// True when every relation a cached result depended on still exists, still has the schema version
-    /// the rows were decoded against, and — for a materialized view — still holds the same generation
-    /// of contents they were read from.
-    /// </summary>
-    /// <remarks>
-    /// The contents generation is checked because neither of the other two moves across a refresh: the
-    /// relation id survives so grants and dependencies do, and the schema version describes the row
-    /// encoding, which a refresh leaves alone. Without it an entry computed from retired contents
-    /// matches on every field compared here.
-    ///
-    /// <para>This is also the backstop for the publish-window race — an in-flight query that publishes
-    /// <em>after</em> the swap's eviction already fired is absent from the dependency index, so no
-    /// later invalidation can find it; it is caught here on the next probe instead.</para>
-    /// </remarks>
-    internal static bool SchemaDepsCurrent(QueryDependencySet deps, DatabaseDescriptor database)
-    {
-        foreach ((string tableId, int expectedVersion, long expectedContents) in deps.SchemaDeps)
+        internal async Task<StrictValidation> IntervalsAsync(string bucket, IReadOnlyList<KeyInterval> intervals)
         {
-            TableSchema? schema = FindTableById(database, tableId);
-            if (schema is null)
-                return false;  // table dropped
+            for (int offset = 0; offset < intervals.Count; offset += KvStoreConstants.ProbeBatchMaxKeys)
+            {
+                KeyValueProbeRange[] batch = new KeyValueProbeRange[Math.Min(KvStoreConstants.ProbeBatchMaxKeys, intervals.Count - offset)];
 
-            if (schema.ContentsGeneration != expectedContents)
-                return false;  // a materialized-view refresh replaced the rows these came from
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    KeyInterval interval = intervals[offset + i];
+                    batch[i] = new(interval.Start, interval.StartInclusive, interval.End, interval.EndInclusive, KeysPerInterval);
+                }
 
-            if (schema.Version != expectedVersion)
-                return false;  // schema changed (column add/drop/rename/index add/drop)
+                KeyValueProbeRangeResult[]? answers = await KahunaRetryPolicy.InvokeOrUnanswered(
+                    () => kahuna.LocateAndTryProbeManyRanges(
+                        HLCTimestamp.Zero, HLCTimestamp.Zero, bucket, batch, KeyValueProbeLock.None, 0, KeyValueDurability.Persistent, ct),
+                    ct).ConfigureAwait(false);
+
+                if (answers is null || answers.Length != batch.Length)
+                    return StrictValidation.Stale;
+
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    StrictValidation answer = await IntervalAsync(bucket, intervals[offset + i], answers[i]).ConfigureAwait(false);
+
+                    if (answer != StrictValidation.Valid)
+                        return answer;
+                }
+            }
+
+            return StrictValidation.Valid;
         }
 
-        return true;
-    }
-
-    private static TableSchema? FindTableById(DatabaseDescriptor database, string tableId)
-    {
-        foreach (TableSchema schema in database.Schema.Tables.Values)
+        private Task<StrictValidation> IntervalAsync(string bucket, KeyInterval interval, KeyValueProbeRangeResult answer)
         {
-            if (schema.Id == tableId)
-                return schema;
+            KahunaRetryPolicy.ThrowIfReadRefused(answer.Type);
+
+            if (answer.Type is not (KeyValueResponseType.Get or KeyValueResponseType.DoesNotExist))
+                return Task.FromResult(StrictValidation.Stale);
+
+            if (IsOverLimit(answer.Items.Count))
+                return Task.FromResult(StrictValidation.LimitReached);
+
+            foreach ((string _, ReadOnlyKeyValueEntry entry) in answer.Items)
+            {
+                if (entry.LastModified > snapshot)
+                    return Task.FromResult(StrictValidation.Stale);
+            }
+
+            if (!answer.HasMore)
+                return Task.FromResult(StrictValidation.Valid);
+
+            return ScanAsync(
+                bucket,
+                answer.ResumeKey is { } resumeKey ? interval with { Start = resumeKey, StartInclusive = false } : interval,
+                expected: null);
         }
-        return null;
+
+        /// <param name="bucket">The key space that is read.</param>
+        /// <param name="interval">The part of it. The default is the whole key space.</param>
+        /// <param name="expected">The keys that the scan must find, or null. The scan removes them from the set.</param>
+        internal async Task<StrictValidation> ScanAsync(string bucket, KeyInterval interval, HashSet<string>? expected)
+        {
+            await using IAsyncEnumerator<(string Key, ReadOnlyKeyValueEntry Entry)> entries = kahuna.LocateAndScanRange(
+                HLCTimestamp.Zero, bucket, interval.Start, interval.StartInclusive, interval.End, interval.EndInclusive,
+                ScanPageSize, HLCTimestamp.Zero, KeyValueDurability.Persistent, ct).GetAsyncEnumerator(ct);
+
+            while (await KvScanFailure.MoveNextAsync(entries, bucket, ct).ConfigureAwait(false))
+            {
+                if (IsOverLimit(1))
+                    return StrictValidation.LimitReached;
+
+                if (entries.Current.Entry.LastModified > snapshot)
+                    return StrictValidation.Stale;
+
+                expected?.Remove(entries.Current.Key);
+            }
+
+            return expected is { Count: > 0 } ? StrictValidation.Stale : StrictValidation.Valid;
+        }
+
+        private bool IsOverLimit(int keys) => (keysRead += keys) > maxKeys;
     }
 }

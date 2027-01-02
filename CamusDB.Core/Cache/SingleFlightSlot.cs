@@ -9,14 +9,13 @@
 namespace CamusDB.Core.Cache;
 
 /// <summary>
-/// Coordinates a single-flight execution for one cache fingerprint. One caller is designated
-/// the <em>owner</em> and executes the full query plan; concurrent callers for the same
-/// fingerprint become <em>waiters</em> and block until the owner either publishes an entry or
-/// signals failure. If the wait exceeds the configured deadline, the waiter exits and executes
-/// independently.
+/// The place of one caller in the run of a statement that several callers want at the same time. One caller is the
+/// <em>owner</em> and runs the statement. The others are <em>waiters</em> until the owner stores an entry or ends with
+/// none.
 ///
-/// <para>Instances are created by <see cref="IQueryResultCache.EnterSingleFlight"/>. The slot of the
-/// owner and the slots of its waiters share one completion signal, which wakes all waiters at once.</para>
+/// <para>Instances come from <see cref="IQueryResultCache.EnterSingleFlight"/> and
+/// <see cref="IQueryResultCache.TakeOverSingleFlight"/>. The slot of the owner and the slots of its waiters share one
+/// completion signal, which wakes all waiters at once.</para>
 ///
 /// <para><b>The slot carries a completion signal, never rows.</b> It reports only whether an
 /// entry was published; a woken waiter must re-probe the cache through the ordinary read path.
@@ -27,18 +26,19 @@ namespace CamusDB.Core.Cache;
 ///
 /// <para><b>Owner contract:</b> the caller that receives a slot with <see cref="IsOwner"/>
 /// <c>= true</c> calls <see cref="IQueryResultCache.ExitSingleFlight"/> when its run ends, with
-/// <c>true</c> when an entry was stored and <c>false</c> on any failure (cancellation, generation
-/// fence rejection, byte cap exceeded). A second call does nothing.</para>
+/// <c>true</c> when an entry was stored and <c>false</c> on any failure (cancellation, a refusal of the publish
+/// gate, a limit). A second call does nothing.</para>
 ///
 /// <para><b>Waiter contract:</b> callers with <see cref="IsOwner"/> <c>= false</c> call
-/// <see cref="WaitAsync"/> to block. On a <c>true</c> signal they re-probe the cache and serve the
-/// entry only if that probe yields a valid hit — the entry may already be gone. On <c>false</c>,
-/// timeout, or cancellation they execute the plan independently.</para>
+/// <see cref="WaitAsync"/>. After a flight that ended (<see cref="HasEnded"/>) they probe the cache again, because an
+/// entry can be gone already, and enter the next flight when the probe finds nothing. One of them is then the next
+/// owner. After a wait that ran out they call <see cref="IQueryResultCache.TakeOverSingleFlight"/>. The time of all
+/// waits has a limit, and a caller that reaches it runs the statement with no flight.</para>
 ///
 /// <para><b>An owner that never exits.</b> The flight begins when the statement is planned, and the caller
 /// of the statement can lose the cursor before it reads a row. A waiter whose wait ran out therefore takes
-/// the flight over (<see cref="IQueryResultCache.TakeOverSingleFlight"/>). Each flight has its own signal,
-/// so a late exit of the first owner does not end the flight of the second one.</para>
+/// the flight over. Each flight has its own signal, so a late end of the first owner with no entry does not end the
+/// flight of the second one.</para>
 /// </summary>
 public sealed class SingleFlightSlot
 {
@@ -56,6 +56,9 @@ public sealed class SingleFlightSlot
     /// <summary>The signal of the flight, which is also its identity.</summary>
     internal TaskCompletionSource<bool> Completion { get; }
 
+    /// <summary>True when the flight ended, with an entry or with none. A wait that ran out leaves it false.</summary>
+    internal bool HasEnded => Completion.Task.IsCompleted;
+
     internal SingleFlightSlot(string fingerprint, bool isOwner, TaskCompletionSource<bool> completion)
     {
         Fingerprint = fingerprint;
@@ -70,7 +73,7 @@ public sealed class SingleFlightSlot
     /// <para>Returns <c>true</c> only when the owner reported that it published an entry — the
     /// waiter should then re-probe the cache, which may still miss if a write evicted the entry in
     /// the meantime. Returns <c>false</c> on owner failure, timeout, or <paramref name="ct"/>
-    /// cancellation, in which case the waiter executes the plan independently.</para>
+    /// cancellation; <see cref="HasEnded"/> tells the first case from the other two.</para>
     ///
     /// <para>Only for a waiter (<see cref="IsOwner"/> <c>= false</c>). An owner that waits for itself waits
     /// until the timeout.</para>

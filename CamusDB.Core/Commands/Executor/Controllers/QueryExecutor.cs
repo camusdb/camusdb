@@ -1039,6 +1039,9 @@ internal sealed class QueryExecutor
             else
             {
                 CamusDB.Core.Diagnostics.ServerDiagnostics.RecordRowIdCache("hit");
+
+                // The index was not read, and the entry still rests on this key of it.
+                deps?.RecordIndexRead(table.Store.IndexKeySpace(index.KvId), KeyInterval.Of(rememberedKey));
             }
         }
 
@@ -1052,7 +1055,7 @@ internal sealed class QueryExecutor
             scanStats.RowsRead++;
 
         ObjectIdValue resolvedRowId = rowId.Value;
-        deps?.RecordPoint(table.Store.RowPointKey(resolvedRowId));
+        deps?.RecordRow(table.Store, resolvedRowId);
 
         // Layout-backed decode (same policy as QueryScanner's scans): the filterer takes the
         // ordinal fast path over a QueryRow, and slot/borrowed backing avoids materializing
@@ -1203,7 +1206,7 @@ internal sealed class QueryExecutor
                 ReadOnlyMemory<byte>? data = batchResult[i];
                 if (data is null || data.Value.Length == 0)
                     continue;
-                deps?.RecordPoint(table.Store.RowPointKey(batchRowId));
+                deps?.RecordRow(table.Store, batchRowId);
                 probe?.AddRowRead();
                 if (scanStats is not null) scanStats.RowsRead++;
                 QueryRow row = await RowEncoder.DecodeToQueryRowAsync(
@@ -1335,7 +1338,7 @@ internal sealed class QueryExecutor
                 if (data is null || data.Value.Length == 0)
                     continue;
 
-                deps?.RecordPoint(table.Store.RowPointKey(rowId.Value));
+                deps?.RecordRow(table.Store, rowId.Value);
 
                 probe?.AddRowRead();
                 if (scanStats is not null)
@@ -1382,7 +1385,7 @@ internal sealed class QueryExecutor
                     if (data is null || data.Value.Length == 0)
                         continue;
 
-                    deps?.RecordPoint(table.Store.RowPointKey(rowId));
+                    deps?.RecordRow(table.Store, rowId);
 
                     probe?.AddRowRead();
                     if (scanStats is not null)
@@ -1561,7 +1564,7 @@ internal sealed class QueryExecutor
                 if (data is null || data.Value.Length == 0)
                     continue;
 
-                deps?.RecordPoint(table.Store.RowPointKey(rowId));
+                deps?.RecordRow(table.Store, rowId);
                 probe?.AddRowRead();
                 if (scanStats is not null)
                     scanStats.RowsRead++;

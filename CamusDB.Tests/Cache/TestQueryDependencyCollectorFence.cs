@@ -191,12 +191,12 @@ public sealed class TestQueryDependencyCollectorFence
     }
 
     [Test]
-    public void DroppedRowKeys_RefuseAStrictEntryOnly([Values] bool strict)
+    public void MoreRowKeysThanTheCap_RefuseAStrictEntryOnly([Values] bool strict)
     {
         QueryDependencyCollector collector = Collector(options: CamusDBOptions.Default with { QueryResultCacheMaxPointDeps = 1 }, strict: strict);
         collector.RecordRange(Orders, Orders);
-        collector.RecordPoint(Orders + "/1");
-        collector.RecordPoint(Orders + "/2");
+        collector.RecordPoint(Orders, Orders + "/1");
+        collector.RecordPoint(Orders, Orders + "/2");
 
         Assert.That(collector.Seal(out _, out _),
             Is.EqualTo(strict ? QueryCacheBypassReason.DependencyLimitExceeded : QueryCacheBypassReason.None));
@@ -249,7 +249,7 @@ public sealed class TestQueryDependencyCollectorFence
                 collector.RecordSchema(rowKeySpace, $"t{table}", 1);
 
                 for (int row = 0; row < rows / flows; row++)
-                    collector.RecordPoint($"{rowKeySpace}/{flow}-{row}");
+                    collector.RecordPoint(rowKeySpace, $"{rowKeySpace}/{flow}-{row}");
             }
         })));
 

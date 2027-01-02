@@ -62,14 +62,10 @@ internal sealed class WatchEvictionSubscriber : IAsyncDisposable
     {
         List<Task>? pending = null;
 
-        Collect(Ensure(MetaKeys.CacheEvictionKeyPrefix(databaseId), databaseId, static (database, _, self) =>
-            new EvictionMarkerWatch(database, self.cache, self.source, self.logger)));
+        Collect(EnsureMarkers(databaseId));
 
         for (int i = 0; i < rowKeySpaces.Count; i++)
-        {
-            Collect(Ensure(rowKeySpaces[i], databaseId, static (_, keyspace, self) =>
-                new TableWatch(keyspace, self.cache, self.source, self.logger)));
-        }
+            Collect(EnsureTable(databaseId, rowKeySpaces[i]));
 
         if (pending is not null)
             await Task.WhenAll(pending).WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -80,6 +76,26 @@ internal sealed class WatchEvictionSubscriber : IAsyncDisposable
                 (pending ??= []).Add(opening);
         }
     }
+
+    /// <summary>
+    /// Asks for the same watches as <see cref="EnsureOpenAsync"/> and returns at once. An opening runs on its own and
+    /// does not fail, and a watch that was refused has its pause.
+    /// </summary>
+    internal void RequestOpen(string databaseId, IReadOnlyList<string> rowKeySpaces)
+    {
+        _ = EnsureMarkers(databaseId);
+
+        for (int i = 0; i < rowKeySpaces.Count; i++)
+            _ = EnsureTable(databaseId, rowKeySpaces[i]);
+    }
+
+    private Task EnsureMarkers(string databaseId) =>
+        Ensure(MetaKeys.CacheEvictionKeyPrefix(databaseId), databaseId, static (database, _, self) =>
+            new EvictionMarkerWatch(database, self.cache, self.source, self.logger));
+
+    private Task EnsureTable(string databaseId, string rowKeySpace) =>
+        Ensure(rowKeySpace, databaseId, static (_, keyspace, self) =>
+            new TableWatch(keyspace, self.cache, self.source, self.logger));
 
     private Task Ensure(string keyspace, string databaseId, Func<string, string, WatchEvictionSubscriber, CacheWatch> create)
     {

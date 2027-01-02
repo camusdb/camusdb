@@ -44,7 +44,7 @@ public class TestQueryResultCacheBoundaries
     /// A test double whose <see cref="TryPublishAsync"/> records that it was reached and
     /// returns a distinguishable <see cref="QueryCacheStatus.Miss"/> (not <c>Bypass</c>), so a
     /// test can tell "runner suppressed publish" apart from "runner published". Publishing goes
-    /// through the real <see cref="CachePublishGate.TryPublishUnderGeneration"/> so the generation
+    /// through the real <see cref="CachePublishGate.TryPublish"/> so the generation
     /// fence is exercised, not stubbed.
     /// </summary>
     private sealed class RecordingCache : IQueryResultCache
@@ -53,8 +53,10 @@ public class TestQueryResultCacheBoundaries
         public int PublishAttempts;
         public readonly Dictionary<string, CachedQueryResult> Stored = new(StringComparer.Ordinal);
 
-        public Task<CachedQueryResult?> TryGetAsync(string databaseId, string cacheName, string fingerprint, CancellationToken ct = default)
-            => Task.FromResult(Stored.TryGetValue(fingerprint, out CachedQueryResult? r) ? r : null);
+        public CacheProbe Probe(string fingerprint)
+            => new(Stored.GetValueOrDefault(fingerprint), QueryDependencySet.Empty, QueryCacheBypassReason.None);
+
+        public void RememberRefusal(string fingerprint, QueryCacheBypassReason reason) { }
 
         public Task<(QueryCacheStatus Status, QueryCacheBypassReason Reason)> TryPublishAsync(CachedQueryResult result, CacheGenerationToken token, QueryDependencySet? deps = null, CancellationToken ct = default)
         {
@@ -65,14 +67,15 @@ public class TestQueryResultCacheBoundaries
                 : (QueryCacheStatus.EvictedBeforePublish, QueryCacheBypassReason.InFlightWrite));
         }
 
-        public Task<(CachedQueryResult Result, QueryDependencySet Deps)?> TryGetWithDepsAsync(string databaseId, string cacheName, string fingerprint, CancellationToken ct = default)
-            => Task.FromResult(Stored.TryGetValue(fingerprint, out CachedQueryResult? r) ? ((CachedQueryResult, QueryDependencySet)?)(r, QueryDependencySet.Empty) : null);
-
-        public void InvalidateEntry(string databaseId, string cacheName, string fingerprint) { Stored.Remove(fingerprint); }
-        public void InvalidateByModifiedKeys(IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, Kahuna.Shared.KeyValue.KeyValueDurability durability)> modifiedKeys) { }
+        public void InvalidateEntry(CachedQueryResult observed) { Stored.Remove(observed.ResultFingerprint); }
+        public IReadOnlyCollection<CachedQueryResult> HoldByModifiedKeys(IReadOnlyCollection<string> keyspaces, IReadOnlyCollection<(string key, Kahuna.Shared.KeyValue.KeyValueDurability durability)> modifiedKeys) => [];
+        public IReadOnlyCollection<CachedQueryResult> HoldByTables(IReadOnlyCollection<string> rowKeySpaces) => [];
+        public void RemoveHeld(IReadOnlyCollection<CachedQueryResult> held) { }
+        public void ReleaseHeld(IReadOnlyCollection<CachedQueryResult> held) { }
         public void InvalidateByTables(IReadOnlyCollection<string> rowKeySpaces) { }
         public void InvalidateByTableId(string databaseId, string tableId) { }
         public ValueTask WatchTablesAsync(string databaseId, IReadOnlyList<string> rowKeySpaces, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public void RequestTableWatches(string databaseId, IReadOnlyList<string> rowKeySpaces) { }
         public void InvalidateDatabase(string databaseId) { }
         public void InvalidateCacheName(string databaseId, string cacheName) { }
         public SingleFlightSlot EnterSingleFlight(string fingerprint) => new(fingerprint, isOwner: true, new());

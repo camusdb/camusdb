@@ -526,6 +526,13 @@ public sealed class KvTransactionsManager : IDisposable
 
     private void Untrack(KvTransaction tx)
     {
+        // Nothing looks for the outcome of this transaction any more, so its write counts as committed.
+        if (tx.OpenCacheFence is { } openFence)
+        {
+            tx.OpenCacheFence = null;
+            openFence.OutcomeUnknown(FenceTimeOfUnknownCommit());
+        }
+
         // Pair-remove: only removes the entry when it still maps to this exact transaction, so a
         // later transaction reusing the same client id is never untracked by a stale finalize.
         if (!activeTransactions.TryRemove(new KeyValuePair<Kommander.Time.HLCTimestamp, KvTransaction>(tx.ClientId, tx)))
@@ -1150,12 +1157,12 @@ public sealed class KvTransactionsManager : IDisposable
     /// Throws <see cref="CamusDBException"/> if the transaction was already completed
     /// or if Kahuna aborts the commit.
     ///
-    /// <para>When a result cache is attached, this also drives the cache write protocol: the key spaces of
-    /// the write are marked in flight before the commit request, and every exit path resolves that mark
-    /// (<see cref="Cache.CommitCacheFence"/>). A commit and any <b>unknown</b> outcome (unresolved retries,
-    /// an errored or lost response, a cancellation or exception after the first commit request) fence the
-    /// generations and evict the results of the write, because the write may already be readable on this
-    /// node; only a definite abort leaves cached entries intact.</para>
+    /// <para>When a result cache is attached, this also drives the cache write protocol: the results that the
+    /// write makes stale are held before the commit request, so none of them is served while the write can be
+    /// readable (<see cref="Cache.CommitCacheFence"/>). A commit removes them, and so does an errored response,
+    /// after which nothing more is learned. A definite abort gives them back. An attempt with no outcome
+    /// (unresolved retries, a lost response, a cancellation or exception after the first commit request)
+    /// leaves them held until a later attempt or a rollback finds the outcome.</para>
     ///
     /// <para>The return value is the causal token: a reading of the local clock after the commit. A
     /// commit sets <see cref="KvTransaction.CommitTimestamp"/> from the Kahuna answer, and the token is
@@ -1475,9 +1482,9 @@ public sealed class KvTransactionsManager : IDisposable
 
         // Cache invalidation protocol — gate write path. The keys to invalidate come from the frozen
         // working set of the coordinator, which is the set that the commit below finalizes
-        // (TryCloseServerWorkingSetAsync). Without it the written tables stand in for the keys. The key
-        // spaces of the write are marked in-flight, so a concurrent cache probe bypasses the cache and
-        // does not race to publish against an uncommitted write.
+        // (TryCloseServerWorkingSetAsync). Without it the written tables stand in for the keys. The
+        // results that the write makes stale are held, so a concurrent probe does not serve one, and the
+        // gate refuses the results of the statements that run now.
         Cache.CommitCacheFence? cacheFence = null;
 
         // Finalize outcome semantics (Kahuna coordinator contract):
@@ -1492,19 +1499,19 @@ public sealed class KvTransactionsManager : IDisposable
         //                reinterpret it as a conflict (no auto-replay) → surfaced as CADB0501.
         //
         // The result cache splits these on a different axis — "could this write be visible?" rather
-        // than "did it commit?". Committed, MustRetry-exhausted and Errored all fence the affected
-        // keyspaces and evict the results of the write, because the coordinator can apply a commit
-        // and still fail to report it. Only Aborted (and a failure raised before any commit request)
-        // leaves cached entries in place. Over-evicting costs a re-execution; under-evicting serves
-        // rows that predate a committed write.
+        // than "did it commit?". Committed and Errored evict the results of the write, because the
+        // coordinator can apply a commit and still fail to report it. MustRetry-exhausted keeps the fence
+        // open on the transaction until an attempt or a rollback finds the outcome, because the write can
+        // still land later. Only Aborted (and a failure raised before any commit request) gives the cached
+        // entries back. Over-evicting costs a re-execution; under-evicting serves rows that predate a
+        // committed write.
         KeyValueResponseType result = KeyValueResponseType.MustRetry;
         Kommander.Time.HLCTimestamp commitTimestamp = Kommander.Time.HLCTimestamp.Zero;
 
         // Cache-fencing discriminator: set the instant the first commit request leaves this node.
-        // Before it, any failure is a definite non-commit (nothing was ever asked to commit), so the
-        // in-flight marks can simply be cleared. After it, the outcome may be unknown — the write can
-        // have landed while its response was lost — and every non-committing exit must conservatively
-        // fence and evict instead. See CachePublishGate's write protocol.
+        // Before it, this attempt asked nothing to commit. After it, the outcome may be unknown — the
+        // write can have landed while its response was lost — and the fence must stay. An earlier attempt
+        // can have sent one too (KvTransaction.CommitRequestIssued). See CachePublishGate's write order.
         bool commitRequestIssued = false;
 
         int commitAttempts = 0;
@@ -1532,6 +1539,10 @@ public sealed class KvTransactionsManager : IDisposable
             {
                 cacheFence = Cache.CommitCacheFence.Mark(
                     _cache, tx, await TryCloseServerWorkingSetAsync(tx, cancellationToken).ConfigureAwait(false));
+
+                // An earlier attempt left the same write open. After the new fence, so the write always has one.
+                tx.OpenCacheFence?.NotCommitted();
+                tx.OpenCacheFence = null;
 
                 closeMs = finalizeTimer.GetElapsedMilliseconds();
             }
@@ -1615,7 +1626,7 @@ public sealed class KvTransactionsManager : IDisposable
                 // truthful contract is the same as the MustRetry-exhausted branch below: the outcome is
                 // unresolved, the transaction stays Finalizing and tracked, and the caller must retry
                 // the SAME commit on the SAME handle (never replay the operation). The finally block
-                // fences and evicts the cache exactly as for any unknown outcome.
+                // leaves the cache fence open, as for any unresolved outcome.
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionFinalizeUnresolved,
                     $"Transaction {tx.UniqueId} commit outcome is unknown after {commitAttempts} attempt(s) " +
@@ -1648,9 +1659,8 @@ public sealed class KvTransactionsManager : IDisposable
                     Log.LogTransactionCommitted(lifecycleLogger, tx.UniqueId, elapsedMs, closeMs);
                 }
 
-                // Gate: bump generation, evict stale entries, clear in-flight mark — all inside
-                // the gate's write lock so no concurrent publish can insert a stale entry.
-                // A commit that names no time is fenced as one that could have landed until now.
+                // Removes the cached results of the write. A commit that names no time is fenced as one
+                // that could have landed until now.
                 cacheFence?.Committed(commitTimestamp.IsNull() ? FenceTimeOfUnknownCommit() : commitTimestamp);
 
                 Untrack(tx);
@@ -1670,14 +1680,9 @@ public sealed class KvTransactionsManager : IDisposable
                 // Finalizing and TRACKED, and leave the coordinator-owned locks in place — the caller
                 // must retry the SAME commit on the SAME handle.
                 //
-                // For the cache the unknown outcome must be treated as if the write had landed: the
-                // coordinator can apply a commit and still lose the response, so the data may already
-                // be readable on this node. Fence the generations and evict the results of the write
-                // before clearing the in-flight marks, so no query started after this point can still
-                // be served pre-write rows. If the retry later resolves, it fences the same write
-                // again, which is a no-op.
-                cacheFence?.OutcomeUnknown(FenceTimeOfUnknownCommit());
-
+                // The cache fence stays open (see the finally block). The coordinator can apply a commit
+                // and still lose the response, so the data may already be readable on this node, and it
+                // can also apply the commit after this call returned.
                 throw new CamusDBException(
                     CamusDBErrorCodes.TransactionFinalizeUnresolved,
                     $"Transaction {tx.UniqueId} commit outcome is not yet resolved after {commitAttempts} attempts " +
@@ -1691,10 +1696,9 @@ public sealed class KvTransactionsManager : IDisposable
             // finalize already released the working set (point + range locks, read snapshots).
             tx.Status = KvTransactionStatus.RolledBack;
 
-            // Aborted is a definite non-commit, so cached entries stay valid and only the in-flight
-            // marks are cleared. Errored (and any unexpected response) means the coordinator session
-            // is gone and the outcome is unavailable — the write may have landed, so it is fenced and
-            // evicted exactly like a commit.
+            // Aborted is a definite non-commit, so the cached results stay. Errored (and any unexpected
+            // response) means the coordinator session is gone and the outcome is unavailable — the write
+            // may have landed, so its results are evicted exactly as for a commit.
             if (result == KeyValueResponseType.Aborted)
                 cacheFence?.NotCommitted();
             else
@@ -1745,15 +1749,13 @@ public sealed class KvTransactionsManager : IDisposable
             if (!byNode)
                 tx.NoteFinalizeAttemptEnded();
 
-            // Safety net: if an unexpected exception or a cancellation escaped the commit body before
-            // the gate was resolved, release the in-flight mark so concurrent probes are not blocked
-            // forever. Which release is correct depends on whether a commit request was ever issued:
-            // before that point nothing could have landed, after it the outcome is unknown and the
-            // entries must be fenced and evicted.
+            // Every exit without an outcome. When no commit request ever left this node, nothing can have
+            // landed and the cached results stay. Otherwise the fence stays open on the transaction, and
+            // the follow-up, a retried COMMIT or a ROLLBACK ends it (KvTransaction.OpenCacheFence).
             if (cacheFence is { IsOpen: true })
             {
-                if (commitRequestIssued)
-                    cacheFence.OutcomeUnknown(FenceTimeOfUnknownCommit());
+                if (tx.CommitRequestIssued)
+                    tx.OpenCacheFence = cacheFence;
                 else
                     cacheFence.NotCommitted();
             }
@@ -2168,6 +2170,18 @@ public sealed class KvTransactionsManager : IDisposable
         // client replays it from its own key mirror.
         if (result == KeyValueResponseType.Errored && firstFinalize)
             await ReleaseMirroredHoldingsAsync(tx, cancellationToken).ConfigureAwait(false);
+
+        // A commit attempt before this rollback can have left the cache fence open. The answer of the
+        // rollback is its outcome; Errored knows nothing about the write.
+        if (tx.OpenCacheFence is { } openFence)
+        {
+            tx.OpenCacheFence = null;
+
+            if (result == KeyValueResponseType.Errored)
+                openFence.OutcomeUnknown(FenceTimeOfUnknownCommit());
+            else
+                openFence.NotCommitted();
+        }
 
         // RolledBack, Aborted (a definite non-committing outcome — for a rollback request that is the
         // intended result), or Errored (the handle is unknown/expired, so the session is already gone

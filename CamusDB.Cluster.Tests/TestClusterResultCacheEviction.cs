@@ -210,6 +210,31 @@ public sealed class TestClusterResultCacheEviction
         await ExpectOnEveryNodeAsync(AllOrders, "n/6", "after ADD COLUMN");
     }
 
+    /// <summary>
+    /// No write goes to a dropped index, so no watch reports a write that matches the entry. The table is empty: with a
+    /// key in the index, the removal of its key space would evict the entry some time later.
+    /// </summary>
+    [Test]
+    public async Task ADroppedIndex_LeavesNoStaleEntryOnAnyNode([Values(0, 1, 2)] int ddl)
+    {
+        InProcessSchemaCluster.Node leader = cluster.Nodes[ddl];
+        string table = "notes" + ddl;
+        string count = $"SELECT COUNT(*) AS total FROM {table} {{cache=notes, ttl=10m}} WHERE tag = 'z'";
+        await ClusterStatements.AutocommitAsync(leader, db, $"CREATE TABLE {table} (id STRING NOT NULL PRIMARY KEY, tag STRING)", ddl: true);
+        await ClusterStatements.AutocommitAsync(leader, db, $"CREATE INDEX {table}_tag ON {table} (tag)", ddl: true);
+        await UntilAsync(async () =>
+        {
+            try { return (await Task.WhenAll(cluster.Nodes.Select(node => SelectAsync(node, db, count)))).All(answer => answer is { IsHit: true, Rows: "0" }); }
+            catch (CamusDBException) { return false; }
+        }, () => "the count is not cached on every node");
+
+        await ClusterStatements.AutocommitAsync(leader, db, $"DROP INDEX {table}_tag ON {table}", ddl: true);
+        await WriteAsync(cluster.Nodes[(ddl + 1) % 3], db, $"INSERT INTO {table} (id, tag) VALUES ('n', 'z')");
+        await ExpectOnEveryNodeAsync(count, "1", "after the write");
+
+        await ClusterStatements.AutocommitAsync(leader, db, $"DROP TABLE {table}", ddl: true);
+    }
+
     [Test]
     public async Task ARefreshedView_ShowsItsNewContentsOnEveryNode()
     {

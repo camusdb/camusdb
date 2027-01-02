@@ -18,17 +18,16 @@ namespace CamusDB.Core.Cache;
 /// <list type="number">
 ///   <item><description>The enumeration drained to completion without throwing or being cancelled.</description></item>
 ///   <item><description>The read transaction finalized successfully (caller signals this via <see cref="FinalizeAsync"/>).</description></item>
-///   <item><description>The generation fence still holds — the store happens through
-///     <see cref="CachePublishGate.TryPublishUnderGeneration"/> (invoked by the cache's
-///     <see cref="IQueryResultCache.TryPublishAsync"/>), which atomically re-checks the token of the
-///     <see cref="QueryDependencyCollector"/> and inserts only if no overlapping write committed since
-///     the statement took the fence of each table.</description></item>
+///   <item><description>The result lacks no write. The store happens through
+///     <see cref="CachePublishGate.TryPublish"/> (invoked by the cache's
+///     <see cref="IQueryResultCache.TryPublishAsync"/>), which compares the writes since the fence of each table with
+///     the reads that the <see cref="QueryDependencyCollector"/> has, and inserts in the same step.</description></item>
 ///   <item><description>The collector gives a token: no write blocked the publish, and the dependencies are
 ///     complete (<see cref="QueryDependencyCollector.Seal"/>).</description></item>
 /// </list>
 ///
 /// If any step fails — cancellation, an operator exception, a transaction abort, a cap breach,
-/// or a generation-fence rejection — the live rows are returned to the caller and no entry is
+/// or a refusal of the gate — the live rows are returned to the caller and no entry is
 /// stored. The caller never needs to decide whether to publish; that decision is entirely
 /// encapsulated here.
 ///
@@ -41,6 +40,7 @@ namespace CamusDB.Core.Cache;
 ///       yield return row;
 ///   tx.EndDependencyCapture(collector);
 ///   await runner.FinalizeAsync();
+///   collector.Close();
 /// </code>
 ///
 /// <para><b>Concurrency:</b> one instance per request; not thread-safe.</para>
@@ -95,8 +95,10 @@ internal sealed class CachedQueryRunner
     /// <see cref="CamusDBOptions.QueryResultCacheMaxEntryBytes"/>, buffering stops immediately:
     /// the accumulated list is cleared (releasing its memory), <see cref="_capBreached"/> is set
     /// to true, and the remaining rows are yielded to the consumer without being stored.
-    /// This bounds the extra memory to at most one cap-limit's worth of rows — the spec guarantee
-    /// that "live rows are returned but no entry is published" is memory-bounded.</para>
+    /// This bounds the extra memory to at most one cap-limit's worth of rows.</para>
+    ///
+    /// <para>The entry gets copies of the values that the consumer of a row could change
+    /// (<see cref="CachedRows"/>), made before the consumer has the row.</para>
     /// </summary>
     public async IAsyncEnumerable<QueryResultRow> DrainAsync(IAsyncEnumerable<QueryResultRow> source)
     {
@@ -104,15 +106,18 @@ internal sealed class CachedQueryRunner
         {
             if (!_capBreached)
             {
-                _accumulatedRows.Add(row);
                 _accumulatedBytes += QueryResultCache.EstimateRowBytes(row);
 
-                if (_accumulatedRows.Count > _options.QueryResultCacheMaxEntryRows ||
+                if (_accumulatedRows.Count >= _options.QueryResultCacheMaxEntryRows ||
                     _accumulatedBytes > _options.QueryResultCacheMaxEntryBytes)
                 {
                     // Release memory immediately and stop buffering for the rest of the stream.
                     _accumulatedRows.Clear();
                     _capBreached = true;
+                }
+                else
+                {
+                    _accumulatedRows.Add(CachedRows.Detach(row));
                 }
             }
 
@@ -126,7 +131,7 @@ internal sealed class CachedQueryRunner
     /// <summary>
     /// Called by the caller after the read transaction has finalized successfully.
     /// Attempts to publish the accumulated entry — but only when <see cref="DrainAsync"/>
-    /// completed fully and the generation fence allows it.
+    /// completed fully and the gate allows it.
     ///
     /// <para>If <see cref="DrainAsync"/> was cancelled or threw, this is a no-op: the
     /// <c>_drainCompleted</c> flag is <c>false</c> and publish is skipped.</para>
@@ -152,8 +157,7 @@ internal sealed class CachedQueryRunner
         // The collector refuses an incomplete set of dependencies and a statement that met a write at a
         // first touch. A strict entry also needs the key of every row that it read: a physical delete
         // removes the key, so the scan of the strict validator finds nothing newer than CachedAt and
-        // reports the entry as valid. Any other entry is safe without them, because the invalidation of
-        // this node matches the range.
+        // reports the entry as valid.
         QueryCacheBypassReason refusal = _collector.Seal(out CacheGenerationToken? token, out QueryDependencySet deps);
 
         if (token is null)

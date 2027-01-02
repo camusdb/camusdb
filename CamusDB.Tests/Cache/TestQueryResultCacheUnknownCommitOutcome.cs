@@ -180,8 +180,8 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
             "treat an unresolved finalize as a non-commit");
 
         Assert.That(await cache.TryGetAsync(DatabaseId, "c", fp), Is.Null,
-            "An unresolved finalize must evict entries for the written keyspace; leaving them would " +
-            "serve rows that predate a write already readable on this node");
+            "An unresolved finalize must hide the entries for the written keyspace; to serve them would " +
+            "return rows that predate a write already readable on this node");
     }
 
     [Test]
@@ -196,7 +196,7 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
         KvTransactionsManager mgr = new(hiddenCommit, NoFinalizeRetries, cache: cache);
         KvTableStore store = new(node.Kahuna, CamusDBOptions.Default, DatabaseId, "unknown-b");
 
-        // A query in flight since before the write holds a token minted at the old generation.
+        // A query that runs since before the write took its token before it.
         CacheGenerationToken preWriteToken = cache.PublishGate.SnapshotGenerations([store.RowKeySpace]);
 
         KvTransaction tx = await mgr.BeginAsync(
@@ -215,7 +215,7 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
             racing, preWriteToken, new QueryDependencySet([store.RowKeySpace], [], []));
 
         Assert.That(status, Is.EqualTo(QueryCacheStatus.EvictedBeforePublish),
-            "The generation must advance on an unresolved finalize too, so a query that scanned " +
+            "A write with an unresolved finalize stays in progress, so a query that scanned " +
             "before the write cannot publish its now-stale rows afterwards");
     }
 
@@ -242,7 +242,7 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
         Assert.ThrowsAsync<CamusDBException>(() => mgr.CommitAsync(tx));
         Assert.That(hiddenCommit.InnerOutcomes, Does.Contain(KeyValueResponseType.Committed));
 
-        // The token comes after the fence, so its generation is current: only the time of the write
+        // The token comes after the fence, so the write is not after it: only the time of the write
         // shows that the snapshot does not hold it.
         Assert.That(cache.PublishGate.CanPublish(cache.PublishGate.SnapshotGenerations([store.RowKeySpace], before)), Is.False);
 
@@ -331,14 +331,13 @@ public sealed class TestQueryResultCacheUnknownCommitOutcome
         Assert.ThrowsAsync<CamusDBException>(() => mgr.CommitAsync(tx));
         Assert.That(await cache.TryGetAsync(DatabaseId, "c", fp), Is.Null);
 
-        // The caller retries the SAME handle, as the unresolved-finalize error instructs. The second
-        // fence covers the same frozen key set: generations only move forward and the entries are
-        // already gone, so repeating it changes nothing.
+        // The caller retries the SAME handle, as the unresolved-finalize error instructs. The transaction
+        // kept its fence, so the second attempt ends the same write and removes the entries that it holds.
         await mgr.CommitAsync(tx);
 
         Assert.That(tx.Status, Is.EqualTo(KvTransactionStatus.Committed),
             "Retrying the same handle after an unresolved finalize must resolve it");
         Assert.That(await cache.TryGetAsync(DatabaseId, "c", fp), Is.Null,
-            "The repeated fence must be a no-op, not a resurrection or a failure");
+            "The resolved commit must remove the held entry, not give it back");
     }
 }

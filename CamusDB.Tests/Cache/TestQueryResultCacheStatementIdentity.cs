@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using NUnit.Framework;
 using CamusDB.Core;
 using CamusDB.Core.Cache;
+using CamusDB.Core.Catalogs.Models;
 using CamusDB.Core.CommandsExecutor;
 using CamusDB.Core.CommandsExecutor.Models;
 using CamusDB.Core.CommandsExecutor.Models.Queries;
@@ -94,6 +95,38 @@ public sealed class TestQueryResultCacheStatementIdentity : ResultCacheStatement
         Assert.That(await Select(dbname, database, executor, sql, Id("a")), Is.EqualTo(new Read("id='a'", QueryCacheStatus.Miss, null)));
         Assert.That(await Select(dbname, database, executor, sql, Id("a")), Is.EqualTo(new Read("id='a'", QueryCacheStatus.Hit, null)));
         Assert.That(await Select(dbname, database, executor, sql, Id("b")), Is.EqualTo(new Read("id='b'", QueryCacheStatus.Miss, null)));
+    }
+
+    /// <summary>An array with no value that shows its type still has one, and the functions of arrays read it.</summary>
+    [Test]
+    public async Task TwoArraysOfDifferentTypes_DoNotShareAnEntry([Values] bool onlyNulls)
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
+        IReadOnlyList<ColumnValue> elements = onlyNulls ? [ColumnValue.Null] : [];
+        const string sql = "SELECT @x AS res FROM orders {cache=c, strict} WHERE id = 'a'";
+
+        foreach (ColumnType type in (ColumnType[])[ColumnType.Integer64, ColumnType.String])
+        {
+            CacheMetadataHolder meta = new();
+            (_, IAsyncEnumerable<QueryResultRow> cursor) = await executor.ExecuteSQLQuery(
+                new ExecuteSQLTicket(database.Transactions.BeginReadOnly(), dbname, sql, new() { ["@x"] = ColumnValue.FromArray(type, elements) }), meta);
+
+            Assert.That((await cursor.SingleAsync()).Row["res"].ArrayElementType, Is.EqualTo(type));
+            Assert.That(meta.Status, Is.EqualTo(QueryCacheStatus.Miss));
+        }
+    }
+
+    [Test]
+    public async Task ACallThatFailsForTheTypeOfAnArray_FailsBesideAnEntryOfAnotherType()
+    {
+        (string dbname, DatabaseDescriptor database, CommandExecutor executor) = await CreateOrders();
+        const string sql = "SELECT array_contains(@x, 1) AS res FROM orders {cache=c, strict} WHERE id = 'a'";
+
+        static Dictionary<string, ColumnValue> NullsOf(ColumnType type) => new() { ["@x"] = ColumnValue.FromArray(type, [ColumnValue.Null]) };
+
+        Assert.That((await Select(dbname, database, executor, sql, NullsOf(ColumnType.Integer64))).Rows, Is.EqualTo("res=NULL"));
+        Assert.ThrowsAsync<CamusDBException>(() => LiveRows(dbname, database, executor, sql, NullsOf(ColumnType.String)));
+        Assert.ThrowsAsync<CamusDBException>(() => Select(dbname, database, executor, sql, NullsOf(ColumnType.String)));
     }
 
     // The engine runs each of these subqueries once and puts its value in the plan. The read of the inner table is

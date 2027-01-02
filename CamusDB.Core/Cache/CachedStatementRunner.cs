@@ -40,15 +40,30 @@ namespace CamusDB.Core.Cache;
 /// commit that is already fenced, and the entry would be refused for that commit.</para>
 ///
 /// <para><b>Writes of other nodes.</b> A miss asks for a watch on each table before it takes the snapshot
-/// (<see cref="IQueryResultCache.WatchTablesAsync"/>). From then on a write of another node evicts the entry too.</para>
+/// (<see cref="IQueryResultCache.WatchTablesAsync"/>). From then on a write of another node evicts the entry too. A hit
+/// on an entry that has no such watch asks for it again and does not wait
+/// (<see cref="IQueryResultCache.RequestTableWatches"/>).</para>
+///
+/// <para><b>Branches.</b> A branch reads the rows of its ancestors at the time of its fork, and only while a snapshot
+/// hold keeps them. A hit reads nothing, so it checks the hold itself (<see cref="DatabaseDescriptor.SnapshotProtection"/>).
+/// When the check fails the statement runs live, and the live read gives the error.</para>
 ///
 /// <para><b>An attempt that is dropped.</b> <c>ConsistentSelectCursor</c> runs a statement again when a schema change
 /// ran across it. Each attempt has its own instance of this class. A dropped attempt stores nothing and releases its
 /// single flight, and the next one writes every field of the metadata again.</para>
 ///
+/// <para><b>A commit with no outcome.</b> While a commit of this node makes the entry stale and has no outcome, its rows
+/// can be readable already. The statement then runs live with no capture, and the response says
+/// <c>in-flight-write</c> (<see cref="CommitCacheFence"/>).</para>
+///
 /// <para><b>Single flight.</b> Callers with one key wait for the first of them, for a limited time. They get a signal
 /// and never its rows: a write can commit between the store and the signal, so a caller that wakes makes the same
-/// probe as every other reader.</para>
+/// probe as every other reader. When the first one is slow or stores nothing, one of the waiters runs next and the
+/// others wait for it (<see cref="WaitForFlightAsync"/>).</para>
+///
+/// <para><b>A statement that can have no entry.</b> A result above a size limit is refused at every run. The cache
+/// remembers such a statement for a short time (<see cref="IQueryResultCache.RememberRefusal"/>), and it then runs
+/// live with no flight and no capture.</para>
 /// </summary>
 internal sealed class CachedStatementRunner
 {
@@ -114,34 +129,34 @@ internal sealed class CachedStatementRunner
     /// <summary>Returns the rows of the statement, from the cache or from a run.</summary>
     internal async Task<IAsyncEnumerable<QueryResultRow>> RunAsync()
     {
-        if (FindBypassReason() is var bypass and not QueryCacheBypassReason.None)
+        if (FindCache(out QueryCacheBypassReason bypass) is not { } cache)
             return await BypassAsync(bypass).ConfigureAwait(false);
 
-        IQueryResultCache cache = database.Cache!;
         CancellationToken ct = ticket.CancellationToken;
 
         List<TableDescriptor> tables = await statement.Relations.OpenAsync(database, binder, tx).ConfigureAwait(false);
         string fingerprint = FingerprintOf(tables);
 
-        if (await ProbeAsync(cache, fingerprint, ct).ConfigureAwait(false) is { } hit)
-            return Serve(hit);
+        (CachedQueryResult? entry, bypass) = await ProbeAsync(cache, fingerprint, tables, ct).ConfigureAwait(false);
 
         // The validation of a strict entry compares commit times with the snapshot of its rows. A read of the latest
         // values has no snapshot, so an entry made from it is never valid.
-        if (Hint.IsStrict && tx.QueryReadView.Timestamp.IsNull())
-            return await BypassAsync(QueryCacheBypassReason.None).ConfigureAwait(false);
+        bool canHaveEntry = bypass == QueryCacheBypassReason.None && !(Hint.IsStrict && tx.QueryReadView.Timestamp.IsNull());
+        SingleFlightSlot? flight = null;
 
-        SingleFlightSlot flight = cache.EnterSingleFlight(fingerprint);
-
-        if (!flight.IsOwner)
+        if (entry is null && canHaveEntry)
         {
-            if (await flight.WaitAsync(options.QueryResultCacheSingleFlightWaitMs, ct).ConfigureAwait(false)
-                && await ProbeAsync(cache, fingerprint, ct).ConfigureAwait(false) is { } shared)
-                return Serve(shared);
+            flight = cache.EnterSingleFlight(fingerprint);
 
-            // A wait that ended with no signal can mean a cursor that nobody reads and nobody closes.
-            flight = cache.TakeOverSingleFlight(flight);
+            if (!flight.IsOwner)
+                (entry, bypass, flight) = await WaitForFlightAsync(cache, fingerprint, tables, flight, ct).ConfigureAwait(false);
         }
+
+        if (entry is not null)
+            return Serve(entry);
+
+        if (flight is null)
+            return await BypassAsync(bypass).ConfigureAwait(false);
 
         try
         {
@@ -154,17 +169,62 @@ internal sealed class CachedStatementRunner
         }
     }
 
-    private QueryCacheBypassReason FindBypassReason()
+    /// <summary>How many times the wait of one flight a statement waits for the runs of other callers.</summary>
+    private const int MaxFlightWaits = 4;
+
+    /// <summary>
+    /// Waits for the runs of other callers. The answer is the entry that one of them stored, or the reason to run with no
+    /// cache, or the flight to run under.
+    ///
+    /// <para>After a run that stored nothing, the first waiter that gets here runs next. After a wait that ran out, one
+    /// waiter takes the flight over, because its owner can be a cursor that nobody reads. In both cases the other
+    /// waiters wait again. A caller that waited for <see cref="MaxFlightWaits"/> waits in total runs with no flight of
+    /// its own, so a statement that is slower than that runs as often as it is asked for.</para>
+    /// </summary>
+    private async ValueTask<(CachedQueryResult? Entry, QueryCacheBypassReason Bypass, SingleFlightSlot? Flight)> WaitForFlightAsync(
+        IQueryResultCache cache, string fingerprint, List<TableDescriptor> tables, SingleFlightSlot flight, CancellationToken ct)
     {
-        if (ResultCacheEligibility.BypassReasonOf(tree) is var reason and not QueryCacheBypassReason.None)
-            return reason;
+        int waitMs = options.QueryResultCacheSingleFlightWaitMs;
+        long endsAtMs = Environment.TickCount64 + (long)waitMs * MaxFlightWaits;
+
+        while (!flight.IsOwner)
+        {
+            int leftMs = (int)Math.Min(waitMs, endsAtMs - Environment.TickCount64);
+
+            if (leftMs <= 0)
+                break;
+
+            await flight.WaitAsync(leftMs, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+
+            if (!flight.HasEnded)
+            {
+                flight = cache.TakeOverSingleFlight(flight);
+                continue;
+            }
+
+            (CachedQueryResult? entry, QueryCacheBypassReason bypass) = await ProbeAsync(cache, fingerprint, tables, ct).ConfigureAwait(false);
+
+            if (entry is not null || bypass != QueryCacheBypassReason.None)
+                return (entry, bypass, null);
+
+            flight = cache.EnterSingleFlight(fingerprint);
+        }
+
+        return (null, QueryCacheBypassReason.None, flight);
+    }
+
+    /// <summary>The cache that the statement can use, or null with the reason in <paramref name="bypass"/>.</summary>
+    private IQueryResultCache? FindCache(out QueryCacheBypassReason bypass)
+    {
+        bypass = ResultCacheEligibility.BypassReasonOf(tree);
 
         // A server-made transaction for one SELECT has no Kahuna transaction. An explicit transaction has one, also
         // when it is read-only.
-        if (LocksRows || !tx.IsReadOnly || tx.TransactionId != HLCTimestamp.Zero)
-            return QueryCacheBypassReason.InTransaction;
+        if (bypass == QueryCacheBypassReason.None && (LocksRows || !tx.IsReadOnly || tx.TransactionId != HLCTimestamp.Zero))
+            bypass = QueryCacheBypassReason.InTransaction;
 
-        return database.Cache is null ? QueryCacheBypassReason.CacheDisabled : QueryCacheBypassReason.None;
+        return bypass == QueryCacheBypassReason.None ? database.FindStatementCache(out bypass) : null;
     }
 
     private Task<IAsyncEnumerable<QueryResultRow>> BypassAsync(QueryCacheBypassReason reason)
@@ -186,26 +246,68 @@ internal sealed class CachedStatementRunner
     }
 
     /// <summary>
-    /// Returns the entry of <paramref name="fingerprint"/> when it can still be served. Removes it when it cannot, so
-    /// the next reader does not check it again. A strict entry is compared with the stored keys. Any other entry is
-    /// compared with the schema of this node: this finds the entry of a run that stored it after a schema change
-    /// removed the older ones.
+    /// Returns the entry of <paramref name="fingerprint"/> when it can still be served, or the reason that the statement
+    /// must run with no cache. Removes an entry that cannot be served, so the next reader does not check it again. Every
+    /// entry is compared with the opened tables (<see cref="CatalogDependencyCheck"/>), and a strict entry also with
+    /// the stored keys.
     /// </summary>
-    private async ValueTask<CachedQueryResult?> ProbeAsync(IQueryResultCache cache, string fingerprint, CancellationToken ct)
+    private async ValueTask<(CachedQueryResult? Entry, QueryCacheBypassReason Bypass)> ProbeAsync(
+        IQueryResultCache cache, string fingerprint, List<TableDescriptor> tables, CancellationToken ct)
     {
-        if (await cache.TryGetWithDepsAsync(database.Id, Hint.CacheName, fingerprint, ct).ConfigureAwait(false) is not { } entry)
-            return null;
+        CacheProbe probe = cache.Probe(fingerprint);
 
-        bool valid = entry.Result.HintIsStrict
-            ? await StrictValidator.ValidateAsync(entry.Result, entry.Deps, database, database.Kahuna.Kahuna, ct).ConfigureAwait(false)
-            : StrictValidator.SchemaDepsCurrent(entry.Deps, database);
+        if (probe.Result is not { } entry)
+            return (null, probe.Bypass);
 
-        if (valid)
-            return entry.Result;
+        if (!await AreInheritedRowsProtectedAsync(ct).ConfigureAwait(false))
+            return (null, QueryCacheBypassReason.None);
 
-        cache.InvalidateEntry(database.Id, Hint.CacheName, fingerprint);
+        StrictValidation validation = StrictValidation.Valid;
+
+        if (!CatalogDependencyCheck.IsCurrent(probe.Deps, tables))
+            validation = StrictValidation.Stale;
+        else if (entry.HintIsStrict)
+            validation = await StrictValidator.ValidateAsync(entry, probe.Deps, options, database.Kahuna.Kahuna, ct).ConfigureAwait(false);
+
+        if (validation == StrictValidation.Valid)
+        {
+            if (!entry.SeesEveryWrite)
+                cache.RequestTableWatches(database.Id, RowKeySpacesOf(tables));
+
+            return (entry, QueryCacheBypassReason.None);
+        }
+
+        cache.InvalidateEntry(entry);
+
+        // The next entry would meet the same limit, so it is not made.
+        if (validation == StrictValidation.LimitReached)
+        {
+            cache.RememberRefusal(fingerprint, QueryCacheBypassReason.StrictValidationLimit);
+            return (null, QueryCacheBypassReason.StrictValidationLimit);
+        }
+
         foundStaleEntry = true;
-        return null;
+        return (null, QueryCacheBypassReason.None);
+    }
+
+    /// <summary>
+    /// False when the snapshot hold of a branch is lost or cannot be verified now. The entry is then not used, and not
+    /// removed: the live read decides, because it can succeed when it needs no row of an ancestor.
+    /// </summary>
+    private async ValueTask<bool> AreInheritedRowsProtectedAsync(CancellationToken ct)
+    {
+        if (database.SnapshotProtection is not { } protection)
+            return true;
+
+        try
+        {
+            await protection.EnsureProtectedAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (CamusDBException ex) when (ex.Code is CamusDBErrorCodes.BranchSnapshotProtectionLost or CamusDBErrorCodes.TransactionMustRetry)
+        {
+            return false;
+        }
     }
 
     private IAsyncEnumerable<QueryResultRow> Serve(CachedQueryResult entry)
@@ -213,7 +315,7 @@ internal sealed class CachedStatementRunner
         Columns?.Schema = entry.Columns ?? [];
 
         Report(QueryCacheStatus.Hit, QueryCacheBypassReason.None, entry);
-        return entry.Rows.ToAsyncEnumerable();
+        return entry.Rows.Select(CachedRows.Detach).ToAsyncEnumerable();
     }
 
     private async ValueTask<IAsyncEnumerable<QueryResultRow>> RunMissAsync(
@@ -222,10 +324,18 @@ internal sealed class CachedStatementRunner
         // Before the snapshot, because the watch of a table reports nothing that this node applied before it.
         await cache.WatchTablesAsync(database.Id, RowKeySpacesOf(tables), ticket.CancellationToken).ConfigureAwait(false);
 
+        // Before the snapshot, so the age that a hit reports is never too low.
+        long readAtMs = Environment.TickCount64;
+
         if (OwnsSnapshot)
             database.Transactions.RefreshStatementLocalSnapshot(tx);
 
         HLCTimestamp snapshot = tx.QueryReadView.Timestamp;
+
+        // An earlier statement took the snapshot, so the rows are older than this run.
+        if (!OwnsSnapshot && !snapshot.IsNull())
+            readAtMs -= Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - snapshot.L);
+
         QueryDependencyCollector collector = new(cache.PublishGate, snapshot, options, Hint.IsStrict);
 
         // Each read takes the fence of its table. The tables that the statement names take it here, before the run,
@@ -239,6 +349,7 @@ internal sealed class CachedStatementRunner
 
         if (collector.SawWriteInProgress)
         {
+            collector.Close();
             cache.ExitSingleFlight(flight, published: false);
             return await BypassAsync(QueryCacheBypassReason.InFlightWrite).ConfigureAwait(false);
         }
@@ -252,13 +363,14 @@ internal sealed class CachedStatementRunner
 
             CachedQueryResult pending = new(
                 Hint.CacheName, database.Id, Rows: [], fingerprint, CachedAt: snapshot, QueryCacheStatus.Miss,
-                Hint.TtlMs, Hint.IsStrict, Columns: columns.Schema);
+                Hint.TtlMs, Hint.IsStrict, readAtMs, columns.Schema);
 
             return new MissCursor(this, cache, collector, flight, pending, rows);
         }
         catch
         {
             tx.EndDependencyCapture(collector);
+            collector.Close();
             throw;
         }
     }
@@ -277,7 +389,7 @@ internal sealed class CachedStatementRunner
     {
         Metadata?.Set(
             Hint.CacheName, status, reason, served?.CachedAt,
-            served is { CreatedAtMs: not 0 } ? Environment.TickCount64 - served.CreatedAtMs : null,
+            served is null ? null : Environment.TickCount64 - served.ReadAtMs,
             served?.SeesEveryWrite);
 
         ServerDiagnostics.RecordQueryCache(CacheMetadataHolder.ToStatusString(status), CacheMetadataHolder.ToBypassReasonString(reason));
@@ -291,7 +403,8 @@ internal sealed class CachedStatementRunner
     /// before the caller has the cursor. An attempt that is dropped before its first row is never read, so its owner
     /// calls <see cref="DisposeAsync"/>, which ends both and stores nothing. A caller that does neither, for example
     /// after a failed write of the response header, leaves the flight until the next waiter takes it over
-    /// (<see cref="IQueryResultCache.TakeOverSingleFlight"/>).</para>
+    /// (<see cref="IQueryResultCache.TakeOverSingleFlight"/>) or the sweep of the cache removes it. The sweep also ends
+    /// its fences in the gate.</para>
     /// </summary>
     private sealed class MissCursor(
         CachedStatementRunner runner, IQueryResultCache cache, QueryDependencyCollector collector, SingleFlightSlot flight,
@@ -334,6 +447,9 @@ internal sealed class CachedStatementRunner
                 (QueryCacheStatus status, QueryCacheBypassReason reason) = await drain.FinalizeAsync().ConfigureAwait(false);
                 published = status == QueryCacheStatus.Miss;
 
+                if (reason is QueryCacheBypassReason.OversizedResult or QueryCacheBypassReason.DependencyLimitExceeded)
+                    cache.RememberRefusal(pending.ResultFingerprint, reason);
+
                 // An entry that was out of date is reported as such also when the new rows were not stored. Bypass
                 // means that the run did not end, so no result was served.
                 if (runner.foundStaleEntry && status != QueryCacheStatus.Bypass)
@@ -343,6 +459,7 @@ internal sealed class CachedStatementRunner
             }
             finally
             {
+                collector.Close();
                 cache.ExitSingleFlight(flight, published);
             }
         }

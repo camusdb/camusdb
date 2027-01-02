@@ -1424,21 +1424,21 @@ public class ConfigDefinition
     /// <summary>Maximum combined dep facts (range + point + schema) per entry before bypass. Default: 4 096. Maps to <c>CamusDBOptions.QueryResultCacheMaxDeps</c>.</summary>
     public int QueryResultCacheMaxDeps { get; set; } = 4_096;
 
-    /// <summary>Maximum point-key deps per entry before promotion or bypass. Default: 2 048. Maps to <c>CamusDBOptions.QueryResultCacheMaxPointDeps</c>.</summary>
+    /// <summary>Maximum row keys per entry. At the limit the row range of the table takes their place, and a strict entry is not stored. Default: 2 048. Maps to <c>CamusDBOptions.QueryResultCacheMaxPointDeps</c>.</summary>
     public int QueryResultCacheMaxPointDeps { get; set; } = 2_048;
 
     /// <summary>Maximum range deps per entry before promotion or bypass. Default: 256. Maps to <c>CamusDBOptions.QueryResultCacheMaxRanges</c>.</summary>
     public int QueryResultCacheMaxRanges { get; set; } = 256;
 
     /// <summary>
-    /// Single-flight waiter timeout in milliseconds before independent execution. Default: 250 ms.
+    /// How long a cached query waits for one run of the same query, in milliseconds; 4 times that in total. Default: 250 ms.
     /// Property spelling is deliberately <c>Singleflight</c> (one word) so the underscored YAML key
     /// binds as <c>query_result_cache_singleflight_wait_ms</c> — the documented key — rather than
     /// <c>..._single_flight_...</c>. Maps to <c>CamusDBOptions.QueryResultCacheSingleFlightWaitMs</c>.
     /// </summary>
     public int QueryResultCacheSingleflightWaitMs { get; set; } = 250;
 
-    /// <summary>Max keys probed during strict validation before treating the entry as invalid. Default: 10 000. Maps to <c>CamusDBOptions.QueryResultCacheStrictValidationMaxKeys</c>.</summary>
+    /// <summary>Max keys that the check of one strict entry reads; a query above it runs with no cache. Default: 10 000. Maps to <c>CamusDBOptions.QueryResultCacheStrictValidationMaxKeys</c>.</summary>
     public int QueryResultCacheStrictValidationMaxKeys { get; set; } = 10_000;
 
     /// <summary>Background sweep interval in milliseconds for TTL expiry. Default: 10 000 ms. Maps to <c>CamusDBOptions.QueryResultCacheSweepIntervalMs</c>.</summary>

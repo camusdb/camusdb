@@ -128,7 +128,7 @@ internal sealed class DependencyIndex
 
     /// <summary>
     /// Adds to <paramref name="entryIds"/> every entry with a range dep on a bucket of the table that
-    /// <paramref name="rowKeySpace"/> names: its rows, its large values or any of its indexes. A point dep
+    /// <paramref name="rowKeySpace"/> names: its rows or any of its indexes. A point dep
     /// is always recorded beside a range dep of the same table, so the ranges find every entry that read
     /// the table.
     ///

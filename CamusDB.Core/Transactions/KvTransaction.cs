@@ -459,6 +459,14 @@ public sealed class KvTransaction
     public ITransactionSchemaChanges? SchemaChanges { get; internal set; }
 
     /// <summary>
+    /// The fence of the result cache that a commit attempt with no outcome left open, or null. The write can still
+    /// land, so the cached results that it makes stale are neither served nor stored until an attempt or a rollback
+    /// finds the outcome. <see cref="KvTransactionsManager"/> sets it and ends it, and every exit from its tracking
+    /// map ends it at the latest.
+    /// </summary>
+    internal Cache.CommitCacheFence? OpenCacheFence { get; set; }
+
+    /// <summary>
     /// The schema edition the first statement of this transaction bound to, or null. Later statements keep its
     /// edition number; see <see cref="Catalogs.Editions.EditionScope.Select"/>.
     /// </summary>
