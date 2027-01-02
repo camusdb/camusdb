@@ -8,11 +8,11 @@ It scales across servers and preserves strong consistency through node failures 
 **Branch a database in one SQL statement, run C# extensions inside transactions, and roll out
 schema changes while old and new versions of your app stay online.**
 
-[Try in your browser](https://camusdb.github.io/playground/) · [Getting started](https://camusdb.github.io/docs/intro) · [Why CamusDB](http://camusdb.com/docs/why-camusdb/) · [Architecture](docs/architecture.md)
+[Try in your browser](https://camusdb.com/playground/) · [Getting started](https://camusdb.com/docs/intro) · [Why CamusDB](http://camusdb.com/docs/why-camusdb/) · [Architecture](docs/architecture.md)
 
 ## Why choose CamusDB
 
-- **Scale without rewriting queries.** Use the same [PostgreSQL-style SQL](docs/postgresql-differences.md)
+- **Scale without rewriting queries.** Use the same [SQL](http://camusdb.com/docs/sql/)
   on one node or a cluster. CamusDB routes writes across nodes. Enable
   [Kubernetes autoscaling](http://camusdb.com/docs/kubernetes-operator/) to add or remove nodes as load changes.
 - **Stay consistent through hardware failures and network splits.** With three replicas, two can
@@ -35,7 +35,7 @@ schema changes while old and new versions of your app stay online.**
 
 ## Try a database branch
 
-Run these statements in the [playground](https://camusdb.github.io/playground/).
+Run these statements in the [playground](https://camusdb.com/playground/).
 
 ```sql
 CREATE DATABASE staging BRANCH FROM playground;
@@ -81,7 +81,7 @@ You can also install the server with one of these commands and then run `camusdb
 | .NET 10 or 11 SDK | `dotnet tool install --global CamusDB.Server` |
 
 Open the [dashboard](http://localhost:5095/) to check the node, then follow the
-[tutorial](https://camusdb.github.io/docs/intro#connect-with-the-sql-shell) to connect a SQL
+[tutorial](https://camusdb.com/docs/intro#connect-with-the-sql-shell) to connect a SQL
 client and create your first database. Applications can use HTTP/JSON on port `5095` or
 [gRPC](docs/grpc-dotnet-client.md) on port `5096`.
 
